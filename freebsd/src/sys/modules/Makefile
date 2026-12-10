@@ -41,6 +41,13 @@ SUBDIR=	\
 	${_aout} \
 	${_arcmsr} \
 	${_allwinner} \
+	${_apple_admac} \
+	${_apple_aop} \
+	${_apple_fpwm} \
+	${_apple_i2c} \
+	${_apple_isp} \
+	${_apple_macaudio} \
+	${_apple_pmc} \
 	${_armv8crypto} \
 	${_armv8_rng} \
 	${_asmc} \
@@ -91,9 +98,11 @@ SUBDIR=	\
 	${_cpufreq} \
 	${_crypto} \
 	${_cryptodev} \
+	${_cs42l84} \
 	ctl \
 	${_cxgb} \
 	${_cxgbe} \
+	${_darwin} \
 	dc \
 	dcons \
 	dcons_crom \
@@ -226,6 +235,7 @@ SUBDIR=	\
 	linuxkpi_wlan \
 	${_lio} \
 	lpt \
+	${_mach} \
 	${_mac_biba} \
 	${_mac_bsdextended} \
 	${_mac_ddb} \
@@ -396,6 +406,7 @@ SUBDIR=	\
 	${_syscons} \
 	sysvipc \
 	tarfs \
+	${_tas2764} \
 	tcp \
 	${_ti} \
 	tmpfs \
@@ -734,7 +745,20 @@ _dwwdt=		dwwdt
 _enetc=		enetc
 _felix=		felix
 _rockchip=	rockchip
+# Apple silicon (M5): audio, I2C, camera, power controller, keyboard backlight
+_apple_admac=	apple_admac
+_apple_aop=	apple_aop
+_apple_fpwm=	apple_fpwm
+_apple_i2c=	apple_i2c
+_apple_isp=	apple_isp
+_apple_macaudio=	apple_macaudio
+_apple_pmc=	apple_pmc
+_cs42l84=	cs42l84
+_tas2764=	tas2764
 .endif
+# Mach IPC and the Darwin ABI (macOS programs); darwin.ko depends on mach.ko.
+_darwin=	darwin
+_mach=		mach
 .endif
 
 .if ${MACHINE_CPUARCH} == "arm"
