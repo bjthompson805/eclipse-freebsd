@@ -1,0 +1,630 @@
+/* Copyright (c) 2006-2007 Christopher J. W. Lloyd <cjwl@objc.net>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+
+#import <AppKit/NSRaise.h>
+#import <AppKit/NSWorkspace.h>
+#import <AppKit/NSWorkspace+Private.h>
+#import <AppKit/NSRunningApplication.h>
+#import <Foundation/Foundation.h>
+#import <objc/runtime.h>
+#import <CoreGraphics/CoreGraphicsPrivate.h>
+#import "NSWorkspaceVolumeEvents.h"
+#include <dispatch/dispatch.h>
+#include <notify.h>
+
+NSString *const NSWorkspaceApplicationKey = @"NSWorkspaceApplicationKey";
+
+NSString *const NSWorkspaceWillPowerOffNotification =
+        @"NSWorkspaceWillPowerOffNotification";
+
+NSString *const NSWorkspaceRecycleOperation = @"NSWorkspaceRecycleOperation";
+NSString *const NSWorkspaceDuplicateOperation = @"NSWorkspaceDuplicateOperation";
+NSString *const NSWorkspaceMoveOperation = @"move";
+
+// Not declared in a public header.
+APPKIT_EXPORT const NSNotificationName
+        NSWorkspaceAccessibilityFocusedElementDidChangeNotification;
+const NSNotificationName NSWorkspaceAccessibilityFocusedElementDidChangeNotification =
+        @"NSWorkspaceAccessibilityFocusedElementDidChangeNotification";
+
+NSString *const NSWorkspaceLaunchConfigurationAppleEvent =
+        @"NSWorkspaceLaunchConfigurationAppleEvent";
+NSString *const NSWorkspaceLaunchConfigurationArguments =
+        @"NSWorkspaceLaunchConfigurationArguments";
+NSString *const NSWorkspaceLaunchConfigurationEnvironment =
+        @"NSWorkspaceLaunchConfigurationEnvironment";
+NSString *const NSWorkspaceLaunchConfigurationArchitecture =
+        @"NSWorkspaceLaunchConfigurationArchitecture";
+
+NSString *const NSWorkspaceActiveSpaceDidChangeNotification =
+        @"NSWorkspaceActiveSpaceDidChangeNotification";
+const NSNotificationName NSWorkspaceDidDeactivateApplicationNotification =
+        @"NSWorkspaceDidDeactivateApplicationNotification";
+const NSNotificationName NSWorkspaceDidWakeNotification = 
+        @"NSWorkspaceDidWakeNotification";
+NSString *const NSWorkspaceDidLaunchApplicationNotification =
+        @"NSWorkspaceDidLaunchApplicationNotification";
+NSString *const NSWorkspaceDidTerminateApplicationNotification =
+        @"NSWorkspaceDidTerminateApplicationNotification";
+const NSNotificationName NSWorkspaceScreensDidSleepNotification =
+        @"NSWorkspaceScreensDidSleepNotification";
+const NSNotificationName NSWorkspaceScreensDidWakeNotification =
+        @"NSWorkspaceScreensDidWakeNotification";
+const NSNotificationName NSWorkspaceWillSleepNotification =
+        @"NSWorkspaceWillSleepNotification";
+const NSNotificationName NSWorkspaceSessionDidBecomeActiveNotification =
+        @"NSWorkspaceSessionDidBecomeActiveNotification";
+const NSNotificationName NSWorkspaceSessionDidResignActiveNotification =
+        @"NSWorkspaceSessionDidResignActiveNotification";
+NSNotificationName const NSWorkspaceDidActivateApplicationNotification = @"NSWorkspaceDidActivateApplicationNotification";
+
+const NSNotificationName
+        NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification =
+                @"NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification";
+
+NSNotificationName NSWorkspaceDidMountNotification = @"NSWorkspaceDidMountNotification";
+NSNotificationName NSWorkspaceDidUnmountNotification = @"NSWorkspaceDidUnmountNotification";
+NSNotificationName NSWorkspaceWillUnmountNotification = @"NSWorkspaceWillUnmountNotification";
+
+@implementation NSWorkspace
+
++ (NSWorkspace *) sharedWorkspace {
+    // one workspace for the process, whichever thread asks first
+    static NSWorkspace *shared;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        shared = [NSWorkspace new];
+    });
+    return shared;
+}
+
+// The front application and the menu bar owning application, as last seen by this process, and
+// whether a refresh is under way (key-value observing reads the old value through the getter,
+// which must not start another one). All are guarded by @synchronized([NSWorkspace class]).
+static NSRunningApplication *frontApplication;
+static NSRunningApplication *menuBarOwner;
+static BOOL refreshingFrontApplication;
+
+// The front process is kept by CoreGraphics (the display server answers where it can) and
+// every change is posted under kCGSFrontProcessNotificationName; this only turns the pid into
+// the application object registered for it.
+static NSRunningApplication *QueryFrontApplication(void) {
+    pid_t pid = 0;
+    if (_CGSGetFrontProcess(&pid) != kCGErrorSuccess || pid <= 0)
+        return nil;
+    return [NSRunningApplication runningApplicationWithProcessIdentifier: pid];
+}
+
+// The menu bar owner is kept by CoreGraphics as well (see _CGSSetMenuBarOwnerProcess).
+static NSRunningApplication *QueryMenuBarOwner(void) {
+    pid_t pid = 0;
+    if (_CGSGetMenuBarOwnerProcess(&pid) != kCGErrorSuccess || pid <= 0)
+        return nil;
+    return [NSRunningApplication runningApplicationWithProcessIdentifier: pid];
+}
+
+static BOOL SameApplication(NSRunningApplication *a, NSRunningApplication *b) {
+    return a == b || (a != nil && [a isEqual: b]);
+}
+
+// Compares the front application and the menu bar owner with the ones seen last, and when they
+// differ reports the change: key-value observers, then (for the front application) the
+// deactivation of the old and the activation of the new application. Without notify, only the
+// stored values are brought up to date.
+- (void) _refreshFrontApplicationPosting: (BOOL) post {
+    @synchronized([NSWorkspace class]) {
+        if (refreshingFrontApplication)
+            return;
+        NSRunningApplication *now = QueryFrontApplication();
+        NSRunningApplication *old = frontApplication;
+        NSRunningApplication *ownerNow = QueryMenuBarOwner();
+        NSRunningApplication *ownerOld = menuBarOwner;
+        BOOL frontChanged = !SameApplication(now, old);
+        BOOL ownerChanged = !SameApplication(ownerNow, ownerOld);
+        if (!frontChanged && !ownerChanged)
+            return;
+
+        if (!post) {
+            frontApplication = [now retain];
+            menuBarOwner = [ownerNow retain];
+            [old release];
+            [ownerOld release];
+            return;
+        }
+
+        refreshingFrontApplication = YES;
+        if (frontChanged)
+            [self willChangeValueForKey: @"frontmostApplication"];
+        if (ownerChanged)
+            [self willChangeValueForKey: @"menuBarOwningApplication"];
+        frontApplication = [now retain];
+        menuBarOwner = [ownerNow retain];
+        if (ownerChanged)
+            [self didChangeValueForKey: @"menuBarOwningApplication"];
+        if (frontChanged)
+            [self didChangeValueForKey: @"frontmostApplication"];
+        refreshingFrontApplication = NO;
+
+        // The activation comes before the deactivation of the old front application, as on macOS.
+        if (frontChanged && now != nil)
+            [_notificationCenter postNotificationName: NSWorkspaceDidActivateApplicationNotification
+                                               object: self
+                                             userInfo: @{NSWorkspaceApplicationKey : now}];
+        if (frontChanged && old != nil)
+            [_notificationCenter postNotificationName: NSWorkspaceDidDeactivateApplicationNotification
+                                               object: self
+                                             userInfo: @{NSWorkspaceApplicationKey : old}];
+        [old release];
+        [ownerOld release];
+    }
+}
+
+- init {
+    _notificationCenter = [[NSNotificationCenter alloc] init];
+
+    [self _refreshFrontApplicationPosting: NO];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        int token;
+        notify_register_dispatch(kCGSFrontProcessNotificationName, &token, dispatch_get_main_queue(),
+            ^(int unused) {
+                [[NSWorkspace sharedWorkspace] _refreshFrontApplicationPosting: YES];
+            });
+    });
+    return self;
+}
+
+- (NSRunningApplication *) frontmostApplication {
+    [self _refreshFrontApplicationPosting: YES];
+    @synchronized([NSWorkspace class]) {
+        return [[frontApplication retain] autorelease];
+    }
+}
+
+// The menu bar belongs to the last regular application that became active, which an application
+// that is not regular (an agent) taking the focus does not change, as long as a Darling
+// application has the focus (see _CGSGetMenuBarOwnerProcess).
+- (NSRunningApplication *) menuBarOwningApplication {
+    [self _refreshFrontApplicationPosting: YES];
+    @synchronized([NSWorkspace class]) {
+        return [[menuBarOwner retain] autorelease];
+    }
+}
+
+- (NSNotificationCenter *) notificationCenter {
+    NSWorkspaceVolumeEventsStart(self);
+    return _notificationCenter;
+}
+
+// Increase Contrast is the increaseContrast preference of com.apple.universalaccess. Nothing else of the
+// accessibility display options is bridged yet, so those report the standard, unmodified display mode.
+// QUIRK: reading the preference is what +accessibilityDisplayShouldIncreaseContrast does here; macOS asks its
+// accessibility server, which this preference drives.
+// Evidence: black-box reads on macOS 10.14.4 and 26.7.3 (tier 2): writing increaseContrast in
+// com.apple.universalaccess and starting a new process flips the property, and removing the key flips it back.
+// Test: tests/appkit-appearance-theme.m
+BOOL NSAccessibilityDisplayShouldIncreaseContrast(void) {
+    CFPropertyListRef value = CFPreferencesCopyAppValue(CFSTR("increaseContrast"), CFSTR("com.apple.universalaccess"));
+    BOOL result = NO;
+
+    if (value != NULL) {
+        if (CFGetTypeID(value) == CFBooleanGetTypeID())
+            result = CFBooleanGetValue(value) ? YES : NO;
+        else if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+            int n = 0;
+            CFNumberGetValue(value, kCFNumberIntType, &n);
+            result = n != 0;
+        }
+        CFRelease(value);
+    }
+    return result;
+}
+- (BOOL) accessibilityDisplayShouldDifferentiateWithoutColor { return NO; }
+- (BOOL) accessibilityDisplayShouldIncreaseContrast {
+    return NSAccessibilityDisplayShouldIncreaseContrast();
+}
+- (BOOL) accessibilityDisplayShouldReduceTransparency { return NO; }
+- (BOOL) accessibilityDisplayShouldInvertColors { return NO; }
+- (BOOL) accessibilityDisplayShouldReduceMotion { return NO; }
+// Not in the public NSWorkspace documentation (GUESS: NO, the unmodified display mode, like its siblings); Mac Catalyst clients ask for it.
+- (BOOL) accessibilityDisplayShouldUseGrayscale { return NO; }
+
+// No assistive-technology client exists on this platform, so VoiceOver and Switch Control are never running.
+- (BOOL) isVoiceOverEnabled { return NO; }
+- (BOOL) isSwitchControlEnabled { return NO; }
+
+- (NSImage *) iconForFile: (NSString *) path {
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (NSImage *) iconForFiles: (NSArray *) array {
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (NSImage *) iconForFileType: (NSString *) type {
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (NSString *) localizedDescriptionForType: (NSString *) type {
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (BOOL) filenameExtension: (NSString *) extension
+            isValidForType: (NSString *) type
+{
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (NSString *) preferredFilenameExtensionForType: (NSString *) type {
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (BOOL) type: (NSString *) type conformsToType: (NSString *) conformsToType {
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (NSString *) typeOfFile: (NSString *) path error: (NSError **) error {
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (BOOL) openFile: (NSString *) path {
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (BOOL) openFile: (NSString *) path withApplication: (NSString *) application {
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (BOOL) openTempFile: (NSString *) path {
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (BOOL) openFile: (NSString *) path
+        fromImage: (NSImage *) image
+               at: (NSPoint) point
+           inView: (NSView *) view
+{
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (BOOL) openFile: (NSString *) path
+        withApplication: (NSString *) application
+          andDeactivate: (BOOL) deactivate
+{
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (BOOL) openURL: (NSURL *) url {
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (void) openURL: (NSURL *) url
+        configuration: (NSWorkspaceOpenConfiguration *) configuration
+    completionHandler: (void (^)(NSRunningApplication *app, NSError *error)) completionHandler
+{
+    NSInvalidAbstractInvocation();
+}
+
+- (BOOL) openURLs: (NSArray<NSURL *> *) urls
+           withAppBundleIdentifier: (NSString *) bundleIdentifier
+                           options: (NSWorkspaceLaunchOptions) options
+    additionalEventParamDescriptor: (NSAppleEventDescriptor *) descriptor
+                 launchIdentifiers: (NSArray<NSNumber *> * _Nullable * _Nullable) identifiers
+{
+    NSInvalidAbstractInvocation();
+    return NO;
+}
+
+- (BOOL) selectFile: (NSString *) path
+        inFileViewerRootedAtPath: (NSString *) rootedAtPath
+{
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (void) slideImage: (NSImage *) image from: (NSPoint) from to: (NSPoint) to {
+    NSInvalidAbstractInvocation();
+}
+
+- (BOOL) performFileOperation: (NSString *) operation
+                       source: (NSString *) source
+                  destination: (NSString *) destination
+                        files: (NSArray *) files
+                          tag: (NSInteger *) tag
+{
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (BOOL) getFileSystemInfoForPath: (NSString *) path
+                      isRemovable: (BOOL *) isRemovable
+                       isWritable: (BOOL *) isWritable
+                    isUnmountable: (BOOL *) isUnmountable
+                      description: (NSString **) description
+                             type: (NSString **) type
+{
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (BOOL) getInfoForFile: (NSString *) path
+            application: (NSString **) application
+                   type: (NSString **) type
+{
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (void) checkForRemovableMedia {
+    NSInvalidAbstractInvocation();
+}
+
+- (NSArray *) mountNewRemovableMedia {
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (NSArray *) mountedRemovableMedia {
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (NSArray *) mountedLocalVolumePaths {
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (BOOL) unmountAndEjectDeviceAtPath: (NSString *) path {
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (BOOL) unmountAndEjectDeviceAtURL: (NSURL *) url error: (NSError **) error {
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (void) recycleURLs: (NSArray<NSURL *> *) URLs
+   completionHandler: (void (^)(NSDictionary<NSURL *, NSURL *> *newURLs, NSError *error)) handler {
+    NSInvalidAbstractInvocation();
+}
+
+- (BOOL) fileSystemChanged {
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (BOOL) userDefaultsChanged {
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (void) noteFileSystemChanged {
+    NSInvalidAbstractInvocation();
+}
+
+- (void) noteFileSystemChanged: (NSString *) path {
+    NSInvalidAbstractInvocation();
+}
+
+- (void) noteUserDefaultsChanged {
+    NSInvalidAbstractInvocation();
+}
+
+- (BOOL) isFilePackageAtPath: (NSString *) path {
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (NSString *) absolutePathForAppBundleWithIdentifier: (NSString *) identifier {
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (NSString *) pathForApplication: (NSString *) application {
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (NSArray *) launchedApplications {
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (NSArray *) runningApplications {
+    // NSInvalidAbstractInvocation();
+    return @[];
+}
+
+- (BOOL) launchApplication: (NSString *) application {
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (BOOL) launchApplication: (NSString *) application
+                  showIcon: (BOOL) showIcon
+                autolaunch: (BOOL) autolaunch
+{
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (void) findApplications {
+    NSInvalidAbstractInvocation();
+}
+
+- (NSDictionary *) activeApplication {
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (void) hideOtherApplications {
+    NSInvalidAbstractInvocation();
+}
+
+- (NSInteger) extendPowerOffBy: (NSInteger) milliseconds {
+    NSInvalidAbstractInvocation();
+    return 0;
+}
+
+- (NSString *) fullPathForApplication: (NSString *) appName {
+    NSInvalidAbstractInvocation();
+    return nil;
+}
+
+@end
+
+@implementation NSWorkspace (CocotronAdditions)
+
+- (BOOL) isFileHiddenAtPath: (NSString *) path {
+    return NO;
+}
+
+@end
+
+@implementation NSWorkspaceOpenConfiguration
+
+@synthesize requiresUniversalLinks = _requiresUniversalLinks;
+@synthesize forPrinting = _forPrinting;
+@synthesize activates = _activates;
+@synthesize addsToRecentItems = _addsToRecentItems;
+@synthesize allowsRunningApplicationSubstitution = _allowsRunningApplicationSubstitution;
+@synthesize createsNewApplicationInstance = _createsNewApplicationInstance;
+@synthesize hides = _hides;
+@synthesize hidesOthers = _hidesOthers;
+@synthesize promptsUserIfNeeded = _promptsUserIfNeeded;
+@synthesize appleEvent = _appleEvent;
+@synthesize arguments = _arguments;
+@synthesize environment = _environment;
+@synthesize architecture = _architecture;
+
+static char const *AdditionalLSOpenOptionsKey = "NSWorkspaceOpenConfiguration._additionalLSOpenOptions";
+
+- (NSDictionary<NSString *, id> *) _additionalLSOpenOptions {
+    return objc_getAssociatedObject(self, AdditionalLSOpenOptionsKey);
+}
+
+- (void) _setAdditionalLSOpenOptions: (NSDictionary<NSString *, id> *) options {
+    objc_setAssociatedObject(self, AdditionalLSOpenOptionsKey, [options copy],
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
++ (instancetype)configuration {
+    return [[[self alloc] init] autorelease];
+}
+
+// The defaults are the ones Apple documents for each property.
+- (instancetype)init {
+    if ((self = [super init]) != nil) {
+        _activates = YES;
+        _addsToRecentItems = YES;
+        _allowsRunningApplicationSubstitution = YES;
+        _promptsUserIfNeeded = YES;
+        _arguments = [[NSArray alloc] init];
+        _environment = [[NSDictionary alloc] init];
+        _architecture = CPU_TYPE_ANY;
+    }
+    return self;
+}
+
+- (id)copyWithZone:(NSZone *)zone {
+    NSWorkspaceOpenConfiguration *copy = [[[self class] allocWithZone:zone] init];
+    copy->_requiresUniversalLinks = _requiresUniversalLinks;
+    copy->_forPrinting = _forPrinting;
+    copy->_activates = _activates;
+    copy->_addsToRecentItems = _addsToRecentItems;
+    copy->_allowsRunningApplicationSubstitution = _allowsRunningApplicationSubstitution;
+    copy->_createsNewApplicationInstance = _createsNewApplicationInstance;
+    copy->_hides = _hides;
+    copy->_hidesOthers = _hidesOthers;
+    copy->_promptsUserIfNeeded = _promptsUserIfNeeded;
+    copy.appleEvent = _appleEvent;
+    copy.arguments = _arguments;
+    copy.environment = _environment;
+    copy->_architecture = _architecture;
+    [copy _setAdditionalLSOpenOptions: [self _additionalLSOpenOptions]];
+    return copy;
+}
+
+- (void)dealloc {
+    [_appleEvent release];
+    [_arguments release];
+    [_environment release];
+    [super dealloc];
+}
+
+@end
+
+@implementation NSWorkspace (NSOpenURLsWithApplication)
+
+// Opens file URLs with the application (by path) and other URLs with
+// -openURL:. Returns nil with an error if anything couldn't be opened. Launched
+// applications aren't tracked, so success returns an NSRunningApplication that
+// doesn't describe the opened application.
+- (NSRunningApplication *) openURLs: (NSArray<NSURL *> *) urls
+               withApplicationAtURL: (NSURL *) applicationURL
+                            options: (NSUInteger) options
+                      configuration: (NSDictionary *) configuration
+                              error: (NSError **) error
+{
+    BOOL ok = YES;
+    for (NSURL *url in urls) {
+        @try {
+            if ([url isFileURL])
+                ok = [self openFile: [url path] withApplication: [applicationURL path]] && ok;
+            else
+                ok = [self openURL: url] && ok;
+        } @catch (NSException *exception) {
+            ok = NO;
+        }
+    }
+    if (!ok) {
+        if (error)
+            *error = [NSError errorWithDomain: NSCocoaErrorDomain code: NSFileReadUnknownError userInfo: nil];
+        return nil;
+    }
+    if (error)
+        *error = nil;
+    return [[[NSRunningApplication alloc] init] autorelease];
+}
+
+@end
+
+NSNotificationName const NSWorkspaceDidHideApplicationNotification = @"NSWorkspaceDidHideApplicationNotification";
+NSNotificationName const NSWorkspaceDidUnhideApplicationNotification = @"NSWorkspaceDidUnhideApplicationNotification";
+NSString * const NSWorkspaceVolumeLocalizedNameKey = @"NSWorkspaceVolumeLocalizedNameKey";
+NSString * const NSWorkspaceVolumeURLKey = @"NSWorkspaceVolumeURLKey";
+NSString * const NSWorkspaceVolumeOldLocalizedNameKey = @"NSWorkspaceVolumeOldLocalizedNameKey";
+NSString * const NSWorkspaceVolumeOldURLKey = @"NSWorkspaceVolumeOldURLKey";
+NSNotificationName const NSWorkspaceDidRenameVolumeNotification = @"NSWorkspaceDidRenameVolumeNotification";
+NSNotificationName const NSWorkspaceDidChangeFileLabelsNotification = @"NSWorkspaceDidChangeFileLabelsNotification";

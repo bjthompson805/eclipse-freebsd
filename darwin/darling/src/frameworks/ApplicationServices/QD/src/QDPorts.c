@@ -1,0 +1,335 @@
+/*
+ * Copyright (C) 2026 Lubos Dolezel
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+// Graphics ports and offscreen pixel maps (32-bit only, as on macOS).
+//
+// A port is a pixel buffer of real memory with the PixMap that describes it.
+// Pixels are 32 bits (depth 32 or 24: ARGB, a big-endian value per pixel, so
+// the first byte in memory is the alpha or unused byte; depth 0, the display
+// depth: BGRA, the first byte in memory is blue), or 16 bits (big-endian
+// 1-5-5-5), and rows are padded to a multiple of 16 bytes, always by at least one byte. Indexed depths (1 to 8) need a
+// color table and are not supported. QDFlushPortBuffer announces the flushed part of
+// a port with a local CFNotificationCenter notification, so a higher layer
+// that shows a port on screen (AppKit's NSQuickDrawView) can observe its own
+// port without QuickDraw knowing about it.
+#ifndef __LP64__
+
+#include <QD/QD.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <pthread.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+	kQDRowBytesFlag = 0x8000,
+	kQDRGBDirect = 16,
+	kQDBGRAPixelFormat = 0x42475241 // 'BGRA'
+};
+
+#include "QDPortPrivate.h"
+
+GrafPtr gCurrentPort;
+QDErr gQDError;
+
+// The name of the notification QDFlushPortBuffer posts to the local
+// notification center, with the port as the object and, in the user info, the
+// flushed rectangle as the CFNumber values "top", "left", "bottom", "right"
+// (absent when the whole port was flushed, that is, with no region).
+#define kQDFlushNotificationName "com.darlinghq.QD.PortFlushed"
+
+// On failure *offscreenGWorld is NULL. Depth 0 is the depth of the display,
+// 32 bits here; depth 24 is a 32-bit pixel with three components; a depth
+// other than 0, 16, 24 and 32 is cDepthErr.
+QDErr NewGWorld(GWorldPtr *offscreenGWorld, short PixelDepth, const Rect *boundsRect,
+		CTabHandle cTable, GDHandle aGDevice, GWorldFlags flags) {
+	if (offscreenGWorld == NULL)
+		return gQDError = paramErr;
+	*offscreenGWorld = NULL;
+	if (boundsRect == NULL || EmptyRect(boundsRect))
+		return gQDError = paramErr;
+	if (PixelDepth != 0 && PixelDepth != 16 && PixelDepth != 24 && PixelDepth != 32)
+		return gQDError = cDepthErr;
+	short pixelSize = PixelDepth == 16 ? 16 : 32;
+
+	size_t width = (size_t) (boundsRect->right - boundsRect->left);
+	size_t height = (size_t) (boundsRect->bottom - boundsRect->top);
+	// A row whose size is already a multiple of 16 still grows by 16.
+	size_t rowBytes = (width * (pixelSize / 8) + 16) & ~(size_t) 15;
+	if (rowBytes > 0x7FFFFFFF / height)
+		return gQDError = cNoMemErr;
+
+	struct QDPort *port = calloc(1, sizeof(struct QDPort));
+	if (port == NULL)
+		return gQDError = cNoMemErr;
+	port->length = rowBytes * height;
+	port->pixels = calloc(1, port->length);
+	port->ownsPixels = true;
+	if (port->pixels == NULL) {
+		free(port);
+		return gQDError = cNoMemErr;
+	}
+	port->portRect = *boundsRect;
+
+	PixMap *pm = &port->pixMap;
+	pm->baseAddr = port->pixels;
+	// The field holds the low bits of the row size; GetPixRowBytes has all of it.
+	pm->rowBytes = (short) (kQDRowBytesFlag | (rowBytes & 0x3FFF));
+	port->rowBytes = rowBytes;
+	pm->bounds = *boundsRect;
+	pm->pmVersion = 1;
+	pm->packType = 0;
+	pm->packSize = 0;
+	pm->hRes = 72 << 16;
+	pm->vRes = 72 << 16;
+	pm->pixelType = kQDRGBDirect;
+	pm->pixelSize = pixelSize;
+	pm->cmpCount = (PixelDepth == 24 || PixelDepth == 16) ? 3 : 4;
+	pm->cmpSize = pixelSize == 16 ? 5 : 8;
+	// By default the pixels are big-endian (the first byte of a 32-bit one is the alpha); kNativeEndianPixMap gives the
+	// byte order of the system, which is little-endian: BGRA and 'L555'.
+	Boolean native = (flags & kNativeEndianPixMap) != 0;
+	if (PixelDepth == 0 || (native && pixelSize == 32))
+		pm->pixelFormat = kQDBGRAPixelFormat;
+	else if (native && pixelSize == 16)
+		pm->pixelFormat = k16LE555PixelFormat;
+	else
+		pm->pixelFormat = (OSType) pixelSize;
+	port->pixMapPtr = pm;
+
+	QDPortInitState(port);
+	*offscreenGWorld = (GWorldPtr) port;
+	return gQDError = noErr;
+}
+
+// A port over memory of the caller, which stays the caller's: the pixels are never freed, and nothing is cleared.
+// The formats are 32-bit ARGB (the alpha first in memory), 32-bit BGRA, 16-bit 1-5-5-5 big-endian and 8-bit
+// gray, in which 0 is white. Rows have the length rowBytes, which can be any length that holds a row; the buffer
+// has to hold the rows of the bounds. Other formats are cDepthErr. Drawing into an 8-bit gray port converts the
+// colors to luminance (QuickDraw drawing only: there is no Quartz context for such a port, see QDBeginCGContext).
+// Reference: QuickDraw's offscreen graphics worlds (QDOffscreen.h).
+QDErr NewGWorldFromPtr(GWorldPtr *offscreenGWorld, UInt32 PixelFormat, const Rect *boundsRect,
+		CTabHandle cTable, GDHandle aGDevice, GWorldFlags flags, Ptr newBuffer, SInt32 rowBytes) {
+	if (offscreenGWorld == NULL)
+		return gQDError = paramErr;
+	*offscreenGWorld = NULL;
+	if (boundsRect == NULL || EmptyRect(boundsRect) || newBuffer == NULL || rowBytes <= 0)
+		return gQDError = paramErr;
+	short pixelSize;
+	switch (PixelFormat) {
+		case k32ARGBPixelFormat: case k32BGRAPixelFormat: pixelSize = 32; break;
+		case k16BE555PixelFormat: case k16LE555PixelFormat: pixelSize = 16; break;
+		case k8IndexedGrayPixelFormat: pixelSize = 8; break;
+		default: return gQDError = cDepthErr;
+	}
+	size_t width = (size_t) (boundsRect->right - boundsRect->left);
+	size_t height = (size_t) (boundsRect->bottom - boundsRect->top);
+	if ((size_t) rowBytes < width * (pixelSize / 8))
+		return gQDError = paramErr;
+
+	struct QDPort *port = calloc(1, sizeof(struct QDPort));
+	if (port == NULL)
+		return gQDError = cNoMemErr;
+	port->length = (size_t) rowBytes * height;
+	port->pixels = newBuffer;
+	port->ownsPixels = false;
+	port->portRect = *boundsRect;
+
+	PixMap *pm = &port->pixMap;
+	pm->baseAddr = port->pixels;
+	pm->rowBytes = (short) (kQDRowBytesFlag | ((size_t) rowBytes & 0x3FFF));
+	port->rowBytes = (size_t) rowBytes;
+	pm->bounds = *boundsRect;
+	pm->pmVersion = 1;
+	pm->hRes = 72 << 16;
+	pm->vRes = 72 << 16;
+	pm->pixelType = pixelSize == 8 ? 0 : kQDRGBDirect;
+	pm->pixelSize = pixelSize;
+	pm->cmpCount = pixelSize == 8 ? 1 : (pixelSize == 16 ? 3 : 4);
+	pm->cmpSize = pixelSize == 16 ? 5 : 8;
+	pm->pixelFormat = PixelFormat;
+	port->pixMapPtr = pm;
+
+	QDPortInitState(port);
+	*offscreenGWorld = (GWorldPtr) port;
+	return gQDError = noErr;
+}
+
+void DisposeGWorld(GWorldPtr offscreenGWorld) {
+	struct QDPort *port = PORT_FROM(offscreenGWorld);
+	if (port == NULL)
+		return;
+	if (gCurrentPort == (GrafPtr) port)
+		gCurrentPort = NULL;
+	QDPortDisposeState(port);
+	if (port->ownsPixels)
+		free(port->pixels);
+	free(port->heldPixels);
+	free(port);
+}
+
+PixMapHandle GetPortPixMap(CGrafPtr port) {
+	if (port == NULL)
+		return NULL;
+	struct QDPort *p = PORT_FROM(port);
+	return p->pixMapOverride ? p->pixMapOverride : &p->pixMapPtr;
+}
+
+// The port draws into the pixel map from now on: its pixels, depth and color table. The handle stays the caller's, and
+// GetPortPixMap returns it; the port's rectangle does not change. The fields of the pixel map are read now, so a
+// later change to them takes effect with another call. Pixels the port owned are kept until the port is disposed of.
+//
+// QUIRK: the port keeps the pixel map handle it was given as its port pixel map (GetPortPixMap returns the same
+// handle) and its port rectangle does not follow the bounds of the new pixel map. Not documented. Evidence:
+// black-box observation on macOS 10.14.4 i386 (tier 2, mac-probes/rl1206-host6/qd1.c). Test: qd_copymask_portpix.
+void SetPortPix(PixMapHandle pm) {
+	struct QDPort *p = PORT_FROM(gCurrentPort);
+	if (p == NULL || !QDPortIsLive(p) || pm == NULL || *pm == NULL || (*pm)->baseAddr == NULL) {
+		gQDError = paramErr;
+		return;
+	}
+	const PixMap *src = *pm;
+	switch (src->pixelSize) {
+		case 1: case 2: case 4: case 8: case 16: case 32: break;
+		default: gQDError = cDepthErr; return;
+	}
+	if (p->ownsPixels) {
+		free(p->heldPixels);
+		p->heldPixels = p->pixels;
+		p->ownsPixels = false;
+	}
+	p->pixMap = *src;
+	p->pixels = src->baseAddr;
+	p->rowBytes = (size_t) (src->rowBytes & 0x3FFF);
+	p->length = p->rowBytes * (size_t) (src->bounds.bottom - src->bounds.top);
+	p->pixMapOverride = pm;
+	p->pixMapPtr = &p->pixMap;
+	gQDError = noErr;
+}
+
+PixMapHandle GetGWorldPixMap(GWorldPtr offscreenGWorld) {
+	return GetPortPixMap(offscreenGWorld);
+}
+
+// The port that a pixel map handle belongs to (the handle is the address of a field of the port), or NULL for the handle
+// of any other pixel map.
+struct QDPort *QDPortFromPixMapHandle(PixMapHandle pm) {
+	if (pm == NULL)
+		return NULL;
+	struct QDPort *port = (struct QDPort *) ((char *) pm - offsetof(struct QDPort, pixMapPtr));
+	return QDPortIsLive(port) ? port : NULL;
+}
+
+// The pixels never move or get purged, so locking always succeeds; the lock state is kept for GetPixelsState.
+Boolean LockPixels(PixMapHandle pm) {
+	struct QDPort *port = QDPortFromPixMapHandle(pm);
+	if (port)
+		port->pixelsState = (SInt8) (port->pixelsState | 0x80);
+	return pm != NULL;
+}
+
+void UnlockPixels(PixMapHandle pm) {
+	struct QDPort *port = QDPortFromPixMapHandle(pm);
+	if (port)
+		port->pixelsState = (SInt8) (port->pixelsState & ~0x80);
+}
+
+Ptr GetPixBaseAddr(PixMapHandle pm) {
+	if (pm == NULL || *pm == NULL)
+		return NULL;
+	return (*pm)->baseAddr;
+}
+
+// A port's pixel map carries the full row size; any other pixel map has the 14 bits of its rowBytes.
+long GetPixRowBytes(PixMapHandle pm) {
+	if (pm == NULL || *pm == NULL)
+		return 0;
+	struct QDPort *port = QDPortFromPixMapHandle(pm);
+	return port ? (long) port->rowBytes : (long) ((*pm)->rowBytes & 0x3FFF);
+}
+
+short GetPixDepth(PixMapHandle pm) {
+	if (pm == NULL || *pm == NULL)
+		return 0;
+	return (*pm)->pixelSize;
+}
+
+void GetPixBounds(PixMapHandle pixMap, Rect *bounds) {
+	if (pixMap == NULL || *pixMap == NULL)
+		SetRect(bounds, 0, 0, 0, 0);
+	else
+		*bounds = (*pixMap)->bounds;
+}
+
+Rect *GetPortBounds(CGrafPtr port, Rect *rect) {
+	if (port == NULL)
+		SetRect(rect, 0, 0, 0, 0);
+	else
+		*rect = PORT_FROM(port)->portRect;
+	return rect;
+}
+
+void SetPort(GrafPtr port) {
+	gCurrentPort = port;
+}
+
+void GetPort(GrafPtr *port) {
+	if (port != NULL)
+		*port = gCurrentPort;
+}
+
+QDErr LockPortBits(GrafPtr port) {
+	if (port == NULL)
+		return gQDError = paramErr;
+	PORT_FROM(port)->lockCount++;
+	return gQDError = noErr;
+}
+
+QDErr UnlockPortBits(GrafPtr port) {
+	if (port == NULL)
+		return gQDError = paramErr;
+	if (PORT_FROM(port)->lockCount > 0)
+		PORT_FROM(port)->lockCount--;
+	return gQDError = noErr;
+}
+
+void QDFlushPortBuffer(CGrafPtr port, RgnHandle region) {
+	if (port == NULL)
+		return;
+	CFDictionaryRef info = NULL;
+	Rect bounds;
+	// A region without area has nothing to flush.
+	if (region != NULL && EmptyRgn(region))
+		return;
+	if (region != NULL) {
+		GetRegionBounds(region, &bounds);
+		const CFStringRef keys[4] = {CFSTR("top"), CFSTR("left"), CFSTR("bottom"), CFSTR("right")};
+		const short values[4] = {bounds.top, bounds.left, bounds.bottom, bounds.right};
+		CFNumberRef numbers[4];
+		for (int i = 0; i < 4; i++)
+			numbers[i] = CFNumberCreate(kCFAllocatorDefault, kCFNumberShortType, &values[i]);
+		info = CFDictionaryCreate(kCFAllocatorDefault, (const void **) keys, (const void **) numbers, 4,
+				&kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		for (int i = 0; i < 4; i++)
+			CFRelease(numbers[i]);
+	}
+	// What was flushed is no longer waiting to be.
+	struct QDPort *p = PORT_FROM(port);
+	if (QDPortIsLive(p) && p->dirtyRgn) {
+		if (region)
+			DiffRgn(p->dirtyRgn, region, p->dirtyRgn);
+		else
+			SetEmptyRgn(p->dirtyRgn);
+	}
+	CFNotificationCenterPostNotification(CFNotificationCenterGetLocalCenter(),
+			CFSTR(kQDFlushNotificationName), port, info, true);
+	if (info != NULL)
+		CFRelease(info);
+}
+
+QDErr QDError(void) {
+	return gQDError;
+}
+
+#endif /* !__LP64__ */

@@ -1,0 +1,1 @@
+include/CoreFoundation/./CFStringEncodingConverter.h

@@ -1,0 +1,6 @@
+# In-repo corpus: always runs. Entries are relative to this file.
+#
+# The subset of Metal that Blender 4.5.14's gpu/metal/mtl_context.mm actually
+# calls through newLibraryWithSource:, frozen here verbatim so mslc's progress
+# on real shaders is measured too.
+compute_buffer_clear.metal

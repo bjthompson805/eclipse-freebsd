@@ -1,0 +1,743 @@
+/*
+ This file is part of Darling.
+
+ Copyright (C) 2026 Lubos Dolezel
+
+ Darling is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, either version 3 of the License, or
+ (at your option) any later version.
+
+ Darling is distributed in the hope that it will be useful,
+ but WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ GNU General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// Apple event handler tables and delivery between processes.
+//
+// A process that installs an event handler can receive events: it opens an anonymous XPC listener
+// and announces its endpoint (with its pid and bundle identifier) to launchservicesd, which keeps
+// the directory of receivers. AESendMessage asks launchservicesd for the target's endpoint,
+// connects to it directly and sends the flattened event. The receiver runs the handler on the
+// main run loop, as Apple event handlers expect, and returns the flattened reply.
+//
+// A program that fetches its events with the classic Event Manager (WaitNextEvent) takes them one at a
+// time, as high-level events, and passes each to AEProcessAppleEvent. For it the received events are queued
+// (see AEPrivate.h) instead of being dispatched as soon as they arrive.
+
+#include <AE/AE.h>
+#include <AE/AEPrivate.h>
+#include <CarbonCore/MacErrors.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <xpc/xpc.h>
+#include "../LaunchServices/LSDProtocol.h"
+
+typedef struct AEHandlerEntry {
+	AEEventClass eventClass;
+	AEEventID eventID;
+	AEEventHandlerUPP handler;
+	SRefCon refcon;
+	Boolean system;
+} AEHandlerEntry;
+
+static pthread_mutex_t g_handlerLock = PTHREAD_MUTEX_INITIALIZER;
+static AEHandlerEntry* g_handlers;
+static size_t g_handlerCount, g_handlerCapacity;
+
+static void startReceiver(void);
+
+static AEHandlerEntry* findExact(AEEventClass eventClass, AEEventID eventID, Boolean system)
+{
+	for (size_t i = 0; i < g_handlerCount; i++) {
+		AEHandlerEntry* e = &g_handlers[i];
+		if (e->eventClass == eventClass && e->eventID == eventID && e->system == system)
+			return e;
+	}
+	return NULL;
+}
+
+OSErr AEInstallEventHandler(AEEventClass theAEEventClass, AEEventID theAEEventID, AEEventHandlerUPP handler,
+	SRefCon handlerRefcon, Boolean isSysHandler)
+{
+	if (handler == NULL)
+		return paramErr;
+
+	pthread_mutex_lock(&g_handlerLock);
+	AEHandlerEntry* entry = findExact(theAEEventClass, theAEEventID, isSysHandler);
+	if (entry == NULL) {
+		if (g_handlerCount == g_handlerCapacity) {
+			size_t capacity = g_handlerCapacity ? g_handlerCapacity * 2 : 8;
+			AEHandlerEntry* grown = realloc(g_handlers, capacity * sizeof(*grown));
+			if (grown == NULL) {
+				pthread_mutex_unlock(&g_handlerLock);
+				return memFullErr;
+			}
+			g_handlers = grown;
+			g_handlerCapacity = capacity;
+		}
+		entry = &g_handlers[g_handlerCount++];
+		entry->eventClass = theAEEventClass;
+		entry->eventID = theAEEventID;
+		entry->system = isSysHandler;
+	}
+	entry->handler = handler;
+	entry->refcon = handlerRefcon;
+	pthread_mutex_unlock(&g_handlerLock);
+
+	startReceiver();
+	return noErr;
+}
+
+OSErr AERemoveEventHandler(AEEventClass theAEEventClass, AEEventID theAEEventID, AEEventHandlerUPP handler, Boolean isSysHandler)
+{
+	OSErr err = errAEHandlerNotFound;
+	pthread_mutex_lock(&g_handlerLock);
+	AEHandlerEntry* entry = findExact(theAEEventClass, theAEEventID, isSysHandler);
+	// QUIRK: as for special handlers, a handler that is not the installed one is not removed and the call
+	// succeeds (Mojave 10.14.4 i386, tier 2). Test: test_dispatch in tests/src/ae_event_dispatch.c
+	if (entry != NULL) {
+		if (handler == NULL || entry->handler == handler)
+			*entry = g_handlers[--g_handlerCount];
+		err = noErr;
+	}
+	pthread_mutex_unlock(&g_handlerLock);
+	return err;
+}
+
+OSErr AEGetEventHandler(AEEventClass theAEEventClass, AEEventID theAEEventID, AEEventHandlerUPP* handler,
+	SRefCon* handlerRefcon, Boolean isSysHandler)
+{
+	OSErr err = errAEHandlerNotFound;
+	pthread_mutex_lock(&g_handlerLock);
+	AEHandlerEntry* entry = findExact(theAEEventClass, theAEEventID, isSysHandler);
+	if (entry != NULL) {
+		if (handler)
+			*handler = entry->handler;
+		if (handlerRefcon)
+			*handlerRefcon = entry->refcon;
+		err = noErr;
+	}
+	pthread_mutex_unlock(&g_handlerLock);
+	return err;
+}
+
+// --- Special handlers ---
+
+typedef struct AESpecialEntry {
+	AEKeyword functionClass;
+	AEEventHandlerUPP handler;
+	Boolean system;
+} AESpecialEntry;
+
+static AESpecialEntry* g_special;
+static size_t g_specialCount, g_specialCapacity;
+
+static AESpecialEntry* findSpecial(AEKeyword functionClass, Boolean system)
+{
+	for (size_t i = 0; i < g_specialCount; i++) {
+		if (g_special[i].functionClass == functionClass && g_special[i].system == system)
+			return &g_special[i];
+	}
+	return NULL;
+}
+
+OSErr AEInstallSpecialHandler(AEKeyword functionClass, AEEventHandlerUPP handler, Boolean isSysHandler)
+{
+	if (handler == NULL)
+		return paramErr;
+
+	pthread_mutex_lock(&g_handlerLock);
+	AESpecialEntry* entry = findSpecial(functionClass, isSysHandler);
+	if (entry == NULL) {
+		if (g_specialCount == g_specialCapacity) {
+			size_t capacity = g_specialCapacity ? g_specialCapacity * 2 : 4;
+			AESpecialEntry* grown = realloc(g_special, capacity * sizeof(*grown));
+			if (grown == NULL) {
+				pthread_mutex_unlock(&g_handlerLock);
+				return memFullErr;
+			}
+			g_special = grown;
+			g_specialCapacity = capacity;
+		}
+		entry = &g_special[g_specialCount++];
+		entry->functionClass = functionClass;
+		entry->system = isSysHandler;
+	}
+	entry->handler = handler;
+	pthread_mutex_unlock(&g_handlerLock);
+	return noErr;
+}
+
+OSErr AERemoveSpecialHandler(AEKeyword functionClass, AEEventHandlerUPP handler, Boolean isSysHandler)
+{
+	OSErr err = errAEHandlerNotFound;
+	pthread_mutex_lock(&g_handlerLock);
+	AESpecialEntry* entry = findSpecial(functionClass, isSysHandler);
+	// QUIRK: a handler that is not the installed one is not removed, and the call still succeeds; NULL
+	// identifies the entry by its class alone. Not documented (the reference calls the handler a safeguard).
+	// Evidence: black-box observation on Mojave 10.14.4 i386 (tier 2, AERemoveSpecialHandler with another
+	// handler returned noErr and AEGetSpecialHandler still found the entry).
+	// Test: test_special_handlers in tests/src/ae_event_dispatch.c
+	if (entry != NULL) {
+		if (handler == NULL || entry->handler == handler)
+			*entry = g_special[--g_specialCount];
+		err = noErr;
+	}
+	pthread_mutex_unlock(&g_handlerLock);
+	return err;
+}
+
+OSErr AEGetSpecialHandler(AEKeyword functionClass, AEEventHandlerUPP* handler, Boolean isSysHandler)
+{
+	OSErr err = errAEHandlerNotFound;
+	pthread_mutex_lock(&g_handlerLock);
+	AESpecialEntry* entry = findSpecial(functionClass, isSysHandler);
+	if (entry != NULL) {
+		if (handler)
+			*handler = entry->handler;
+		err = noErr;
+	}
+	if (err != noErr && handler)
+		*handler = NULL;
+	pthread_mutex_unlock(&g_handlerLock);
+	return err;
+}
+
+// --- Dispatch ---
+
+// Runs the handler of one dispatch table entry; the entry is copied out so that the handler may change the
+// tables.
+static OSErr callSpecial(AEKeyword functionClass, Boolean system, const AppleEvent* event, AppleEvent* reply)
+{
+	AEEventHandlerUPP handler = NULL;
+	pthread_mutex_lock(&g_handlerLock);
+	AESpecialEntry* entry = findSpecial(functionClass, system);
+	if (entry != NULL)
+		handler = entry->handler;
+	pthread_mutex_unlock(&g_handlerLock);
+	return handler ? handler(event, reply, 0) : errAEEventNotHandled;
+}
+
+// Calls the one entry of a dispatch table that matches the event best: the exact class and ID, then the class
+// with any ID, any class with the ID, any class and ID.
+// QUIRK: the entries after the best one are not tried when its handler answers errAEEventNotHandled: that
+// answer goes on to the next dispatch table only. Not documented (the reference suggests wildcard handlers
+// answer it to pass events on). Evidence: black-box observation on Mojave 10.14.4 i386 (tier 2: an exact entry
+// answering errAEEventNotHandled left the class and wildcard entries uncalled).
+// Test: test_dispatch in tests/src/ae_event_dispatch.c
+static OSErr callTable(Boolean system, AEEventClass eventClass, AEEventID eventID, const AppleEvent* event, AppleEvent* reply)
+{
+	static const struct { Boolean anyClass, anyID; } order[] = { { false, false }, { false, true }, { true, false }, { true, true } };
+
+	for (size_t o = 0; o < 4; o++) {
+		AEHandlerEntry entry;
+		pthread_mutex_lock(&g_handlerLock);
+		AEHandlerEntry* found = findExact(order[o].anyClass ? typeWildCard : eventClass,
+			order[o].anyID ? typeWildCard : eventID, system);
+		Boolean have = found != NULL;
+		if (have)
+			entry = *found;
+		pthread_mutex_unlock(&g_handlerLock);
+		if (have)
+			return entry.handler(event, reply, entry.refcon);
+	}
+	return errAEEventNotHandled;
+}
+
+// Runs the handler for an event in the calling thread, in the order of the dispatch tables: the
+// application's pre-dispatch handler, its event handlers, then the same two of the system tables. The
+// reply, if any, is filled in by the handler.
+static OSErr dispatchEvent(const AppleEvent* event, AppleEvent* reply)
+{
+	AEEventClass eventClass = 0;
+	AEEventID eventID = 0;
+	DescType type;
+	Size size;
+	if (AEGetAttributePtr(event, keyEventClassAttr, typeType, &type, &eventClass, sizeof(eventClass), &size) != noErr ||
+		AEGetAttributePtr(event, keyEventIDAttr, typeType, &type, &eventID, sizeof(eventID), &size) != noErr)
+		return errAENotAppleEvent;
+
+	for (int system = 0; system < 2; system++) {
+		OSErr err = callSpecial(keyPreDispatch, system, event, reply);
+		if (err != errAEEventNotHandled)
+			return err;
+		err = callTable(system, eventClass, eventID, event, reply);
+		if (err != errAEEventNotHandled)
+			return err;
+	}
+	return errAEEventNotHandled;
+}
+
+// --- Connection to launchservicesd ---
+
+static xpc_connection_t lsdConnection(void)
+{
+	static dispatch_once_t once;
+	static xpc_connection_t connection;
+	dispatch_once(&once, ^{
+		const char* name = getenv(LSD_SERVICE_NAME_OVERRIDE_ENV);
+		connection = xpc_connection_create_mach_service(name ? name : LSD_SERVICE_NAME,
+			dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), 0);
+		if (connection == NULL)
+			return;
+		xpc_connection_set_event_handler(connection, ^(xpc_object_t event) {
+			// Errors need no action: the next request fails by itself, and a request after
+			// an interruption reconnects.
+		});
+		xpc_connection_resume(connection);
+	});
+	return connection;
+}
+
+static xpc_object_t lsdRequest(xpc_object_t request, int64_t timeoutMs)
+{
+	xpc_connection_t connection = lsdConnection();
+	if (connection == NULL)
+		return NULL;
+
+	__block xpc_object_t answer = NULL;
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	xpc_connection_send_message_with_reply(connection, request, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0),
+		^(xpc_object_t reply) {
+			if (xpc_get_type(reply) == XPC_TYPE_DICTIONARY)
+				answer = xpc_retain(reply);
+			dispatch_semaphore_signal(done);
+		});
+	if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, timeoutMs * NSEC_PER_MSEC)) != 0) {
+		// The reply block may still run later: leave `answer` alone.
+		return NULL;
+	}
+	dispatch_release(done);
+	return answer;
+}
+
+// --- Receiving ---
+
+static xpc_connection_t g_listener;
+
+// Sends the answer of an event that came in a message: the reply event and its error, to whoever sent it
+static void answerMessage(xpc_object_t message, OSErr err, AppleEvent* replyEvent)
+{
+	xpc_object_t reply = xpc_dictionary_create_reply(message);
+	if (reply == NULL)
+		return;
+
+	xpc_dictionary_set_int64(reply, LSD_KEY_ERR, err);
+	Size size = 0;
+	AEFlattenDesc(replyEvent, NULL, 0, &size);
+	if (size > 0) {
+		void* flat = malloc(size);
+		if (flat != NULL) {
+			if (AEFlattenDesc(replyEvent, flat, size, &size) == noErr)
+				xpc_dictionary_set_data(reply, LSD_KEY_REPLY, flat, size);
+			free(flat);
+		}
+	}
+	xpc_connection_send_message(xpc_dictionary_get_remote_connection(message), reply);
+	xpc_release(reply);
+}
+
+// Makes the reply event for an event and runs its handler. The error of the handler is also put in the
+// reply, as keyErrorNumber.
+static OSErr runEvent(const AppleEvent* event, AppleEvent* replyEvent)
+{
+	AEInitializeDesc(replyEvent);
+	OSErr err = AECreateAppleEvent(kCoreEventClass, kAEAnswer, NULL, kAutoGenerateReturnID, kAnyTransactionID, replyEvent);
+	if (err == noErr) {
+		err = dispatchEvent(event, replyEvent);
+		if (err != noErr) {
+			SInt32 number = err;
+			AEPutParamPtr(replyEvent, keyErrorNumber, typeSInt32, &number, sizeof(number));
+		}
+	}
+	return err;
+}
+
+// --- Events that wait for a classic event loop ---
+
+typedef struct QueuedEvent {
+	struct QueuedEvent* next;
+	AppleEvent event;
+	xpc_object_t message;    // the request to answer once the event is processed; NULL when nobody waits
+	AEEventClass eventClass;
+	AEEventID eventID;
+	Boolean claimed;         // the event loop has been told about it
+} QueuedEvent;
+
+static QueuedEvent* g_queue;
+static Boolean g_queueing;
+static void (*g_queueNotify)(void);
+
+static Boolean eventClassAndID(const AppleEvent* event, AEEventClass* eventClass, AEEventID* eventID)
+{
+	DescType type;
+	Size size;
+	return AEGetAttributePtr(event, keyEventClassAttr, typeType, &type, eventClass, sizeof(*eventClass), &size) == noErr &&
+		AEGetAttributePtr(event, keyEventIDAttr, typeType, &type, eventID, sizeof(*eventID), &size) == noErr;
+}
+
+// Takes over the event and the message (both may be consumed) when events are queued
+static Boolean enqueueEvent(AppleEvent* event, xpc_object_t message)
+{
+	pthread_mutex_lock(&g_handlerLock);
+	Boolean queueing = g_queueing;
+	void (*notify)(void) = g_queueNotify;
+	QueuedEvent* entry = NULL;
+	if (queueing) {
+		entry = calloc(1, sizeof(*entry));
+		if (entry != NULL && !eventClassAndID(event, &entry->eventClass, &entry->eventID)) {
+			free(entry);
+			entry = NULL;
+		}
+	}
+	if (entry != NULL) {
+		entry->event = *event;
+		entry->message = message;
+		QueuedEvent** tail = &g_queue;
+		while (*tail)
+			tail = &(*tail)->next;
+		*tail = entry;
+	}
+	pthread_mutex_unlock(&g_handlerLock);
+
+	if (entry == NULL)
+		return false;
+	if (notify)
+		notify();
+	return true;
+}
+
+static void handleIncoming(xpc_object_t message)
+{
+	size_t length = 0;
+	const void* data = xpc_dictionary_get_data(message, LSD_KEY_EVENT, &length);
+
+	AppleEvent event, replyEvent;
+	AEInitializeDesc(&event);
+	AEInitializeDesc(&replyEvent);
+	OSErr err = data ? (OSErr) AEUnflattenDesc(data, &event) : errAECorruptData;
+	if (err == noErr) {
+		xpc_retain(message);
+		if (enqueueEvent(&event, message))
+			return;
+		xpc_release(message);
+		err = runEvent(&event, &replyEvent);
+	}
+	answerMessage(message, err, &replyEvent);
+	AEDisposeDesc(&event);
+	AEDisposeDesc(&replyEvent);
+}
+
+void _AESetEventQueueing(Boolean enable, void (*notify)(void))
+{
+	QueuedEvent* released = NULL;
+	pthread_mutex_lock(&g_handlerLock);
+	g_queueing = enable;
+	g_queueNotify = enable ? notify : NULL;
+	if (!enable) {
+		released = g_queue;
+		g_queue = NULL;
+	}
+	pthread_mutex_unlock(&g_handlerLock);
+
+	// Events that were waiting when the queueing ended are processed at once
+	while (released) {
+		QueuedEvent* entry = released;
+		released = entry->next;
+		AppleEvent replyEvent;
+		OSErr err = runEvent(&entry->event, &replyEvent);
+		if (entry->message) {
+			answerMessage(entry->message, err, &replyEvent);
+			xpc_release(entry->message);
+		}
+		AEDisposeDesc(&entry->event);
+		AEDisposeDesc(&replyEvent);
+		free(entry);
+	}
+}
+
+Boolean _AEClaimQueuedEvent(AEEventClass* eventClass, AEEventID* eventID)
+{
+	Boolean found = false;
+	pthread_mutex_lock(&g_handlerLock);
+	for (QueuedEvent* entry = g_queue; entry; entry = entry->next) {
+		if (!entry->claimed) {
+			entry->claimed = true;
+			*eventClass = entry->eventClass;
+			*eventID = entry->eventID;
+			found = true;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_handlerLock);
+	return found;
+}
+
+OSErr _AEProcessQueuedEvent(AEEventClass eventClass, AEEventID eventID)
+{
+	QueuedEvent* entry = NULL;
+	pthread_mutex_lock(&g_handlerLock);
+	for (QueuedEvent** p = &g_queue; *p; p = &(*p)->next) {
+		if ((*p)->claimed && (*p)->eventClass == eventClass && (*p)->eventID == eventID) {
+			entry = *p;
+			*p = entry->next;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_handlerLock);
+	if (entry == NULL)
+		return noOutstandingHLE;
+
+	AppleEvent replyEvent;
+	OSErr err = runEvent(&entry->event, &replyEvent);
+	if (entry->message) {
+		answerMessage(entry->message, err, &replyEvent);
+		xpc_release(entry->message);
+	}
+	AEDisposeDesc(&entry->event);
+	AEDisposeDesc(&replyEvent);
+	free(entry);
+	return err;
+}
+
+static void announceToLaunchServices(void)
+{
+	xpc_object_t request = xpc_dictionary_create(NULL, NULL, 0);
+	xpc_dictionary_set_string(request, LSD_KEY_OP, LSD_OP_AE_CHECKIN);
+	xpc_dictionary_set_int64(request, LSD_KEY_PID, getpid());
+	CFBundleRef main = CFBundleGetMainBundle();
+	CFStringRef identifier = main ? CFBundleGetIdentifier(main) : NULL;
+	char buffer[512];
+	if (identifier && CFStringGetCString(identifier, buffer, sizeof(buffer), kCFStringEncodingUTF8))
+		xpc_dictionary_set_string(request, LSD_KEY_BUNDLE_ID, buffer);
+	xpc_object_t endpoint = xpc_endpoint_create(g_listener);
+	xpc_dictionary_set_value(request, LSD_KEY_ENDPOINT, endpoint);
+	xpc_release(endpoint);
+	xpc_object_t reply = lsdRequest(request, 10000);
+	if (reply)
+		xpc_release(reply);
+}
+
+static void startReceiver(void)
+{
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		// Without launchservicesd (SCDontUseServer) nothing can send events to this process.
+		const char* skip = getenv("SCDontUseServer");
+		if (skip != NULL && atoi(skip) != 0)
+			return;
+
+		g_listener = xpc_connection_create(NULL, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0));
+		if (g_listener == NULL)
+			return;
+		xpc_connection_set_event_handler(g_listener, ^(xpc_object_t peer) {
+			if (xpc_get_type(peer) != XPC_TYPE_CONNECTION)
+				return;
+			xpc_connection_set_event_handler((xpc_connection_t) peer, ^(xpc_object_t message) {
+				if (xpc_get_type(message) != XPC_TYPE_DICTIONARY)
+					return;
+				xpc_retain(message);
+				CFRunLoopRef main = CFRunLoopGetMain();
+				CFRunLoopPerformBlock(main, kCFRunLoopCommonModes, ^{
+					handleIncoming(message);
+					xpc_release(message);
+				});
+				CFRunLoopWakeUp(main);
+			});
+			xpc_connection_resume((xpc_connection_t) peer);
+		});
+		xpc_connection_resume(g_listener);
+
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+			announceToLaunchServices();
+		});
+	});
+}
+
+// --- Sending ---
+
+static int64_t timeoutToMs(long ticks)
+{
+	if (ticks == kNoTimeOut)
+		return 10 * 60 * 1000;
+	if (ticks == kAEDefaultTimeout || ticks < 0)
+		return 60 * 1000;
+	return ticks * 1000 / 60;
+}
+
+OSStatus AESendMessage(const AppleEvent* event, AppleEvent* reply, AESendMode sendMode, long timeOutInTicks)
+{
+	if (reply)
+		AEInitializeDesc(reply);
+	if (event == NULL)
+		return paramErr;
+
+	AEDesc target;
+	OSErr err = AEGetAttributeDesc(event, keyAddressAttr, typeWildCard, &target);
+	if (err != noErr)
+		return err;
+
+	pid_t pid = 0;
+	char bundleID[512] = "";
+	Size size;
+	if (target.descriptorType == typeKernelProcessID) {
+		SInt32 value = 0;
+		err = AEGetDescData(&target, &value, sizeof(value));
+		pid = value;
+	} else if (target.descriptorType == typeApplicationBundleID || target.descriptorType == typeUTF8Text) {
+		size = AEGetDescDataSize(&target);
+		if (size <= 0 || size >= (Size) sizeof(bundleID))
+			err = errAEUnknownAddressType;
+		else {
+			err = AEGetDescData(&target, bundleID, size);
+			bundleID[size] = 0;
+		}
+	} else {
+		err = errAEUnknownAddressType;
+	}
+	AEDisposeDesc(&target);
+	if (err != noErr)
+		return err;
+
+	int64_t timeoutMs = timeoutToMs(timeOutInTicks);
+	Boolean wantReply = (sendMode & 3) == kAEWaitReply || (sendMode & 3) == kAEQueueReply;
+
+	if (pid == getpid()) {
+		// An event for this process runs its handler directly, whatever the send mode (also when nobody waits for
+		// the reply: macOS does not hand it to the event loop as a high-level event); the main run loop may be the
+		// caller.
+		AppleEvent localReply;
+		AEInitializeDesc(&localReply);
+		err = AECreateAppleEvent(kCoreEventClass, kAEAnswer, NULL, kAutoGenerateReturnID, kAnyTransactionID, &localReply);
+		if (err == noErr)
+			err = dispatchEvent(event, &localReply);
+		if (reply && wantReply)
+			*reply = localReply;
+		else
+			AEDisposeDesc(&localReply);
+		return err;
+	}
+
+	// Find the receiver.
+	xpc_object_t lookup = xpc_dictionary_create(NULL, NULL, 0);
+	xpc_dictionary_set_string(lookup, LSD_KEY_OP, LSD_OP_AE_LOOKUP);
+	if (pid > 0) {
+		xpc_dictionary_set_int64(lookup, LSD_KEY_PID, pid);
+		xpc_dictionary_set_int64(lookup, LSD_KEY_WAIT_MS, timeoutMs);
+	} else {
+		xpc_dictionary_set_string(lookup, LSD_KEY_BUNDLE_ID, bundleID);
+	}
+	xpc_object_t found = lsdRequest(lookup, timeoutMs + 5000);
+	xpc_release(lookup);
+	if (found == NULL)
+		return procNotFound;
+	xpc_object_t endpoint = xpc_dictionary_get_value(found, LSD_KEY_ENDPOINT);
+	int64_t lookupErr = xpc_dictionary_get_int64(found, LSD_KEY_ERR);
+	if (lookupErr != 0 || xpc_get_type(endpoint) != XPC_TYPE_ENDPOINT) {
+		xpc_release(found);
+		return lookupErr != 0 ? (OSStatus) lookupErr : procNotFound;
+	}
+	xpc_connection_t connection = xpc_connection_create_from_endpoint((xpc_endpoint_t) endpoint);
+	xpc_release(found);
+	if (connection == NULL)
+		return procNotFound;
+	xpc_connection_set_event_handler(connection, ^(xpc_object_t e) {});
+	xpc_connection_resume(connection);
+
+	// Deliver it.
+	Size flatSize = 0;
+	AEFlattenDesc(event, NULL, 0, &flatSize);
+	void* flat = flatSize > 0 ? malloc(flatSize) : NULL;
+	if (flat == NULL || (err = (OSErr) AEFlattenDesc(event, flat, flatSize, &flatSize)) != noErr) {
+		free(flat);
+		xpc_connection_cancel(connection);
+		xpc_release(connection);
+		return err != noErr ? err : memFullErr;
+	}
+	xpc_object_t message = xpc_dictionary_create(NULL, NULL, 0);
+	xpc_dictionary_set_data(message, LSD_KEY_EVENT, flat, flatSize);
+	free(flat);
+
+	OSStatus result = noErr;
+	if (!wantReply) {
+		// The connection is closed once the receiver has answered, without anyone waiting for it.
+		xpc_connection_send_message_with_reply(connection, message, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0),
+			^(xpc_object_t r) {
+				xpc_connection_cancel(connection);
+				xpc_release(connection);
+			});
+	} else {
+		__block xpc_object_t answer = NULL;
+		dispatch_semaphore_t done = dispatch_semaphore_create(0);
+		xpc_connection_send_message_with_reply(connection, message, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0),
+			^(xpc_object_t r) {
+				if (xpc_get_type(r) == XPC_TYPE_DICTIONARY)
+					answer = xpc_retain(r);
+				dispatch_semaphore_signal(done);
+			});
+		if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, timeoutMs * NSEC_PER_MSEC)) != 0) {
+			result = errAETimeout;
+		} else if (answer == NULL) {
+			result = procNotFound;
+		} else {
+			result = (OSStatus) xpc_dictionary_get_int64(answer, LSD_KEY_ERR);
+			size_t length = 0;
+			const void* data = xpc_dictionary_get_data(answer, LSD_KEY_REPLY, &length);
+			if (data != NULL && reply != NULL)
+				AEUnflattenDesc(data, reply);
+			xpc_release(answer);
+		}
+		xpc_connection_cancel(connection);
+		xpc_release(connection);
+	}
+	xpc_release(message);
+	return result;
+}
+
+OSErr AESend(const AppleEvent* theAppleEvent, AppleEvent* reply, AESendMode sendMode, AESendPriority sendPriority,
+	SInt32 timeOutInTicks, AEIdleUPP idleProc, AEFilterUPP filterProc)
+{
+	return (OSErr) AESendMessage(theAppleEvent, reply, sendMode, timeOutInTicks);
+}
+
+// Darling has no Automation consent system and enforces nothing: Apple events are delivered by
+// launchservicesd and AESendMessage never asks whether the sender may automate the target. Every
+// target is therefore permitted, which the function reports as noErr; askUserIfNeeded is ignored
+// because there is nothing to ask. paramErr for a NULL target is the placeholder's own choice: the
+// public page gives only the declaration and availability, and the call was not run on a Mac (it can
+// raise a consent prompt).
+// Test: tests/src/coreservices_icon_and_automation.c
+OSStatus AEDeterminePermissionToAutomateTarget(const AEAddressDesc* target, AEEventClass theAEEventClass,
+	AEEventID theAEEventID, Boolean askUserIfNeeded)
+{
+	if (target == NULL)
+		return paramErr;
+	return noErr;
+}
+
+// --- Universal procedure pointers ---
+
+// On every architecture Darling runs, a UPP is the procedure pointer itself.
+
+AEEventHandlerUPP NewAEEventHandlerUPP(AEEventHandlerProcPtr userRoutine)
+{
+	return userRoutine;
+}
+
+void DisposeAEEventHandlerUPP(AEEventHandlerUPP userUPP)
+{
+}
+
+OSErr InvokeAEEventHandlerUPP(const AppleEvent* theAppleEvent, AppleEvent* reply, SRefCon handlerRefcon, AEEventHandlerUPP userUPP)
+{
+	return userUPP(theAppleEvent, reply, handlerRefcon);
+}

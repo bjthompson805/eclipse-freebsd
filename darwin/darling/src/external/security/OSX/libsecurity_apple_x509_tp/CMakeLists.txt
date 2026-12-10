@@ -1,0 +1,23 @@
+project(libsecurity_apple_x509_tp)
+
+add_macos_legacy_lib(security_apple_x509_tp
+	SOURCES
+		lib/AppleTP.cpp
+		lib/AppleTPSession.cpp
+		lib/AppleX509TPBuiltin.cpp
+		lib/certGroupUtils.cpp
+		lib/cuEnc64.c
+		lib/ocspRequest.cpp
+		lib/tpCertGroup.cpp
+		lib/TPCertInfo.cpp
+		lib/tpCredRequest.cpp
+		lib/TPCrlInfo.cpp
+		lib/tpCrlVerify.cpp
+		lib/TPDatabase.cpp
+		lib/TPNetwork.cpp
+		lib/tpOcspCache.cpp
+		lib/tpOcspCertVfy.cpp
+		lib/tpOcspVerify.cpp
+		lib/tpPolicies.cpp
+		lib/tpTime.c
+)

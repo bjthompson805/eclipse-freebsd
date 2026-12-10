@@ -1,0 +1,22 @@
+project(libsecurity_apple_cspdl)
+
+add_macos_legacy_lib(security_apple_cspdl
+	SOURCES
+		lib/AppleCSPDLBuiltin.cpp
+		lib/CSPDLDatabase.cpp
+		lib/CSPDLPlugin.cpp
+		lib/SSContext.cpp
+		lib/SSCSPDLSession.cpp
+		lib/SSCSPSession.cpp
+		lib/SSDatabase.cpp
+		lib/SSDLSession.cpp
+		lib/SSFactory.cpp
+		lib/SSKey.cpp
+	DEFINITIONS
+		ALLOW_ZERO_PASSWORD
+		CK_SECURITY_BUILD
+		ASC_CSP_ENABLE
+		CRYPTKIT_CSP_ENABLE
+	INCLUDES
+		${SECURITY_PROJECT_DIR}/OSX/libsecurity_apple_csp/open_ssl
+)

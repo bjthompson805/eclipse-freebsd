@@ -1,0 +1,56 @@
+//===----------------------------------------------------------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// DARLING: hand-generated from __config_site.in for libcxx 19.1.7, with the
+// settings of Apple's libc++.dylib build (libcxx/cmake/caches/Apple.cmake):
+// ABI version 1, vendor availability annotations on, libdispatch PSTL backend.
+// The time zone database and the standard library modules are not built.
+
+#ifndef _LIBCPP___CONFIG_SITE
+#define _LIBCPP___CONFIG_SITE
+
+/* DARLING: ABI version 1, as in Apple's libc++.dylib. With the macro left
+ * undefined the legacy out-of-line copies of now-inline functions
+ * (e.g. __shared_weak_count::__add_shared, std::__1::error_category
+ * members) are not compiled into the dylib, and binaries built against
+ * older libc++ headers fail to bind. */
+#define _LIBCPP_ABI_VERSION 1
+/* DARLING: matches Apple's libc++.dylib — inline namespace `__1` so that
+ * symbol mangling produces `std::__1::*` which is the Apple ABI; otherwise
+ * Apple-built binaries cannot bind against our libc++ exports. */
+#define _LIBCPP_ABI_NAMESPACE __1
+/* #undef _LIBCPP_ABI_FORCE_ITANIUM */
+/* #undef _LIBCPP_ABI_FORCE_MICROSOFT */
+/* #undef _LIBCPP_HAS_NO_THREADS */
+/* #undef _LIBCPP_HAS_NO_MONOTONIC_CLOCK */
+/* #undef _LIBCPP_HAS_MUSL_LIBC */
+/* #undef _LIBCPP_HAS_THREAD_API_PTHREAD */
+/* #undef _LIBCPP_HAS_THREAD_API_EXTERNAL */
+/* #undef _LIBCPP_HAS_THREAD_API_WIN32 */
+/* #undef _LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS */
+/* #undef _LIBCPP_HAS_NO_VENDOR_AVAILABILITY_ANNOTATIONS */
+/* #undef _LIBCPP_NO_VCRUNTIME */
+/* #undef _LIBCPP_TYPEINFO_COMPARISON_IMPLEMENTATION */
+/* #undef _LIBCPP_HAS_NO_FILESYSTEM */
+/* #undef _LIBCPP_HAS_NO_RANDOM_DEVICE */
+/* #undef _LIBCPP_HAS_NO_LOCALIZATION */
+/* #undef _LIBCPP_HAS_NO_UNICODE */
+/* #undef _LIBCPP_HAS_NO_WIDE_CHARACTERS */
+#define _LIBCPP_HAS_NO_STD_MODULES
+#define _LIBCPP_HAS_NO_TIME_ZONE_DATABASE
+/* #undef _LIBCPP_INSTRUMENTED_WITH_ASAN */
+
+// PSTL backends
+/* #undef _LIBCPP_PSTL_BACKEND_SERIAL */
+/* #undef _LIBCPP_PSTL_BACKEND_STD_THREAD */
+#define _LIBCPP_PSTL_BACKEND_LIBDISPATCH
+
+// Hardening.
+#define _LIBCPP_HARDENING_MODE_DEFAULT _LIBCPP_HARDENING_MODE_NONE
+
+#endif // _LIBCPP___CONFIG_SITE

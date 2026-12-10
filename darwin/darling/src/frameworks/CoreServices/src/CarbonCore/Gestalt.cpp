@@ -1,0 +1,216 @@
+/*
+This file is part of Darling.
+
+Copyright (C) 2012-2013 Lubos Dolezel
+
+Darling is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+Darling is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with Darling.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#include <CarbonCore/MacErrors.h>
+#include <cstring>
+#include <cstdio>
+#include <sys/sysctl.h>
+#include <CarbonCore/Gestalt.h>
+#include <map>
+#include <mutex>
+
+// Gestalt.h documents the packed form for 10.x as BCD digits: the major
+// version in the high byte, then minor and bug-fix in one nibble each, both
+// saturated at 9 (10.9.5 is 0x1095, 10.15.7 is 0x1097).
+static int packedSystemVersion(int maj, int min, int patch)
+{
+	// QUIRK: for macOS 11 and later the packed value keeps the same layout,
+	// with the major version as two BCD digits in the high byte. macOS
+	// 27.0.1 returns 0x2701 for 27.0.1, with noErr. Not documented.
+	// Evidence: black-box observation on macOS 27.0.1 arm64, native, under
+	// Rosetta, with an SDK 10.15 binary and with SYSTEM_VERSION_COMPAT=1,
+	// all identical (tier 2). Saturating minor and bug-fix at 9 for these
+	// majors is carried over from the 10.x rule by inference; no such
+	// release was available to observe.
+	// Test: tests/gestalt-system-version.rb (27.0.1 packs to 0x2701) and
+	// tests/src/gestalt_version.c.
+	int packedMajor = ((maj / 10) << 4) | (maj % 10);
+	return (packedMajor << 8) | ((min > 9 ? 9 : min) << 4) | (patch > 9 ? 9 : patch);
+}
+
+// The selectors that macOS 10.14 answers and their values there. The values are those of an Intel Mac; the ones
+// that describe features of the Toolbox managers (Event, Window, Menu, Sound, Resource, Time, ...) are the
+// attribute bits the managers of this implementation provide as well.
+//
+// QUIRK: macOS answers 0x7fffffff for the physical RAM size (ram , in MB), the bus clock, and 0x7ffff000 for the
+// logical RAM size (lram), whatever the machine has; the saturated values are repeated here. The selectors of
+// hardware that no longer exists (Open Transport otan, ADB adbs, the Mac OS 9 mach machine type, ...) are
+// not answered: gestaltUndefSelectorErr, as on macOS 10.14.
+// Evidence: black-box observation on macOS 10.14.4 i386, 349 selectors probed (tier 2).
+// Test: tests/src/gestalt_standard_selectors.c
+static const struct { OSType selector; SInt32 value; } kStandardSelectors[] = {
+	{ 'addr', 0x00000007 },
+	{ 'apvr', 0x00000300 },
+	{ 'bclk', 0x7fffffff },
+	{ 'cfrg', 0x00000001 },
+	{ 'cmtc', 0x00000450 },
+	{ 'dply', 0x00000099 },
+	{ 'dplv', 0x00040000 },
+	{ 'evnt', 0x00000017 },
+	{ 'fs  ', 0x0003d332 },
+	{ 'icmp', 0x00000014 },
+	{ 'icon', 0x0000001f },
+	{ 'kbd ', 0x00000001 },
+	{ 'lram', 0x7ffff000 },
+	{ 'menu', 0x0000007f },
+	{ 'mmap', 0x00000001 },
+	{ 'nmgr', 0x00000001 },
+	{ 'os  ', 0x000000fe },
+	{ 'pgsz', 0x00001000 },
+	{ 'qd  ', 0x00000330 },
+	{ 'qdrw', 0x0000002f },
+	{ 'ram ', 0x7fffffff },
+	{ 'rsrc', 0x00000003 },
+	{ 'snd ', 0x00001fff },
+	{ 'tmgr', 0x0000000e },
+	{ 'tsmv', 0x00000240 },
+	{ 'vers', 0x00000007 },
+	{ 'vm  ', 0x00000011 },
+	{ 'wind', 0x000001ff },
+};
+
+// Selectors an application installs or replaces. They are the process's own: nothing is shared with
+// other processes.
+static std::mutex g_gestaltLock;
+static std::map<OSType, SInt32>& gestaltOverrides()
+{
+	static auto* m = new std::map<OSType, SInt32>;
+	return *m;
+}
+
+OSErr NewGestaltValue(OSType selector, SInt32 newValue)
+{
+	SInt32 existing;
+	if (Gestalt(selector, &existing) == noErr)
+		return gestaltDupSelectorErr;
+	std::lock_guard<std::mutex> lock(g_gestaltLock);
+	gestaltOverrides()[selector] = newValue;
+	return noErr;
+}
+
+// The selector has to exist, an installed one or one the system answers
+OSErr ReplaceGestaltValue(OSType selector, SInt32 replacementValue)
+{
+	SInt32 existing;
+	if (Gestalt(selector, &existing) != noErr)
+		return gestaltUndefSelectorErr;
+	std::lock_guard<std::mutex> lock(g_gestaltLock);
+	gestaltOverrides()[selector] = replacementValue;
+	return noErr;
+}
+
+OSErr SetGestaltValue(OSType selector, SInt32 newValue)
+{
+	std::lock_guard<std::mutex> lock(g_gestaltLock);
+	gestaltOverrides()[selector] = newValue;
+	return noErr;
+}
+
+// Removes what the application installed or replaced; the system's own answer, if there is one, is back
+OSErr DeleteGestaltValue(OSType selector)
+{
+	std::lock_guard<std::mutex> lock(g_gestaltLock);
+	gestaltOverrides().erase(selector);
+	return noErr;
+}
+
+OSErr Gestalt(OSType type, SInt32* value)
+{
+	// No response pointer is not a supported call. macOS does not define
+	// what happens (it usually returns noErr but has been seen to fault);
+	// reporting paramErr is the conservative choice.
+	if (!value)
+		return paramErr;
+	*value = 0;
+	{
+		std::lock_guard<std::mutex> lock(g_gestaltLock);
+		auto it = gestaltOverrides().find(type);
+		if (it != gestaltOverrides().end())
+		{
+			*value = it->second;
+			return noErr;
+		}
+	}
+	switch (type)
+	{
+	case gestaltSystemVersion:
+	case gestaltSystemVersionMajor:
+	case gestaltSystemVersionMinor:
+	case gestaltSystemVersionBugFix:
+	{
+		// The selectors report the macOS product version, the same string
+		// NSProcessInfo and SystemVersion.plist report, never the Darwin
+		// kernel release (KERN_OSRELEASE).
+		char version[64] = {};
+		size_t version_len = sizeof(version) - 1;
+		int maj = 0, min = 0, patch = 0;
+
+		if (sysctlbyname("kern.osproductversion", version, &version_len, nullptr, 0) != 0)
+			return gestaltUnknownErr;
+		if (sscanf(version, "%d.%d.%d", &maj, &min, &patch) < 1 || maj < 0 || maj > 99 || min < 0 || patch < 0)
+			return gestaltUnknownErr;
+
+		if (type == gestaltSystemVersion)
+			*value = packedSystemVersion(maj, min, patch);
+		else if (type == gestaltSystemVersionMajor)
+			*value = maj;
+		else if (type == gestaltSystemVersionMinor)
+			*value = min;
+		else
+			*value = patch;
+		// Without this the version selectors fall into the architecture case below and are overwritten.
+		break;
+	}
+	case gestaltSysArchitecture:
+#ifdef __powerpc__
+		*value = gestaltPowerPC;
+#elif defined(__x86_64__) || defined(__i386__)
+		*value = gestaltIntel;
+#endif
+		break;
+	case gestaltOpenTpt:
+		// Open Transport is there: the TCP/IP stack on BSD sockets, present and loaded. Open Transport answers this
+		// selector on Mac OS X up to 10.6 (Gestalt.h of the 10.4 SDK defines the masks and says every version
+		// defines it); macOS 10.14 does not answer it. Applications of the older systems refuse to start without
+		// the answer, so the older behaviour is kept. AppleTalk is not offered.
+		// Test: tests/src/gestalt_standard_selectors.c
+		*value = gestaltOpenTptPresentMask | gestaltOpenTptLoadedMask | gestaltOpenTptTCPPresentMask | gestaltOpenTptTCPLoadedMask;
+		break;
+	case gestaltOpenTptVersions:
+		// The Open Transport version as a NumVersion: 1.3, final release. Gestalt.h only says the selector exists
+		// from Open Transport 1.1 and that the response is a NumVersion; programs compare it with a minimum
+		// (1.1.1). The value is an inference (tier 4, approved by the maintainer): it is above every minimum such
+		// programs ask for.
+		// Test: tests/src/gestalt_standard_selectors.c
+		*value = 0x01308000;
+		break;
+	default:
+		for (const auto& entry : kStandardSelectors)
+		{
+			if (entry.selector == type)
+			{
+				*value = entry.value;
+				return noErr;
+			}
+		}
+		*value = 0;
+		return gestaltUndefSelectorErr;
+	}
+	return 0;
+}

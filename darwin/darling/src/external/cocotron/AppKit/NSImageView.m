@@ -1,0 +1,190 @@
+/* Copyright (c) 2006-2007 Christopher J. W. Lloyd
+                 2009 Markus Hitter <mah@jump-ing.de>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+
+#import "NSViewLayoutInternal.h"
+#import <AppKit/NSImage.h>
+#import <AppKit/NSImageCell.h>
+#import <AppKit/NSImageView.h>
+#import <AppKit/NSRaise.h>
+
+@implementation NSImageView
+
+// An image view hugs like a plain view (observed on macOS 10.14.4 and 26.7.3).
+- (NSLayoutPriority) _defaultContentHuggingPriorityForOrientation: (NSLayoutConstraintOrientation) orientation {
+    return NSLayoutPriorityDefaultLow;
+}
+
+
++ (Class) cellClass {
+    return [NSImageCell class];
+}
+
+- initWithCoder: (NSCoder *) coder {
+    self = [super initWithCoder: coder];
+
+    if (![coder allowsKeyedCoding]) {
+        // A single byte follows the control; its meaning is unknown (no accessor of the
+        // view changes with it).
+        char unknown;
+        [coder decodeValuesOfObjCTypes: "c", &unknown];
+    }
+    return self;
+}
+
+- (instancetype) initWithImage: (NSImage *) image {
+    if ((self = [super initWithFrame: NSMakeRect(0, 0, 0, 0)]) != nil)
+        [self setImage: image];
+    return self;
+}
+
++ (NSImageView *) imageViewWithImage: (NSImage *) image {
+    return [[[self alloc] initWithImage: image] autorelease];
+}
+
+- target {
+    return _target;
+}
+
+- (SEL) action {
+    return _action;
+}
+
+- (void) setTarget: target {
+    _target = target;
+}
+
+- (void) setAction: (SEL) action {
+    _action = action;
+}
+
+- (BOOL) allowsCutCopyPaste {
+    // Because cut, copy, paste isn't implemented yet ...
+    return NO;
+}
+
+- (BOOL) animates {
+    // Because animation isn't implemented yet ...
+    return NO;
+}
+
+- (NSImage *) image {
+    return [_cell image];
+}
+
+- (NSImageAlignment) imageAlignment {
+    return [_cell imageAlignment];
+}
+
+- (NSImageFrameStyle) imageFrameStyle {
+    return [_cell imageFrameStyle];
+}
+
+// The intrinsic size is the size of the image (zero without one), so a view that pins the image view to
+// its edges is not asked for the "no preference" size of a plain cell. QUIRK: with an image frame style
+// other than NSImageFrameNone the view has no intrinsic size at all (NSViewNoIntrinsicMetric in both
+// dimensions). Not documented. Evidence: black-box observation on macOS 10.14.4 and 26.7.3 (tier 2),
+// identical on both; probe vd-upstream mac-probes/ua7-imageview-size.m.
+// Test: tests/appkit-image-view-intrinsic-size.m (test_quirk_image_view_frame_style_has_no_intrinsic_size)
+- (NSSize) intrinsicContentSize {
+    if ([self imageFrameStyle] != NSImageFrameNone)
+        return NSMakeSize(NSViewNoIntrinsicMetric, NSViewNoIntrinsicMetric);
+
+    NSImage *image = [self image];
+
+    return image != nil ? [image size] : NSZeroSize;
+}
+
+- (NSImageScaling) imageScaling {
+    return [_cell imageScaling];
+}
+
+- (BOOL) refusesFirstResponder {
+    // we don't have an NSCell
+    return YES;
+}
+
+- (BOOL) isEditable {
+    return [_cell isEditable];
+}
+
+// An image view that is not editable and sends no action takes no part in a click: it goes to the next
+// responder, so that an image inside a custom button or a cell is a click on the button or the cell. Not
+// documented. Evidence: GoPro Player's close button is a view whose only content is an image view, and
+// handles -mouseDown: and -mouseUp: itself; it works on macOS (inferred from the application, not measured
+// on a Mac). Test: tests/appkit-image-view-forwards-mouse.m
+- (void) mouseDown: (NSEvent *) event {
+    if ([self isEditable] || [self action] != NULL)
+        [super mouseDown: event];
+    else
+        [[self nextResponder] mouseDown: event];
+}
+
+- (void) setAllowsCutCopyPaste: (BOOL) allow {
+    if (allow != NO)
+        NSUnimplementedMethod();
+}
+
+- (void) setAnimates: (BOOL) flag {
+    if (flag != NO)
+        ; // NSUnimplementedMethod(); ignore until implemented
+}
+
+- (void) setEditable: (BOOL) flag {
+    [_cell setEditable: flag];
+}
+
+- (void) setImage: (NSImage *) image {
+    [_cell setImage: image];
+    [self invalidateIntrinsicContentSize];
+    [self setNeedsDisplay: YES];
+}
+
+- (void) setValuePath: (NSString *) path {
+    NSImage *image =
+            [[[NSImage alloc] initWithContentsOfFile: path] autorelease];
+    [_cell setImage: image];
+    [self invalidateIntrinsicContentSize];
+    [self setNeedsDisplay: YES];
+}
+
+- (void) setValueURL: (NSURL *) url {
+    NSImage *image = [[[NSImage alloc] initWithContentsOfURL: url] autorelease];
+    [_cell setImage: image];
+    [self invalidateIntrinsicContentSize];
+    [self setNeedsDisplay: YES];
+}
+
+- (void) setImageAlignment: (NSImageAlignment) alignment {
+    [_cell setImageAlignment: alignment];
+    [self setNeedsDisplay: YES];
+}
+
+- (void) setImageFrameStyle: (NSImageFrameStyle) frameStyle {
+    [_cell setImageFrameStyle: frameStyle];
+    [self invalidateIntrinsicContentSize];
+    [self setNeedsDisplay: YES];
+}
+
+- (void) setImageScaling: (NSImageScaling) scaling {
+    [_cell setImageScaling: scaling];
+    [self setNeedsDisplay: YES];
+}
+
+@end

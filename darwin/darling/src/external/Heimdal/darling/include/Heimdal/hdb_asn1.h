@@ -1,0 +1,1 @@
+../../../gen/asn1-generate-template/hdb_asn1.h

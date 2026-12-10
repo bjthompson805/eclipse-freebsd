@@ -1,0 +1,364 @@
+/*
+This file is part of Darling.
+
+Copyright (C) 2017 Lubos Dolezel
+
+Darling is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+Darling is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with Darling.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+
+#include <CarbonCore/TextUtils.h>
+#include <CarbonCore/NumberFormatting.h>
+#include <CarbonCore/Resources.h>
+#include <CarbonCore/MacMemory.h>
+#include <CarbonCore/MacErrors.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <mutex>
+#include "TextUtilsInternal.h"
+#include <stdint.h>
+#include <cstring>
+#include <cstdlib>
+#include <algorithm>
+
+// The Mac Roman forms of the bytes 0x80...0xFF without a diacritical mark and in upper case, from the
+// Unicode decomposition and case mapping of what the byte stands for.
+static unsigned char g_stripTable[256], g_upperTable[256];
+static std::once_flag g_tablesOnce;
+
+static void buildTables()
+{
+	for (int b = 0; b < 256; b++)
+	{
+		g_stripTable[b] = (unsigned char) b;
+		g_upperTable[b] = (unsigned char) ((b >= 'a' && b <= 'z') ? b - 32 : b);
+	}
+	for (int b = 0x80; b < 256; b++)
+	{
+		UInt8 byte = (UInt8) b;
+		CFStringRef s = CFStringCreateWithBytes(nullptr, &byte, 1, kCFStringEncodingMacRoman, false);
+		if (!s)
+			continue;
+
+		CFMutableStringRef decomposed = CFStringCreateMutableCopy(nullptr, 0, s);
+		CFStringNormalize(decomposed, kCFStringNormalizationFormD);
+		if (CFStringGetLength(decomposed) > 1 && CFStringGetCharacterAtIndex(decomposed, 0) < 0x80)
+			g_stripTable[b] = (unsigned char) CFStringGetCharacterAtIndex(decomposed, 0);
+		CFRelease(decomposed);
+
+		CFMutableStringRef upper = CFStringCreateMutableCopy(nullptr, 0, s);
+		CFStringUppercase(upper, nullptr);
+		if (CFStringGetLength(upper) == 1)
+		{
+			UInt8 out;
+			CFIndex used = 0;
+			if (CFStringGetBytes(upper, CFRangeMake(0, 1), kCFStringEncodingMacRoman, 0, false, &out, 1, &used) == 1 && used == 1)
+				g_upperTable[b] = out;
+		}
+		CFRelease(upper);
+		CFRelease(s);
+	}
+}
+
+unsigned char macRomanStripDiacritic(unsigned char c)
+{
+	std::call_once(g_tablesOnce, buildTables);
+	return g_stripTable[c];
+}
+
+unsigned char macRomanUpper(unsigned char c)
+{
+	std::call_once(g_tablesOnce, buildTables);
+	return g_upperTable[c];
+}
+
+#if !__LP64__
+// The 'STR ' resource with the ID (nil if there is none)
+StringHandle GetString(short stringID)
+{
+	return (StringHandle) GetResource('STR ', stringID);
+}
+
+// An item of the 'STR#' resource with the ID: a 16 bit count followed by that many Pascal strings.
+// An item that is not there gives the empty string.
+void GetIndString(Str255 theString, short strListID, short itemIndex)
+{
+	theString[0] = 0;
+	Handle list = GetResource('STR#', strListID);
+	if (!list || !*list)
+		return;
+
+	long size = GetHandleSize(list);
+	const unsigned char* data = (const unsigned char*) *list;
+	if (size < 2)
+		return;
+	int count = (data[0] << 8) | data[1];
+	if (itemIndex < 1 || itemIndex > count)
+		return;
+
+	long pos = 2;
+	for (int i = 1; i <= count && pos < size; i++)
+	{
+		long len = data[pos];
+		if (pos + 1 + len > size)
+			return;
+		if (i == itemIndex)
+		{
+			memcpy(theString, data + pos, len + 1);
+			return;
+		}
+		pos += 1 + len;
+	}
+}
+
+// Removes the diacritical marks from Mac Roman text in place. Other scripts are left as they are.
+void StripDiacritics(Ptr textPtr, short len, ScriptCode script)
+{
+	if (!textPtr || script != 0)
+		return;
+	for (short i = 0; i < len; i++)
+		textPtr[i] = (char) macRomanStripDiacritic((unsigned char) textPtr[i]);
+}
+
+void UppercaseStripDiacritics(Ptr textPtr, short len, ScriptCode script)
+{
+	if (!textPtr || script != 0)
+		return;
+	for (short i = 0; i < len; i++)
+		textPtr[i] = (char) macRomanUpper(macRomanStripDiacritic((unsigned char) textPtr[i]));
+}
+#endif
+
+// Finds ptr1 (len1 bytes) from offset on, or with ptr1 nil takes len1 bytes at offset (len1 < 0: up to
+// the end), and replaces what was found with ptr2 (len2 bytes). Nothing is replaced if ptr2 is nil.
+// Returns the offset of the end of the replacement, or the start of what was found when there is no
+// replacement, or -1 when ptr1 is not found.
+// QUIRK: with ptr2 nil nothing is removed (a replacement of zero length is made with a non-nil ptr2),
+// and the result is the offset of the match; an offset outside the data, or a negative len1 together
+// with a ptr1, gives -1. Not documented. Evidence: black-box observation on macOS 10.14.4 i386
+// (tier 2), vd-upstream/mac-probes/rl1202-script-probe.c.
+// Test: tests/src/text_utilities.c (text_utilities_quirk_munger_nil_replacement)
+long Munger(Handle h, long offset, const void* ptr1, long len1, const void* ptr2, long len2)
+{
+	if (!h || !*h)
+		return -1;
+	long size = GetHandleSize(h);
+	if (offset < 0 || offset > size)
+		return -1;
+
+	long start = offset, matchLen;
+	if (!ptr1)
+	{
+		matchLen = len1 < 0 ? size - offset : len1;
+		if (matchLen > size - offset)
+			matchLen = size - offset;
+	}
+	else
+	{
+		if (len1 < 0)
+			return -1;
+		matchLen = len1;
+		if (len1 > 0)
+		{
+			const char* base = *h;
+			const void* found = memmem(base + offset, size - offset, ptr1, len1);
+			if (!found)
+				return -1;
+			start = (const char*) found - base;
+		}
+	}
+	if (!ptr2)
+		return start;
+
+	if (len2 < 0)
+		len2 = 0;
+	long newSize = size - matchLen + len2;
+	if (len2 > matchLen)
+	{
+		SetHandleSize(h, newSize);
+		if (GetHandleSize(h) != newSize)
+			return -1;
+		memmove(*h + start + len2, *h + start + matchLen, size - start - matchLen);
+	}
+	else if (len2 < matchLen)
+	{
+		memmove(*h + start + len2, *h + start + matchLen, size - start - matchLen);
+		SetHandleSize(h, newSize);
+	}
+	if (len2 > 0)
+		memmove(*h + start, ptr2, len2);
+	return start + len2;
+}
+
+#if !__LP64__
+// Signed decimal Pascal string, no terminator; LONG_MIN is formatted through its magnitude.
+void NumToString(long theNum, Str255 theString)
+{
+	if (!theString)
+		return;
+
+	unsigned long magnitude = (unsigned long) theNum;
+	const bool negative = theNum < 0;
+	if (negative)
+		magnitude = 0ul - magnitude;
+
+	unsigned char digits[3 * sizeof(long) + 1];
+	unsigned count = 0;
+	do
+	{
+		digits[count++] = (unsigned char) ('0' + magnitude % 10);
+		magnitude /= 10;
+	}
+	while (magnitude);
+
+	unsigned out = 1;
+	theString[0] = (unsigned char) (count + negative);
+	if (negative)
+		theString[out++] = '-';
+	while (count)
+		theString[out++] = digits[--count];
+}
+
+// Roman rules: an optional leading sign, then each character contributes its low four bits as a
+// digit, with no validation; the value wraps modulo 2^32.
+void StringToNum(ConstStr255Param theString, long* theNum)
+{
+	if (!theNum)
+		return;
+	if (!theString)
+	{
+		*theNum = 0;
+		return;
+	}
+
+	uint32_t value = 0;
+	unsigned i = 1;
+	bool negative = false;
+	if (theString[0] && (theString[1] == '-' || theString[1] == '+'))
+	{
+		negative = theString[1] == '-';
+		i = 2;
+	}
+	for (; i <= theString[0]; i++)
+		value = value * 10u + (theString[i] & 15u);
+	if (negative)
+		value = 0u - value;
+
+	int32_t result;
+	std::memcpy(&result, &value, sizeof(result));
+	*theNum = (long) result;
+}
+#endif
+
+StringHandle NewString(const Str255 str)
+{
+	StringHandle handle = (StringHandle) malloc(sizeof(StringPtr));
+	*handle = nullptr;
+	
+	SetString(handle, str);
+	
+	return handle;
+}
+
+void SetString(StringHandle handle, const Str255 str)
+{
+	free(*handle);
+	
+	*handle = (StringPtr) malloc(str[0]);
+	memcpy(*handle, &str[1], str[0]);
+}
+
+void UpperString(Str255 str, Boolean diac)
+{
+	for (int i = 0; i < str[0]; i++)
+		str[i+1] = toupper(str[i+1]);
+}
+
+void upperstring(char* str, Boolean diac)
+{
+	while (*str)
+	{
+		*str = toupper(*str);
+		str++;
+	}
+}
+
+void c2pstrcpy(Str255 dst, const char* src)
+{
+	size_t len = std::min<size_t>(strlen(src), 255);
+	dst[0] = len;
+	memcpy(&dst[1], src, len);
+}
+
+void p2cstrcpy(char* dst, const Str255 src)
+{
+	size_t len = src[0];
+	memcpy(dst, &src[1], len);
+	dst[len] = 0;
+}
+
+void CopyPascalStringToC(const Str255 src, char* dst)
+{
+	p2cstrcpy(dst, src);
+}
+
+void CopyCStringToPascal(const char* src, Str255 dst)
+{
+	c2pstrcpy(dst, src);
+}
+
+StringPtr c2pstr(char* str)
+{
+	size_t len = strlen(str);
+	StringPtr ptr = (StringPtr) malloc(len+1);
+	
+	ptr[0] = len;
+	memcpy(ptr+1, str, len);
+	return ptr;
+}
+
+StringPtr C2PStr(Ptr str)
+{
+	return c2pstr(str);
+}
+
+char* p2cstr(StringPtr str)
+{
+	size_t len = str[0];
+	char* ptr = (char*) malloc(len+1);
+	
+	memcpy(ptr, &str[1], len);
+	ptr[len] = 0;
+	
+	return ptr;
+}
+
+Ptr P2CStr(StringPtr str)
+{
+	return p2cstr(str);
+}
+
+// QUIRK: each byte of the type that is not printable ASCII (0x20...0x7f) is stored as a space,
+// so the result is always four characters long.
+// Not documented. Evidence: black-box observation on macOS 27.0.1, arm64 and x86_64 (tier 2),
+// vd-upstream/mac-probes/v124-ostype-probe.c.
+// Test: test_ostype_to_cstring in tests/src/private_spi_stubs.c
+void OSTypeToCString(OSType theType, char* theString)
+{
+	for (int i = 0; i < 4; i++)
+	{
+		unsigned char byte = (theType >> (24 - 8 * i)) & 0xFF;
+		theString[i] = (byte >= 0x20 && byte < 0x80) ? byte : ' ';
+	}
+	theString[4] = '\0';
+}

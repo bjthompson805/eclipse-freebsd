@@ -1,0 +1,94 @@
+project(isc)
+
+add_compile_definitions(
+	PK11_LIB_LOCATION="undefined"
+
+	LIBINTERFACE=190
+	LIBREVISION=0
+	LIBAGE=1
+)
+
+add_darling_static_library(bind9_isc FAT SOURCES
+	aes.c
+	assertions.c
+	backtrace-emptytbl.c
+	backtrace.c
+	base32.c
+	base64.c
+	bind9.c
+	buffer.c
+	bufferlist.c
+	commandline.c
+	counter.c
+	crc64.c
+	error.c
+	event.c
+	hash.c
+	heap.c
+	hex.c
+	hmacmd5.c
+	hmacsha.c
+	httpd.c
+	inet_aton.c
+	inet_pton.c
+	iterated_hash.c
+	lex.c
+	lfsr.c
+	lib.c
+	log.c
+	md5.c
+	mem.c
+	mutexblock.c
+	netaddr.c
+	netscope.c
+	ondestroy.c
+	parseint.c
+	pool.c
+	portset.c
+	print.c
+	quota.c
+	radix.c
+	random.c
+	ratelimiter.c
+	refcount.c
+	regex.c
+	region.c
+	result.c
+	rwlock.c
+	safe.c
+	serial.c
+	sha1.c
+	sha2.c
+	sockaddr.c
+	stats.c
+	string.c
+	strtoul.c
+	symtab.c
+	task.c
+	taskpool.c
+	timer.c
+	tm.c
+	version.c
+	unix/app.c
+	unix/dir.c
+	unix/entropy.c
+	unix/errno.c
+	unix/errno2result.c
+	unix/file.c
+	unix/fsaccess.c
+	unix/interfaceiter.c
+	unix/keyboard.c
+	unix/net.c
+	unix/os.c
+	unix/resource.c
+	unix/socket.c
+	unix/stdio.c
+	unix/stdtime.c
+	unix/strerror.c
+	unix/syslog.c
+	unix/time.c
+	pthreads/condition.c
+	pthreads/mutex.c
+	pthreads/thread.c
+	nls/msgcat.c
+)

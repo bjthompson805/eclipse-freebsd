@@ -1,0 +1,218 @@
+#pragma once
+
+#include <array>
+#include <optional>
+
+#include <indium/library.hpp>
+
+#include <vulkan/vulkan.h>
+
+#include <map>
+#include <set>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
+#include <string>
+#include <vector>
+
+#include <indium/types.hpp>
+
+namespace Indium {
+	/**
+	 * A range a color output of a fragment function is clamped to before it reaches the attachment's blending, per component.
+	 * `location` is the output's Location, which is the index of the color attachment.
+	 */
+	struct OutputClamp {
+		uint32_t location;
+		std::array<float, 4> low;
+		std::array<float, 4> high;
+		/**
+		 * The attachment is an A8Unorm texture stored as R8 (a device without VK_FORMAT_A8_UNORM_KHR): the output's alpha is
+		 * the byte that has to be stored, so it is moved into the red component, the only one R8 has. `low` and `high` are
+		 * not used.
+		 */
+		bool alphaToRed = false;
+	};
+
+	class PrivateLibrary;
+	class PrivateDevice;
+	class SamplerState;
+	class Texture;
+
+	/** The image type a module declares for a texture: the Dim operand of its OpTypeImage, and whether it is arrayed and multisampled. */
+	struct ImageShape {
+		uint32_t dim = 0;
+		bool arrayed = false;
+		bool multisampled = false;
+	};
+
+	/** The Vulkan descriptor type a texture binding is written as. */
+	inline VkDescriptorType textureDescriptorType(const BindingDescriptor& binding) {
+		bool storage = binding.textureAccessType != TextureAccessType::Sample && binding.textureAccessType != TextureAccessType::Fetch;
+		if (binding.texelBuffer) {
+			return storage ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+		}
+		return storage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+	};
+
+	struct FunctionInfo {
+		FunctionType functionType;
+		// note that these bindings use the same set of indices between different resource types (e.g. stage-ins, buffers, and textures)
+		// like Vulkan does whereas Metal uses per-resource-type indexing.
+		// the Metal-to-SPIR-V translator should output code that follows this indexing scheme.
+		// in this indexing scheme, all buffers are bound first, followed by stage-ins, followed by textures, followed by samplers.
+		std::vector<BindingDescriptor> bindings;
+		std::vector<EmbeddedSamplerDescriptor> embeddedSamplers;
+		std::vector<std::shared_ptr<SamplerState>> embeddedSamplerStates;
+		// The image type the module declares at each texture binding, by internalIndex (see textureFitsBinding). Only
+		// known for a module whose entry points list their resources (SPIR-V 1.4 and later).
+		std::unordered_map<size_t, ImageShape> imageShapes;
+		std::vector<ArgumentInfo> arguments;
+		std::vector<FunctionConstantInfo> functionConstants;
+		// see FunctionReflection::stageInterface
+		std::vector<StageInterfaceField> stageInterface;
+		// see FunctionReflection::gridSizeSpecializationIDs
+		std::optional<std::array<uint32_t, 3>> gridSizeSpecializationIDs;
+		// see FunctionReflection::numSamplesSpecializationID
+		std::optional<uint32_t> numSamplesSpecializationID;
+		// see FunctionReflection::threadgroupArguments
+		std::vector<ThreadgroupArgumentInfo> threadgroupArguments;
+		// see FunctionReflection::maxTotalThreadsPerThreadgroup
+		size_t maxTotalThreadsPerThreadgroup = 0;
+		// The internalIndex of each sampler binding the function samples a depth comparison through (sample_compare,
+		// gather_compare). PrivateLibrary works these out from the module; only these are bound with the sampler
+		// state's compare function enabled (PrivateSamplerState::comparisonSampler). A sampler the function also
+		// reads through without comparing is bound as one all the same, since one descriptor cannot be both, and
+		// what those reads return is then undefined in Vulkan.
+		std::set<size_t> comparisonSamplerBindings;
+		// Set when PrivateLibrary could not follow every comparison of the function back to its sampler. Each sampler
+		// state whose compare function is not Never is then bound as its comparison sampler, at every binding.
+		bool comparisonSamplersUntraced = false;
+		// The function writes the stencil reference ([[stencil]]) and the device cannot: it has no
+		// VK_EXT_shader_stencil_export. A render pipeline with it as its fragment function is refused.
+		bool writesStencilUnsupported = false;
+		// the SpecIds of the stage-in region's origin and size (x, y, z each), for a kernel that reads them
+		std::optional<std::array<uint32_t, 6>> stageInRegionSpecializationIDs;
+	};
+
+	/**
+	 * Rewrites a module that declares the StencilExportEXT capability for a device without VK_EXT_shader_stencil_export,
+	 * which may not be given such a module at all: the capability, the extension, the StencilRefReplacingEXT execution
+	 * modes and the stencil reference variables' decorations are removed, and the variables become private variables,
+	 * which the functions that write them still may but which go nowhere. The names of the entry points that
+	 * use such a variable are added to `writers`, as they cannot be what they are on this device.
+	 *
+	 * Returns false and leaves `words` as they are for a module that does not declare the capability, or one whose
+	 * stencil reference this cannot make private: a member of an output block, or a variable that a function uses other
+	 * than by loading, storing or copying memory (such as through an access chain). Such a module is given to the
+	 * device as it is, as it was before this rewrite existed.
+	 */
+	bool spirvWithoutStencilExport(std::vector<uint32_t>& words, std::unordered_set<std::string>& writers);
+
+	/**
+	 * The floating-point widths for which a module's entry points carry the SignedZeroInfNanPreserve execution mode
+	 * (OpExecutionMode, SPV_KHR_float_controls), as a set of SignedZeroInfNanPreserveWidth bits. Vulkan allows a pipeline
+	 * of such an entry point only where the device reports shaderSignedZeroInfNanPreserveFloat16, ...32 or ...64 for that
+	 * width (VUID-RuntimeSpirv-shaderSignedZeroInfNanPreserveFloat16-06293, ...32-06294 and ...64-06295). A module that
+	 * has no such execution mode, as every module Iridium translates, gives 0. The scan stops at an instruction
+	 * whose length is wrong; Vulkan rejects such a module itself.
+	 */
+	enum SignedZeroInfNanPreserveWidth: uint32_t {
+		SignedZeroInfNanPreserve16 = 1 << 0,
+		SignedZeroInfNanPreserve32 = 1 << 1,
+		SignedZeroInfNanPreserve64 = 1 << 2,
+	};
+	uint32_t spirvSignedZeroInfNanPreserveWidths(const uint32_t* words, size_t wordCount);
+
+	/**
+	 * Why a module of `words` cannot be a library on a device that supports the SignedZeroInfNanPreserveWidth bits of
+	 * `supported`: empty if the device supports every width the module asks for, otherwise the reason.
+	 */
+	std::string unsupportedSignedZeroInfNanPreserve(const uint32_t* words, size_t wordCount, uint32_t supported);
+
+	/**
+	 * Whether `texture` can be what the function reads or writes at the texture binding `binding`. Metal lets several
+	 * arguments of a function take one texture index when function constants leave at most one of them in it (such as a
+	 * texture2d and a texture3d at texture(0), only one of which a specialization has); the module has a binding for each.
+	 * A texture whose type is not the image type a binding declares cannot be that binding's argument, so it is not
+	 * bound there: Vulkan does not allow an image view at a binding of another image type.
+	 * True where the image type of the binding is not known.
+	 */
+	bool textureFitsBinding(const FunctionInfo& info, const BindingDescriptor& binding, const Texture& texture);
+
+	class PrivateFunction: public Function {
+	public:
+		PrivateFunction(std::shared_ptr<PrivateLibrary> library, const std::string& name, const FunctionInfo& functionInfo);
+
+		virtual std::shared_ptr<Device> device() override;
+		virtual FunctionType functionType() const override;
+		virtual const std::vector<ArgumentInfo>& argumentInfo() const override;
+		virtual const std::vector<FunctionConstantInfo>& functionConstants() const override;
+
+		/**
+		 * Gives the function the values of its function constants. Every declared constant gets its
+		 * value (zero when it was given none) and its defined flag.
+		 *
+		 * @returns false, with `errorMessage` set, if a value names no constant or has the wrong type.
+		 */
+		bool specialize(const FunctionConstantValues& values, std::string& errorMessage);
+
+		/**
+		 * The specialization constants to create a pipeline stage with, or nullptr when the function
+		 * declares none. Valid for the lifetime of the function.
+		 */
+		const VkSpecializationInfo* specializationInfo() const;
+
+		INDIUM_PROPERTY_READONLY_OBJECT(PrivateDevice, p, P,rivateDevice);
+
+		INDIUM_PROPERTY_OBJECT(PrivateLibrary, l, L,ibrary);
+		INDIUM_PROPERTY_READONLY(const FunctionInfo&, f, F,unctionInfo);
+
+	private:
+		void addSpecialization(uint32_t id, FunctionConstantType type, uint64_t bits);
+
+		std::vector<VkSpecializationMapEntry> _specializationEntries;
+		std::vector<uint32_t> _specializationData;
+		VkSpecializationInfo _specializationInfo {};
+	};
+
+	class PrivateLibrary: public Library, public std::enable_shared_from_this<PrivateLibrary> {
+	public:
+		using FunctionInfoMap = std::unordered_map<std::string, FunctionInfo>;
+
+	private:
+		FunctionInfoMap _functionInfos;
+
+	public:
+		/**
+		 * @param data A buffer containing the SPIR-V bytecode for the library.
+		 * @param functionInfos A map containing function information for each function in the library, keyed by function name.
+		 */
+		PrivateLibrary(std::shared_ptr<PrivateDevice> device, const char* data, size_t dataLength, FunctionInfoMap functionInfos);
+		~PrivateLibrary();
+
+		virtual std::shared_ptr<Function> newFunction(const std::string& name) override;
+		virtual std::shared_ptr<Function> newFunction(const std::string& name, const FunctionConstantValues& values, std::string* errorMessage = nullptr) override;
+		virtual std::shared_ptr<Device> device() override;
+		virtual std::vector<std::string> functionNames() const override;
+
+		INDIUM_PROPERTY_READONLY_OBJECT(PrivateDevice, p, P,rivateDevice);
+
+		INDIUM_PROPERTY(VkShaderModule, s, S,haderModule) = VK_NULL_HANDLE;
+
+public:
+		/**
+		 * The module to use for the fragment function `entry` of this library in a pipeline whose vertex
+		 * function returns `vertexOutputs`: the library's own module when the fragment function's inputs
+		 * already are at the Locations of the outputs with their names, and otherwise a copy of the module
+		 * in which they are. Lives as long as the library. Returns VK_NULL_HANDLE if the copy cannot be made.
+		 */
+		VkShaderModule fragmentModuleLinkedTo(const std::string& entry, const std::vector<StageInterfaceField>& vertexOutputs, const std::vector<OutputClamp>& clamps = {});
+
+	private:
+		// the module's words, kept when a library has a fragment function (see fragmentModuleLinkedTo)
+		std::vector<uint32_t> _words;
+		std::mutex _linkedMutex;
+		std::map<std::pair<std::string, std::vector<uint32_t>>, VkShaderModule> _linkedModules;
+	};
+};

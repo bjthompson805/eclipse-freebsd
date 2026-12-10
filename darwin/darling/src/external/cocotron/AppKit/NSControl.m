@@ -1,0 +1,937 @@
+/* Copyright (c) 2006-2007 Christopher J. W. Lloyd
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+
+#import "NSViewLayoutInternal.h"
+#import <AppKit/NSApplication.h>
+#import <AppKit/NSCell.h>
+#import <AppKit/NSClipView.h>
+#import <AppKit/NSControl.h>
+#import <AppKit/NSMatrix.h>
+#import <AppKit/NSBezierPath.h>
+#import <AppKit/NSControlAuxiliary.h>
+#import <AppKit/NSEvent.h>
+#import <AppKit/NSFont.h>
+#import <AppKit/NSRaise.h>
+#import <AppKit/NSTextStorage.h>
+#import <AppKit/NSTextView.h>
+#import <AppKit/NSWindow.h>
+#import <Foundation/NSKeyedArchiver.h>
+//#import <AppKit/NSObject+BindingSupport.h>
+#import <AppKit/NSKeyValueBinding.h>
+#import "NSKeyValueBinding/NSObject+BindingSupport.h"
+#import "NSKeyValueBinding/NSTargetBinder.h"
+#import <objc/runtime.h>
+
+NSString *const NSControlTextDidBeginEditingNotification =
+        @"NSControlTextDidBeginEditingNotification";
+NSString *const NSControlTextDidChangeNotification =
+        @"NSControlTextDidChangeNotification";
+NSString *const NSControlTextDidEndEditingNotification =
+        @"NSControlTextDidEndEditingNotification";
+
+// Not declared in a public header.
+APPKIT_EXPORT const NSNotificationName NSControlWillBeginContinuousTrackingNotification;
+APPKIT_EXPORT const NSNotificationName NSControlDidEndContinuousTrackingNotification;
+const NSNotificationName NSControlWillBeginContinuousTrackingNotification =
+        @"NSControlWillBeginContinuousTrackingNotification";
+const NSNotificationName NSControlDidEndContinuousTrackingNotification =
+        @"NSControlDidEndContinuousTrackingNotification";
+
+@implementation NSControl
+
+// Controls resist growing taller than their content (observed on macOS 10.14.4 and 26.7.3).
+- (NSLayoutPriority) _defaultContentHuggingPriorityForOrientation: (NSLayoutConstraintOrientation) orientation {
+    return orientation == NSLayoutConstraintOrientationVertical ? NSLayoutPriorityDefaultHigh : NSLayoutPriorityDefaultLow;
+}
+
+
+// QUIRK: controls answer NO, whatever their opacity; NSTextField goes back
+// to the view rule. Not documented. Evidence: black-box observation on
+// macOS 27.0.1 arm64 (tier 2): NSButton and NSImageView answer NO, a label
+// text field YES and an editable one NO, while a plain non-opaque NSView
+// answers YES. Test: appkit_view_window_macos_defaults.m
+// (mouseDownCanMoveWindow QUIRK).
+- (BOOL) mouseDownCanMoveWindow {
+    return NO;
+}
+
+NS_EXTRA_SYNTHESIZE_ASSIGN(NSControl, allowsExpansionToolTips, _allowsExpansionToolTips, BOOL, allowsExpansionToolTips, setAllowsExpansionToolTips:)
+NS_EXTRA_SYNTHESIZE_ASSIGN(NSControl, allowsLogicalLayoutDirection, _allowsLogicalLayoutDirection, BOOL, allowsLogicalLayoutDirection, setAllowsLogicalLayoutDirection:)
+
+static NSMutableDictionary *cellClassDictionary = nil;
+
++ (void) initialize {
+    if (cellClassDictionary == nil)
+        cellClassDictionary = [[NSMutableDictionary alloc] init];
+}
+
++ (Class) cellClass {
+    return [cellClassDictionary objectForKey: [[self class] description]];
+}
+
++ (void) setCellClass: (Class) aClass {
+    [cellClassDictionary setObject: aClass forKey: [[self class] description]];
+}
+
+- (NSControlSize) controlSize {
+    return [_cell controlSize];
+}
+
+- (void) setControlSize: (NSControlSize) size {
+    [_cell setControlSize: size];
+    [self invalidateIntrinsicContentSize];
+    [self setNeedsDisplay: YES];
+}
+
+- (void) encodeWithCoder: (NSCoder *) coder {
+    [super encodeWithCoder: coder];
+
+    if (coder.allowsKeyedCoding) {
+        [coder encodeObject: _cell forKey: @"NSCell"];
+        [coder encodeInteger: _aux.tag forKey: @"NSTag"];
+        [coder encodeObject: _aux.target forKey: @"NSControlTarget"];
+        if (_aux.action != NULL) {
+            [coder encodeObject: NSStringFromSelector(_aux.action)
+                         forKey: @"NSControlAction"];
+        }
+    } else {
+        [NSException raise: NSInvalidArchiveOperationException
+                    format: @"TODO: support unkeyed encoding in NSControl"];
+    }
+}
+
+- initWithCoder: (NSCoder *) coder {
+    [super initWithCoder: coder];
+
+    _aux = [[NSControlAuxiliary alloc] init];
+
+    if ([coder allowsKeyedCoding]) {
+        NSKeyedUnarchiver *keyed = (NSKeyedUnarchiver *) coder;
+        [self setCell: [keyed decodeObjectForKey: @"NSCell"]];
+
+        [_aux setTag: [keyed decodeIntegerForKey: @"NSTag"]];
+
+        SEL sel = NSSelectorFromString(
+                [keyed decodeObjectForKey: @"NSControlAction"]);
+        if (sel)
+            [_aux setAction: sel];
+        [_aux setTarget: [keyed decodeObjectForKey: @"NSControlTarget"]];
+    } else {
+        NSInteger version = [coder versionForClassName: @"NSControl"];
+
+        // Layouts 17 and later start with a flag byte whose lowest bit is the
+        // control's own enabled state; it is what a control without a cell
+        // (a scroller, a colour well) reports, a control with a cell reports
+        // the cell's state and ignores it. The other flag bytes (and the flag
+        // short of the oldest layout) are read but not interpreted: setting
+        // them one at a time changes nothing that the control reports through
+        // public accessors on macOS, so what they stand for is unknown.
+        if (version <= 16) {
+            int tag;
+            id cell;
+            unsigned short flags;
+
+            [coder decodeValuesOfObjCTypes: "i@s", &tag, &cell, &flags];
+            [_aux setTag: tag];
+            NS_EXTRA(NSView, self)->_tag = tag;
+            [self setCell: cell];
+            [cell release];
+        } else if (version <= 40) {
+            int tag = 0;
+            uint8_t flags1 = 0, flags2 = 0, flags3 = 0;
+
+            [coder decodeValuesOfObjCTypes: "i", &tag];
+            [coder decodeValuesOfObjCTypes: "c", &flags1];
+            [coder decodeValuesOfObjCTypes: "c", &flags2];
+            [coder decodeValuesOfObjCTypes: "c", &flags3];
+
+            [_aux setTag: tag];
+            NS_EXTRA(NSView, self)->_tag = tag;
+            [self setCell: [coder decodeObject]];
+            if (_cell == nil)
+                [self setEnabled: (flags1 & 1) != 0];
+        } else {
+            int tag = 0;
+            uint8_t flags1 = 0, flags2 = 0;
+            id cell = nil;
+
+            [coder decodeValuesOfObjCTypes: "icc@", &tag, &flags1, &flags2,
+                                            &cell];
+
+            [_aux setTag: tag];
+            NS_EXTRA(NSView, self)->_tag = tag;
+            [self setCell: cell];
+            [cell release];
+            if (_cell == nil)
+                [self setEnabled: (flags1 & 1) != 0];
+        }
+    }
+
+    return self;
+}
+
+- initWithFrame: (NSRect) frame {
+    [super initWithFrame: frame];
+    // FIX, verify in subclasses
+    _aux = [[NSControlAuxiliary alloc] init];
+    Class cellClass = [[self class] cellClass];
+    if (cellClass != nil) {
+        NSCell *cell = [[[cellClass alloc] init] autorelease];
+        [self setCell: cell];
+    }
+    return self;
+}
+
+- (void) viewWillMoveToWindow: (NSWindow *) newWindow {
+    NSWindow *oldWindow = [self window];
+    if (oldWindow != nil && newWindow != oldWindow) {
+        if (NS_EXTRA(NSControl, self)->_currentEditor != nil)
+            [self abortEditing];
+        if ([oldWindow firstResponder] == self)
+            [oldWindow makeFirstResponder: nil];
+    }
+    [super viewWillMoveToWindow: newWindow];
+}
+
+- (void) dealloc {
+    // Don't do anything with the cell until we've cleared the bindings!
+    [self _unbindAllBindings];
+    [_aux release];
+    [_cell release];
+    NS_EXTRA_FREE(NSControl, self);
+    [super dealloc];
+}
+
+- cell {
+    return _cell;
+}
+
+- (BOOL) _shouldDelegateTargetActionForSelector: (SEL) selector {
+    if (_cell == nil) {
+        return NO;
+    }
+    IMP baseImp = class_getMethodImplementation([NSCell class], selector);
+    IMP cellImp = class_getMethodImplementation([_cell class], selector);
+
+    return baseImp == nil || cellImp != baseImp;
+}
+
+- target {
+    if ([self _shouldDelegateTargetActionForSelector: _cmd]) {
+        return [_cell target];
+    } else {
+        return [_aux target];
+    }
+}
+
+- (SEL) action {
+    if ([self _shouldDelegateTargetActionForSelector: _cmd]) {
+        return [_cell action];
+    } else {
+        return [_aux action];
+    }
+}
+
+- (NSInteger) tag {
+    return NS_EXTRA(NSView, self)->_tag;
+}
+
+- (NSFont *) font {
+    return [_cell font];
+}
+
+- (NSImage *) image {
+    return [[self cell] image];
+}
+
+- (NSTextAlignment) alignment {
+    return [_cell alignment];
+}
+
+- (BOOL) isEnabled {
+    return [_cell isEnabled];
+}
+
+- (BOOL) isHighlighted {
+    return [_cell isHighlighted];
+}
+
+- (BOOL) isEditable {
+    return [_cell isEditable];
+}
+
+- (BOOL) isSelectable {
+    return [_cell isSelectable];
+}
+
+- (BOOL) isScrollable {
+    return [_cell isScrollable];
+}
+
+- (BOOL) isBordered {
+    return [_cell isBordered];
+}
+
+- (BOOL) isBezeled {
+    return [_cell isBezeled];
+}
+
+- (BOOL) isContinuous {
+    return [_cell isContinuous];
+}
+
+- (BOOL) needsPanelToBecomeKey {
+    // The Apple way
+    return [_cell isSelectable];
+}
+
+- (BOOL) refusesFirstResponder {
+    return [_cell refusesFirstResponder];
+}
+
+- (id) formatter {
+    return [_cell formatter];
+}
+
+- (NSLineBreakMode) lineBreakMode {
+    return [_cell lineBreakMode];
+}
+
+- (BOOL) usesSingleLineMode {
+    return [_cell usesSingleLineMode];
+}
+
+- objectValue {
+    return [[self selectedCell] objectValue];
+}
+
+- (NSString *) stringValue {
+    return [[self selectedCell] stringValue];
+}
+
+- (NSAttributedString *) attributedStringValue {
+    return [[self selectedCell] attributedStringValue];
+}
+
+- (int) intValue {
+    return [[self selectedCell] intValue];
+}
+
+- (float) floatValue {
+    return [[self selectedCell] floatValue];
+}
+
+- (double) doubleValue {
+    return [[self selectedCell] doubleValue];
+}
+
+- (NSInteger) integerValue {
+    return [[self selectedCell] integerValue];
+}
+
+- selectedCell {
+    return _cell;
+}
+
+- (NSInteger) selectedTag {
+    return [[self selectedCell] tag];
+}
+
+- (void) setCell: (NSCell *) cell {
+    cell = [cell retain];
+    [_cell release];
+    _cell = cell;
+    // The cell belongs to this control from now on, also before the first drawing.
+    [_cell setControlView: self];
+}
+
+- (void) setTarget: target {
+    if ([self _shouldDelegateTargetActionForSelector: _cmd]) {
+        [_cell setTarget: target];
+    } else {
+        [_aux setTarget: target];
+    }
+}
+
+- (void) setAction: (SEL) action {
+    if ([self _shouldDelegateTargetActionForSelector: _cmd]) {
+        [_cell setAction: action];
+    } else {
+        [_aux setAction: action];
+    }
+}
+
+- (void) setTag: (NSInteger) tag {
+    NS_EXTRA(NSView, self)->_tag = tag;
+}
+
+- (void) setFont: (NSFont *) font {
+    NSFont *before = [[_cell font] retain];
+
+    [_cell setFont: font];
+    if (!(before == font || [before isEqual: font]))
+        [self invalidateIntrinsicContentSize];
+    [before release];
+    [self setNeedsDisplay: YES];
+}
+
+- (void) setImage: (NSImage *) image {
+    [[self cell] setImage: image];
+    [self invalidateIntrinsicContentSize];
+    [self setNeedsDisplay: YES];
+}
+
+- (void) setAlignment: (NSTextAlignment) alignment {
+    [_cell setAlignment: alignment];
+    [self invalidateIntrinsicContentSize];
+    [self setNeedsDisplay: YES];
+}
+
+- (void) setFloatingPointFormat: (BOOL) fpp
+                           left: (NSUInteger) left
+                          right: (NSUInteger) right
+{
+    [_cell setFloatingPointFormat: fpp left: left right: right];
+}
+
+- (void) setEnabled: (BOOL) flag {
+    [_cell setEnabled: flag];
+    [self setNeedsDisplay: YES];
+}
+
+- (void) setHighlighted: (BOOL) flag {
+    [_cell setHighlighted: flag];
+    [self setNeedsDisplay: YES];
+}
+
+- (void) setEditable: (BOOL) flag {
+    [_cell setEditable: flag];
+}
+
+- (void) setSelectable: (BOOL) flag {
+    [_cell setSelectable: flag];
+}
+
+- (void) setScrollable: (BOOL) flag {
+    [_cell setScrollable: flag];
+}
+
+- (void) setBordered: (BOOL) flag {
+    [_cell setBordered: flag];
+    [self invalidateIntrinsicContentSize];
+    [self setNeedsDisplay: YES];
+}
+
+- (void) setBezeled: (BOOL) flag {
+    [_cell setBezeled: flag];
+    [self invalidateIntrinsicContentSize];
+    [self setNeedsDisplay: YES];
+}
+
+- (void) setContinuous: (BOOL) flag {
+    [_cell setContinuous: flag];
+}
+
+- (void) setRefusesFirstResponder: (BOOL) flag {
+    [_cell setRefusesFirstResponder: flag];
+}
+
+- (void) setFormatter: (NSFormatter *) formatter {
+    [_cell setFormatter: formatter];
+    [self setNeedsDisplay: YES];
+}
+
+- (void) setLineBreakMode: (NSLineBreakMode) lineBreakMode {
+    [_cell setLineBreakMode: lineBreakMode];
+}
+
+- (void) setUsesSingleLineMode: (BOOL) flag {
+    [_cell setUsesSingleLineMode: flag];
+}
+
+// Whether the value a control shows is part of its intrinsic size, as the text of a label is. A control that is the same
+// size whatever its value (a slider) says no, so that moving it does not have the layout of its window solved again.
+- (BOOL) _intrinsicContentSizeDependsOnValue {
+    return YES;
+}
+
+// The value a control shows is part of its intrinsic size; setting the value it already has changes nothing.
+- (void) _intrinsicContentSizeMayHaveChangedFromValue: (id) before {
+    id after = [[self selectedCell] objectValue];
+
+    if ([self _intrinsicContentSizeDependsOnValue] && !(before == after || [before isEqual: after]))
+        [self invalidateIntrinsicContentSize];
+    [before release];
+}
+
+- (void) setObjectValue: (id<NSCopying>) object {
+    [self abortEditing];
+    id before = [[[self selectedCell] objectValue] retain];
+    [(NSCell *) [self selectedCell] setObjectValue: object];
+    [self _intrinsicContentSizeMayHaveChangedFromValue: before];
+    [self setNeedsDisplay: YES];
+}
+
+- (void) setStringValue: (NSString *) value {
+    [self abortEditing];
+    id before = [[[self selectedCell] objectValue] retain];
+    [[self selectedCell] setStringValue: value];
+    [self _intrinsicContentSizeMayHaveChangedFromValue: before];
+    [self setNeedsDisplay: YES];
+}
+
+- (void) setIntValue: (int) value {
+    [self abortEditing];
+    id before = [[[self selectedCell] objectValue] retain];
+    [[self selectedCell] setIntValue: value];
+    [self _intrinsicContentSizeMayHaveChangedFromValue: before];
+    [self setNeedsDisplay: YES];
+}
+
+- (void) setFloatValue: (float) value {
+    [self abortEditing];
+    id before = [[[self selectedCell] objectValue] retain];
+    [[self selectedCell] setFloatValue: value];
+    [self _intrinsicContentSizeMayHaveChangedFromValue: before];
+    [self setNeedsDisplay: YES];
+}
+
+- (void) setDoubleValue: (double) value {
+    [self abortEditing];
+    id before = [[[self selectedCell] objectValue] retain];
+    [[self selectedCell] setDoubleValue: value];
+    [self _intrinsicContentSizeMayHaveChangedFromValue: before];
+    [self setNeedsDisplay: YES];
+}
+
+- (void) setIntegerValue: (NSInteger) value {
+    [self abortEditing];
+    id before = [[[self selectedCell] objectValue] retain];
+    [[self selectedCell] setIntegerValue: value];
+    [self _intrinsicContentSizeMayHaveChangedFromValue: before];
+    [self setNeedsDisplay: YES];
+}
+
+- (void) setAttributedStringValue: (NSAttributedString *) value {
+    [self abortEditing];
+    id before = [[[self selectedCell] objectValue] retain];
+    [[self selectedCell] setAttributedStringValue: value];
+    [self _intrinsicContentSizeMayHaveChangedFromValue: before];
+    [self setNeedsDisplay: YES];
+}
+
+- (void) takeObjectValueFrom: sender {
+    [self abortEditing];
+    id before = [[[self selectedCell] objectValue] retain];
+    [[self selectedCell] takeObjectValueFrom: sender];
+    [self _intrinsicContentSizeMayHaveChangedFromValue: before];
+    [self setNeedsDisplay: YES];
+}
+
+- (void) takeStringValueFrom: sender {
+    [self abortEditing];
+    id before = [[[self selectedCell] objectValue] retain];
+    [[self selectedCell] takeStringValueFrom: sender];
+    [self _intrinsicContentSizeMayHaveChangedFromValue: before];
+    [self setNeedsDisplay: YES];
+}
+
+- (void) takeIntValueFrom: sender {
+    [self abortEditing];
+    id before = [[[self selectedCell] objectValue] retain];
+    [[self selectedCell] takeIntValueFrom: sender];
+    [self _intrinsicContentSizeMayHaveChangedFromValue: before];
+    [self setNeedsDisplay: YES];
+}
+
+- (void) takeFloatValueFrom: sender {
+    [self abortEditing];
+    id before = [[[self selectedCell] objectValue] retain];
+    [[self selectedCell] takeFloatValueFrom: sender];
+    [self _intrinsicContentSizeMayHaveChangedFromValue: before];
+    [self setNeedsDisplay: YES];
+}
+
+- (void) takeDoubleValueFrom: sender {
+    [self abortEditing];
+    id before = [[[self selectedCell] objectValue] retain];
+    [[self selectedCell] takeDoubleValueFrom: sender];
+    [self _intrinsicContentSizeMayHaveChangedFromValue: before];
+    [self setNeedsDisplay: YES];
+}
+
+- (void) takeIntegerValueFrom: sender {
+    [self abortEditing];
+    id before = [[[self selectedCell] objectValue] retain];
+    [[self selectedCell] takeIntegerValueFrom: sender];
+    [self _intrinsicContentSizeMayHaveChangedFromValue: before];
+    [self setNeedsDisplay: YES];
+}
+
+- (void) selectCell: (NSCell *) cell {
+    if (_cell == cell) {
+        [_cell setState: YES];
+        [self setNeedsDisplay: YES];
+    }
+}
+
+- (void) drawCell: (NSCell *) cell {
+    if (_cell == cell) {
+        [_cell setControlView: self];
+        [_cell drawWithFrame: _bounds inView: self];
+    }
+}
+
+- (void) drawCellInside: (NSCell *) cell {
+    if (_cell == cell)
+        [_cell drawInteriorWithFrame: _bounds inView: self];
+}
+
+- (void) updateCell: (NSCell *) cell {
+    if (_cell == cell) {
+        [self setNeedsDisplay: YES];
+    }
+}
+
+- (void) updateCellInside: (NSCell *) cell {
+    if (_cell == cell)
+        [self setNeedsDisplay: YES];
+}
+
+// Hmm, shouldn't this just noop?
+- (void) performClick: sender {
+    //   NSUnimplementedMethod();
+}
+
+// The target and argument bindings name a message of their own, sent with
+// the control's action; they do not change the control's target and action.
++ (Class) _binderClassForBinding: (id) binding {
+    if (_NSIsTargetOrArgumentBinding(binding))
+        return [_NSTargetBinder class];
+    return [super _binderClassForBinding: binding];
+}
+
+- (BOOL) sendAction: (SEL) action to: target {
+    BOOL sentBound = _NSSendTargetBindingAction(self);
+    return [NSApp sendAction: action to: target from: self] || sentBound;
+}
+
+- (NSInteger) sendActionOn: (NSInteger) mask {
+    return [_cell sendActionOn: mask];
+}
+
+// A control whose single cell draws its own bezel or glyph has the ring drawn along it (see NSCell).
+- (NSBezierPath *) _focusRingShape {
+    if ([self isKindOfClass: [NSMatrix class]])
+        return nil;
+
+    NSCell *cell = [self selectedCell];
+
+    if (![cell _hasKeyboardFocusInView: self])
+        return nil;
+    return [cell _focusRingPathWithFrame: [self bounds] inView: self];
+}
+
+- (NSText *) currentEditor {
+    return NS_EXTRA(NSControl, self)->_currentEditor;
+}
+
+- (void) validateEditing {
+    if (NS_EXTRA(NSControl, self)->_currentEditor) {
+        NSString *string = [NS_EXTRA(NSControl, self)->_currentEditor string];
+        BOOL acceptsString = YES;
+        NSFormatter *formatter = [self formatter];
+        if (formatter) {
+            acceptsString = NO;
+
+            id objectValue = nil;
+            NSString *error = nil;
+            if ([formatter getObjectValue: &objectValue
+                                forString: string
+                         errorDescription: &error] == YES) {
+                [[self selectedCell] setObjectValue: objectValue];
+            }
+        }
+        if (acceptsString) {
+            if ([NS_EXTRA(NSControl, self)->_currentEditor isRichText]) {
+                if ([NS_EXTRA(NSControl, self)->_currentEditor isKindOfClass: [NSTextView class]]) {
+                    NSTextView *textview = (NSTextView *) NS_EXTRA(NSControl, self)->_currentEditor;
+                    NSAttributedString *text = [textview textStorage];
+                    NSAttributedString *string = [[[NSAttributedString alloc]
+                            initWithAttributedString: text] autorelease];
+                    [[self selectedCell] setAttributedStringValue: string];
+                } else {
+                    [[self selectedCell] setStringValue: string];
+                }
+            } else {
+                [[self selectedCell] setStringValue: string];
+            }
+        }
+    }
+}
+
+- (BOOL) abortEditing {
+    if (NS_EXTRA(NSControl, self)->_currentEditor != nil) {
+        // this may be invalid after endEditingFor: if we dont retain it
+        NSView *superview = [[[NS_EXTRA(NSControl, self)->_currentEditor superview] retain] autorelease];
+
+        // we don't want delegate messages when aborting
+        [NS_EXTRA(NSControl, self)->_currentEditor setDelegate: nil];
+
+        [[self window] endEditingFor: self];
+
+        if ([superview isKindOfClass: [NSClipView class]])
+            [superview removeFromSuperview];
+
+        [NS_EXTRA(NSControl, self)->_currentEditor release];
+        NS_EXTRA(NSControl, self)->_currentEditor = nil;
+    }
+    return NO;
+}
+
+- (void) calcSize {
+    // do nothing
+}
+
+// The cell's size is that of the frame; the intrinsic size is that of the alignment rectangle.
+- (NSSize) intrinsicContentSize {
+    NSSize size = [[self cell] cellSize];
+    NSEdgeInsets insets = [self alignmentRectInsets];
+
+    size.width = MAX(size.width - insets.left - insets.right, 0);
+    size.height = MAX(size.height - insets.top - insets.bottom, 0);
+    return size;
+}
+
+// Text is centered vertically in the alignment rectangle, whose height is the
+// control's intrinsic height when it has one (it is the height of one line of
+// the font otherwise): the first baseline is below the top by the space above
+// the line and the ascent, the last above the bottom by the space below it and
+// the descent. A control without a font has no baselines.
+- (CGFloat) _textBaselineSpaceAbove: (BOOL) above {
+    NSFont *font = [self font];
+
+    if (font == nil)
+        return -1;
+
+    CGFloat ascent = ceil([font ascender]);
+    CGFloat descent = ceil(-[font descender]);
+    CGFloat height = [self intrinsicContentSize].height;
+
+    // The two offsets always add up to the control's height: when the
+    // intrinsic height is less than the rounded-up ascent plus descent, the
+    // descent gives way.
+    if (height > 0 && height < ascent + descent)
+        descent = MAX(height - ascent, 0);
+
+    CGFloat spare = height > ascent + descent ? height - ascent - descent : 0;
+    CGFloat spaceAbove = floor(spare / 2);
+
+    return above ? spaceAbove + ascent : spare - spaceAbove + descent;
+}
+
+- (CGFloat) firstBaselineOffsetFromTop {
+    CGFloat offset = [self _textBaselineSpaceAbove: YES];
+
+    return offset >= 0 ? offset : [super firstBaselineOffsetFromTop];
+}
+
+- (CGFloat) lastBaselineOffsetFromBottom {
+    CGFloat offset = [self _textBaselineSpaceAbove: NO];
+
+    return offset >= 0 ? offset : [super lastBaselineOffsetFromBottom];
+}
+
+- (void) sizeToFit {
+    NSSize cellSize = [[self cell] cellSize];
+
+    [self setFrameSize: cellSize];
+}
+
+// The size the cell needs within the given one; a wrapping text cell wraps at
+// its width. A control without a cell keeps the size it has.
+- (NSSize) sizeThatFits: (NSSize) size {
+    NSCell *cell = [self cell];
+
+    if (cell == nil)
+        return [self frame].size;
+    return [cell cellSizeForBounds: NSMakeRect(0, 0, size.width, size.height)];
+}
+
+- (void) setNeedsDisplay {
+    [self setNeedsDisplay: YES];
+}
+
+- (BOOL) acceptsFirstResponder {
+    return ![self refusesFirstResponder];
+}
+
+- (BOOL) resignFirstResponder {
+    if (NS_EXTRA(NSControl, self)->_currentEditor) {
+        return [[self selectedCell] hasValidObjectValue];
+    }
+    return YES;
+}
+
+- (void) lockFocus {
+    [self calcSize];
+    [super lockFocus];
+}
+
+- (void) textDidBeginEditing: (NSNotification *) note {
+    if ([note object] != NS_EXTRA(NSControl, self)->_currentEditor)
+        return;
+
+    [[NSNotificationCenter defaultCenter]
+            postNotificationName: NSControlTextDidBeginEditingNotification
+                          object: self
+                        userInfo: [NSDictionary
+                                          dictionaryWithObject: [note object]
+                                                        forKey: @"NSFieldEdito"
+                                                                @"r"]];
+
+    // If this control's value is bound to an object that conforms to
+    // NSEditorRegistration, register as an editor.
+    NSDictionary *bindingInfo = nil; // [self infoForBinding:@"value"];
+    if (bindingInfo) {
+        id observedObject = [bindingInfo objectForKey: NSObservedObjectKey];
+        if ([observedObject
+                    respondsToSelector: @selector(objectDidBeginEditing:)])
+            [observedObject objectDidBeginEditing: self];
+    }
+}
+
+- (void) textDidChange: (NSNotification *) note {
+    if ([note object] != NS_EXTRA(NSControl, self)->_currentEditor)
+        return;
+
+    // FIX, Add formatter logic here
+    [[self selectedCell] setStringValue: [[note object] string]];
+
+    [[NSNotificationCenter defaultCenter]
+            postNotificationName: NSControlTextDidChangeNotification
+                          object: self
+                        userInfo: [NSDictionary
+                                          dictionaryWithObject: [note object]
+                                                        forKey: @"NSFieldEdito"
+                                                                @"r"]];
+}
+
+- (void) textDidEndEditing: (NSNotification *) note {
+    // It is possible for an NSControl subclass to be the delegate of another
+    // text view
+    if ([note object] != NS_EXTRA(NSControl, self)->_currentEditor)
+        return;
+
+    [self validateEditing];
+    [self abortEditing];
+
+    [[NSNotificationCenter defaultCenter]
+            postNotificationName: NSControlTextDidEndEditingNotification
+                          object: self
+                        userInfo: [NSDictionary
+                                          dictionaryWithObject: [note object]
+                                                        forKey: @"NSFieldEdito"
+                                                                @"r"]];
+
+    // If this control's value is bound to an object that conforms to
+    // NSEditorRegistration, unregister as an editor.
+    NSDictionary *bindingInfo = nil; // [self infoForBinding:@"value"];
+    if (bindingInfo) {
+        id observedObject = [bindingInfo objectForKey: NSObservedObjectKey];
+        if ([observedObject
+                    respondsToSelector: @selector(objectDidEndEditing:)])
+            [observedObject objectDidEndEditing: self];
+    }
+
+    [self setNeedsDisplay: YES];
+}
+
+- (void) drawRect: (NSRect) rect {
+    [_cell setControlView: self];
+    [_cell drawWithFrame: _bounds inView: self];
+}
+
+- (void) mouseDown: (NSEvent *) event {
+    BOOL sendAction = NO;
+
+    if (![self isEnabled])
+        return;
+
+    [self lockFocus];
+
+    do {
+        NSPoint point = [self convertPoint: [event locationInWindow]
+                                  fromView: nil];
+
+        if (NSMouseInRect(point, [self bounds], [self isFlipped])) {
+            [_cell highlight: YES withFrame: [self bounds] inView: self];
+            [self setNeedsDisplay: YES];
+
+            if ([_cell trackMouse: event
+                              inRect: [self bounds]
+                              ofView: self
+                        untilMouseUp:
+                                [[_cell class] prefersTrackingUntilMouseUp]]) {
+                [_cell setState: ![_cell state]];
+                [self setNeedsDisplay: YES];
+                sendAction = YES;
+                break;
+            }
+
+            [_cell highlight: NO withFrame: [self bounds] inView: self];
+            [self setNeedsDisplay: YES];
+        }
+
+        [[self window] flushWindow];
+        event = [[self window] nextEventMatchingMask: NSLeftMouseUpMask |
+                                                      NSLeftMouseDraggedMask];
+    } while ([event type] != NSLeftMouseUp);
+
+    [self unlockFocus];
+
+    if (sendAction) {
+        [self sendAction: [self action] to: [self target]];
+        [self lockFocus];
+        [_cell highlight: NO withFrame: [self bounds] inView: self];
+        [self unlockFocus];
+        [self setNeedsDisplay: YES];
+    }
+}
+
+- (BOOL) _setsMaxLayoutWidthAtFirstLayout {
+    return NS_EXTRA(NSControl, self)->_setsMaxLayoutWidthAtFirstLayout;
+}
+
+- (void) _setSetsMaxLayoutWidthAtFirstLayout: (BOOL) setsMaxLayoutWidthAtFirstLayout {
+    NS_EXTRA(NSControl, self)->_setsMaxLayoutWidthAtFirstLayout = setsMaxLayoutWidthAtFirstLayout;
+}
+
+// NSEditor methods
+
+- (BOOL) commitEditing {
+    [self validateEditing];
+    return YES;
+}
+
+- (void) discardEditing {
+    [self abortEditing];
+}
+
+@end

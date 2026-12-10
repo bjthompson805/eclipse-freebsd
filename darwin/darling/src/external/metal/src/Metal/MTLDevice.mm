@@ -1,0 +1,1601 @@
+// SPDX-FileCopyrightText: 2026 Darling Developers
+// SPDX-License-Identifier: MPL-2.0
+
+#import <Metal/MTLDeviceInternal.h>
+#import <dispatch/dispatch.h>
+#import <Metal/MTLLibraryInternal.h>
+#import <Metal/MTLComputePipelineInternal.h>
+#import <Metal/MTLCommandQueueInternal.h>
+#import <Metal/MTLBufferInternal.h>
+#import <Metal/MTLHeapInternal.h>
+#import <Metal/MTLLibraryInternal.h>
+#import <Metal/stubs.h>
+#import <Metal/MTLRenderPipelineInternal.h>
+#import <Metal/MTLIndiumErrors.h>
+#import <Metal/MTLArgumentInternal.h>
+#import <Metal/MTLTextureDescriptorInternal.h>
+#import <Metal/MTLTextureInternal.h>
+#import <IOSurface/IOSurfaceRef.h>
+#import <IOSurface/IOSurfacePriv.h>
+#import <Metal/MTLSamplerDescriptorInternal.h>
+#import <Metal/MTLSamplerStateInternal.h>
+#import <Metal/MTLEventInternal.h>
+#import <Metal/MTLFenceInternal.h>
+#import <Metal/MTLIndirectCommandBufferInternal.h>
+#import <Metal/MTLDepthStencilDescriptorInternal.h>
+#import <Metal/MTLDeviceInfo.h>
+#import <Metal/MTLCompileOptions.h>
+#import <Metal/MTLMSLReflection.h>
+#import <Metal/MTLDiagnostics.h>
+#import <Metal/MTLCountersInternal.h>
+#import <Metal/MTLBinaryArchiveInternal.h>
+#import <Metal/MTLResidencySetInternal.h>
+
+#include <mslc/mslc.h>
+#include <mach/mach_time.h>
+#include <algorithm>
+
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <functional>
+#include <memory>
+#include <spawn.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <string>
+#include <vector>
+
+// mslc is a 64-bit-only library (it needs 128-bit integers that the 32-bit slice of this
+// framework cannot compile), so Metal does not link it: it is loaded the first time source
+// is compiled. In a 32-bit process, or when the library is missing, source compilation is
+// reported as unsupported.
+namespace {
+struct MslcApi {
+	void (*default_options)(MslcOptions*);
+	int (*translate)(const char*, size_t, const MslcOptions*, uint8_t**, size_t*, char**, char**);
+	void (*free_buffer)(void*);
+};
+
+const MslcApi* LoadMslc() {
+	static MslcApi api;
+	static const MslcApi* loaded = nullptr;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+#if !defined(__i386__)
+		void* handle = dlopen("/usr/lib/darling/libmslc.dylib", RTLD_NOW | RTLD_LOCAL);
+		if (handle) {
+			api.default_options = (void (*)(MslcOptions*)) dlsym(handle, "mslc_default_options");
+			api.translate = (int (*)(const char*, size_t, const MslcOptions*, uint8_t**, size_t*, char**, char**)) dlsym(handle, "mslc_translate");
+			api.free_buffer = (void (*)(void*)) dlsym(handle, "mslc_free");
+			if (api.default_options && api.translate && api.free_buffer)
+				loaded = &api;
+		}
+#endif
+	});
+	return loaded;
+}
+}
+
+MTL_EXTERN const MTLDeviceNotificationName MTLDeviceWasAddedNotification = @"MTLDeviceWasAdded";
+MTL_EXTERN const MTLDeviceNotificationName MTLDeviceRemovalRequestedNotification = @"MTLDeviceRemovalRequested";
+MTL_EXTERN const MTLDeviceNotificationName MTLDeviceWasRemovedNotification = @"MTLDeviceWasRemoved";
+
+#if DARLING_METAL_ENABLED
+
+static NSMutableArray<MTLDeviceInternal*>* devices = nil;
+static dispatch_once_t devicesInitToken = 0;
+static MTLDeviceInternal* systemDefaultDevice = nil;
+
+// Platform identity settings (org.darlinghq.platform, as for the rest of the system's identity).
+// They are read once, when the device list is made.
+static CFPropertyListRef copyPlatformPreference(CFStringRef key) {
+	return CFPreferencesCopyValue(key, CFSTR("org.darlinghq.platform"), kCFPreferencesAnyUser, kCFPreferencesCurrentHost);
+}
+
+// PreferredGPU: the index of a device in MTLCopyAllDevices() or a part of its name.
+static std::string preferredGPU(void) {
+	std::string preference;
+	CFPropertyListRef value = copyPlatformPreference(CFSTR("PreferredGPU"));
+	if (!value) {
+		return preference;
+	}
+	if (CFGetTypeID(value) == CFStringGetTypeID()) {
+		preference = [(NSString*)value UTF8String] ?: "";
+	} else if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+		long long index = -1;
+		if (CFNumberGetValue((CFNumberRef)value, kCFNumberLongLongType, &index) && index >= 0) {
+			preference = std::to_string(index);
+		}
+	}
+	CFRelease(value);
+	return preference;
+}
+
+static BOOL copyBoolPreference(CFStringRef key, BOOL* result) {
+	CFPropertyListRef value = copyPlatformPreference(key);
+	if (!value) {
+		return NO;
+	}
+	BOOL found = NO;
+	if (CFGetTypeID(value) == CFBooleanGetTypeID()) {
+		*result = CFBooleanGetValue((CFBooleanRef)value);
+		found = YES;
+	} else if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+		long long number = 0;
+		if (CFNumberGetValue((CFNumberRef)value, kCFNumberLongLongType, &number)) {
+			*result = number != 0;
+			found = YES;
+		}
+	}
+	CFRelease(value);
+	return found;
+}
+
+static void applyPlatformIdentity(MTLDeviceInternal* defaultDevice) {
+	CFPropertyListRef name = copyPlatformPreference(CFSTR("GPUName"));
+	if (name) {
+		if (CFGetTypeID(name) == CFStringGetTypeID() && CFStringGetLength((CFStringRef)name) > 0) {
+			[defaultDevice setReportedName: (NSString*)name];
+		}
+		CFRelease(name);
+	}
+
+	CFPropertyListRef memory = copyPlatformPreference(CFSTR("GPUMemoryMB"));
+	if (memory) {
+		long long megabytes = 0;
+		if (CFGetTypeID(memory) == CFNumberGetTypeID() && CFNumberGetValue((CFNumberRef)memory, kCFNumberLongLongType, &megabytes) &&
+		    megabytes > 0 && static_cast<unsigned long long>(megabytes) <= UINT64_MAX / (1024 * 1024)) {
+			[defaultDevice setReportedWorkingSetSize: static_cast<uint64_t>(megabytes) * 1024 * 1024];
+		}
+		CFRelease(memory);
+	}
+
+	BOOL unifiedMemory = YES;
+	if (copyBoolPreference(CFSTR("GPUHasUnifiedMemory"), &unifiedMemory)) {
+		for (MTLDeviceInternal* device in devices) {
+			[device setReportedUnifiedMemory: unifiedMemory];
+		}
+	}
+}
+
+static void ensureDevices(void) {
+	dispatch_once(&devicesInitToken, ^{
+		ensureMetalInitialized();
+		devices = [NSMutableArray new];
+
+		// Indium lists the default device first. Wrapping a device is cheap: Indium creates its
+		// Vulkan device only once something is created on it.
+		for (const auto& indiumDevice: Indium::copyAllDevices()) {
+			MTLDeviceInternal* device = [[MTLDeviceInternal alloc] initWithDevice: indiumDevice];
+			[devices addObject: device];
+			[device release];
+		}
+
+		if (devices.count == 0) {
+			return;
+		}
+
+		auto chosen = Indium::createSystemDefaultDevice(preferredGPU());
+		for (MTLDeviceInternal* device in devices) {
+			if (device.device == chosen) {
+				systemDefaultDevice = [device retain];
+				break;
+			}
+		}
+		if (!systemDefaultDevice) {
+			systemDefaultDevice = [devices[0] retain];
+		}
+
+		applyPlatformIdentity(systemDefaultDevice);
+		MTLDiagnosticsConfigure(devices);
+	});
+};
+
+void MTLDeviceDestroyAll(void) {
+	for (MTLDeviceInternal* device in devices) {
+		[device stopPolling];
+		[device waitUntilPollingIsStopped];
+	}
+
+	if (systemDefaultDevice) {
+		[systemDefaultDevice release];
+	}
+
+	if (devices) {
+		[devices release];
+	}
+};
+
+#endif
+
+MTL_EXTERN
+id<MTLDevice> MTLCreateSystemDefaultDevice(void) {
+#if DARLING_METAL_ENABLED
+	ensureDevices();
+	if (systemDefaultDevice) {
+		return [systemDefaultDevice retain];
+	}
+#endif
+	return nil;
+};
+
+MTL_EXTERN
+NSArray<id<MTLDevice>>* MTLCopyAllDevices(void) {
+#if DARLING_METAL_ENABLED
+	ensureDevices();
+	return [devices copy];
+#else
+	return [NSArray new];
+#endif
+};
+
+MTL_EXTERN
+NSArray<id<MTLDevice>>* MTLCopyAllDevicesWithObserver(id<NSObject>* observer, MTLDeviceNotificationHandler handler) {
+	// TODO: actually use observer
+	if (observer) {
+		*observer = [NSObject new];
+	}
+	return MTLCopyAllDevices();
+};
+
+static NSError* MSLLibraryError(NSString* reason, MTLLibraryError code) {
+	return [NSError errorWithDomain: MTLLibraryErrorDomain
+	                           code: code
+	                       userInfo: @{
+		NSLocalizedDescriptionKey: reason,
+	}];
+}
+
+#if defined(DARLING_NATIVE_KERNEL)
+// Apple's Metal compiler (Xcode's Metal toolchain, installed under the Darwin root), run as macOS
+// compiles source: MSL -> AIR (metal) -> metallib (metallib). It is used when it is installed,
+// mslc otherwise (the m1n1-env port's decision: Apple's compiler first, mslc as the fallback).
+static const char kAppleMetalBin[] = "/Library/Developer/Toolchains/Metal.xctoolchain/usr/bin";
+
+// Runs `args` (args[0] is the program) with stdout and stderr in `logPath`; whether it exited 0.
+static bool MTLRunTool(const std::vector<std::string>& args, const std::string& logPath)
+{
+	std::vector<char*> argv;
+	for (const std::string& a: args) {
+		argv.push_back(const_cast<char*>(a.c_str()));
+	}
+	argv.push_back(nullptr);
+	posix_spawn_file_actions_t actions;
+	posix_spawn_file_actions_init(&actions);
+	posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+	posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, logPath.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600);
+	posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO);
+	pid_t pid;
+	extern char** environ;
+	int rc = posix_spawn(&pid, argv[0], &actions, nullptr, argv.data(), environ);
+	posix_spawn_file_actions_destroy(&actions);
+	if (rc != 0) {
+		return false;
+	}
+	int status;
+	while (waitpid(pid, &status, 0) < 0) {
+		if (errno != EINTR) {
+			return false;
+		}
+	}
+	return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+#endif
+
+MTL_EXTERN
+void MTLRemoveDeviceObserver(id<NSObject> observer) {
+	// TODO: actually use observer
+	[observer release];
+};
+
+@implementation MTLDeviceInternal
+
+#if DARLING_METAL_ENABLED
+
+{
+	NSThread* _pollingThread;
+	NSCondition* _threadExitCondition;
+	BOOL _threadIsRunning;
+	NSString* _name;
+	BOOL _lowPower;
+	uint64_t _reportedWorkingSetSize;
+	BOOL _unifiedMemory;
+	BOOL _shouldMaximizeConcurrentCompilation;
+}
+
+@synthesize device = _device;
+
+- (void)pollingLoop
+{
+	[_threadExitCondition lock];
+	_threadIsRunning = YES;
+	[_threadExitCondition unlock];
+
+	while (!_pollingThread.isCancelled) {
+		_device->pollEvents(UINT64_MAX);
+	}
+
+	[_threadExitCondition lock];
+	_threadIsRunning = NO;
+	[_threadExitCondition broadcast];
+	[_threadExitCondition unlock];
+}
+
+- (instancetype)initWithDevice: (std::shared_ptr<Indium::Device>)device
+{
+	self = [super init];
+	if (self != nil) {
+		_device = device;
+		_name = [[NSString alloc] initWithUTF8String: MTLDeviceInfo::metalNameFromVulkanName(_device->name().c_str()).c_str()];
+
+		// On a Mac with automatic graphics switching, the integrated GPU is the low-power one.
+		if (_device->deviceType() == Indium::DeviceType::IntegratedGPU) {
+			for (const auto& other: Indium::copyAllDevices()) {
+				if (other->deviceType() == Indium::DeviceType::DiscreteGPU) {
+					_lowPower = YES;
+					break;
+				}
+			}
+		}
+
+		// Implementation limit: Indium does not complete the Managed (didModifyRange:,
+		// synchronizeResource:) and Private upload paths that applications take on a GPU without
+		// unified memory, so every device reports unified memory until they work, unless the
+		// GPUHasUnifiedMemory setting says otherwise.
+		_unifiedMemory = YES;
+
+		_threadExitCondition = [NSCondition new];
+		_threadIsRunning = NO;
+		_pollingThread = [[NSThread alloc] initWithTarget: self selector: @selector(pollingLoop) object: nil];
+		[_pollingThread start];
+	}
+	return self;
+}
+
+- (void)dealloc
+{
+	[_pollingThread release];
+	[_threadExitCondition release];
+	[_name release];
+
+	[super dealloc];
+}
+
+- (void)stopPolling
+{
+	[_pollingThread cancel];
+	_device->wakeupEventLoop();
+}
+
+- (void)waitUntilPollingIsStopped
+{
+	// wait for the polling thread to die
+	[_threadExitCondition lock];
+	while (_threadIsRunning) {
+		[_threadExitCondition wait];
+	}
+	[_threadExitCondition unlock];
+}
+
+- (NSString*)name
+{
+	return _name;
+}
+
+- (uint64_t)registryID
+{
+	return MTLDeviceInfo::registryIDFromUUID(_device->deviceUUID());
+}
+
+- (BOOL)isLowPower
+{
+	return _lowPower;
+}
+
+- (BOOL)isHeadless
+{
+	// whether a GPU drives no display is not known through Vulkan
+	return NO;
+}
+
+- (BOOL)isRemovable
+{
+	// external GPUs are not told apart from internal ones through Vulkan
+	return NO;
+}
+
+- (BOOL)hasUnifiedMemory
+{
+	return _unifiedMemory;
+}
+
+- (uint64_t)recommendedMaxWorkingSetSize
+{
+	return _reportedWorkingSetSize != 0 ? _reportedWorkingSetSize : _device->recommendedMaxWorkingSetSize();
+}
+
+- (NSUInteger)currentAllocatedSize
+{
+	return static_cast<NSUInteger>(_device->currentAllocatedSize());
+}
+
+- (void)setReportedName: (NSString*)name
+{
+	NSString* copy = [name copy];
+	[_name release];
+	_name = copy;
+}
+
+- (void)setReportedWorkingSetSize: (uint64_t)size
+{
+	_reportedWorkingSetSize = size;
+}
+
+- (void)setReportedUnifiedMemory: (BOOL)unifiedMemory
+{
+	_unifiedMemory = unifiedMemory;
+}
+
+- (NSUInteger)maxBufferLength
+{
+	uint64_t length = _device->maxBufferLength();
+	return length > NSUIntegerMax ? NSUIntegerMax : static_cast<NSUInteger>(length);
+}
+
+- (MTLSize)maxThreadsPerThreadgroup
+{
+	auto size = _device->maxThreadsPerThreadgroup();
+	return MTLSizeMake(size.width, size.height, size.depth);
+}
+
+- (NSUInteger)maxThreadgroupMemoryLength
+{
+	return _device->maxThreadgroupMemoryLength();
+}
+
+- (BOOL)isDepth24Stencil8PixelFormatSupported
+{
+	return _device->supportsDepth24Stencil8PixelFormat();
+}
+
+- (MTLReadWriteTextureTier)readWriteTextureSupport
+{
+	// Indium binds read-write textures as Vulkan storage images, which every Vulkan device supports
+	return MTLReadWriteTextureTier2;
+}
+
+- (BOOL)supportsFamily: (MTLGPUFamily)gpuFamily
+{
+	return MTLDeviceInfo::supportsFamily(gpuFamily);
+}
+
+- (BOOL)supportsFeatureSet: (MTLFeatureSet)featureSet
+{
+	return MTLDeviceInfo::supportsFeatureSet(featureSet);
+}
+
+- (BOOL)supportsRasterizationRateMapWithLayerCount: (NSUInteger)layerCount
+{
+	// See the note in MTLDevice.h.
+	return NO;
+}
+
+- (BOOL)supportsShaderBarycentricCoordinates
+{
+	// See the note in MTLDevice.h: Vulkan has no barycentric decoration to lower
+	// onto, so this says what the backend implements.
+	return NO;
+}
+
+- (BOOL)supports32BitFloatFiltering
+{
+	for (auto format: { Indium::PixelFormat::R32Float, Indium::PixelFormat::RG32Float, Indium::PixelFormat::RGBA32Float }) {
+		if (!_device->supportsPixelFormatSampling(format, true)) {
+			return NO;
+		}
+	}
+	return YES;
+}
+
+- (BOOL)supports32BitMSAA
+{
+	for (auto format: { Indium::PixelFormat::R32Float, Indium::PixelFormat::RG32Float, Indium::PixelFormat::RGBA32Float }) {
+		if (!_device->supportsPixelFormatMSAA(format, 4)) {
+			return NO;
+		}
+	}
+	return YES;
+}
+
+- (NSUInteger)maxArgumentBufferSamplerCount
+{
+	// The device reports argument buffers tier 1, for which Apple's Metal feature set tables give 16 samplers per
+	// stage from an argument buffer; the Vulkan limit is only an upper bound for it.
+	return std::min<NSUInteger>(16, _device->maxPerStageDescriptorSamplers());
+}
+
+- (NSUInteger)sparseTileSizeInBytes
+{
+	// the default sparse page is 16 KB
+	return [self sparseTileSizeInBytesForSparsePageSize: MTLSparsePageSize16];
+}
+
+- (NSUInteger)sparseTileSizeInBytesForSparsePageSize: (MTLSparsePageSize)sparsePageSize
+{
+	switch (sparsePageSize) {
+		case MTLSparsePageSize16:
+			return 16 * 1024;
+		case MTLSparsePageSize64:
+			return 64 * 1024;
+		case MTLSparsePageSize256:
+			return 256 * 1024;
+		default:
+			return 16 * 1024;
+	}
+}
+
+- (MTLSize)sparseTileSizeWithTextureType: (MTLTextureType)textureType pixelFormat: (MTLPixelFormat)pixelFormat sampleCount: (NSUInteger)sampleCount
+{
+	return [self sparseTileSizeWithTextureType: textureType pixelFormat: pixelFormat sampleCount: sampleCount sparsePageSize: MTLSparsePageSize16];
+}
+
+- (MTLSize)sparseTileSizeWithTextureType: (MTLTextureType)textureType pixelFormat: (MTLPixelFormat)pixelFormat sampleCount: (NSUInteger)sampleCount sparsePageSize: (MTLSparsePageSize)sparsePageSize
+{
+	// Compute tile dimensions from the requested sparse page size and pixel format byte size;
+	// returns (0, 0, 0) for invalid/compressed/buffer-backed texture configurations.
+	if (sampleCount > UINT32_MAX) {
+		return MTLSizeMake(0, 0, 0);
+	}
+	NSUInteger tileBytes = [self sparseTileSizeInBytesForSparsePageSize: sparsePageSize];
+	auto size = _device->sparseTileSize(
+		static_cast<Indium::TextureType>(textureType),
+		static_cast<Indium::PixelFormat>(pixelFormat),
+		static_cast<uint32_t>(sampleCount),
+		tileBytes
+	);
+	return MTLSizeMake(size.width, size.height, size.depth);
+}
+
+@synthesize shouldMaximizeConcurrentCompilation = _shouldMaximizeConcurrentCompilation;
+
+- (NSUInteger)maximumConcurrentCompilationTaskCount
+{
+	return std::max<NSUInteger>(1, [[NSProcessInfo processInfo] activeProcessorCount]);
+}
+
+- (BOOL)supportsBCTextureCompression
+{
+	for (auto format: {
+		Indium::PixelFormat::BC1_RGBA, Indium::PixelFormat::BC2_RGBA, Indium::PixelFormat::BC3_RGBA,
+		Indium::PixelFormat::BC4_RUnorm, Indium::PixelFormat::BC5_RGUnorm,
+		Indium::PixelFormat::BC6H_RGBUfloat, Indium::PixelFormat::BC7_RGBAUnorm,
+	}) {
+		if (!_device->supportsPixelFormatSampling(format, false)) {
+			return NO;
+		}
+	}
+	return YES;
+}
+
+- (BOOL)supportsPullModelInterpolation
+{
+	return NO;
+}
+
+- (BOOL)areProgrammableSamplePositionsSupported
+{
+	return NO;
+}
+
+- (BOOL)areRasterOrderGroupsSupported
+{
+	return NO;
+}
+
+- (BOOL)supportsVertexAmplificationCount: (NSUInteger)count
+{
+	return count == 1;
+}
+
+- (BOOL)supportsDynamicLibraries
+{
+	return NO;
+}
+
+- (BOOL)supportsRenderDynamicLibraries
+{
+	return NO;
+}
+
+- (BOOL)supportsFunctionPointers
+{
+	return NO;
+}
+
+- (BOOL)supportsFunctionPointersFromRender
+{
+	return NO;
+}
+
+- (BOOL)supportsPrimitiveMotionBlur
+{
+	return NO;
+}
+
+- (BOOL)supportsQueryTextureLOD
+{
+	return NO;
+}
+
+- (BOOL)supportsRaytracing
+{
+	return NO;
+}
+
+- (BOOL)supportsRaytracingFromRender
+{
+	return NO;
+}
+
+- (BOOL)supportsPlacementSparse
+{
+	return NO;
+}
+
+- (MTLDeviceLocation)location
+{
+	return static_cast<MTLDeviceLocation>(MTLDeviceInfo::locationForDeviceType(static_cast<int>(_device->deviceType())));
+}
+
+- (NSUInteger)locationNumber
+{
+	return MTLDeviceInfo::locationNumberForDeviceType(static_cast<int>(_device->deviceType()), _lowPower);
+}
+
+- (uint64_t)maxTransferRate
+{
+	return 0;
+}
+
+- (NSArray<id<MTLCounterSet>>*)counterSets
+{
+	NSMutableArray<id<MTLCounterSet>>* result = [NSMutableArray array];
+
+	for (const auto& set: _device->counterSets()) {
+		NSMutableArray<id<MTLCounter>>* counters = [NSMutableArray array];
+		for (const auto& counter: set.counters) {
+			[counters addObject: [[[MTLCounterInternal alloc] initWithName: @(counter.name.c_str())] autorelease]];
+		}
+		[result addObject: [[[MTLCounterSetInternal alloc] initWithName: @(set.name.c_str()) counters: counters] autorelease]];
+	}
+
+	return result;
+}
+
+- (BOOL)supportsCounterSampling: (MTLCounterSamplingPoint)samplingPoint
+{
+	if (samplingPoint > MTLCounterSamplingPointAtBlitBoundary) {
+		return NO;
+	}
+	return _device->supportsCounterSampling(static_cast<Indium::CounterSamplingPoint>(samplingPoint));
+}
+
+- (id<MTLCounterSampleBuffer>)newCounterSampleBufferWithDescriptor: (MTLCounterSampleBufferDescriptor*)descriptor
+                                                             error: (NSError**)error
+{
+	Indium::CounterSampleBufferDescriptor indiumDescriptor;
+	indiumDescriptor.counterSetName = descriptor.counterSet.name.UTF8String ?: "";
+	indiumDescriptor.sampleCount = descriptor.sampleCount;
+	indiumDescriptor.label = descriptor.label.UTF8String ?: "";
+
+	Indium::CounterSampleBufferFailure failure;
+	auto sampleBuffer = _device->newCounterSampleBuffer(indiumDescriptor, &failure);
+
+	if (!sampleBuffer) {
+		if (error) {
+			*error = [NSError errorWithDomain: MTLCounterErrorDomain
+			                             code: static_cast<NSInteger>(failure.error)
+			                         userInfo: @{ NSLocalizedDescriptionKey: @(failure.message.c_str()) }];
+		}
+		return nil;
+	}
+
+	return [[MTLCounterSampleBufferInternal alloc] initWithSampleBuffer: sampleBuffer device: self label: descriptor.label];
+}
+
+- (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor: (MTLBinaryArchiveDescriptor*)descriptor
+                                                 error: (NSError**)error
+{
+	return [[MTLBinaryArchiveInternal alloc] initWithDevice: self url: descriptor.url error: error];
+}
+
+- (id<MTLResidencySet>)newResidencySetWithDescriptor: (MTLResidencySetDescriptor*)descriptor
+                                               error: (NSError**)error
+{
+	if (error) {
+		*error = nil;
+	}
+	return [[MTLResidencySetInternal alloc] initWithDevice: self label: descriptor.label initialCapacity: descriptor.initialCapacity];
+}
+
+- (MTLArgumentBuffersTier)argumentBuffersSupport
+{
+	return MTLArgumentBuffersTier1;
+}
+
+- (BOOL)supportsTextureSampleCount: (NSUInteger)sampleCount
+{
+	return sampleCount <= UINT32_MAX && _device->supportsTextureSampleCount(static_cast<uint32_t>(sampleCount));
+}
+
+- (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount: (NSUInteger)maxCommandBufferCount
+{
+	// Indium does not limit the number of uncompleted command buffers on a queue
+	return [self newCommandQueue];
+}
+
+- (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor: (MTLComputePipelineDescriptor*)descriptor
+                                                             options: (MTLPipelineOption)options
+                                                          reflection: (MTLAutoreleasedComputePipelineReflection*)reflection
+                                                               error: (NSError**)error
+{
+	if (error) {
+		*error = nil;
+	}
+	if (reflection) {
+		*reflection = nil;
+	}
+	// binary archives are this framework's: Indium compiles every pipeline and takes no archive option
+	if ((options & MTLPipelineOptionFailOnBinaryArchiveMiss) && descriptor.computeFunction != nil
+		&& !MTLBinaryArchivesContainFunctions(descriptor.binaryArchives, @[descriptor.computeFunction], error)) {
+		return nil;
+	}
+	options &= ~MTLPipelineOptionFailOnBinaryArchiveMiss;
+	auto pso = MTLCallIndium(error, MTLLibraryErrorInternal, [&]() {
+		return _device->newComputePipelineState(descriptor.asIndiumDescriptor, static_cast<Indium::PipelineOption>(options), nullptr);
+	});
+	if (!pso) {
+		if (error && !*error) {
+			*error = MTLErrorWithCode(MTLLibraryErrorInternal, @"The pipeline could not be created");
+		}
+		return nil;
+	}
+	if (reflection) {
+		*reflection = [[[MTLComputePipelineReflection alloc] initWithFunction: ((MTLFunctionInternal*)descriptor.computeFunction).function options: options] autorelease];
+	}
+	return [[MTLComputePipelineStateInternal alloc] initWithState: pso device: self label: descriptor.label];
+}
+
+- (id<MTLComputePipelineState>)newComputePipelineStateWithFunction: (id<MTLFunction>)computeFunction 
+                                                             error: (NSError**)error
+{
+	return [self newComputePipelineStateWithFunction: computeFunction
+	                                         options: MTLPipelineOptionNone
+	                                      reflection: nil
+	                                           error: error];
+}
+
+- (id<MTLComputePipelineState>)newComputePipelineStateWithFunction: (id<MTLFunction>)computeFunction 
+                                                           options: (MTLPipelineOption)options 
+                                                        reflection: (MTLAutoreleasedComputePipelineReflection*)reflection 
+                                                             error: (NSError**)error
+{
+	if (error) {
+		*error = nil;
+	}
+	if (reflection) {
+		*reflection = nil;
+	}
+	// without a descriptor there are no binary archives to look in, so the pipeline is compiled
+	options &= ~MTLPipelineOptionFailOnBinaryArchiveMiss;
+	auto pso = MTLCallIndium(error, MTLLibraryErrorInternal, [&]() {
+		return _device->newComputePipelineState(((MTLFunctionInternal*)computeFunction).function, static_cast<Indium::PipelineOption>(options), nullptr);
+	});
+	if (!pso) {
+		if (error && !*error) {
+			*error = MTLErrorWithCode(MTLLibraryErrorInternal, @"The pipeline could not be created");
+		}
+		return nil;
+	}
+	if (reflection) {
+		*reflection = [[[MTLComputePipelineReflection alloc] initWithFunction: ((MTLFunctionInternal*)computeFunction).function options: options] autorelease];
+	}
+	return [[MTLComputePipelineStateInternal alloc] initWithState: pso device: self label: nil];
+}
+
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor: (MTLRenderPipelineDescriptor*)descriptor
+                                                             error: (NSError**)error
+{
+	return [self newRenderPipelineStateWithDescriptor: descriptor options: MTLPipelineOptionNone reflection: nil error: error];
+}
+
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor: (MTLRenderPipelineDescriptor*)descriptor
+                                                           options: (MTLPipelineOption)options
+                                                        reflection: (MTLAutoreleasedRenderPipelineReflection*)reflection
+                                                             error: (NSError**)error
+{
+	if (reflection) {
+		*reflection = nil;
+	}
+	if (error) {
+		*error = nil;
+	}
+	if ((options & MTLPipelineOptionFailOnBinaryArchiveMiss) && descriptor.vertexFunction != nil) {
+		NSMutableArray<id<MTLFunction>>* functions = [NSMutableArray arrayWithObject: descriptor.vertexFunction];
+		if (descriptor.fragmentFunction != nil) {
+			[functions addObject: descriptor.fragmentFunction];
+		}
+		if (!MTLBinaryArchivesContainFunctions(descriptor.binaryArchives, functions, error)) {
+			return nil;
+		}
+	}
+	auto pso = MTLCallIndium(error, MTLLibraryErrorInternal, [&]() {
+		return _device->newRenderPipelineState([descriptor asIndiumDescriptor]);
+	});
+	if (!pso) {
+		if (error && !*error) {
+			*error = MTLErrorWithCode(MTLLibraryErrorInternal, @"The pipeline could not be created");
+		}
+		return nil;
+	}
+	if (reflection) {
+		*reflection = [[[MTLRenderPipelineReflection alloc] initWithVertexFunction: ((MTLFunctionInternal*)descriptor.vertexFunction).function
+		                                                         fragmentFunction: ((MTLFunctionInternal*)descriptor.fragmentFunction).function
+		                                                         vertexDescriptor: descriptor.vertexDescriptor
+		                                                                  options: options] autorelease];
+	}
+	return [[MTLRenderPipelineStateInternal alloc] initWithState: pso device: self label: descriptor.label];
+}
+
+// The asynchronous variants: the pipeline state is made on a global queue, so the handler runs on a thread other
+// than the caller's, and is called exactly once whether the creation worked or not. The arguments are
+// captured when the method is called (descriptors are copied, as the caller may change them right after).
+
+- (void)newComputePipelineStateWithFunction: (id<MTLFunction>)computeFunction
+                          completionHandler: (MTLNewComputePipelineStateCompletionHandler)completionHandler
+{
+	MTLNewComputePipelineStateCompletionHandler handler = [completionHandler copy];
+	id<MTLFunction> function = [computeFunction retain];
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+		@autoreleasepool {
+			NSError* error = nil;
+			id<MTLComputePipelineState> state = [self newComputePipelineStateWithFunction: function error: &error];
+			handler(state, state ? nil : error);
+			[state release];
+		}
+		[function release];
+		[handler release];
+	});
+}
+
+- (void)newComputePipelineStateWithFunction: (id<MTLFunction>)computeFunction
+                                    options: (MTLPipelineOption)options
+                          completionHandler: (MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler
+{
+	MTLNewComputePipelineStateWithReflectionCompletionHandler handler = [completionHandler copy];
+	id<MTLFunction> function = [computeFunction retain];
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+		@autoreleasepool {
+			NSError* error = nil;
+			MTLAutoreleasedComputePipelineReflection reflection = nil;
+			id<MTLComputePipelineState> state = [self newComputePipelineStateWithFunction: function options: options reflection: &reflection error: &error];
+			handler(state, state ? reflection : nil, state ? nil : error);
+			[state release];
+		}
+		[function release];
+		[handler release];
+	});
+}
+
+- (void)newComputePipelineStateWithDescriptor: (MTLComputePipelineDescriptor*)descriptor
+                                      options: (MTLPipelineOption)options
+                            completionHandler: (MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler
+{
+	MTLNewComputePipelineStateWithReflectionCompletionHandler handler = [completionHandler copy];
+	MTLComputePipelineDescriptor* copy = [descriptor copy];
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+		@autoreleasepool {
+			NSError* error = nil;
+			MTLAutoreleasedComputePipelineReflection reflection = nil;
+			id<MTLComputePipelineState> state = [self newComputePipelineStateWithDescriptor: copy options: options reflection: &reflection error: &error];
+			handler(state, state ? reflection : nil, state ? nil : error);
+			[state release];
+		}
+		[copy release];
+		[handler release];
+	});
+}
+
+- (void)newRenderPipelineStateWithDescriptor: (MTLRenderPipelineDescriptor*)descriptor
+                           completionHandler: (MTLNewRenderPipelineStateCompletionHandler)completionHandler
+{
+	MTLNewRenderPipelineStateCompletionHandler handler = [completionHandler copy];
+	MTLRenderPipelineDescriptor* copy = [descriptor copy];
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+		@autoreleasepool {
+			NSError* error = nil;
+			id<MTLRenderPipelineState> state = [self newRenderPipelineStateWithDescriptor: copy error: &error];
+			handler(state, state ? nil : error);
+			[state release];
+		}
+		[copy release];
+		[handler release];
+	});
+}
+
+- (void)newRenderPipelineStateWithDescriptor: (MTLRenderPipelineDescriptor*)descriptor
+                                     options: (MTLPipelineOption)options
+                           completionHandler: (MTLNewRenderPipelineStateWithReflectionCompletionHandler)completionHandler
+{
+	MTLNewRenderPipelineStateWithReflectionCompletionHandler handler = [completionHandler copy];
+	MTLRenderPipelineDescriptor* copy = [descriptor copy];
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+		@autoreleasepool {
+			NSError* error = nil;
+			MTLAutoreleasedRenderPipelineReflection reflection = nil;
+			id<MTLRenderPipelineState> state = [self newRenderPipelineStateWithDescriptor: copy options: options reflection: &reflection error: &error];
+			handler(state, state ? reflection : nil, state ? nil : error);
+			[state release];
+		}
+		[copy release];
+		[handler release];
+	});
+}
+
+- (id<MTLTexture>)newTextureWithDescriptor: (MTLTextureDescriptor*)descriptor
+{
+	// indium reports a texture the device cannot make (an unsupported format, usage or sample count) by
+	// throwing; the method's contract is a nil texture.
+	std::shared_ptr<Indium::Texture> texture;
+	try {
+		texture = _device->newTexture([descriptor asIndiumDescriptor]);
+	} catch (const std::exception&) {
+		return nil;
+	}
+	if (!texture) {
+		return nil;
+	}
+	return [[MTLTextureInternal alloc] initWithTexture: texture device: self resourceOptions: descriptor.resourceOptions];
+}
+
+// The size of one pixel of the formats an IOSurface plane can back here, or 0. These are the
+// uncompressed color formats whose memory layout is the same in a linear Vulkan image.
+static size_t iosurfacePixelSize(MTLPixelFormat format)
+{
+	switch (format) {
+	case MTLPixelFormatR8Unorm:
+		return 1;
+	case MTLPixelFormatRG8Unorm:
+		return 2;
+	case MTLPixelFormatRGBA8Unorm:
+	case MTLPixelFormatRGBA8Unorm_sRGB:
+	case MTLPixelFormatBGRA8Unorm:
+	case MTLPixelFormatBGRA8Unorm_sRGB:
+		return 4;
+	case MTLPixelFormatRGBA16Float:
+		return 8;
+	default:
+		return 0;
+	}
+}
+
+// CPU writes made under an IOSurface lock are what the GPU reads, and GPU writes are what the
+// CPU sees under the next lock once the command buffer that made them has completed. Where
+// IOSurface exports the plane as a DMA-BUF and the device imports it, the texture uses the
+// plane's memory itself. Otherwise (the host or its driver cannot share memory that way, or it
+// was turned off) the texture holds a copy, which MTLIOSurfaceCopy keeps in step with the
+// plane: uploaded before GPU use after CPU writes, and written back on lock.
+- (id<MTLTexture>)newTextureWithDescriptor: (MTLTextureDescriptor*)descriptor
+                                 iosurface: (IOSurfaceRef)iosurface
+                                     plane: (NSUInteger)plane
+{
+	if (descriptor == nil || iosurface == NULL) {
+		return nil;
+	}
+	if (descriptor.textureType != MTLTextureType2D || descriptor.mipmapLevelCount != 1 ||
+	    descriptor.sampleCount != 1 || descriptor.arrayLength != 1 || descriptor.depth != 1) {
+		return nil;
+	}
+
+	// A surface without planes has its single plane at index 0.
+	size_t planeCount = IOSurfaceGetPlaneCount(iosurface);
+	if (plane >= (planeCount == 0 ? 1 : planeCount)) {
+		return nil;
+	}
+
+	size_t pixelSize = iosurfacePixelSize(descriptor.pixelFormat);
+	if (pixelSize == 0 || IOSurfaceGetBytesPerElementOfPlane(iosurface, plane) != pixelSize ||
+	    descriptor.width == 0 || descriptor.height == 0 ||
+	    descriptor.width > IOSurfaceGetWidthOfPlane(iosurface, plane) ||
+	    descriptor.height > IOSurfaceGetHeightOfPlane(iosurface, plane)) {
+		return nil;
+	}
+
+	// The surface's users learn of GPU writes through these callbacks, whatever the storage.
+	MTLIOSurfaceCopyRegisterCallbacks();
+
+	std::shared_ptr<Indium::Texture> texture;
+	_IOSurfaceDMABuf buffer {};
+	buffer.version = _IOSURFACE_DMABUF_VERSION;
+	// macOS aborts on an IOSurface texture whose bytes per row are not a multiple of 16, so no application depends on
+	// one. Such a layout is not imported: lavapipe's rendering code faults on an image with it. The copy below has no
+	// layout of its own to honour.
+	const bool importable = IOSurfaceGetBytesPerRowOfPlane(iosurface, plane) % 16 == 0;
+	if (importable && _device->supportsDMABufImport() && _IOSurfaceGetDMABuf(iosurface, plane, &buffer)) {
+		texture = _device->newTextureWithDMABuf([descriptor asIndiumDescriptor], buffer.fd, buffer.offset, buffer.bytesPerRow);
+	}
+
+	MTLIOSurfaceCopy* copy = nullptr;
+	if (!texture) {
+		// The copy is read and written by the CPU, so it lives in host-visible memory whatever
+		// storage mode the descriptor asks for.
+		auto indiumDescriptor = [descriptor asIndiumDescriptor];
+		constexpr size_t storageModeBits = 0xf << 4;
+		indiumDescriptor.resourceOptions = static_cast<Indium::ResourceOptions>(
+			static_cast<size_t>(indiumDescriptor.resourceOptions) & ~storageModeBits);
+		try {
+			texture = _device->newTexture(indiumDescriptor);
+		} catch (const std::exception&) {
+			return nil;
+		}
+		copy = texture ? MTLIOSurfaceCopyCreate(texture, iosurface, plane) : nullptr;
+		if (copy == nullptr) {
+			return nil;
+		}
+	}
+	return [[MTLTextureInternal alloc] initWithTexture: texture
+	                                            device: self
+	                                   resourceOptions: descriptor.resourceOptions
+	                                         iosurface: iosurface
+	                                             plane: plane
+	                                              copy: copy];
+}
+
+- (id<MTLSamplerState>)newSamplerStateWithDescriptor: (MTLSamplerDescriptor*)descriptor
+{
+	auto state = _device->newSamplerState([descriptor asIndiumDescriptor]);
+	if (!state) {
+		return nil;
+	}
+	MTLSamplerStateInternal* sampler = [[MTLSamplerStateInternal alloc] initWithState: state device: self];
+	sampler.label = descriptor.label;
+	return sampler;
+}
+
+- (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor: (MTLDepthStencilDescriptor*)descriptor
+{
+	auto state = _device->newDepthStencilState([descriptor asIndiumDescriptor]);
+	if (!state) {
+		return nil;
+	}
+	return [[MTLDepthStencilStateInternal alloc] initWithState: state device: self];
+}
+
+- (id<MTLEvent>)newEvent
+{
+	auto event = _device->newEvent();
+	if (!event) {
+		return nil;
+	}
+	return [[MTLEventInternal alloc] initWithEvent: event device: self];
+}
+
+- (id<MTLSharedEvent>)newSharedEvent
+{
+	auto event = _device->newSharedEvent();
+	if (!event) {
+		return nil;
+	}
+	return [[MTLSharedEventInternal alloc] initWithEvent: event];
+}
+
+- (id<MTLSharedEvent>)newSharedEventWithHandle: (MTLSharedEventHandle*)sharedEventHandle
+{
+	if (!sharedEventHandle) {
+		return nil;
+	}
+	auto event = _device->newSharedEvent([sharedEventHandle indiumHandle]);
+	if (!event) {
+		return nil;
+	}
+	return [[MTLSharedEventInternal alloc] initWithEvent: event];
+}
+
+- (id<MTLFence>)newFence
+{
+	auto fence = _device->newFence();
+	if (!fence) {
+		return nil;
+	}
+	return [[MTLFenceInternal alloc] initWithFence: fence device: self];
+}
+
+- (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor: (MTLIndirectCommandBufferDescriptor*)descriptor
+                                                       maxCommandCount: (NSUInteger)maxCount
+                                                               options: (MTLResourceOptions)options
+{
+	if (!descriptor) {
+		return nil;
+	}
+	Indium::IndirectCommandBufferDescriptor d;
+	// MTLIndirectCommandType's bits are Indium's
+	d.commandTypes = static_cast<Indium::IndirectCommandType>(descriptor.commandTypes);
+	d.inheritPipelineState = descriptor.inheritPipelineState;
+	d.inheritBuffers = descriptor.inheritBuffers;
+	d.maxVertexBufferBindCount = descriptor.maxVertexBufferBindCount;
+	d.maxFragmentBufferBindCount = descriptor.maxFragmentBufferBindCount;
+	d.maxKernelBufferBindCount = descriptor.maxKernelBufferBindCount;
+	auto buffer = _device->newIndirectCommandBuffer(d, maxCount, static_cast<Indium::ResourceOptions>(options));
+	if (!buffer) {
+		NSLog(@"MTLDevice: -newIndirectCommandBufferWithDescriptor: (command types %#lx, inherit pipeline state %d, "
+			@"buffers %d, %lu commands) returns nil: the Indium cannot make it",
+			(unsigned long)descriptor.commandTypes, descriptor.inheritPipelineState, descriptor.inheritBuffers,
+			(unsigned long)maxCount);
+		return nil;
+	}
+	return [[MTLIndirectCommandBufferInternal alloc] initWithIndirectCommandBuffer: buffer device: self resourceOptions: options];
+}
+
+- (id<MTLCommandQueue>)newCommandQueue
+{
+	auto queue = _device->newCommandQueue();
+	if (!queue) {
+		return nil;
+	}
+	return [[MTLCommandQueueInternal alloc] initWithQueue: queue device: self];
+}
+
+- (BOOL)macroNameIsIdentifier: (NSString*)name
+{
+	NSCharacterSet* first = [NSCharacterSet characterSetWithCharactersInString: @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"];
+	NSCharacterSet* rest = [NSCharacterSet characterSetWithCharactersInString: @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789"];
+	if ([name length] == 0 || ![first characterIsMember: [name characterAtIndex: 0]]) {
+		return NO;
+	}
+	for (NSUInteger i = 1; i < [name length]; i++) {
+		if (![rest characterIsMember: [name characterAtIndex: i]]) {
+			return NO;
+		}
+	}
+	return YES;
+}
+
+- (NSUInteger)minimumLinearTextureAlignmentForPixelFormat: (MTLPixelFormat)format
+{
+	return _device->minimumLinearTextureAlignment(static_cast<Indium::PixelFormat>(format));
+}
+
+- (void)sampleTimestamps: (MTLTimestamp*)cpuTimestamp
+            gpuTimestamp: (MTLTimestamp*)gpuTimestamp
+{
+	uint64_t cpu = 0;
+	uint64_t gpu = 0;
+	_device->sampleTimestamps(&cpu, &gpu);
+	if (cpuTimestamp != NULL) {
+		*cpuTimestamp = cpu;
+	}
+	if (gpuTimestamp != NULL) {
+		*gpuTimestamp = gpu;
+	}
+}
+
+- (id<MTLHeap>)newHeapWithDescriptor: (MTLHeapDescriptor*)descriptor
+{
+	if (descriptor == nil) {
+		return nil;
+	}
+	Indium::HeapDescriptor indiumDescriptor;
+	indiumDescriptor.size = descriptor.size;
+	indiumDescriptor.storageMode = static_cast<Indium::StorageMode>(descriptor.storageMode);
+	indiumDescriptor.cpuCacheMode = static_cast<Indium::CPUCacheMode>(descriptor.cpuCacheMode);
+	indiumDescriptor.hazardTrackingMode = static_cast<Indium::HazardTrackingMode>(descriptor.hazardTrackingMode);
+	indiumDescriptor.type = static_cast<Indium::HeapType>(descriptor.type);
+
+	// indium refuses (nil) a heap it cannot make: sparse, a storage mode other than shared and private, no
+	// size, or memory the device cannot allocate
+	try {
+		auto heap = _device->newHeap(indiumDescriptor);
+		if (!heap) {
+			return nil;
+		}
+		return [[MTLHeapInternal alloc] initWithHeap: heap device: self];
+	} catch (const std::exception&) {
+		return nil;
+	}
+}
+
+- (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength: (NSUInteger)length
+                                            options: (MTLResourceOptions)options
+{
+	auto sizeAndAlign = _device->heapBufferSizeAndAlign(length, static_cast<Indium::ResourceOptions>(options));
+	return MTLSizeAndAlign { sizeAndAlign.size, sizeAndAlign.align };
+}
+
+- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor: (MTLTextureDescriptor*)desc
+{
+	if (desc == nil) {
+		return MTLSizeAndAlign { 0, 0 };
+	}
+	auto sizeAndAlign = _device->heapTextureSizeAndAlign([desc asIndiumDescriptor]);
+	return MTLSizeAndAlign { sizeAndAlign.size, sizeAndAlign.align };
+}
+
+- (id<MTLBuffer>)newBufferWithLength: (NSUInteger)length
+                             options: (MTLResourceOptions)options
+{
+	auto buf = _device->newBuffer(length, static_cast<Indium::ResourceOptions>(options));
+	if (!buf) {
+		return nil;
+	}
+	return [[MTLBufferInternal alloc] initWithBuffer: buf device: self resourceOptions: options];
+}
+
+- (id<MTLBuffer>)newBufferWithBytes: (const void*)pointer
+                             length: (NSUInteger)length
+                            options: (MTLResourceOptions)options
+{
+	auto buf = _device->newBuffer(pointer, length, static_cast<Indium::ResourceOptions>(options));
+	if (!buf) {
+		return nil;
+	}
+	return [[MTLBufferInternal alloc] initWithBuffer: buf device: self resourceOptions: options];
+}
+
+- (id<MTLBuffer>)newBufferWithBytesNoCopy: (void*)pointer
+                                  length: (NSUInteger)length
+                                 options: (MTLResourceOptions)options
+                             deallocator: (void (^)(void* pointer, NSUInteger length))deallocator
+{
+	// Indium calls its deallocator once, from the thread that releases the buffer last, and drops it with the buffer;
+	// the application's block lives as long as that function does and is released with it
+	std::function<void(void*, size_t)> indiumDeallocator;
+	if (deallocator != nil) {
+		std::shared_ptr<void> block((void*)[deallocator copy], [](void* copied) {
+			[(id)copied release];
+		});
+		indiumDeallocator = [block](void* bytes, size_t bytesLength) {
+			((void (^)(void*, NSUInteger))block.get())(bytes, bytesLength);
+		};
+	}
+	auto buf = _device->newBufferNoCopy(pointer, length, static_cast<Indium::ResourceOptions>(options), std::move(indiumDeallocator));
+	if (!buf) {
+		return nil;
+	}
+	return [[MTLBufferInternal alloc] initWithBuffer: buf device: self resourceOptions: options];
+}
+
+- (id<MTLLibrary>)newDefaultLibrary
+{
+	return [self newDefaultLibraryWithBundle: [NSBundle mainBundle] error: nil];
+}
+
+- (id<MTLLibrary>)newDefaultLibraryWithBundle: (NSBundle*)bundle
+                                        error: (NSError**)error
+{
+	NSURL* url = [bundle URLForResource: @"default" withExtension: @"metallib"];
+	if (url == nil) {
+		if (error) {
+			*error = MTLErrorWithCode(MTLLibraryErrorFileNotFound, @"The bundle has no default.metallib");
+		}
+		return nil;
+	}
+	return [self newLibraryWithURL: url error: error];
+}
+
+- (id<MTLLibrary>)newLibraryWithURL: (NSURL*)url
+                              error: (NSError**)error
+{
+	NSData* data = [NSData dataWithContentsOfURL: url options: 0 error: error];
+	if (data == nil) {
+		// error was already written
+		return nil;
+	}
+	return [self newLibraryWithBytes: data.bytes length: data.length error: error];
+}
+
+- (id<MTLLibrary>)newLibraryWithData: (dispatch_data_t)data
+                               error: (NSError**)error
+{
+	if (!data) {
+		MTLSetError(error, MTLLibraryErrorInternal, @"No library data");
+		return nil;
+	}
+	// a dispatch_data_t may be made of several regions; map it to one contiguous buffer
+	const void* bytes = nullptr;
+	size_t length = 0;
+	dispatch_data_t contiguous = dispatch_data_create_map(data, &bytes, &length);
+	id<MTLLibrary> library = [self newLibraryWithBytes: bytes length: length error: error];
+	dispatch_release(contiguous);
+	return library;
+}
+
+- (id<MTLLibrary>)newLibraryWithBytes: (const void*)bytes
+                               length: (size_t)length
+                                error: (NSError**)error
+{
+	if (error) {
+		*error = nil;
+	}
+	auto lib = MTLCallIndium(error, MTLLibraryErrorCompileFailure, [&]() {
+		return _device->newLibrary(bytes, length);
+	});
+	if (!lib) {
+		if (error && !*error) {
+			*error = MTLErrorWithCode(MTLLibraryErrorCompileFailure, @"The library could not be translated");
+		}
+		return nil;
+	}
+	return [[MTLLibraryInternal alloc] initWithLibrary: lib device: self contents: bytes length: length];
+}
+
+#if defined(DARLING_NATIVE_KERNEL)
+// Compiles `utf8` (MSL) with Apple's toolchain into a metallib. *installed says whether the toolchain
+// is there; when it is not, nil comes back with no error and the caller uses mslc. The options'
+// language version becomes -std (the compiler's names: macos-metalM.m up to 2.4, metalM.m from 3.0;
+// with no options the compiler's own default), the math mode -fno-fast-math (safe) or -ffast-math
+// (fast; relaxed passes nothing, my choice), and the macros -D, as the Metal compiler takes them.
+- (NSData*)appleCompileSource: (NSData*)utf8
+                      options: (MTLCompileOptions*)options
+                    installed: (BOOL*)installed
+                        error: (NSError**)error
+{
+	std::string bin = kAppleMetalBin;
+	*installed = access((bin + "/metal").c_str(), X_OK) == 0 &&
+		access((bin + "/metallib").c_str(), X_OK) == 0;
+	if (!*installed) {
+		return nil;
+	}
+
+	std::vector<std::string> compile = { bin + "/metal" };
+	if (options != nil) {
+		unsigned major = (unsigned)(options.languageVersion >> 16);
+		unsigned minor = (unsigned)(options.languageVersion & 0xffff);
+		char std[48];
+		snprintf(std, sizeof(std), major >= 3 ? "-std=metal%u.%u" : "-std=macos-metal%u.%u", major, minor);
+		compile.push_back(std);
+		if (options.mathMode == MTLMathModeSafe) {
+			compile.push_back("-fno-fast-math");
+		} else if (options.mathMode == MTLMathModeFast) {
+			compile.push_back("-ffast-math");
+		}
+	}
+	NSDictionary* macros = options.preprocessorMacros;
+	for (id key in [macros.allKeys sortedArrayUsingSelector: @selector(compare:)]) {
+		id value = macros[key];
+		NSString* text = nil;
+		if ([value isKindOfClass: [NSString class]]) {
+			text = value;
+		} else if ([value isKindOfClass: [NSNumber class]]) {
+			text = [(NSNumber*)value stringValue];
+		}
+		if (![key isKindOfClass: [NSString class]] || text == nil) {
+			if (error) {
+				*error = MSLLibraryError(@"preprocessorMacros has a key that is not a string or a value that is neither a string nor a number",
+					MTLLibraryErrorCompileFailure);
+			}
+			return nil;
+		}
+		if (![self macroNameIsIdentifier: key]) {
+			continue;
+		}
+		compile.push_back(std::string("-D") + [key UTF8String] + "=" + [text UTF8String]);
+	}
+
+	char dir[PATH_MAX];
+	snprintf(dir, sizeof(dir), "%s/metal-XXXXXX", [NSTemporaryDirectory() fileSystemRepresentation]);
+	if (mkdtemp(dir) == nullptr) {
+		if (error) {
+			*error = MSLLibraryError(@"no temporary directory for the Metal compiler", MTLLibraryErrorInternal);
+		}
+		return nil;
+	}
+	const std::string d = dir;
+	const std::string src = d + "/source.metal", air = d + "/source.air", lib = d + "/source.metallib",
+		log = d + "/log.txt";
+	NSData* result = nil;
+	if ([utf8 writeToFile: [NSString stringWithUTF8String: src.c_str()] atomically: NO]) {
+		compile.insert(compile.end(), { "-c", src, "-o", air });
+		if (MTLRunTool(compile, log) && MTLRunTool({ bin + "/metallib", air, "-o", lib }, log)) {
+			result = [NSData dataWithContentsOfFile: [NSString stringWithUTF8String: lib.c_str()]];
+		}
+	}
+	if (result == nil && error) {
+		NSString* why = [NSString stringWithContentsOfFile: [NSString stringWithUTF8String: log.c_str()]
+		                                          encoding: NSUTF8StringEncoding error: nil];
+		*error = MSLLibraryError([NSString stringWithFormat: @"the Metal compiler could not compile the source: %@",
+			why.length ? why : @"(no output)"], MTLLibraryErrorCompileFailure);
+	}
+	for (const std::string& f: { src, air, lib, log }) {
+		unlink(f.c_str());
+	}
+	rmdir(dir);
+	return result;
+}
+#endif
+
+- (id<MTLLibrary>)newLibraryWithSource: (NSString*)source
+                               options: (MTLCompileOptions*)options
+                                 error: (NSError**)error
+{
+	if (source == nil) {
+		if (error) {
+			*error = MSLLibraryError(@"there is no source to compile",
+				MTLLibraryErrorCompileFailure);
+		}
+		return nil;
+	}
+
+	// mslc takes the source as bytes rather than as a string, and takes the length
+	// explicitly, so the encoding has to be decided here rather than inferred. A
+	// string that is not representable in UTF-8 is refused instead of being
+	// silently truncated at the first byte that is not part of a character, which
+	// would compile to a module from a source nobody wrote.
+	NSData* utf8 = [source dataUsingEncoding: NSUTF8StringEncoding allowLossyConversion: NO];
+	if (utf8 == nil) {
+		if (error) {
+			*error = MSLLibraryError(@"the source is not representable in UTF-8",
+				MTLLibraryErrorCompileFailure);
+		}
+		return nil;
+	}
+
+#if defined(DARLING_NATIVE_KERNEL)
+	{
+		BOOL installed = NO;
+		NSData* metallib = [self appleCompileSource: utf8 options: options installed: &installed error: error];
+		if (metallib != nil) {
+			return [self newLibraryWithBytes: metallib.bytes length: metallib.length error: error];
+		}
+		if (installed) {
+			return nil;	// the compiler refused the source: *error says why
+		}
+	}
+#endif
+
+	const MslcApi* mslc = LoadMslc();
+	if (mslc == nullptr) {
+		if (error) {
+			*error = MSLLibraryError(@"compiling Metal Shading Language source is not supported in this process",
+				MTLLibraryErrorUnsupported);
+		}
+		return nil;
+	}
+
+	MslcOptions mslcOptions;
+	mslc->default_options(&mslcOptions);
+
+	// dispatchThreads: can be given a grid that is not a multiple of the threadgroup size at any time, so the
+	// kernels skip the threads beyond the grid size when they can
+	mslcOptions.maskGridSize = 1;
+
+	// The preprocessor macros of `options` are defined before the source, as -D would on a compiler's command
+	// line. Its other properties (math mode, language version, library type and so on) are not read yet. The
+	// ones mslc cannot honour have to be refused rather than ignored when they are added, in this method
+	// and nowhere else: an app that asks for a language version it does not get must get an error, not a library
+	// compiled at a different version than it asked for.
+	NSMutableArray<NSString*>* macroNameStrings = [NSMutableArray array];
+	NSMutableArray<NSString*>* macroValueStrings = [NSMutableArray array];
+	NSDictionary* macros = options.preprocessorMacros;
+	// in key order, so the same options always make the same library
+	for (id key in [macros.allKeys sortedArrayUsingSelector: @selector(compare:)]) {
+		id value = macros[key];
+		NSString* text = nil;
+		if ([value isKindOfClass: [NSString class]]) {
+			text = value;
+		} else if ([value isKindOfClass: [NSNumber class]]) {
+			text = [(NSNumber*)value stringValue];
+		}
+		if (![key isKindOfClass: [NSString class]] || text == nil) {
+			if (error) {
+				*error = MSLLibraryError(@"preprocessorMacros has a key that is not a string or a value that is neither a string nor a number",
+					MTLLibraryErrorCompileFailure);
+			}
+			return nil;
+		}
+		// Any name is accepted, as the Metal compiler does with -D: one that is not an identifier (or that mslc's
+		// preprocessor cannot define) defines nothing a source could use, so it is dropped instead of failing.
+		if (![self macroNameIsIdentifier: key]) {
+			continue;
+		}
+		[macroNameStrings addObject: key];
+		[macroValueStrings addObject: text];
+	}
+	std::vector<const char*> macroNames;
+	std::vector<const char*> macroValues;
+	for (NSUInteger i = 0; i < macroNameStrings.count; i++) {
+		macroNames.push_back([macroNameStrings[i] UTF8String]);
+		macroValues.push_back([macroValueStrings[i] UTF8String]);
+	}
+	if (!macroNames.empty()) {
+		mslcOptions.macroNames = macroNames.data();
+		mslcOptions.macroValues = macroValues.data();
+		mslcOptions.macroCount = macroNames.size();
+	}
+
+	uint8_t* spirv = NULL;
+	size_t spirvSize = 0;
+	char* reflection = NULL;
+	char* diagnostic = NULL;
+
+	int translated = mslc->translate(
+		static_cast<const char*>([utf8 bytes]), [utf8 length], &mslcOptions,
+		&spirv, &spirvSize, &reflection, &diagnostic);
+
+	if (translated != 0) {
+		NSString* reason = (diagnostic != NULL)
+			? [NSString stringWithUTF8String: diagnostic]
+			: @"mslc reported a failure with no diagnostic";
+
+		if (error) {
+			*error = MSLLibraryError(
+				[NSString stringWithFormat: @"mslc could not compile the source: %@", reason],
+				MTLLibraryErrorCompileFailure);
+		}
+
+		mslc->free_buffer(spirv);
+		mslc->free_buffer(reflection);
+		mslc->free_buffer(diagnostic);
+		return nil;
+	}
+
+	Indium::LibraryReflection libraryReflection;
+	std::map<std::string, std::string> unusableFunctions;
+	NSString* reflectionError = nil;
+
+	if (!MTLReadMSLReflection(reflection, (reflection != NULL) ? strlen(reflection) : 0,
+		libraryReflection, unusableFunctions, reflectionError))
+	{
+		if (error) {
+			*error = MSLLibraryError(
+				[NSString stringWithFormat:
+					@"mslc compiled the source but its reflection cannot be used: %@",
+					reflectionError],
+				MTLLibraryErrorUnsupported);
+		}
+
+		mslc->free_buffer(spirv);
+		mslc->free_buffer(reflection);
+		mslc->free_buffer(diagnostic);
+		return nil;
+	}
+
+	std::string indiumError;
+	auto library = _device->newLibrary(spirv, spirvSize, libraryReflection, &indiumError);
+	MTLLibraryInternal* result = library ? [[MTLLibraryInternal alloc] initWithLibrary: library device: self contents: spirv length: spirvSize] : nil;
+	if (result != nil && !unusableFunctions.empty()) {
+		NSMutableDictionary<NSString*, NSString*>* reasons = [NSMutableDictionary dictionary];
+		for (const auto& [name, reason]: unusableFunctions) {
+			reasons[[NSString stringWithUTF8String: name.c_str()]] = [NSString stringWithUTF8String: reason.c_str()];
+		}
+		[result setUnusableFunctions: reasons];
+	}
+
+	// indium borrows the module and the reflection for the call and nothing
+	// longer, so both go back before the library is handed out rather than after
+	// it is used.
+	mslc->free_buffer(spirv);
+	mslc->free_buffer(reflection);
+	mslc->free_buffer(diagnostic);
+
+	if (!library) {
+		if (error) {
+			*error = MSLLibraryError(
+				[NSString stringWithFormat: @"indium refused the module mslc produced: %s",
+					indiumError.empty() ? "no reason given" : indiumError.c_str()],
+				MTLLibraryErrorCompileFailure);
+		}
+		return nil;
+	}
+
+	return result;
+}
+
+#else
+
+MTL_UNSUPPORTED_CLASS
+
+#endif
+
+@end

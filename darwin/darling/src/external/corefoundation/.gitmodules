@@ -1,0 +1,3 @@
+[submodule "submodules/swift-corelibs-foundation"]
+	path = submodules/swift-corelibs-foundation
+	url = ../darling-swift-corelibs-foundation.git

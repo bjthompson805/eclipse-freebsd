@@ -1,0 +1,877 @@
+project(AppKit)
+
+include(darling_framework)
+
+remove_sdk_framework(AppKit)
+
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} \
+	-include math.h \
+	-include stdlib.h \
+	-include CoreFoundation/CoreFoundation.h \
+	-include Foundation/Foundation.h \
+	-Wno-nonportable-include-path \
+	-Wno-deprecated-objc-isa-usage \
+	-mmacosx-version-min=10.10"
+)
+
+add_compile_definitions(
+	# tells the objc API headers to use the generically-typed function declarations for `objc_msgSend` and friends
+	# (Apple really wants people to cast the functions before using them)
+	OBJC_OLD_DISPATCH_PROTOTYPES=1
+)
+
+set(OpenGL_GL_PREFERENCE "GLVND")
+
+# The X11 headers declare Cursor as the ID of a pointer shape, and the QuickDraw headers (ApplicationServices) as the
+# structure of a cursor: AppKit sources use the first.
+add_definitions(-DQD_NO_CURSOR_TYPEDEF)
+
+find_package(X11 REQUIRED)
+if (NOT X11_Xrandr_FOUND)
+	message(FATAL_ERROR "XRandR not found")
+endif (NOT X11_Xrandr_FOUND)
+if (NOT X11_Xkb_FOUND)
+	message(FATAL_ERROR "Xkb not found")
+endif (NOT X11_Xkb_FOUND)
+if (NOT X11_Xcursor_FOUND)
+	message(FATAL_ERROR "Xcursor not found")
+endif (NOT X11_Xcursor_FOUND)
+if (NOT X11_Xext_FOUND)
+	message(FATAL_ERROR "Xext not found")
+endif (NOT X11_Xext_FOUND)
+if (NOT X11_Xkbfile_FOUND)
+	message(FATAL_ERROR "Xkbfile not found")
+endif (NOT X11_Xkbfile_FOUND)
+
+find_package(Freetype REQUIRED)
+
+# We do not link to host's libGL (directly),
+# but we still need to include its headers
+find_package(OpenGL REQUIRED)
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(PC_CAIRO cairo)
+# The main menu (X11 and Wayland backends) and the status items (NSStatusItem) are exported on the
+# host's D-Bus session bus, through the dbus wrapper library of the native libdbus-1.
+pkg_check_modules(PC_DBUS REQUIRED dbus-1)
+pkg_check_modules(PC_FONTCONFIG fontconfig)
+
+include_directories(
+	${CMAKE_SOURCE_DIR}/src/external/icu/icuSources/i18n
+	${CMAKE_SOURCE_DIR}/src/external/icu/icuSources/common
+
+	${CMAKE_CURRENT_SOURCE_DIR}
+	${CMAKE_CURRENT_SOURCE_DIR}/..
+	${CMAKE_CURRENT_SOURCE_DIR}/../CoreText
+	${CMAKE_CURRENT_SOURCE_DIR}/../CoreGraphics/WaylandSupport
+
+	${CMAKE_CURRENT_SOURCE_DIR}/nib.subproj
+	${CMAKE_CURRENT_SOURCE_DIR}/NSColorPicker.subproj
+	${CMAKE_CURRENT_SOURCE_DIR}/NSMenu.subproj
+	${CMAKE_CURRENT_SOURCE_DIR}/NSTextView.subproj
+	${CMAKE_CURRENT_SOURCE_DIR}/NSEvent.subproj
+	${CMAKE_CURRENT_SOURCE_DIR}/NSColor.subproj
+	${CMAKE_CURRENT_SOURCE_DIR}/RTF.subproj
+	${CMAKE_CURRENT_SOURCE_DIR}/NSToolbar.subproj
+	${CMAKE_CURRENT_SOURCE_DIR}/NSDrawer.subproj
+
+	${CMAKE_CURRENT_SOURCE_DIR}/X11.backend
+
+	${X11_INCLUDE_DIR}
+	${X11_Xrandr_INCLUDE_PATH}
+	${X11_Xkb_INCLUDE_PATH}
+	${X11_Xkbfile_INCLUDE_PATH}
+	${PC_DBUS_INCLUDE_DIRS}
+	${FREETYPE_INCLUDE_DIRS}
+	${OPENGL_INCLUDE_DIRS}
+	${PC_CAIRO_INCLUDE_DIRS}
+	${PC_FONTCONFIG_INCLUDE_DIRS}
+)
+
+set(AppKit_sources
+	NSComboBox.m
+	NSComboBoxCell.m
+	NSWindowScripting.m
+	NSGraphicsContext.m
+	NSPageController.m
+	NSPageLayout.m
+	NSTabViewItem.m
+	NSText.m
+	NSSpellCheckerTagData.m
+	NSButtonCell.m
+	NSLevelIndicatorCell.m
+	NSPDFImageRep.m
+	NSImageSystemTemplates.m
+	NSPICTImageRep.m
+	NSPrivateClassPlaceholders.m
+	NSCGImageRep.m
+	NSScroller.m
+	NSScrollingMomentum.m
+	NSCustomImageRep.m
+	NSClipView.m
+	NSApplication.m
+	NSResponder.m
+	NSColorList.m
+	NSImageRep.m
+	NSRulerView.m
+	NSModalSessionX.m
+	NSRuleEditorViewSliceRow.m
+	NSMutableAttributedString.m
+	NSRuleEditor.m
+	NSWorkspace.m
+	NSWorkspaceVolumeEvents.m
+	NSBezierPath.m
+	NSWindowAnimationContext.m
+	NSCellUndoManager.m
+	NSFontPanelCell.m
+	NSThemeFrame.m
+	NSStringDrawer.m
+	NSAffineTransform.m
+	NSMeasurementUnit.m
+	NSSpellChecker.m
+	NSTokenAttachmentCell.m
+	NSStatusBar.m
+	NSSecureTextField.m
+	NSScreen.m
+	NSPrintOperation.m
+	NSComboBoxWindow.m
+	NSSlider.m
+	NSTableHeaderView.m
+	NSComboBoxView.m
+	NSSplitView.m
+	NSSecureTextFieldCell.m
+	NSPathCell.m
+	NSWindow.m
+	NSStateRestoration.m
+	NSAlert.m
+	NSCursor.m
+	NSFontMetric.m
+	NSPoofAnimation.m
+	NSErrors.m
+	NSPopover.m
+	NSKeyboardShortcut.m
+	NSTextPlaceholder.m
+	NSRunningApplication.m
+	NSAccessibilityCustomChooser.m
+
+	nib.subproj/NSButtonImageSource.m
+	nib.subproj/NSNibBindingConnector.m
+	nib.subproj/NSCustomResource.m
+	nib.subproj/NSCustomObject.m
+	nib.subproj/NSCustomView.m
+	nib.subproj/NSNibConnector.m
+	nib.subproj/NSNibHelpConnector.m
+	nib.subproj/NSNibControlConnector.m
+	nib.subproj/NSNibOutletConnector.m
+	nib.subproj/NSNib.m
+	nib.subproj/NSWindowTemplate.m
+	nib.subproj/NSViewTemplate.m
+	nib.subproj/NSMenuTemplate.m
+	nib.subproj/NSIBObjectData.m
+	nib.subproj/NSNibLoading.m
+	nib.subproj/NSClassSwapper.m
+	nib.subproj/NSNibAXRelationshipConnector.m
+	nib.subproj/NSIBUserDefinedRuntimeAttributesConnector.m
+	nib.subproj/NSNibAuxiliaryActionConnector.m
+	nib.subproj/NSNibExternalObjectPlaceholder.m
+	nib.subproj/NSIBHelpConnector.m
+
+	NSTextFieldCell.m
+	NSFormCell.m
+	NSStepperCell.m
+	NSDatePicker.m
+
+	CoreData_/_NSManagedProxy.m
+	CoreData_/NSPersistentDocument.m
+
+	NSPopUpWindow.m
+	NSScrollView.m
+	NSTextAttachmentCell.m
+	NSInterfaceStyle.m
+	NSFontTypeface.m
+	NSBox.m
+	NSPopUpButton.m
+	NSDatePickerCell.m
+	NSForm.m
+	NSSheetContext.m
+
+	NSBrowser.m
+	NSToolTipWindow.m
+	NSTitlebarAccessoryViewController.m
+	NSScrollEdgeEffectStyle.m
+	NSImageHintSymbolScale.m
+	NSPasteboard.m
+	DarlingPortalFileChooser.m
+	NSSearchFieldCell.m
+	NSOutlineView.m
+	NSDocument.m
+
+	NSSegmentedControl/NSSegmentedControl.m
+	NSSegmentedControl/NSSegmentedCell.m
+	NSSegmentedControl/NSSegmentItem.m
+
+	_NSRuleEditorViewSliceHolder.m
+	NSSearchField.m
+	NSFontPanel.m
+	NSFindIndicator.m
+	NSTrackingArea.m
+
+	NSController/NSArrayController.m
+	NSController/NSTreeController.m
+	NSController/NSDictionaryController.m
+	NSController/NSControllerMarker.m
+	NSController/NSUserDefaultsControllerProxy.m
+	NSController/NSObservationProxy.m
+	NSController/NSObjectController.m
+	NSController/NSController.m
+	NSController/NSUserDefaultsController.m
+	NSController/NSControllerSelectionProxy.m
+	NSController/_NSControllerArray.m
+
+	NSCursorRect.m
+	NSImageCell.m
+
+	NSColorPicker.subproj/NSColorPickerWheelView.m
+	NSColorPicker.subproj/NSBrowserCellColorList.m
+	NSColorPicker.subproj/NSColorPickerWheel.m
+	NSColorPicker.subproj/NSColorPickerSliders.m
+	NSColorPicker.subproj/NSColorPickerColorList.m
+	NSColorPicker.subproj/NSColorPicker.m
+
+	NSEPSImageRep.m
+	NSPrintDialogSupport.m
+	NSPrintInfo.m
+
+	NSMenu.subproj/NSMainMenuView.m
+	NSMenu.subproj/NSMenuView.m
+	NSMenu.subproj/NSOverflowMenuView.m
+	NSMenu.subproj/NSSubmenuView.m
+	NSMenu.subproj/NSMenuWindow.m
+	NSMenu.subproj/NSMenu.m
+	NSMenu.subproj/NSMenuItem.m
+	NSMenuItemBadge.m
+	NSItemBadge.m
+	NSComboButton.m
+	NSGlassEffectView.m
+	NSMenu.subproj/NSCarbonMenuImpl.m
+
+	NSPathControl.m
+	NSSound.m
+	NSFontManager.m
+	NSTokenFieldCell.m
+	NSBrowserCell.m
+	NSControl.m
+	NSControlAuxiliary.m
+	NSViewController.m
+
+	NSKillRing.m
+	NSTextView.subproj/NSTextView.m
+	NSTextView.subproj/NSTextViewCommands.m
+	NSTextView.subproj/NSLayoutManager+AppKit.m
+	NSTextView.subproj/NSTextViewSharedData.m
+	NSTextView.subproj/NSTextKit2.m
+	NSTextView.subproj/NSSubTextStorage.m
+	NSTextView.subproj/NSArray+NSRangeSearch.m
+	NSTextView.subproj/NSRulerMarker+NSTextExtensions.m
+	NSTextView.subproj/NSSecureLayoutManager.m
+	NSTextView.subproj/NSUndoTextOperation.m
+	NSTextView.subproj/NSSecureTextView.m
+
+	NSTableColumn.m
+	NSTextField.m
+
+	NSEvent.subproj/NSEvent_periodic.m
+	NSEvent.subproj/NSEvent_mouse.m
+	NSEvent.subproj/NSEvent_tablet.m
+	NSEvent.subproj/NSEvent_CoreGraphics.m
+	NSEvent.subproj/NSEvent_other.m
+	NSEvent.subproj/NSEvent_keyboard.m
+	NSEvent.subproj/NSEvent_gesture.m
+	NSTouch.m
+	NSEvent.subproj/NSEvent.m
+
+	NSButton.m
+	NSPrintPanel.m
+	NSWindowController.m
+	NSWindowTabGroup.m
+	NSColorSampler.m
+	NSColorSpace.m
+	DarlingLayout.mm
+	NSView.m
+	NSConstraintBasedLayoutHostingView.m
+
+	NSAnimation/NSAnimation.m
+	NSAnimation/NSViewAnimation.m
+	NSAnimation/NSAnimationContext.m
+	NSAnimation/NSAnimatorProxy.m
+
+	NSDocumentController.m
+	NSStatusItem.m
+	NSStatusItemNotifier.m
+	NSDBusMenu.m
+	NSMenuBarController.m
+	NSPathComponentCell.m
+	NSCachedImageRep.m
+	NSWindow-Drag.m
+	NSCIImageRep.m
+	NSPrintProgressPanelController.m
+	NSHelpManager.m
+	UIFont.m
+	NSLocalizedUserInterface.m
+	NSProgressIndicator.m
+	NSQuickDrawView.m
+	NSFontCollection.m
+	NSFontDescriptor.m
+	UIFontNames.m
+	NSDisplay.m
+	NSEventQueue.m
+	DarlingDisplay.m
+
+	NSOpenGL/NSOpenGLView.m
+	NSOpenGL/NSOpenGLPixelBuffer.m
+	NSOpenGL/NSOpenGLPixelFormat.m
+	# NSOpenGL/NSOpenGLDrawable.m
+	NSOpenGL/NSOpenGLContext.m
+	NSOpenGL/NSOpenGLOptions.m
+
+	NSMenuItemCell.m
+	NSPopUpButtonCell.m
+	NSPredicateEditor.m
+	NSFont.m
+	NSStringDrawing.m
+	NSTokenField.m
+
+	NSColor.subproj/NSColor.m
+	NSColor.subproj/NSColor_catalog.m
+	NSColor.subproj/NSColor_CGColor.m
+	NSColor.subproj/NSColor_dynamic.m
+	NSColor.subproj/NSColor_assetCatalog.m
+	NSAssetCatalog.m
+	NSSVGRenderer.m
+
+	NSTableCornerView.m
+	NSTabView.m
+	NSFontFamily.m
+	NSGradient.m
+
+	NSInterfacePart/NSInterfaceGraphics.m
+	NSInterfacePart/NSInterfacePartAttributedString.m
+	NSInterfacePart/NSInterfacePartDisabledAttributedString.m
+	NSInterfacePart/NSGraphicsStyle.m
+	NSInterfacePart/NSInterfacePart.m
+
+	NSImageView.m
+	NSActionCell.m
+	NSAttributedString.m
+	NSUIFoundationProvider.m
+	RTF.subproj/NSRichTextReader.m
+	RTF.subproj/NSRichTextWriter.m
+	NSRulerMarker.m
+	NSTreeNode.m
+	NSLevelIndicator.m
+	NSDraggingManager.m
+	NSCGSDraggingManager.m
+	NSCGSInputMethod.m
+	NSCGSDropSession.m
+	NSImage.m
+	NSImageSymbolGlyphs.m
+	NSImageDrawingCache.m
+	NSNextStepFrame.m
+	NSPreviewRepresentingActivityItem.m
+	NSPrivateImageFunctions.m
+
+	NSKeyValueBinding/NSObject+BindingSupport.m
+	NSKeyValueBinding/NSBinder.m
+	NSKeyValueBinding/NSTextFieldBinder.m
+	NSKeyValueBinding/NSMultipleValueBinder.m
+	NSKeyValueBinding/NSTextBinder.m
+	NSKeyValueBinding/NSKVOBinder.m
+	NSKeyValueBinding/NSTargetBinder.m
+	NSKeyValueBinding/NSCachingBinder.m
+
+	NSPredicateEditorRowTemplate.m
+	NSFilePromiseProvider.m
+	NSFileWrapperExtensions.m
+	NSStubForwarding.m
+	NSPrivateStubClasses.m
+
+	NSToolbar.subproj/NSToolbarItemGroup.m
+	NSToolbar.subproj/NSTrackingSeparatorToolbarItem.m
+	NSToolbar.subproj/NSToolbarCustomizationView.m
+	NSToolbar.subproj/NSToolbarView.m
+	NSToolbar.subproj/NSToolbar.m
+	NSToolbar.subproj/NSToolbarItem.m
+	NSToolbar.subproj/NSMenuToolbarItem.m
+	NSToolbar.subproj/NSSearchToolbarItem.m
+	NSToolbar.subproj/NSSharingServicePickerToolbarItem.m
+	NSToolbar.subproj/NSToolbarCustomizationPalette.m
+	NSToolbar.subproj/NSSeparatorToolbarItem.m
+	NSToolbar.subproj/NSToolbarItemView.m
+
+	NSBitmapImageRep.m
+
+	NSDrawer.subproj/NSDrawer.m
+	NSDrawer.subproj/NSDrawerWindow.m
+
+	NSPrinter.m
+	NSTableHeaderCell.m
+	NSColorPanel.m
+	NSCell.m
+	NSPopUpView.m
+	NSViewBackingLayer.m
+	NSMatrix.m
+	NSSliderCell.m
+	NSTableView.m
+	NSSpellingViewController.m
+
+	NSSystemInfoPanel/NSSystemInfoPanel.m
+
+	NSSavePanel.subproj/_NSFileSystemDataSource.m
+	NSSavePanel.subproj/NSOpenPanel.m
+	NSSavePanel.subproj/NSSavePanel.m
+	NSSavePanel.subproj/_NSSavePanelNavigation.m
+
+	NSDockTile.m
+	NSGraphics.m
+	NSColorWell.m
+	NSPopoverColorWell.m
+	NSAlertPanel.m
+	NSPanel.m
+	NSRuleEditorButtonCell.m
+
+	NSKeyboardBinding/NSKeyboardBindingManager.m
+	NSKeyboardBinding/NSKeyboardBinding.m
+
+
+	NSCollectionView/NSCollectionViewItem.m
+	NSCollectionView/NSCollectionView.m
+
+	NSStepper.m
+	NSDiffableDataSourceSnapshot.m
+	NSAccessibility.m
+	NSAccessibilityProtocols.m
+	NSAppearance.m
+	NSAccessibilityCustomAction.m
+	NSAccessibilityElement.m
+	NSAccessibilityRemoteUIElement.m
+	NSKeyValueBinding.m
+	NSCandidateListTouchBarItem.m
+	NSTouchBarItem.m
+	NSInspectorBarItemIdentifiers.m
+	NSSpeechSynthesizer.m
+	NSCustomTouchBarItem.m
+	NSGestureRecognizer.m
+	NSClickGestureRecognizer.m
+	NSDraggingItem.m
+	NSDraggingSession.m
+	NSFilePromiseReceiver.m
+	NSGroupTouchBarItem.m
+	NSKeyBindingManager.m
+	NSPasteboardItem.m
+	NSPasteboardSupport.m
+	NSPopoverTouchBarItem.m
+	NSSpaceTouchBarItem.m
+	NSStackView.m
+	NSTableCellView.m
+	NSTableRowView.m
+	NSTouchBar.m
+	NSTreeNode.m
+	NSVisualEffectView.m
+	NSPrivateUnimplemented.m
+	NSOpenGLLayer.m
+	NSCollectionViewGridLayout.m
+	NSCollectionViewCompositionalLayout.m
+
+	NSSharingService.m
+	NSUserInterfaceCompressionOptions.m
+	NSPrivateFunctions.m
+	MacWorkspace.m
+	NSCoder+AppKit.m
+
+	NSMovie.m
+	NSMovieView.m
+
+	NSTextInput.m
+	NSInputManager.m
+	NSDynamicNamedColor.m
+	NSCatalogColor.m
+	NSPanGestureRecognizer.m
+	NSPressureConfiguration.m
+	NSPulseGestureRecognizer.m
+	NSStoryboard.m
+	NSTokenAttachment.m
+	NSTouchDevice.m
+	NSTouchDevice.m
+	NSSplitViewController.m
+	NSSplitViewItem.m
+	NSSplitViewItemAccessoryViewController.m
+	NSTabViewController.m
+	NSTableViewRowAction.m
+	NSLayoutGuide.m
+	NSViewLayoutConstants.m
+	NSPressGestureRecognizer.m
+	NSGridView.m
+	NSHaptics.m
+	NSDataAsset.m
+	NSSwitch.m
+	NSTextFinder.m
+	NSScrubber.m
+	NSScrubberItemView.m
+	NSUserInterfaceItemIdentification.m
+)
+
+set_source_files_properties(${AppKit_sources} LANGUAGE C)
+
+set(DYLIB_COMPAT_VERSION "45.0.0")
+set(DYLIB_CURRENT_VERSION "1499.11.0")
+
+set(FRAMEWORK_VERSION "C")
+
+set(AppKit_resources
+	Info.plist Info.plist
+
+	StandardKeyBindings.keyBindings NSKeyboardBinding/StandardKeyBindings.keybindings
+
+	NSRulerMarkerTab.tiff NSRulerMarkerTab.tiff
+	NSBrowserCellArrow.tiff NSBrowserCellArrow.tiff
+	NSPopUpButtonCellPopUp.tiff NSPopUpButtonCellPopUp.tiff
+	NSHighlightedBrowserCellArrow.tiff NSHighlightedBrowserCellArrow.tiff
+	NSAlertPanelExclamation.tiff NSAlertPanelExclamation.tiff
+	NSSwitch.tiff NSSwitch.tiff
+	NSHighlightedRadioButton.tiff NSHighlightedRadioButton.tiff
+	NSComboBoxCellDown.tiff NSComboBoxCellDown.tiff
+	NSRadioButton.tiff NSRadioButton.tiff
+	NSHighlightedSwitch.tiff NSHighlightedSwitch.tiff
+	NSPopUpButtonCellPullDown.tiff NSPopUpButtonCellPullDown.tiff
+
+	NSButtonCell_disclosure_highlighted.tif NSButtonCell_disclosure_highlighted.tif
+	NSButtonCell_disclosure_normal.tif NSButtonCell_disclosure_normal.tif
+	NSButtonCell_disclosure_selected.tif NSButtonCell_disclosure_selected.tif
+
+	NSApplicationIcon.tiff NSSystemInfoPanel/NSApplicationIcon.tiff
+
+	NSComputer.png SystemImages/NSComputer.png
+	NSDiskImage.png SystemImages/NSDiskImage.png
+	NSMultipleDocuments.png SystemImages/NSMultipleDocuments.png
+	NSVolumeInternal.png SystemImages/NSVolumeInternal.png
+	NSVolumeRemovable.png SystemImages/NSVolumeRemovable.png
+	NSFolder.png SystemImages/NSFolder.png
+	NSNetwork.png SystemImages/NSNetwork.png
+	NSTrashEmpty.png SystemImages/NSTrashEmpty.png
+	NSTrashFull.png SystemImages/NSTrashFull.png
+	NSUser.png SystemImages/NSUser.png
+	application-x-executable.png SystemImages/application-x-executable.png
+	application-x-generic.png SystemImages/application-x-generic.png
+	audio-x-generic.png SystemImages/audio-x-generic.png
+	image-x-generic.png SystemImages/image-x-generic.png
+	package-x-generic.png SystemImages/package-x-generic.png
+	text-x-generic.png SystemImages/text-x-generic.png
+	video-x-generic.png SystemImages/video-x-generic.png
+	COPYING.Adwaita SystemImages/COPYING.Adwaita
+
+	SystemSymbols/sidebar-show-symbolic.svg SystemSymbols/sidebar-show-symbolic.svg
+	SystemSymbols/sidebar-show-right-symbolic.svg SystemSymbols/sidebar-show-right-symbolic.svg
+	SystemSymbols/list-add-symbolic.svg SystemSymbols/list-add-symbolic.svg
+	SystemSymbols/list-remove-symbolic.svg SystemSymbols/list-remove-symbolic.svg
+	SystemSymbols/system-search-symbolic.svg SystemSymbols/system-search-symbolic.svg
+	SystemSymbols/zoom-in-symbolic.svg SystemSymbols/zoom-in-symbolic.svg
+	SystemSymbols/zoom-out-symbolic.svg SystemSymbols/zoom-out-symbolic.svg
+	SystemSymbols/document-send-symbolic.svg SystemSymbols/document-send-symbolic.svg
+	SystemSymbols/document-edit-symbolic.svg SystemSymbols/document-edit-symbolic.svg
+	SystemSymbols/document-new-symbolic.svg SystemSymbols/document-new-symbolic.svg
+	SystemSymbols/document-print-symbolic.svg SystemSymbols/document-print-symbolic.svg
+	SystemSymbols/view-more-horizontal-symbolic.svg SystemSymbols/view-more-horizontal-symbolic.svg
+	SystemSymbols/view-list-bullet-symbolic.svg SystemSymbols/view-list-bullet-symbolic.svg
+	SystemSymbols/view-list-symbolic.svg SystemSymbols/view-list-symbolic.svg
+	SystemSymbols/view-grid-symbolic.svg SystemSymbols/view-grid-symbolic.svg
+	SystemSymbols/view-dual-symbolic.svg SystemSymbols/view-dual-symbolic.svg
+	SystemSymbols/view-refresh-symbolic.svg SystemSymbols/view-refresh-symbolic.svg
+	SystemSymbols/view-conceal-symbolic.svg SystemSymbols/view-conceal-symbolic.svg
+	SystemSymbols/view-pin-symbolic.svg SystemSymbols/view-pin-symbolic.svg
+	SystemSymbols/insert-link-symbolic.svg SystemSymbols/insert-link-symbolic.svg
+	SystemSymbols/star-new-symbolic.svg SystemSymbols/star-new-symbolic.svg
+	SystemSymbols/bookmark-new-symbolic.svg SystemSymbols/bookmark-new-symbolic.svg
+	SystemSymbols/edit-undo-symbolic.svg SystemSymbols/edit-undo-symbolic.svg
+	SystemSymbols/media-playback-start-symbolic.svg SystemSymbols/media-playback-start-symbolic.svg
+	SystemSymbols/media-playback-pause-symbolic.svg SystemSymbols/media-playback-pause-symbolic.svg
+	SystemSymbols/media-playback-stop-symbolic.svg SystemSymbols/media-playback-stop-symbolic.svg
+	SystemSymbols/media-record-symbolic.svg SystemSymbols/media-record-symbolic.svg
+	SystemSymbols/go-previous-symbolic.svg SystemSymbols/go-previous-symbolic.svg
+	SystemSymbols/go-next-symbolic.svg SystemSymbols/go-next-symbolic.svg
+	SystemSymbols/go-up-symbolic.svg SystemSymbols/go-up-symbolic.svg
+	SystemSymbols/go-down-symbolic.svg SystemSymbols/go-down-symbolic.svg
+	SystemSymbols/user-trash-symbolic.svg SystemSymbols/user-trash-symbolic.svg
+	SystemSymbols/user-bookmarks-symbolic.svg SystemSymbols/user-bookmarks-symbolic.svg
+	SystemSymbols/folder-download-symbolic.svg SystemSymbols/folder-download-symbolic.svg
+	SystemSymbols/dialog-information-symbolic.svg SystemSymbols/dialog-information-symbolic.svg
+	SystemSymbols/dialog-warning-symbolic.svg SystemSymbols/dialog-warning-symbolic.svg
+	SystemSymbols/dialog-error-symbolic.svg SystemSymbols/dialog-error-symbolic.svg
+	SystemSymbols/starred-symbolic.svg SystemSymbols/starred-symbolic.svg
+	SystemSymbols/system-lock-screen-symbolic.svg SystemSymbols/system-lock-screen-symbolic.svg
+	SystemSymbols/mail-attachment-symbolic.svg SystemSymbols/mail-attachment-symbolic.svg
+	SystemSymbols/mail-unread-symbolic.svg SystemSymbols/mail-unread-symbolic.svg
+	SystemSymbols/mail-read-symbolic.svg SystemSymbols/mail-read-symbolic.svg
+	SystemSymbols/preferences-system-symbolic.svg SystemSymbols/preferences-system-symbolic.svg
+	SystemSymbols/emoji-flags-symbolic.svg SystemSymbols/emoji-flags-symbolic.svg
+	SystemSymbols/system-help-symbolic.svg SystemSymbols/system-help-symbolic.svg
+	SystemSymbols/window-close-symbolic.svg SystemSymbols/window-close-symbolic.svg
+	SystemSymbols/checkbox-checked-symbolic.svg SystemSymbols/checkbox-checked-symbolic.svg
+	SystemSymbols/focus-windows-symbolic.svg SystemSymbols/focus-windows-symbolic.svg
+	SystemSymbols/chat-message-new-symbolic.svg SystemSymbols/chat-message-new-symbolic.svg
+	SystemSymbols/view-reveal-symbolic.svg SystemSymbols/view-reveal-symbolic.svg
+	SystemSymbols/image-x-generic-symbolic.svg SystemSymbols/image-x-generic-symbolic.svg
+	SystemSymbols/network-workgroup-symbolic.svg SystemSymbols/network-workgroup-symbolic.svg
+	SystemSymbols/window-new-symbolic.svg SystemSymbols/window-new-symbolic.svg
+	SystemSymbols/format-text-rich-symbolic.svg SystemSymbols/format-text-rich-symbolic.svg
+	SystemSymbols/avatar-default-symbolic.svg SystemSymbols/avatar-default-symbolic.svg
+	SystemSymbols/edit-clear-symbolic.svg SystemSymbols/edit-clear-symbolic.svg
+	SystemSymbols/format-text-bold-symbolic.svg SystemSymbols/format-text-bold-symbolic.svg
+	SystemSymbols/network-wireless-signal-excellent-symbolic.svg SystemSymbols/network-wireless-signal-excellent-symbolic.svg
+	SystemSymbols/preferences-other-symbolic.svg SystemSymbols/preferences-other-symbolic.svg
+	SystemSymbols/view-sort-descending-symbolic.svg SystemSymbols/view-sort-descending-symbolic.svg
+	SystemSymbols/COPYING.Adwaita SystemSymbols/COPYING.Adwaita
+
+	SystemSymbols/LICENSE.Tabler SystemSymbols/LICENSE.Tabler
+	SystemSymbols/tabler-atom.svg SystemSymbols/tabler-atom.svg
+	SystemSymbols/tabler-filter.svg SystemSymbols/tabler-filter.svg
+	SystemSymbols/tabler-ruler-2.svg SystemSymbols/tabler-ruler-2.svg
+	SystemSymbols/tabler-stack-2.svg SystemSymbols/tabler-stack-2.svg
+	SystemSymbols/tabler-text-scan-2.svg SystemSymbols/tabler-text-scan-2.svg
+
+	NSMenuArrow.tiff NSMenu.subproj/NSMenuArrow.tiff
+	NSMenuViewDoubleRightArrowGray.tiff NSMenu.subproj/NSMenuViewDoubleRightArrowGray.tiff
+	NSMenuViewDoubleRightArrow.tiff NSMenu.subproj/NSMenuViewDoubleRightArrow.tiff
+	NSMenuCheckmark.png NSMenu.subproj/NSMenuCheckmark.png
+	NSMenuMixedState.png NSMenu.subproj/NSMenuMixedState.png
+	NSMenuOnState.png NSMenu.subproj/NSMenuOnState.png
+	NSMenuOnStateTemplate.png NSMenu.subproj/NSMenuOnStateTemplate.png
+	NSMenuMixedStateTemplate.png NSMenu.subproj/NSMenuMixedStateTemplate.png
+
+	NSToolbarOverflowArrow.tiff NSToolbar.subproj/NSToolbarOverflowArrow.tiff
+	NSToolbarPrintItem.tiff NSToolbar.subproj/NSToolbarPrintItem.tiff
+	NSToolbarMoreToolbarItems.tiff NSToolbar.subproj/NSToolbarMoreToolbarItems.tiff
+	NSToolbarShowColorsItem.tiff NSToolbar.subproj/NSToolbarShowColorsItem.tiff
+	NSToolbarShowFontsItem.tiff NSToolbar.subproj/NSToolbarShowFontsItem.tiff
+	NSToolbarCustomizeToolbarItem.tiff NSToolbar.subproj/NSToolbarCustomizeToolbarItem.tiff
+
+	NSColorPickerSlidersHSB.tiff NSColorPicker.subproj/NSColorPickerSlidersHSB.tiff
+	NSColorPickerColorList.tiff NSColorPicker.subproj/NSColorPickerColorList.tiff
+	NSColorPickerSlidersCMYK.tiff NSColorPicker.subproj/NSColorPickerSlidersCMYK.tiff
+	NSColorPickerSlidersGray.tiff NSColorPicker.subproj/NSColorPickerSlidersGray.tiff
+	NSColorPickerSlidersRGB.tiff NSColorPicker.subproj/NSColorPickerSlidersRGB.tiff
+
+	NSColorPickerSlidersIcon.png NSColorPicker.subproj/NSColorPickerSlidersIcon.png
+	NSColorWheel.png NSColorPicker.subproj/NSColorWheel.png
+	NSColorPickerListIcon.png NSColorPicker.subproj/NSColorPickerListIcon.png
+	NSColorPickerWheelIcon.png NSColorPicker.subproj/NSColorPickerWheelIcon.png
+
+	en.lproj/NSColorPickerWheel.nib NSColorPicker.subproj/en.lproj/NSColorPickerWheel.nib/keyedobjects.nib
+	en.lproj/NSColorPickerColorList.nib NSColorPicker.subproj/en.lproj/NSColorPickerColorList.nib/keyedobjects.nib
+	en.lproj/NSColorPickerSliders.nib NSColorPicker.subproj/en.lproj/NSColorPickerSliders.nib/keyedobjects.nib
+
+	en.lproj/NSColorPanel.nib en.lproj/NSColorPanel.nib/keyedobjects.nib
+	en.lproj/NSFontPanel.nib en.lproj/NSFontPanel.nib/keyedobjects.nib
+	en.lproj/NSSystemInfoPanel.nib NSSystemInfoPanel/en.lproj/NSSystemInfoPanel.nib/keyedobjects.nib
+	en.lproj/NSToolbarCustomizationPalette.nib en.lproj/NSToolbarCustomizationPalette.nib/keyedobjects.nib
+
+	en.lproj/NSSavePanel.nib en.lproj/NSSavePanel.nib
+	en.lproj/NSOpenPanel.nib en.lproj/NSOpenPanel.nib
+)
+
+generate_sdk_framework(AppKit
+    VERSION ${FRAMEWORK_VERSION}
+    HEADER "include/AppKit"
+)
+
+add_separated_framework(AppKit
+	FAT
+	CURRENT_VERSION
+	SOURCES
+		${AppKit_sources}
+	RESOURCES
+		${AppKit_resources}
+	VERSION ${FRAMEWORK_VERSION}
+	DEPENDENCIES
+		objc
+		cxx
+		system
+		CoreFoundation
+		Foundation
+		CoreAutoLayout
+		Onyx2D
+		CoreText
+		CoreData
+		CollectionViewCore
+		OpenGL
+		QuartzCore
+		CoreGraphics
+		ImageIO
+		AudioToolbox
+		CoreAudio
+		# native libraries
+		FreeType
+		fontconfig
+		jpeg png tiff
+		CoreServices
+		UniformTypeIdentifiers
+		HIToolbox
+		compression
+		UIFoundation
+		dbus
+		DiskArbitration
+)
+
+# One AppKit_<arch> library per slice (add_separated_framework), so each slice carries its own re-exports.
+foreach (arch IN LISTS DARLING_ARCHS)
+	# Applications bind the NSCollectionLayout* names to AppKit, so AppKit re-exports the framework that defines them.
+	reexport(AppKit_${arch} CollectionViewCore ${CMAKE_BINARY_DIR}/src/external/cocotron/CollectionViewCore/CollectionViewCore)
+	reexport(AppKit_${arch} Foundation ${CMAKE_BINARY_DIR}/src/external/foundation/Foundation)
+	reexport(AppKit_${arch} ApplicationServices ${CMAKE_BINARY_DIR}/src/frameworks/ApplicationServices/ApplicationServices)
+	# AppKit re-exports the layout classes too, so that programs built for SDKs that declare them in AppKit bind them
+	# with AppKit as the library
+	reexport(AppKit_${arch} CoreAutoLayout ${CMAKE_BINARY_DIR}/src/external/cocotron/CoreAutoLayout/CoreAutoLayout)
+	reexport(AppKit_${arch} UIFoundation ${CMAKE_BINARY_DIR}/src/private-frameworks/UIFoundation/UIFoundation)
+endforeach ()
+
+# Since macOS 14 the AppKit Swift overlay is part of AppKit.framework, so applications bind symbols such as
+# $s6AppKit17NSApplicationMainys5Int32VAD_SpySpys4Int8VGSgGtF (AppKit.NSApplicationMain) and
+# $sSo7NSSoundC6AppKitE4beepyyFZ to AppKit. AppKit therefore re-exports the overlay,
+# /usr/lib/swift/libswiftAppKit.dylib, which darling-swift builds from source (target swiftAppKit) when a Swift
+# toolchain is available (cmake/swift_toolchain.cmake). The same arrangement as CoreGraphics and CoreText: the
+# overlay links against AppKit, so AppKit re-exports an empty placeholder dylib that carries the overlay's install
+# name, and the Swift dylib install-name map (cmake/swift_dylib_map.cmake) points that install name at the
+# placeholder inside the build. The overlay exists for the 64-bit slices only; without a Swift toolchain AppKit is
+# built without the re-export. The placeholder is an Objective-C file because this directory prefixes every C file with
+# Foundation/Foundation.h (CMAKE_C_FLAGS above), which a plain C file cannot parse.
+if (SWIFT_TOOLCHAIN_FOUND AND BUILD_TARGET_64BIT)
+	set(DYLIB_INSTALL_NAME "/usr/lib/swift/libswiftAppKit.dylib")
+	set(DARLING_LIB_64BIT_ONLY TRUE)
+	add_darling_library(swiftAppKit_placeholder SHARED swift_overlay_placeholder.m)
+	set(DARLING_LIB_64BIT_ONLY FALSE)
+	unset(DYLIB_INSTALL_NAME)
+	target_link_libraries(swiftAppKit_placeholder system)
+	set_target_properties(swiftAppKit_placeholder PROPERTIES
+		LINKER_LANGUAGE C
+		OUTPUT_NAME "swiftAppKit_placeholder")
+	# The overlay has every 64-bit slice
+	foreach (arch IN LISTS DARLING_ARCHS_64BIT)
+		reexport(AppKit_${arch} swiftAppKit_placeholder
+			"${CMAKE_CURRENT_BINARY_DIR}/libswiftAppKit_placeholder.dylib")
+	endforeach ()
+elseif (NOT SWIFT_TOOLCHAIN_FOUND)
+	message(STATUS "AppKit: no Swift toolchain, so no Swift overlay to re-export")
+endif ()
+
+target_include_directories(AppKit_obj PRIVATE
+	private-include
+	# NSLayoutConstraintInternal.h, the view-facing SPI of CoreAutoLayout's constraint class
+	${CMAKE_CURRENT_SOURCE_DIR}/../CoreAutoLayout
+)
+
+function(add_backend name)
+	cmake_parse_arguments(BACKEND "" "INFO_PLIST" "SOURCES;DEPENDENCIES;RESOURCES" ${ARGN})
+	set(path "/System/Library/Frameworks/AppKit.framework/Versions/C/Resources/Backends/${name}.backend/Contents")
+	set(DYLIB_INSTALL_NAME "${path}/MacOS/${name}")
+
+	add_darling_library(${name}_backend SHARED ${BACKEND_SOURCES})
+	set_target_properties(${name}_backend PROPERTIES OUTPUT_NAME "${name}" SUFFIX "" PREFIX "")
+	make_fat(${name}_backend)
+
+	if (BACKEND_DEPENDENCIES)
+		target_link_libraries(${name}_backend PRIVATE ${BACKEND_DEPENDENCIES})
+	endif (BACKEND_DEPENDENCIES)
+
+	install(TARGETS ${name}_backend DESTINATION "libexec/darling${path}/MacOS")
+	install(FILES ${BACKEND_INFO_PLIST} DESTINATION "libexec/darling${path}" RENAME Info.plist)
+
+	if (BACKEND_RESOURCES)
+		while (BACKEND_RESOURCES)
+			list(GET BACKEND_RESOURCES 0 res_install_path)
+			list(GET BACKEND_RESOURCES 1 res_source_path)
+			get_filename_component(res_install_dir ${res_install_path} DIRECTORY)
+			get_filename_component(res_install_name ${res_install_path} NAME)
+			install(FILES ${res_source_path}
+				DESTINATION libexec/darling${path}/Resources/${res_install_dir}
+				RENAME ${res_install_name})
+			list(REMOVE_AT BACKEND_RESOURCES 0 1)
+		endwhile (BACKEND_RESOURCES)
+	endif (BACKEND_RESOURCES)
+endfunction(add_backend)
+
+add_backend(X11
+	SOURCES
+		X11.backend/X11Display.m
+		X11.backend/X11AppMenu.m
+		X11.backend/X11Window.m
+		X11.backend/X11SubWindow.m
+		X11.backend/X11Event.m
+	INFO_PLIST
+		X11.backend/Info.plist
+	DEPENDENCIES
+		objc
+		system
+		CoreFoundation
+		Foundation
+		AppKit
+		Onyx2D
+		CoreGraphics
+		OpenGL
+		QuartzCore
+		# native libraries
+                X11
+		Xext
+		XRandR
+		Xcursor
+		fontconfig
+		xkbfile
+)
+
+set_source_files_properties(DarlingLayout.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-std=c++14 -fexceptions")
+
+# Wayland backend. It is used when a compositor is advertised unless the backend is chosen
+# explicitly (see WaylandBackendSelected()); otherwise AppKit falls through to X11.
+# libwayland-client and libxkbcommon are loaded with dlopen() only when it is
+# selected, so building it needs just their headers, wayland-scanner and the
+# protocol files (see WaylandProtocols.cmake). It is skipped when any of them is missing.
+include(${CMAKE_CURRENT_SOURCE_DIR}/../CoreGraphics/WaylandSupport/WaylandProtocols.cmake)
+
+if (WAYLAND_PROTOCOLS_USABLE)
+	wayland_protocol_sources(WAYLAND_PROTOCOL_SOURCES "${CMAKE_CURRENT_BINARY_DIR}/Wayland.backend")
+
+	add_backend(Wayland
+		SOURCES
+			Wayland.backend/WaylandAppMenu.m
+			Wayland.backend/WaylandCursor.m
+			Wayland.backend/WaylandDisplay.m
+			# Client glue shared with the CoreGraphics Wayland backend, which sits below AppKit (and
+			# has the one WaylandColorManager).
+			../CoreGraphics/WaylandSupport/WaylandLibrary.m
+			Wayland.backend/WaylandWindow.m
+			Wayland.backend/WaylandToplevelIcon.m
+			Wayland.backend/WaylandSubWindow.m
+			${WAYLAND_PROTOCOL_SOURCES}
+		INFO_PLIST
+			Wayland.backend/Info.plist
+		DEPENDENCIES
+			objc
+			system
+			CoreFoundation
+			Foundation
+			AppKit
+			Onyx2D
+			CoreGraphics
+			IOSurface
+			OpenGL
+	)
+	target_include_directories(Wayland_backend PRIVATE
+		Wayland.backend
+		../CoreGraphics/WaylandSupport
+		${CMAKE_SOURCE_DIR}/src/startup/mldr/elfcalls
+		${WAYLAND_CLIENT_INCLUDE_DIRS}
+		${WAYLAND_CURSOR_INCLUDE_DIRS}
+		${XKBCOMMON_INCLUDE_DIRS}
+	)
+else ()
+	message(STATUS "AppKit: not building the Wayland backend (needs wayland-client >= 1.20, "
+		"wayland-cursor, xkbcommon and wayland-protocols headers and wayland-scanner)")
+endif ()

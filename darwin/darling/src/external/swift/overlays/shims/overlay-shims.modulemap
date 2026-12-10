@@ -1,0 +1,19 @@
+module _SwiftObjectiveCOverlayShims {
+  header "ObjectiveCOverlayShims.h"
+}
+module _SwiftDispatchOverlayShims {
+  header "DispatchOverlayShims.h"
+}
+module _SwiftXPCOverlayShims {
+  header "XPCOverlayShims.h"
+}
+module _FoundationICU [system] {
+  header "FoundationICU.h"
+  export *
+}
+module _SwiftNetworkOverlayShims {
+  header "NetworkOverlayShims.h"
+}
+module _SwiftCoreDataOverlayShims {
+  header "CoreDataOverlayShims.h"
+}

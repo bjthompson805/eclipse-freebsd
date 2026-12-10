@@ -1,0 +1,150 @@
+#include <corecrypto/cczp.h>
+#include <corecrypto/private/dbn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdbool.h>
+
+CC_INLINE
+void shift_units_right(cc_size n, cc_unit* result, const cc_unit* operand, cc_size count) {
+	for (cc_size i = n; i > count; --i) {
+		result[(i - 1) - count] = operand[i - 1];
+		// we *should* zero the units that will be empty to be 100% correct,
+		// but the way this function is used, result may be smaller than `n`
+		// for memory efficiency
+		//if (i > n - count)
+		//	result[i - 1] = 0;
+	}
+};
+
+CC_INLINE
+void shift_units_left(cc_size n, cc_unit* result, const cc_unit* operand, cc_size count) {
+	for (cc_size i = 0; i < n - count; --i) {
+		result[i + count] = operand[i];
+		// same note as in `shift_units_right`
+	}
+};
+
+int cczp_init_with_recip(cczp_t zp, cc_unit* recip) {
+	zp.zp->mod_prime = &cczp_mod;
+
+	const cc_unit* prime = cczp_prime(zp);
+	cc_size n = ccn_n(cczp_n(zp), prime);
+
+	ccn_set(n + 1, CCZP_RECIP(zp), recip);
+	return 0;
+};
+
+int cczp_init(cczp_t zp) {
+	zp.zp->mod_prime = &cczp_mod;
+
+	const cc_unit* prime = cczp_prime(zp);
+	cc_size n = ccn_n(cczp_n(zp), prime);
+
+	ccn_make_recip(n, CCZP_RECIP(zp), prime);
+	return 0;
+}
+
+void cczp_mod(cczp_const_t zp, cc_unit* result, const cc_unit* operand, cc_ws_t ws) {
+	// we're implementing Barrett reduction according to the algorithm
+	// found in HAC 14.42 (Handbook of Applied Cryptography)
+	// http://cacr.uwaterloo.ca/hac/about/chap14.pdf
+
+	// note that `n` here is `k` in the algorithm
+	cc_size n = cczp_n(zp);
+	const cc_unit* modulus = cczp_prime(zp);
+	n = ccn_n(n, modulus);
+	const cc_unit* modulus_reciprocal = cczp_recip(zp);
+	// `n + 1` because the reciprocal is `n + 1`
+	const cc_size normal_size = ccn_sizeof_n(n + 1);
+	// `2 * (n + 1)` for the same reason as above
+	// but also because we need at most `2 * (n + 1)` units for
+	// the multiplication between q_1 (which is at most `n + 1` units large)
+	// and modulus_reciprocal (which is at most `n + 1` units large)
+	const cc_size double_size = ccn_sizeof_n(2 * (n + 1));
+
+	// `q_1 = floor(x / b^(k - 1))`
+	// a.k.a. `q_1 = x >> (k - 1)`
+	// note that any and all shifts here are in base 2^64, *not* base 2
+	//
+	// sizing explanation:
+	// operand is at most `2 * n` units large and we're shifting right
+	// by `n - 1` units, q_1 is `2 * n - (n - 1)` units large
+	// (and `2 * n - (n - 1)` -> `2 * n - n + 1` -> `n + 1`), so q_1 is at most `n + 1` units large
+	cc_unit* q_1 = __builtin_alloca(normal_size);
+	memset(q_1, 0, normal_size);
+	shift_units_right(2 * n, q_1, operand, n - 1);
+
+	// `q_2 = q_1 * u`
+	cc_unit* q_2 = __builtin_alloca(double_size);
+	memset(q_2, 0, double_size);
+	ccn_mul(n + 1, q_2, q_1, modulus_reciprocal);
+
+	// `q_3 = floor(q_2 / b^(k + 1))`
+	// a.k.a `q_3 = q_2 >> (k + 1)`
+	//
+	// sizing explanation:
+	// q_2 is at most `2 * (n + 1)` units large and we're shifting right
+	// by `n + 1` units, q_3 is `2 * (n + 1) - (n + 1)` units large
+	// (and `2 * (n + 1) - (n + 1)` -> `n + 1`), so q_3 is at most `n + 1` units large
+	cc_unit* q_3 = __builtin_alloca(normal_size);
+	memset(q_3, 0, normal_size);
+	shift_units_right(2 * (n + 1), q_3, q_2, n + 1);
+
+	// `operand % b^(k + 1)`, where b is `2^64`,
+	// which is the same as extracting the first `k + 1` units
+	cc_unit* r_1 = __builtin_alloca(normal_size);
+	memset(r_1, 0, normal_size);
+	ccn_set(n + 1, r_1, operand);
+
+	cc_unit* m_copy = __builtin_alloca(normal_size);
+	memset(m_copy, 0, normal_size);
+	memcpy(m_copy, modulus, ccn_sizeof_n(n));
+
+	// `q_3 * m`
+	cc_unit* intermediate = __builtin_alloca(double_size);
+	memset(intermediate, 0, double_size);
+	ccn_mul(n + 1, intermediate, q_3, m_copy);
+
+	// same as for r_1
+	cc_unit* r_2 = __builtin_alloca(normal_size);
+	memset(r_2, 0, normal_size);
+	ccn_set(n + 1, r_2, intermediate);
+
+	// `r = r_1 - r_2`
+	cc_unit* r_extra = __builtin_alloca(normal_size);
+	memset(r_extra, 0, normal_size);
+	// `if r < 0, r = r + b^(k + 1)`: the subtraction wraps modulo b^(k + 1),
+	// which is exactly that addition, so the borrow needs no handling
+	ccn_sub(n + 1, r_extra, r_1, r_2);
+
+	// `while r >= m`
+	while (ccn_cmp(n + 1, r_extra, m_copy) >= 0) {
+		// `r = r - m`
+		ccn_sub(n + 1, r_extra, r_extra, m_copy);
+	}
+
+	// the remainder should now fit in to n units
+	// copy it into the result vector
+	memcpy(result, r_extra, ccn_sizeof_n(n));
+}
+
+/*
+ * r = m^e mod CCZP_PRIME(zp); r, m and e are cczp_n(zp) units. r may alias m.
+ * Constant time in the values of m and e (see dbn_modexp). The exponent is
+ * cut to its significant units first, so short public exponents (RSA's 65537)
+ * stay fast; only that unit count shows in the timing.
+ */
+void cczp_power(cczp_const_t zp, cc_unit* r, const cc_unit* m, const cc_unit* e) {
+	const cc_size n = cczp_n(zp);
+	dbn_modexp(n, r, m, ccn_n(n, e), e, cczp_prime(zp));
+}
+
+CC_CONST cc_size cczp_n(cczp_const_t zp)
+{
+	return CCZP_CONST_SHORT_T_ZP(zp)->n;
+}
+
+CC_CONST const cc_unit *cczp_prime(cczp_const_t zp)
+{
+	return CCZP_CONST_SHORT_T_U(zp) + ccn_nof_size(sizeof(struct cczp));
+}

@@ -1,0 +1,739 @@
+/* Copyright (c) 2006-2007 Christopher J. W. Lloyd <cjwl@objc.net>
+                 2009 Markus Hitter <mah@jump-ing.de>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+
+#import <AppKit/NSGraphicsContextFunctions.h>
+#import <AppKit/NSLayoutManager.h>
+#import <AppKit/NSStringDrawer.h>
+#import <AppKit/NSStringDrawing.h>
+#import <AppKit/NSTextContainer.h>
+#import <AppKit/NSTextStorage.h>
+#import <AppKit/NSView.h>
+#import <AppKit/AKThreadShared.h>
+#import <ApplicationServices/ApplicationServices.h>
+
+const CGFloat NSStringDrawerLargeDimension = 1000000.;
+
+@interface NSStringDrawer_CacheItem : NSObject {
+    @public
+    NSString* _string;
+    NSDictionary* _attributes;
+    NSAttributedString* _attributedString;
+    NSSize _maxSize;
+}
+
+-(instancetype) initWithString: (NSString *) string
+                    attributes: (NSDictionary *) attribs
+                       maxSize: (NSSize) size;
+-(instancetype) initWithAttributedString: (NSAttributedString *) string
+                                 maxSize: (NSSize) size;
+-(instancetype) initWithCopiedString: (NSString *) string
+                          attributes: (NSDictionary *) attribs
+                             maxSize: (NSSize) size;
+-(instancetype) initWithCopiedAttributedString: (NSAttributedString *) string
+                                       maxSize: (NSSize) size;
+@end
+
+@interface NSStringDrawer_Engine : NSObject {
+    NSTextStorage *_textStorage;
+    NSLayoutManager *_layoutManager;
+    NSTextContainer *_textContainer;
+}
+
+- (instancetype) initWithString: (NSString *) string
+                     attributes: (NSDictionary *) attributes
+                        maxSize: (NSSize) size;
+- (instancetype) initWithAttributedString: (NSAttributedString *) string
+                                  maxSize: (NSSize) size;
+- (void) drawAtPoint: (NSPoint) point;
+@end
+
+@implementation NSStringDrawer
+
++ (NSStringDrawer *) sharedStringDrawer {
+    return AKThreadSharedInstance(@"NSStringDrawer");
+}
+
+- (NSStringDrawer *) init {
+    self = [super init];
+    if (self != nil) {
+        _textStorage = [NSTextStorage new];
+        _layoutManager = [NSLayoutManager new];
+        _textContainer = [[NSTextContainer alloc] init];
+        [_textContainer setLineFragmentPadding: 0];
+
+        _cache = [NSCache new];
+        _cache.countLimit = 250;
+
+        _drawCache = [NSCache new];
+        _drawCache.countLimit = 250;
+
+        [_textStorage addLayoutManager: _layoutManager];
+        [_layoutManager addTextContainer: _textContainer];
+    }
+    return self;
+}
+
+- (void) dealloc {
+    [_textStorage release];
+    [_layoutManager release];
+    [_textContainer release];
+    [_cache release];
+    [_drawCache release];
+    [super dealloc];
+}
+
+// The probe key only has to compare equal, so it retains what it was given.
+// The key that stays in the cache copies instead, see initWithCopiedString:.
+- (NSStringDrawer_Engine *) _engineForString: (NSString *) string
+                                  attributes: (NSDictionary *) attributes
+                                     maxSize: (NSSize) maxSize
+{
+    NSStringDrawer_CacheItem* probe = [[NSStringDrawer_CacheItem alloc]
+            initWithString: string
+                attributes: attributes
+                   maxSize: maxSize];
+    NSStringDrawer_Engine* engine = [_drawCache objectForKey: probe];
+    [probe release];
+
+    if (engine != nil)
+        return engine;
+
+    engine = [[[NSStringDrawer_Engine alloc] initWithString: string
+                                                 attributes: attributes
+                                                    maxSize: maxSize]
+            autorelease];
+
+    NSStringDrawer_CacheItem* key = [[NSStringDrawer_CacheItem alloc]
+            initWithCopiedString: string
+                      attributes: attributes
+                         maxSize: maxSize];
+    [_drawCache setObject: engine forKey: key];
+    [key release];
+
+    return engine;
+}
+
+- (NSStringDrawer_Engine *) _engineForAttributedString:
+                                  (NSAttributedString *) string
+                                               maxSize: (NSSize) maxSize
+{
+    NSStringDrawer_CacheItem* probe = [[NSStringDrawer_CacheItem alloc]
+            initWithAttributedString: string
+                             maxSize: maxSize];
+    NSStringDrawer_Engine* engine = [_drawCache objectForKey: probe];
+    [probe release];
+
+    if (engine != nil)
+        return engine;
+
+    engine = [[[NSStringDrawer_Engine alloc] initWithAttributedString: string
+                                                              maxSize: maxSize]
+            autorelease];
+
+    NSStringDrawer_CacheItem* key = [[NSStringDrawer_CacheItem alloc]
+            initWithCopiedAttributedString: string
+                                   maxSize: maxSize];
+    [_drawCache setObject: engine forKey: key];
+    [key release];
+
+    return engine;
+}
+
+- (NSSize) sizeOfString: (NSString *) string
+         withAttributes: (NSDictionary *) attributes
+                 inSize: (NSSize) maxSize
+{
+    if (maxSize.width == NSZeroSize.width &&
+        maxSize.height == NSZeroSize.height)
+        maxSize = NSMakeSize(NSStringDrawerLargeDimension,
+                             NSStringDrawerLargeDimension);
+
+    static NSStringDrawer_CacheItem* fastCacheKey;
+    if (!fastCacheKey)
+        fastCacheKey = [NSStringDrawer_CacheItem alloc];
+    fastCacheKey->_string = string;
+    fastCacheKey->_attributes = attributes;
+    fastCacheKey->_maxSize = maxSize;
+    
+    NSValue* entry = [_cache objectForKey: fastCacheKey];
+    if (entry != nil)
+    {
+        return [entry sizeValue];
+    }
+
+    [_textContainer setContainerSize: maxSize];
+    [_textStorage beginEditing];
+    [_textStorage
+            replaceCharactersInRange: NSMakeRange(0, [_textStorage length])
+                          withString: string];
+    [_textStorage setAttributes: attributes
+                          range: NSMakeRange(0, [_textStorage length])];
+    [_textStorage endEditing];
+    NSSize result = [_layoutManager usedRectForTextContainer: _textContainer].size;
+
+    NSStringDrawer_CacheItem* cacheKey = [[NSStringDrawer_CacheItem alloc]
+            initWithCopiedString: string
+                      attributes: attributes
+                         maxSize: maxSize];
+    [_cache setObject: [NSValue valueWithSize: result]
+              forKey: cacheKey];
+
+    [cacheKey release];
+    return result;
+}
+
+- (void) drawString: (NSString *) string
+        withAttributes: (NSDictionary *) attributes
+                inRect: (NSRect) rect
+{
+    NSStringDrawer_Engine* engine =
+            [self _engineForString: string
+                        attributes: attributes
+                           maxSize: rect.size];
+    [engine drawAtPoint: rect.origin];
+}
+
+- (void) drawString: (NSString *) string
+        withAttributes: (NSDictionary *) attributes
+               atPoint: (NSPoint) point
+                inSize: (NSSize) maxSize
+{
+    if (maxSize.width == NSZeroSize.width &&
+        maxSize.height == NSZeroSize.height)
+        maxSize = NSMakeSize(NSStringDrawerLargeDimension,
+                             NSStringDrawerLargeDimension);
+    NSStringDrawer_Engine* engine =
+            [self _engineForString: string
+                        attributes: attributes
+                           maxSize: maxSize];
+    [engine drawAtPoint: point];
+}
+
+- (NSSize) sizeOfAttributedString: (NSAttributedString *) astring
+                           inSize: (NSSize) maxSize
+{
+    if (maxSize.width == NSZeroSize.width &&
+        maxSize.height == NSZeroSize.height)
+        maxSize = NSMakeSize(NSStringDrawerLargeDimension,
+                             NSStringDrawerLargeDimension);
+
+    static NSStringDrawer_CacheItem* fastCacheKey;
+    if (!fastCacheKey)
+        fastCacheKey = [NSStringDrawer_CacheItem alloc];
+    fastCacheKey->_maxSize = maxSize;
+    fastCacheKey->_attributedString = astring;
+    
+    NSValue* entry = [_cache objectForKey: fastCacheKey];
+    if (entry != nil)
+    {
+        return [entry sizeValue];
+    }
+
+    [_textContainer setContainerSize: maxSize];
+    [_textStorage setAttributedString: astring];
+    NSSize result = [_layoutManager usedRectForTextContainer: _textContainer].size;
+
+    NSStringDrawer_CacheItem* realCacheKey = [[NSStringDrawer_CacheItem alloc]
+            initWithCopiedAttributedString: astring
+                                   maxSize: maxSize];
+    [_cache setObject: [NSValue valueWithSize: result]
+              forKey: realCacheKey];
+
+    [realCacheKey release];
+    return result;
+}
+
+- (void) drawAttributedString: (NSAttributedString *) astring
+                       inRect: (NSRect) rect
+{
+    NSStringDrawer_Engine* engine =
+            [self _engineForAttributedString: astring
+                                     maxSize: rect.size];
+    [engine drawAtPoint: rect.origin];
+}
+
+- (void) drawAttributedString: (NSAttributedString *) astring
+                      atPoint: (NSPoint) point
+                       inSize: (NSSize) maxSize
+{
+    if (maxSize.width == NSZeroSize.width &&
+        maxSize.height == NSZeroSize.height)
+        maxSize = NSMakeSize(NSStringDrawerLargeDimension,
+                             NSStringDrawerLargeDimension);
+    NSStringDrawer_Engine* engine =
+            [self _engineForAttributedString: astring
+                                     maxSize: maxSize];
+    [engine drawAtPoint: point];
+}
+
+- (NSSize) sizeOfAttributedString: (NSAttributedString *) astring
+                    fittingInSize: (NSSize) maxSize
+                    lastLineRange: (NSRange *) lastLine
+                    hasHiddenText: (BOOL *) hasHiddenText
+{
+    return [self sizeOfAttributedString: astring
+                          fittingInSize: maxSize
+                   maximumNumberOfLines: 0
+                          lastLineRange: lastLine
+                          hasHiddenText: hasHiddenText];
+}
+
+- (NSSize) sizeOfAttributedString: (NSAttributedString *) astring
+                    fittingInSize: (NSSize) maxSize
+             maximumNumberOfLines: (NSUInteger) maximumNumberOfLines
+                    lastLineRange: (NSRange *) lastLine
+                    hasHiddenText: (BOOL *) hasHiddenText
+{
+    return [self sizeOfAttributedString: astring
+                          fittingInSize: maxSize
+                   maximumNumberOfLines: maximumNumberOfLines
+                          lastLineRange: lastLine
+                          hasHiddenText: hasHiddenText
+                          numberOfLines: NULL];
+}
+
+- (NSSize) sizeOfAttributedString: (NSAttributedString *) astring
+                    fittingInSize: (NSSize) maxSize
+             maximumNumberOfLines: (NSUInteger) maximumNumberOfLines
+                    lastLineRange: (NSRange *) lastLine
+                    hasHiddenText: (BOOL *) hasHiddenText
+                    numberOfLines: (NSUInteger *) numberOfLines
+{
+    if (lastLine != NULL)
+        *lastLine = NSMakeRange(0, 0);
+    if (hasHiddenText != NULL)
+        *hasHiddenText = NO;
+    if (numberOfLines != NULL)
+        *numberOfLines = 0;
+    if ([astring length] == 0)
+        return NSZeroSize;
+
+    // Lay out with an unlimited height: a container that is too short makes the
+    // layout manager emit a clipped fragment for the line that does not fit.
+    [_textContainer setContainerSize: NSMakeSize(maxSize.width, NSStringDrawerLargeDimension)];
+    [_textStorage setAttributedString: astring];
+    NSRange glyphs = [_layoutManager glyphRangeForTextContainer: _textContainer];
+
+    NSMutableArray *lines = [NSMutableArray array];
+    CGFloat height = 0;
+    NSUInteger index = 0;
+    while (index < glyphs.length) {
+        NSRange lineGlyphs;
+        NSRect fragment = [_layoutManager lineFragmentRectForGlyphAtIndex: index
+                                                           effectiveRange: &lineGlyphs];
+        if ([lines count] > 0 && NSMaxY(fragment) > maxSize.height + 0.01)
+            break;
+        // Each line adds two entries to the array.
+        if (maximumNumberOfLines > 0 && [lines count] / 2 >= maximumNumberOfLines)
+            break;
+        NSRect used = [_layoutManager lineFragmentUsedRectForGlyphAtIndex: index
+                                                           effectiveRange: NULL];
+        NSRange chars = [_layoutManager characterRangeForGlyphRange: lineGlyphs
+                                                   actualGlyphRange: NULL];
+        [lines addObject: [NSValue valueWithRange: chars]];
+        [lines addObject: [NSNumber numberWithDouble: used.size.width]];
+        height = NSMaxY(fragment);
+        index = NSMaxRange(lineGlyphs);
+    }
+
+    NSString *plain = [astring string];
+    NSCharacterSet *spaces = [NSCharacterSet whitespaceCharacterSet];
+    CGFloat width = 0;
+    NSRange last = NSMakeRange(0, 0);
+    for (NSUInteger i = 0; i + 1 < [lines count]; i += 2) {
+        NSRange chars = [[lines objectAtIndex: i] rangeValue];
+        CGFloat lineWidth = [[lines objectAtIndex: i + 1] doubleValue];
+        NSUInteger end = NSMaxRange(chars);
+        BOOL wrapped = end < [plain length];
+        if (wrapped && end > chars.location && [spaces characterIsMember: [plain characterAtIndex: end - 1]]) {
+            while (end > chars.location && [spaces characterIsMember: [plain characterAtIndex: end - 1]])
+                end--;
+            // Measured through the cached size path, which reuses the shared layout.
+            lineWidth = [self sizeOfAttributedString:
+                                [astring attributedSubstringFromRange:
+                                        NSMakeRange(chars.location, end - chars.location)]
+                                              inSize: NSZeroSize].width;
+        }
+        width = MAX(width, lineWidth);
+        last = chars;
+    }
+
+    if (lastLine != NULL)
+        *lastLine = last;
+    if (hasHiddenText != NULL)
+        *hasHiddenText = NSMaxRange(last) < [astring length];
+    if (numberOfLines != NULL)
+        *numberOfLines = [lines count] / 2;
+    return NSMakeSize(width, height);
+}
+
+@end
+
+@implementation NSString (NSStringDrawer)
+
+- (void) _clipAndDrawInRect: (NSRect) rect
+             withAttributes: (NSDictionary *) attributes
+             truncatingTail: (BOOL) truncateTail
+{
+    NSAttributedString *string = [[[NSAttributedString alloc]
+            initWithString: self
+                attributes: attributes] autorelease];
+    [string _clipAndDrawInRect: rect truncatingTail: truncateTail];
+}
+
+// Draw self in the rect, clipped - add ellipsis if needed
+- (void) _clipAndDrawInRect: (NSRect) rect
+             withAttributes: (NSDictionary *) attributes
+{
+    [self _clipAndDrawInRect: rect
+              withAttributes: attributes
+              truncatingTail: YES];
+}
+
+@end
+
+// Shrink candidate ranges inward rather than cutting a surrogate pair or a
+// composed character at the ellipsis boundary. Preserve the original attributes.
+static NSAttributedString *titleSubstring(NSAttributedString *string,
+                                          NSRange range) {
+    NSString *text = [string string];
+    NSUInteger start = range.location;
+    NSUInteger end = NSMaxRange(range);
+    if (start < [text length]) {
+        NSRange cluster = [text rangeOfComposedCharacterSequenceAtIndex: start];
+        if (cluster.location < start)
+            start = NSMaxRange(cluster);
+    }
+    if (end < [text length]) {
+        NSRange cluster = [text rangeOfComposedCharacterSequenceAtIndex: end];
+        if (cluster.location < end)
+            end = cluster.location;
+    }
+    return [string attributedSubstringFromRange:
+            NSMakeRange(start, end > start ? end - start : 0)];
+}
+
+// The string reduced to a single line that fits the width, with an ellipsis in place of the
+// removed characters: at the end (tail), at the start (head) or around the middle. The result
+// always has an ellipsis, so the caller decides whether the string needs one at all. Other line
+// break modes leave the string as it is.
+__attribute__((visibility("hidden"))) NSAttributedString *NSStringDrawerEllipsizedString(
+        NSAttributedString *string, CGFloat width, NSLineBreakMode lineBreakMode) {
+    if ([string length] == 0)
+        return string;
+
+    // Get the attributes of the last character
+    NSDictionary *attributes = [string attributesAtIndex:[string length] - 1 effectiveRange: NULL];
+    NSAttributedString *ellipsis = [[[NSAttributedString alloc] initWithString:@"…" attributes: attributes] autorelease];
+
+    NSInteger left = 0;
+    NSInteger right = [string length] + 1;
+    NSInteger mid;
+
+    NSMutableAttributedString *tmpString = nil;
+
+    // Handle each truncation case separately
+    // Search for the truncation point using binary search (fast approach)
+    switch (lineBreakMode) {
+        case NSLineBreakByTruncatingHead: {
+            while (left + 1 < right) {
+                mid = (left + right) / 2;
+                NSAttributedString *clippedTitle = titleSubstring(string, NSMakeRange([string length] - mid, mid));
+                tmpString = [[[NSMutableAttributedString alloc]
+                    initWithAttributedString:ellipsis] autorelease];
+                [tmpString appendAttributedString:clippedTitle];
+
+                CGSize tmpSize = [tmpString size];
+
+                if (tmpSize.width > width) {
+                    right = mid;
+                } else {
+                    left = mid;
+                }
+            }
+            tmpString = [[[NSMutableAttributedString alloc]
+                initWithAttributedString:ellipsis] autorelease];
+            [tmpString appendAttributedString:titleSubstring(string, NSMakeRange([string length] - left, left))];
+            break;
+        }
+
+        case NSLineBreakByTruncatingMiddle: {
+            while (left + 1 < right) {
+                mid = (left + right) / 2;
+                NSInteger prefixLength = (mid + 1) / 2;
+                NSInteger suffixLength = mid / 2;
+                NSAttributedString *clippedTitle = titleSubstring(string, NSMakeRange(0, prefixLength));
+                NSAttributedString *clippedTail = titleSubstring(string, NSMakeRange([string length] - suffixLength, suffixLength));
+
+                tmpString = [[[NSMutableAttributedString alloc]
+                    initWithAttributedString:clippedTitle] autorelease];
+                [tmpString appendAttributedString:ellipsis];
+                [tmpString appendAttributedString:clippedTail];
+
+                CGSize tmpSize = [tmpString size];
+
+                if (tmpSize.width > width) {
+                    right = mid;
+                } else {
+                    left = mid;
+                }
+            }
+            NSInteger prefixLength = (left + 1) / 2;
+            NSInteger suffixLength = left / 2;
+            NSAttributedString *clippedTitle = titleSubstring(string, NSMakeRange(0, prefixLength));
+            NSAttributedString *clippedTail = titleSubstring(string, NSMakeRange([string length] - suffixLength, suffixLength));
+
+            tmpString = [[[NSMutableAttributedString alloc]
+                initWithAttributedString:clippedTitle] autorelease];
+            [tmpString appendAttributedString:ellipsis];
+            [tmpString appendAttributedString:clippedTail];
+            break;
+        }
+
+        case NSLineBreakByTruncatingTail: {
+            while (left + 1 < right) {
+                mid = (left + right) / 2;
+                NSAttributedString *clippedTitle = titleSubstring(string, NSMakeRange(0, mid));
+                tmpString = [[[NSMutableAttributedString alloc]
+                    initWithAttributedString:clippedTitle] autorelease];
+                [tmpString appendAttributedString:ellipsis];
+
+                CGSize tmpSize = [tmpString size];
+
+                if (tmpSize.width > width) {
+                    right = mid;
+                } else {
+                    left = mid;
+                }
+            }
+            NSAttributedString *clippedTitle = titleSubstring(string, NSMakeRange(0, left));
+            tmpString = [[[NSMutableAttributedString alloc]
+                initWithAttributedString:clippedTitle] autorelease];
+            [tmpString appendAttributedString:ellipsis];
+            break;
+        }
+        default:
+            break;
+    }
+
+    return tmpString != nil ? tmpString : string;
+}
+
+@implementation NSAttributedString (NSStringDrawer)
+
+// Draw self in the rect, clipped - add ellipsis if needed
+
+- (void) _clipAndDrawInRect: (NSRect) rect
+             truncatingTail: (BOOL) truncateTail {
+
+    if (truncateTail) {
+        [self _clipAndDrawInRect: rect
+                   lineBreakMode: NSLineBreakByTruncatingTail];
+    } else {
+        [self _clipAndDrawInRect: rect
+                   lineBreakMode: NSLineBreakByClipping];
+    }
+}
+
+- (void) _clipAndDrawInRect: (NSRect) rect {
+   [self _clipAndDrawInRect: rect truncatingTail: YES];
+}
+
+- (void) _clipAndDrawInRect: (NSRect) rect
+              lineBreakMode: (NSLineBreakMode) lineBreakMode {
+
+    // Get the current graphics context and save its state
+    CGContextRef graphicsPort = NSCurrentGraphicsPort();
+    CGContextSaveGState(graphicsPort);
+
+    // Clip the drawing to the specified rectangle
+    CGContextClipToRect(graphicsPort, rect);
+
+    NSAttributedString *string = self;
+    NSSize size = [string size];
+
+    // Check if the string width is larger than the rect and if truncation is necessary
+    if (size.width > rect.size.width &&
+        [string length] > 0 &&
+        (lineBreakMode == NSLineBreakByTruncatingHead ||
+         lineBreakMode == NSLineBreakByTruncatingMiddle ||
+         lineBreakMode == NSLineBreakByTruncatingTail)) {
+
+        string = NSStringDrawerEllipsizedString(string, rect.size.width, lineBreakMode);
+    }
+
+    [[NSStringDrawer sharedStringDrawer] drawAttributedString:string inRect:rect];
+    CGContextRestoreGState(graphicsPort);
+}
+
+@end
+
+@implementation NSStringDrawer_CacheItem
+-(instancetype) initWithString: (NSString *) string
+     attributes: (NSDictionary *) attribs
+        maxSize: (NSSize) size
+{
+    _string = [string retain];
+    _attributes = [attribs retain];
+    _maxSize = size;
+
+    return self;
+}
+
+-(instancetype) initWithAttributedString: (NSAttributedString *) string
+                                 maxSize: (NSSize) size;
+{
+    _attributedString = [string retain];
+    _maxSize = size;
+
+    return self;
+}
+
+// Keys that stay in a cache have to snapshot what they were given. NSCache
+// retains its keys, so a caller mutating a string it drew with would move a
+// live key out from under its own hash, leaving an entry that can neither be
+// found again nor evicted when the cache trims.
+-(instancetype) initWithCopiedString: (NSString *) string
+                          attributes: (NSDictionary *) attribs
+                             maxSize: (NSSize) size
+{
+    _string = [string copy];
+    _attributes = [attribs copy];
+    _maxSize = size;
+
+    return self;
+}
+
+-(instancetype) initWithCopiedAttributedString: (NSAttributedString *) string
+                                       maxSize: (NSSize) size
+{
+    _attributedString = [string copy];
+    _maxSize = size;
+
+    return self;
+}
+
+- (NSUInteger) hash {
+    NSUInteger h;
+
+    if (_attributedString != nil)
+        h = [_attributedString hash];
+    else
+        h = [_string hash] ^ [_attributes hash];
+
+    return h ^ ((unsigned long)(_maxSize.width * _maxSize.height));
+}
+
+- (BOOL) isEqual: (id) object {
+    if (self == object) {
+        return YES;
+    }
+    if (![object isKindOfClass: [NSStringDrawer_CacheItem class]]) {
+        return NO;
+    }
+    NSStringDrawer_CacheItem *oo = (NSStringDrawer_CacheItem *) object;
+
+    if (!CGSizeEqualToSize(_maxSize, oo->_maxSize))
+        return NO;
+
+    if ((_attributedString == nil) != (oo->_attributedString == nil))
+        return NO;
+
+    if (_attributedString != nil) {
+        if (![_attributedString isEqual: oo->_attributedString])
+            return NO;
+    } else {
+        if (_string != oo->_string && ![_string isEqual: oo->_string])
+            return NO;
+
+        if (_attributes != oo->_attributes &&
+            ![_attributes isEqual: oo->_attributes])
+            return NO;
+    }
+
+    return YES;
+}
+
+- (void) dealloc {
+    [_string release];
+    [_attributes release];
+    [_attributedString release];
+    [super dealloc];
+}
+@end
+
+@implementation NSStringDrawer_Engine
+
+- (void) _setUpWithMaxSize: (NSSize) size {
+    _textStorage = [NSTextStorage new];
+    _layoutManager = [NSLayoutManager new];
+    _textContainer = [[NSTextContainer alloc] init];
+    [_textContainer setLineFragmentPadding: 0];
+
+    [_textStorage addLayoutManager: _layoutManager];
+    [_layoutManager addTextContainer: _textContainer];
+    [_textContainer setContainerSize: size];
+}
+
+- (instancetype) initWithString: (NSString *) string
+                     attributes: (NSDictionary *) attributes
+                        maxSize: (NSSize) size {
+    self = [super init];
+    if (self != nil) {
+        [self _setUpWithMaxSize: size];
+
+        [_textStorage beginEditing];
+        [_textStorage
+                replaceCharactersInRange: NSMakeRange(0, [_textStorage length])
+                              withString: string];
+        [_textStorage setAttributes: attributes
+                              range: NSMakeRange(0, [_textStorage length])];
+        [_textStorage endEditing];
+    }
+    return self;
+}
+
+- (instancetype) initWithAttributedString: (NSAttributedString *) string
+                                  maxSize: (NSSize) size {
+    self = [super init];
+    if (self != nil) {
+        [self _setUpWithMaxSize: size];
+
+        [_textStorage setAttributedString: string];
+    }
+    return self;
+}
+
+- (void) drawAtPoint: (NSPoint) point {
+    NSRange glyphRange =
+            [_layoutManager glyphRangeForTextContainer: _textContainer];
+    [_layoutManager drawBackgroundForGlyphRange: glyphRange
+                                        atPoint: point];
+    [_layoutManager drawGlyphsForGlyphRange: glyphRange atPoint: point];
+}
+
+- (void) dealloc {
+    [_textStorage release];
+    [_layoutManager release];
+    [_textContainer release];
+    [super dealloc];
+}
+
+@end

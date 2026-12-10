@@ -1,0 +1,21 @@
+project(libsecurity_cssm)
+
+add_macos_legacy_lib(security_cssm
+	SOURCES
+		lib/attachfactory.cpp
+		lib/attachment.cpp
+		lib/cspattachment.cpp
+		lib/cssm.cpp
+		lib/cssmcontext.cpp
+		lib/cssmmds.cpp
+		lib/guids.cpp
+		lib/manager.cpp
+		lib/modload_plugin.cpp
+		lib/modload_static.cpp
+		lib/modloader.cpp
+		lib/module.cpp
+		lib/oidsalg.c
+		lib/oidscert.cpp
+		lib/oidscrl.cpp
+		lib/transition.cpp
+)

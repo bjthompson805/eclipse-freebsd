@@ -1,0 +1,1507 @@
+/* Copyright(c)2008 Dan Knapp
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files(the "Software"), to deal in the
+Software without restriction, including without limitation the rights to use,
+copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the
+Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+#import "NSEntityDescription-Private.h"
+#import "NSSQLitePersistentStore.h"
+#import <CoreData/NSMergePolicy.h>
+#import <Foundation/NSComparisonPredicate.h>
+#import <Foundation/NSCompoundPredicate.h>
+#import <Foundation/NSExpression.h>
+#import "NSManagedObject-Private.h"
+#import "NSManagedObjectID-Private.h"
+#import "NSPersistentStoreCoordinator-Private.h"
+#import <CoreData/CoreDataErrors.h>
+#import <CoreData/NSAtomicStore.h>
+#import <CoreData/NSAttributeDescription.h>
+#import <CoreData/NSRelationshipDescription.h>
+#import <CoreData/NSEntityDescription.h>
+#import <CoreData/NSBatchDeleteRequest.h>
+#import <CoreData/NSBatchUpdateRequest.h>
+#import <CoreData/NSFetchRequest.h>
+#import <CoreData/NSPersistentStoreRequest.h>
+#import "NSBatchRequests-Private.h"
+#import <CoreData/NSManagedObject.h>
+#import <CoreData/NSManagedObjectContext.h>
+#import <CoreData/NSManagedObjectModel.h>
+#import <CoreData/NSPersistentStore.h>
+#import <Foundation/NSRaise.h>
+#import <Foundation/NSUndoManager.h>
+
+// QUIRK: several of these notification names and keys have string values that are not spelled
+// like the symbol (for example the "inserted" key and the NSManagingContext...Notification
+// names). Not documented: the headers declare only the symbols. Evidence: black-box observation
+// of the exported constants on macOS 26.7.3 (tier 2); macOS 10.14.4 agrees for the notification
+// names, the inserted and updated keys and the object-ID keys.
+// Test: tests/coredata-context-notification-names.m
+NSString *const NSManagedObjectContextWillSaveNotification =
+        @"NSManagingContextWillSaveChangesNotification";
+NSString *const NSManagedObjectContextDidSaveNotification =
+        @"NSManagingContextDidSaveChangesNotification";
+NSString *const NSManagedObjectContextObjectsDidChangeNotification =
+        @"NSObjectsChangedInManagingContextNotification";
+NSString *const NSManagedObjectContextDidSaveObjectIDsNotification =
+        @"NSManagedObjectContextDidSaveObjectIDsNotification";
+NSString *const NSManagedObjectContextDidMergeChangesObjectIDsNotification =
+        @"NSManagedObjectContextDidMergeChangesObjectIDsNotification";
+
+NSString *const NSInsertedObjectsKey = @"inserted";
+NSString *const NSUpdatedObjectsKey = @"updated";
+NSString *const NSDeletedObjectsKey = @"deleted";
+NSString *const NSRefreshedObjectsKey = @"refreshed";
+NSString *const NSInvalidatedObjectsKey = @"invalidated";
+NSString *const NSInvalidatedAllObjectsKey = @"invalidatedAll";
+
+NSString *const NSInsertedObjectIDsKey = @"inserted_objectIDs";
+NSString *const NSUpdatedObjectIDsKey = @"updated_objectIDs";
+NSString *const NSDeletedObjectIDsKey = @"deleted_objectIDs";
+NSString *const NSRefreshedObjectIDsKey = @"refreshed_objectIDs";
+NSString *const NSInvalidatedObjectIDsKey = @"invalidated_objectIDs";
+
+@interface NSFetchRequest (DarlingEntityLookup)
+- (NSEntityDescription *) _entityIfKnown;
+@end
+
+@interface NSAtomicStore (private)
+- (void) _uniqueObjectID: (NSManagedObjectID *) objectID;
+@end
+
+static char ContextQueueKey;
+
+
+// The userInfo of the change and save notifications: only the kinds of change that occurred have a
+// key.
+//
+// QUIRK: the keys of kinds without any object are absent rather than mapped to empty sets. macOS
+// 10.14 differs for the save notification only (its inserted and updated keys are always present,
+// possibly empty); the form of the change notification and of the later systems is followed.
+// Not documented. Evidence: black-box observation on macOS 10.14.4 and 26.7.3 (tier 2).
+// Test: tests/coredata-child-context.m (the change notification's keys)
+static NSDictionary *_DarlingChangeNotificationInfo(NSSet *inserted, NSSet *updated, NSSet *deleted, NSSet *refreshed) {
+    NSMutableDictionary *info = [NSMutableDictionary dictionary];
+
+    if ([inserted count])
+        [info setObject: [NSSet setWithSet: inserted] forKey: NSInsertedObjectsKey];
+    if ([updated count])
+        [info setObject: [NSSet setWithSet: updated] forKey: NSUpdatedObjectsKey];
+    if ([deleted count])
+        [info setObject: [NSSet setWithSet: deleted] forKey: NSDeletedObjectsKey];
+    if ([refreshed count])
+        [info setObject: [NSSet setWithSet: refreshed] forKey: NSRefreshedObjectsKey];
+    return info;
+}
+
+// Evaluates fetch predicates in memory against the managed objects. Stores that run fetches as
+// SQL treat a comparison with a missing (nil) value as unknown, so a row whose value is nil
+// matches neither the predicate nor its negation; that is reproduced here for SQLite stores.
+//
+// QUIRK: for SQLite stores a nil value compared with a non-nil value by ==, !=, <, <=, >, >=, IN
+// or BETWEEN is neither true nor false (negations do not match either), while the string
+// operators (BEGINSWITH, CONTAINS, LIKE, ...) simply do not match, so their negations do.
+// Not documented. Evidence: black-box observation on macOS 10.14.4 and 26.7.3 (tier 2).
+// Test: tests/coredata-fetch-predicates.m (the nil-title and nil-writer cases)
+typedef enum { DarlingPredicateFalse = 0, DarlingPredicateTrue = 1, DarlingPredicateUnknown = 2 } DarlingPredicateResult;
+
+static DarlingPredicateResult _DarlingPredicateMatches(NSPredicate *predicate, NSManagedObject *object, BOOL sqlNulls) {
+    if (!sqlNulls)
+        return [predicate evaluateWithObject: object] ? DarlingPredicateTrue : DarlingPredicateFalse;
+
+    if ([predicate isKindOfClass: [NSCompoundPredicate class]]) {
+        NSCompoundPredicate *compound = (NSCompoundPredicate *) predicate;
+        NSCompoundPredicateType type = [compound compoundPredicateType];
+        BOOL sawUnknown = NO;
+
+        for (NSPredicate *sub in [compound subpredicates]) {
+            DarlingPredicateResult result = _DarlingPredicateMatches(sub, object, sqlNulls);
+
+            if (type == NSNotPredicateType) {
+                if (result == DarlingPredicateUnknown)
+                    return DarlingPredicateUnknown;
+                return result == DarlingPredicateTrue ? DarlingPredicateFalse : DarlingPredicateTrue;
+            }
+            if (result == DarlingPredicateUnknown)
+                sawUnknown = YES;
+            else if (type == NSAndPredicateType && result == DarlingPredicateFalse)
+                return DarlingPredicateFalse;
+            else if (type == NSOrPredicateType && result == DarlingPredicateTrue)
+                return DarlingPredicateTrue;
+        }
+        if (type == NSNotPredicateType)
+            return DarlingPredicateTrue;
+        if (sawUnknown)
+            return DarlingPredicateUnknown;
+        return type == NSAndPredicateType ? DarlingPredicateTrue : DarlingPredicateFalse;
+    }
+
+    if ([predicate isKindOfClass: [NSComparisonPredicate class]]) {
+        NSComparisonPredicate *comparison = (NSComparisonPredicate *) predicate;
+
+        switch ([comparison predicateOperatorType]) {
+        case NSEqualToPredicateOperatorType:
+        case NSNotEqualToPredicateOperatorType:
+        case NSLessThanPredicateOperatorType:
+        case NSLessThanOrEqualToPredicateOperatorType:
+        case NSGreaterThanPredicateOperatorType:
+        case NSGreaterThanOrEqualToPredicateOperatorType:
+        case NSInPredicateOperatorType:
+        case NSBetweenPredicateOperatorType:
+            if ([comparison comparisonPredicateModifier] == NSDirectPredicateModifier) {
+                id left = [[comparison leftExpression] expressionValueWithObject: object context: nil];
+                id right = [[comparison rightExpression] expressionValueWithObject: object context: nil];
+
+                if ((left == nil || left == [NSNull null]) && right != nil && right != [NSNull null])
+                    return DarlingPredicateUnknown;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    return [predicate evaluateWithObject: object] ? DarlingPredicateTrue : DarlingPredicateFalse;
+}
+
+// The target of the undo actions the context records. It is not the context: an undo manager that
+// retains its targets (the tree's Foundation does today) would own a context that owns the
+// manager, and one that keeps an unowned reference (the documented contract) would need the
+// context to outlive its actions. This object carries no reference to the context, is owned by it,
+// and is what the context removes its actions by, so no action can outlive it. The objects it
+// acts on lead back to their context.
+@interface DarlingContextUndoTarget : NSObject
+- (void) undoChange: (NSDictionary *) change;
+- (void) undoInsert: (NSManagedObject *) object;
+- (void) redoInsert: (NSManagedObject *) object;
+- (void) undoDelete: (NSManagedObject *) object;
+- (void) redoDelete: (NSManagedObject *) object;
+@end
+
+@interface NSManagedObjectContext (DarlingUndo)
+- (void) _undoInsertOfObject: (NSManagedObject *) object;
+- (void) _redoInsertOfObject: (NSManagedObject *) object;
+- (void) _undoDeleteOfObject: (NSManagedObject *) object;
+- (void) _redoDeleteOfObject: (NSManagedObject *) object;
+- (void) _objectDidChangeThroughUndo: (NSManagedObject *) object;
+@end
+
+@implementation DarlingContextUndoTarget
+
+- (void) undoChange: (NSDictionary *) change {
+    id object = [change objectForKey: @"object"];
+    id value = [change objectForKey: @"value"];
+
+    [object setValue: (value == [NSNull null] ? nil : value) forKey: [change objectForKey: @"key"]];
+    [[object managedObjectContext] _objectDidChangeThroughUndo: object];
+}
+
+- (void) undoInsert: (NSManagedObject *) object { [[object managedObjectContext] _undoInsertOfObject: object]; }
+- (void) redoInsert: (NSManagedObject *) object { [[object managedObjectContext] _redoInsertOfObject: object]; }
+- (void) undoDelete: (NSManagedObject *) object { [[object managedObjectContext] _undoDeleteOfObject: object]; }
+- (void) redoDelete: (NSManagedObject *) object { [[object managedObjectContext] _redoDeleteOfObject: object]; }
+
+@end
+
+@implementation NSManagedObjectContext
+
+- init {
+    return [self initWithConcurrencyType:NSConfinementConcurrencyType];
+}
+
+- (instancetype)initWithConcurrencyType:(NSManagedObjectContextConcurrencyType)type {
+    self = [super init];
+    if (!self)
+        return nil;
+    if (type > NSMainQueueConcurrencyType) {
+        [self release];
+        [NSException raise:NSInvalidArgumentException format:@"Invalid context concurrency type"];
+        return nil;
+    }
+    _concurrencyType = type;
+    if (type == NSPrivateQueueConcurrencyType) {
+        _contextQueue = dispatch_queue_create("org.darling.CoreData.context", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_set_specific(_contextQueue, &ContextQueueKey, self, NULL);
+    } else if (type == NSMainQueueConcurrencyType) {
+        _contextQueue = dispatch_get_main_queue();
+        dispatch_retain(_contextQueue);
+    }
+    [NSMergePolicy class];
+    _mergePolicy = [NSErrorMergePolicy retain];
+    _pendingInserted = [NSMutableSet new];
+    _pendingUpdated = [NSMutableSet new];
+    _pendingDeleted = [NSMutableSet new];
+    _pendingRefreshed = [NSMutableSet new];
+    _lock = [[NSLock alloc] init];
+    _storeCoordinator = nil;
+    // QUIRK: a new context has an undo manager. Evidence: black-box observation on macOS 10.14.4
+    // (tier 2): undoManager is not nil and groups by event; macOS 26.7.3 answers nil. The older
+    // behaviour is kept (widest). Test: tests/coredata-context-undo.m, "default undo manager".
+    _undoManager = [[NSUndoManager alloc] init];
+    _undoTarget = [[DarlingContextUndoTarget alloc] init];
+    _registeredObjects = [[NSMutableSet alloc] init];
+    _insertedObjects = [[NSMutableSet alloc] init];
+    _updatedObjects = [[NSMutableSet alloc] init];
+    _deletedObjects = [[NSMutableSet alloc] init];
+
+    _objectIdToObject = NSCreateMapTable(NSObjectMapKeyCallBacks,
+                                         NSObjectMapValueCallBacks, 0);
+    _requestedProcessPendingChanges = NO;
+    return self;
+}
+
+- (NSManagedObjectContextConcurrencyType)concurrencyType {
+    return _concurrencyType;
+}
+
+- (BOOL)_isOnContextQueue {
+    return (_concurrencyType == NSMainQueueConcurrencyType && [NSThread isMainThread]) ||
+           dispatch_get_specific(&ContextQueueKey) == self;
+}
+
+- (void)performBlock:(void (^)(void))block {
+    if (!_contextQueue)
+        [NSException raise:NSInvalidArgumentException format:@"A queue-based context is required"];
+    dispatch_async(_contextQueue, ^{
+        @autoreleasepool {
+            block();
+            [self processPendingChanges];
+        }
+    });
+}
+
+- (void)performBlockAndWait:(void (^)(void))block {
+    if (!_contextQueue)
+        [NSException raise:NSInvalidArgumentException format:@"A queue-based context is required"];
+    void (^work)(void) = ^{
+        @autoreleasepool {
+            block();
+            [self processPendingChanges];
+        }
+    };
+    if ([self _isOnContextQueue])
+        work();
+    else
+        dispatch_sync(_contextQueue, work);
+}
+
+- (void) dealloc {
+    if (_contextQueue)
+        dispatch_release(_contextQueue);
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [_storeCoordinator release];
+    [_parentContext release];
+    [_name release];
+    [_pendingRefreshed release];
+    [_undoManager removeAllActionsWithTarget: _undoTarget];
+    [_undoManager release];
+    [_undoTarget release];
+    [_registeredObjects release];
+    [_insertedObjects release];
+    [_updatedObjects release];
+    [_deletedObjects release];
+    [_pendingInserted release];
+    [_pendingUpdated release];
+    [_pendingDeleted release];
+    [_mergePolicy release];
+    [_lock release];
+    NSFreeMapTable(_objectIdToObject);
+    [super dealloc];
+}
+
+- (NSPersistentStoreCoordinator *) persistentStoreCoordinator {
+    return [self _coordinator];
+}
+
+- (NSUndoManager *) undoManager {
+    return _undoManager;
+}
+
+- (BOOL) retainsRegisteredObjects {
+    return _retainsRegisteredObjects;
+}
+
+- (BOOL) propagatesDeletesAtEndOfEvent {
+    return _propagatesDeletesAtEndOfEvent;
+}
+
+- (NSTimeInterval) stalenessInterval {
+    return _stalenessInterval;
+}
+
+- mergePolicy {
+    return _mergePolicy;
+}
+
+- (BOOL)automaticallyMergesChangesFromParent { return _automaticallyMergesChangesFromParent; }
+- (void)setAutomaticallyMergesChangesFromParent:(BOOL)value { _automaticallyMergesChangesFromParent = value; }
+
+- (void)_siblingDidSave:(NSNotification *)notification {
+    NSManagedObjectContext *source = [notification object];
+    if (source == self || !_automaticallyMergesChangesFromParent) return;
+    // A child context follows its parent's saves only; contexts with a coordinator follow the
+    // saves of other contexts of that coordinator that reach the store (not those of child contexts).
+    if (_parentContext != nil) {
+        if (source != _parentContext) return;
+    } else if ([source parentContext] != nil || [source persistentStoreCoordinator] != _storeCoordinator) return;
+    if (_contextQueue) {
+        // The object IDs are read here, on the posting thread, as before; the queue gets IDs only.
+        NSMutableDictionary *info = [NSMutableDictionary dictionary];
+
+        for (NSString *key in @[NSInsertedObjectsKey, NSUpdatedObjectsKey, NSDeletedObjectsKey]) {
+            NSMutableSet *ids = [NSMutableSet set];
+
+            for (NSManagedObject *object in [[notification userInfo] objectForKey: key])
+                [ids addObject: [object objectID]];
+            [info setObject: ids forKey: key];
+        }
+
+        NSNotification *snapshot = [NSNotification notificationWithName: [notification name] object: source userInfo: info];
+
+        [self performBlock: ^{ [self mergeChangesFromContextDidSaveNotification: snapshot]; }];
+    } else
+        [self mergeChangesFromContextDidSaveNotification: notification];
+}
+
+// Documented: objects updated in the other context are refreshed and newly inserted ones are
+// faulted in; deleted ones are deleted. The header makes the caller responsible for the thread
+// safety of the receiver, so this runs on the calling thread. The notification is posted before the
+// call returns. The sets of the notification hold the managed objects of the saving context; this
+// also takes their object IDs, as the automatic merge passes them on (macOS refuses them).
+// Observed on macOS 10.14.4 and 26.7.3 (probe mrg1.m of batch11b): an object the saving context
+// deleted becomes a pending delete of the receiver (in deletedObjects, still registered, removed
+// by the next save) also when the receiver has changed it; an object the receiver deleted stays
+// deleted and takes the values of an update; the receiver's own changes to an updated object stay
+// on top of the refreshed values; a notification without user info changes nothing.
+- (void) mergeChangesFromContextDidSaveNotification: (NSNotification *) notification {
+    NSMutableDictionary *identifiers = [NSMutableDictionary dictionary];
+    for (NSString *key in @[NSInsertedObjectsKey, NSUpdatedObjectsKey, NSDeletedObjectsKey]) {
+        NSMutableArray *ids = [NSMutableArray array];
+        for (id object in [[notification userInfo] objectForKey:key]) [ids addObject:[object isKindOfClass:[NSManagedObjectID class]] ? object : [object objectID]];
+        [identifiers setObject:ids forKey:key];
+    }
+    _mergingChanges = YES;
+    @try {
+        for (NSManagedObjectID *objectID in [identifiers objectForKey:NSUpdatedObjectsKey]) {
+            NSManagedObject *object = [self objectRegisteredForID:objectID];
+            if (object) {
+                [object _mergeCommittedValues];
+                [_pendingRefreshed addObject:object];
+            }
+        }
+        for (NSManagedObjectID *objectID in [identifiers objectForKey:NSInsertedObjectsKey]) {
+            NSManagedObject *object = [self objectWithID:objectID];
+            [_pendingInserted addObject:object];
+        }
+        for (NSManagedObjectID *objectID in [identifiers objectForKey:NSDeletedObjectsKey]) {
+            NSManagedObject *object = [self objectRegisteredForID:objectID];
+            if (object && ![_deletedObjects containsObject:object])
+                [self _markDeleted:object];
+        }
+    } @finally { _mergingChanges = NO; }
+    [self processPendingChanges];
+}
+
+// The coordinator the context works on: its own, or the one of the root of its parent chain.
+- (NSPersistentStoreCoordinator *) _coordinator {
+    return _parentContext != nil ? [_parentContext _coordinator] : _storeCoordinator;
+}
+
+// Runs the block on the context's own queue and waits for it.
+- (void) _performSync: (void (^)(void)) block {
+    if (_contextQueue == NULL || [self _isOnContextQueue])
+        block();
+    else
+        dispatch_sync(_contextQueue, ^{ @autoreleasepool { block(); } });
+}
+
+- (NSManagedObjectContext *) parentContext {
+    return _parentContext;
+}
+
+- (void) setParentContext: (NSManagedObjectContext *) parent {
+    if (parent == nil)
+        [NSException raise: NSInvalidArgumentException
+                    format: @"Parent NSManagedObjectContext must not be nil."];
+    if (_storeCoordinator != nil || _parentContext != nil)
+        [NSException raise: NSInternalInconsistencyException
+                    format: @"Context already has a coordinator;  cannot replace."];
+    _parentContext = [parent retain];
+    [[NSNotificationCenter defaultCenter] addObserver: self
+                                             selector: @selector(_siblingDidSave:)
+                                                 name: NSManagedObjectContextDidSaveNotification
+                                               object: nil];
+}
+
+- (NSString *) name {
+    return _name;
+}
+
+- (void) setName: (NSString *) value {
+    value = [value copy];
+    [_name release];
+    _name = value;
+}
+
+// The values (committed ones with the pending changes laid over them) a child context starts
+// from for an object of this context; nil if this context does not know the object.
+- (NSDictionary *) _snapshotForObjectID: (NSManagedObjectID *) objectID {
+    __block NSDictionary *result = nil;
+
+    [self _performSync: ^{
+        NSManagedObject *object = [self objectRegisteredForID: objectID];
+
+        if (object == nil && ![objectID isTemporaryID])
+            object = [self objectWithID: objectID];
+        if (object != nil) {
+            NSMutableDictionary *values = [NSMutableDictionary dictionaryWithDictionary: [object _committedValues]];
+            NSDictionary *changed = [object changedValues];
+
+            for (NSString *key in changed) {
+                id value = [changed objectForKey: key];
+
+                if (value == [NSNull null])
+                    [values removeObjectForKey: key];
+                else
+                    [values setObject: value forKey: key];
+            }
+            result = [values retain];
+        }
+    }];
+    return [result autorelease];
+}
+
+- (void) persistentStoresDidChange: (NSNotification *) note {
+    NSArray *stores =
+            [[note userInfo] objectForKey: NSRemovedPersistentStoresKey];
+
+    for (NSPersistentStore *store in stores) {
+        NSArray *allObjects = NSAllMapTableValues(_objectIdToObject);
+
+        for (NSManagedObject *check in allObjects) {
+            NSManagedObjectID *objectID = [check objectID];
+
+            if ([objectID persistentStore] == store) {
+
+                NSEntityDescription *entity = [check entity];
+                NSArray *properties = [[entity propertiesByName] allKeys];
+
+                for (NSString *key in properties)
+                    [check removeObserver: self forKeyPath: key];
+
+                [_registeredObjects removeObject: check];
+                [_insertedObjects removeObject: check];
+                [_updatedObjects removeObject: check];
+                [_deletedObjects removeObject: check];
+                NSMapRemove(_objectIdToObject, objectID);
+            }
+        }
+    }
+}
+
+- (void) setPersistentStoreCoordinator: (NSPersistentStoreCoordinator *) value {
+    if (_parentContext != nil)
+        [NSException raise: NSInternalInconsistencyException
+                    format: @"Context already has a coordinator;  cannot replace."];
+    if (_contextQueue && ![self _isOnContextQueue]) {
+        [self performBlockAndWait:^{ [self setPersistentStoreCoordinator:value]; }];
+        return;
+    }
+    if (_storeCoordinator != nil) {
+        [[NSNotificationCenter defaultCenter]
+                removeObserver: self
+                          name: NSPersistentStoreCoordinatorStoresDidChangeNotification
+                        object: _storeCoordinator];
+    }
+
+    value = [value retain];
+    [_storeCoordinator release];
+    _storeCoordinator = value;
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:NSManagedObjectContextDidSaveNotification object:nil];
+    if (value) [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(_siblingDidSave:) name:NSManagedObjectContextDidSaveNotification object:nil];
+
+    if (_storeCoordinator != nil) {
+        [[NSNotificationCenter defaultCenter]
+                addObserver: self
+                   selector: @selector(persistentStoresDidChange:)
+                       name: NSPersistentStoreCoordinatorStoresDidChangeNotification
+                     object: _storeCoordinator];
+    }
+}
+
+- (void) setUndoManager: (NSUndoManager *) value {
+    if (_contextQueue && ![self _isOnContextQueue]) {
+        [self performBlockAndWait:^{ [self setUndoManager:value]; }];
+        return;
+    }
+    if (value == _undoManager)
+        return;
+    value = [value retain];
+    [_undoManager removeAllActionsWithTarget: _undoTarget];
+    [_undoManager release];
+    _undoManager = value;
+}
+
+- (void) setRetainsRegisteredObjects: (BOOL) value {
+    if (_contextQueue && ![self _isOnContextQueue]) {
+        [self performBlockAndWait:^{ [self setRetainsRegisteredObjects:value]; }];
+        return;
+    }
+    _retainsRegisteredObjects = value;
+    // FIXME: actually release/retain if needed
+    NSUnimplementedMethod();
+}
+
+- (void) setPropagatesDeletesAtEndOfEvent: (BOOL) value {
+    if (_contextQueue && ![self _isOnContextQueue]) {
+        [self performBlockAndWait:^{ [self setPropagatesDeletesAtEndOfEvent:value]; }];
+        return;
+    }
+    _propagatesDeletesAtEndOfEvent = value;
+}
+
+- (void) setStalenessInterval: (NSTimeInterval) value {
+    if (_contextQueue && ![self _isOnContextQueue]) {
+        [self performBlockAndWait:^{ [self setStalenessInterval:value]; }];
+        return;
+    }
+    _stalenessInterval = value;
+}
+
+- (void) setMergePolicy: value {
+    if (_contextQueue && ![self _isOnContextQueue]) {
+        [self performBlockAndWait:^{ [self setMergePolicy:value]; }];
+        return;
+    }
+    value = [value retain];
+    [_mergePolicy release];
+    _mergePolicy = value;
+}
+
+- (NSSet *) registeredObjects {
+    return _registeredObjects;
+}
+
+- (NSSet *) insertedObjects {
+    return _insertedObjects;
+}
+
+- (NSSet *) updatedObjects {
+    return _updatedObjects;
+}
+
+- (NSSet *) deletedObjects {
+    return _deletedObjects;
+}
+
+- (void) _setHasChanges: (BOOL) value {
+    _hasChanges = value;
+}
+
+- (BOOL) hasChanges {
+    return _hasChanges;
+}
+
+- (void) lock {
+    [_lock lock];
+}
+
+- (void) unlock {
+    [_lock unlock];
+}
+
+- (BOOL) tryLock {
+    return [_lock tryLock];
+}
+
+// Documented: sends undo to the context's undo manager. The context records there the changes of
+// attribute values (see observeValueForKeyPath:ofObject:change:context:), insertions and deletions
+// of objects; an undo sets the previous value again, drops an insertion or restores a deleted
+// object, and records the inverse, which redo applies. Observed on macOS 10.14.4 and 26.7.3 (probe
+// und1.m of batch11b): a save does not end the history, a rollback does; undoing every change of
+// an object leaves it not updated (and the context without changes); the history is the manager's
+// to keep, so a manager shared with other targets keeps their actions.
+- (void) undo {
+    if (_contextQueue && ![self _isOnContextQueue]) {
+        [self performBlockAndWait: ^{ [self undo]; }];
+        return;
+    }
+    [_undoManager undo];
+}
+
+- (void) redo {
+    if (_contextQueue && ![self _isOnContextQueue]) {
+        [self performBlockAndWait: ^{ [self redo]; }];
+        return;
+    }
+    [_undoManager redo];
+}
+
+// The documentation says every managed object of the context is forgotten and the context
+// returns to its base state. Observed on macOS 10.14.4 and 26.7.3 (black-box, tier 2): the pending
+// changes and the undo stack are dropped, and reset posts one
+// NSManagedObjectContextObjectsDidChangeNotification at once (also for a context with no objects)
+// whose user info holds NSInvalidatedAllObjectsKey: an array of the object ids the context had
+// registered. Not touched: the objects themselves, which the documentation tells the caller to
+// discard. Test: coredata-context-reset.
+- (void) reset {
+    NSMutableArray *invalidated = [NSMutableArray array];
+    for (NSManagedObject *object in [_registeredObjects allObjects]) {
+        [invalidated addObject: [object objectID]];
+        for (NSString *key in [[[object entity] propertiesByName] allKeys])
+            [object removeObserver: self forKeyPath: key];
+    }
+    [_registeredObjects removeAllObjects];
+    NSResetMapTable(_objectIdToObject);
+    [_insertedObjects removeAllObjects];
+    [_updatedObjects removeAllObjects];
+    [_deletedObjects removeAllObjects];
+    [_pendingInserted removeAllObjects];
+    [_pendingUpdated removeAllObjects];
+    [_pendingDeleted removeAllObjects];
+    [_pendingRefreshed removeAllObjects];
+    _hasChanges = NO;
+    [_undoManager removeAllActions];
+
+    [[NSNotificationCenter defaultCenter]
+            postNotificationName: NSManagedObjectContextObjectsDidChangeNotification
+                          object: self
+                        userInfo: [NSDictionary dictionaryWithObject: invalidated
+                                                              forKey: NSInvalidatedAllObjectsKey]];
+}
+
+- (void)rollback {
+    for (NSManagedObject *object in _registeredObjects) [object _discardPendingValues];
+    for (NSManagedObject *object in _insertedObjects) {
+        for (NSString *key in [[[object entity] propertiesByName] allKeys]) [object removeObserver:self forKeyPath:key];
+        [_registeredObjects removeObject:object];
+        NSMapRemove(_objectIdToObject, [object objectID]);
+    }
+    [_insertedObjects removeAllObjects]; [_updatedObjects removeAllObjects]; [_deletedObjects removeAllObjects];
+    [_pendingInserted removeAllObjects]; [_pendingUpdated removeAllObjects]; [_pendingDeleted removeAllObjects];
+    _hasChanges = NO;
+    [_undoManager removeAllActionsWithTarget: _undoTarget];
+}
+
+- (NSAtomicStoreCacheNode *) _cacheNodeForObjectID:
+        (NSManagedObjectID *) objectID
+{
+    NSAtomicStore *store = (NSAtomicStore *) [[self _coordinator]
+            _persistentStoreForObjectID: objectID];
+
+    return [store cacheNodeForObjectID: objectID];
+}
+
+- (NSManagedObject *) objectRegisteredForID: (NSManagedObjectID *) objectID {
+    return NSMapGet(_objectIdToObject, objectID);
+}
+
+- (void) _registerObject: (NSManagedObject *) object {
+    [_registeredObjects addObject: object];
+    NSMapInsert(_objectIdToObject, [object objectID], object);
+
+    NSEntityDescription *entity = [object entity];
+    NSDictionary *propsByName = [entity propertiesByName];
+    NSArray *properties = [propsByName allKeys];
+
+    for (NSString *key in properties) {
+        [object addObserver: self
+                 forKeyPath: key
+                    options: NSKeyValueObservingOptionNew |
+                             NSKeyValueObservingOptionOld
+                    context: nil];
+    }
+}
+
+- (NSManagedObject *) objectWithID: (NSManagedObjectID *) objectID {
+    NSManagedObject *result = NSMapGet(_objectIdToObject, objectID);
+
+    if (result == nil) {
+        result = [[[NSManagedObject alloc] initWithObjectID: objectID
+                                       managedObjectContext: self] autorelease];
+        NSMapInsert(_objectIdToObject, objectID, result);
+        [self _registerObject: result];
+    }
+
+    return result;
+}
+
+// Predicates may compare against object IDs (a relationship or SELF with an NSManagedObjectID, or
+// a collection of them); evaluation works on objects, so those constants become the objects.
+- (id) _valueByResolvingObjectIDs: (id) value {
+    if ([value isKindOfClass: [NSManagedObjectID class]])
+        return [self objectWithID: value];
+    if ([value isKindOfClass: [NSArray class]] || [value isKindOfClass: [NSSet class]]) {
+        NSMutableArray *resolved = [NSMutableArray array];
+        BOOL changed = NO;
+
+        for (id item in value) {
+            id replacement = [self _valueByResolvingObjectIDs: item];
+            changed = changed || replacement != item;
+            [resolved addObject: replacement];
+        }
+        if (!changed)
+            return value;
+        return [value isKindOfClass: [NSSet class]] ? (id) [NSSet setWithArray: resolved] : (id) resolved;
+    }
+    return value;
+}
+
+- (NSPredicate *) _predicateByResolvingObjectIDs: (NSPredicate *) predicate {
+    if ([predicate isKindOfClass: [NSCompoundPredicate class]]) {
+        NSCompoundPredicate *compound = (NSCompoundPredicate *) predicate;
+        NSMutableArray *subpredicates = [NSMutableArray array];
+
+        for (NSPredicate *sub in [compound subpredicates])
+            [subpredicates addObject: [self _predicateByResolvingObjectIDs: sub]];
+        return [[[NSCompoundPredicate alloc] initWithType: [compound compoundPredicateType]
+                                            subpredicates: subpredicates] autorelease];
+    }
+    if ([predicate isKindOfClass: [NSComparisonPredicate class]]) {
+        NSComparisonPredicate *comparison = (NSComparisonPredicate *) predicate;
+        NSExpression *sides[2] = { [comparison leftExpression], [comparison rightExpression] };
+        BOOL changed = NO;
+
+        for (int i = 0; i < 2; i++) {
+            if ([sides[i] expressionType] == NSConstantValueExpressionType) {
+                id value = [sides[i] constantValue];
+                id resolved = [self _valueByResolvingObjectIDs: value];
+
+                if (resolved != value) {
+                    sides[i] = [NSExpression expressionForConstantValue: resolved];
+                    changed = YES;
+                }
+            }
+        }
+        if (changed) {
+            return [[[NSComparisonPredicate alloc]
+                    initWithLeftExpression: sides[0]
+                           rightExpression: sides[1]
+                                  modifier: [comparison comparisonPredicateModifier]
+                                      type: [comparison predicateOperatorType]
+                                   options: [comparison options]] autorelease];
+        }
+    }
+    return predicate;
+}
+
+- (NSArray *) executeFetchRequest: (NSFetchRequest *) fetchRequest
+                            error: (NSError **) error
+{
+    NSEntityDescription *requestedEntity = [fetchRequest _entityIfKnown];
+    if (!requestedEntity) requestedEntity = [[[[self _coordinator] managedObjectModel] entitiesByName] objectForKey:[fetchRequest entityName]];
+    BOOL supported = requestedEntity && [[[[self _coordinator] managedObjectModel] entities] containsObject:requestedEntity] &&
+        [fetchRequest resultType] == NSManagedObjectResultType &&
+        [fetchRequest includesPendingChanges] && ![fetchRequest returnsDistinctResults] && ![[fetchRequest propertiesToFetch] count] && ![[fetchRequest relationshipKeyPathsForPrefetching] count];
+    for (NSSortDescriptor *descriptor in [fetchRequest sortDescriptors]) {
+        NSAttributeDescription *attribute = [[requestedEntity attributesByName] objectForKey:[descriptor key]];
+        NSAttributeType type = [attribute attributeType];
+        BOOL comparable = type == NSStringAttributeType || type == NSDateAttributeType ||
+            type == NSInteger16AttributeType || type == NSInteger32AttributeType || type == NSInteger64AttributeType ||
+            type == NSFloatAttributeType || type == NSDoubleAttributeType || type == NSBooleanAttributeType;
+        supported = supported && attribute && comparable && [descriptor selector] == @selector(compare:);
+    }
+    if (!supported) {
+        if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSPersistentStoreOperationError userInfo:nil];
+        return nil;
+    }
+    NSArray *affectedStores = [fetchRequest affectedStores];
+
+    if (affectedStores == nil)
+        affectedStores = [[self _coordinator] persistentStores];
+
+    NSMutableSet *resultSet = [NSMutableSet set];
+
+    for (NSManagedObject *check in _registeredObjects) {
+        NSEntityDescription *entity = [check entity];
+
+        if ([entity _isKindOfEntity: requestedEntity]) {
+            if (![_deletedObjects containsObject: check]) {
+                if ([affectedStores count] == 0 ||
+                    [[check objectID] persistentStore] == nil ||
+                    [affectedStores containsObject: [[check objectID]
+                                                            persistentStore]]) {
+                    [resultSet addObject: check];
+                }
+            }
+        }
+    }
+
+    for (NSManagedObject *check in _insertedObjects) {
+        NSEntityDescription *entity = [check entity];
+
+        if ([entity _isKindOfEntity: requestedEntity]) {
+            if (![_deletedObjects containsObject: check]) {
+                if ([affectedStores count] == 0 ||
+                    [[check objectID] persistentStore] == nil ||
+                    [affectedStores containsObject: [[check objectID]
+                                                            persistentStore]]) {
+                    [resultSet addObject: check];
+                }
+            }
+        }
+    }
+
+    if (_parentContext != nil) {
+        // The parent's objects (with its unsaved changes) are what this context sees besides
+        // its own changes.
+        NSFetchRequest *parentFetch = [[[NSFetchRequest alloc] init] autorelease];
+        __block NSArray *parentIDs = nil;
+        __block NSError *parentError = nil;
+
+        [parentFetch setEntity: requestedEntity];
+        [parentFetch setAffectedStores: [fetchRequest affectedStores]];
+        [_parentContext _performSync: ^{
+            NSArray *found = [_parentContext executeFetchRequest: parentFetch error: &parentError];
+            NSMutableArray *ids = [NSMutableArray array];
+
+            for (NSManagedObject *object in found)
+                [ids addObject: [object objectID]];
+            parentIDs = found != nil ? [ids retain] : nil;
+            [parentError retain];
+        }];
+        [parentIDs autorelease];
+        [parentError autorelease];
+        if (parentIDs == nil) {
+            if (error) *error = parentError;
+            return nil;
+        }
+        for (NSManagedObjectID *checkID in parentIDs) {
+            NSManagedObject *check = [self objectWithID: checkID];
+
+            if (![_deletedObjects containsObject: check])
+                [resultSet addObject: check];
+        }
+    }
+
+    for (NSAtomicStore *store in (_parentContext != nil ? @[] : affectedStores)) {
+        NSSet *nodes = [store cacheNodes];
+
+        for (NSAtomicStoreCacheNode *node in nodes) {
+            NSManagedObjectID *checkID = [node objectID];
+            NSEntityDescription *entity = [checkID entity];
+
+            if ([entity _isKindOfEntity: requestedEntity]) {
+                NSManagedObject *check = [self objectWithID: checkID];
+
+                if (![_deletedObjects containsObject: check]) {
+                    [resultSet addObject: check];
+                }
+            }
+        }
+    }
+
+    NSMutableArray *result =
+            [NSMutableArray arrayWithArray: [resultSet allObjects]];
+
+    NSPredicate *p = [fetchRequest predicate];
+
+    if (p != nil) {
+        BOOL sqlNulls = [affectedStores count] > 0;
+
+        for (NSPersistentStore *store in affectedStores) {
+            if (![store isKindOfClass: [NSSQLitePersistentStore class]])
+                sqlNulls = NO;
+        }
+        p = [self _predicateByResolvingObjectIDs: p];
+
+        NSMutableArray *matching = [NSMutableArray array];
+
+        for (NSManagedObject *object in result) {
+            if (_DarlingPredicateMatches(p, object, sqlNulls) == DarlingPredicateTrue)
+                [matching addObject: object];
+        }
+        result = matching;
+    }
+
+    [result sortUsingDescriptors: [fetchRequest sortDescriptors]];
+
+    NSUInteger fetchOffset = [fetchRequest fetchOffset];
+    if (fetchOffset > 0)
+        [result removeObjectsInRange: NSMakeRange(0, MIN(fetchOffset, [result count]))];
+
+    NSUInteger fetchLimit = [fetchRequest fetchLimit];
+    if (fetchLimit > 0 && [result count] > fetchLimit) {
+        [result removeObjectsInRange: NSMakeRange(fetchLimit, [result count] - fetchLimit)];
+    }
+
+    return result;
+}
+
+- (NSUInteger) countForFetchRequest: (NSFetchRequest *) request
+                              error: (NSError **) error
+{
+    NSArray *result = [self executeFetchRequest:request error:error];
+    return result ? [result count] : NSNotFound;
+}
+
+// The documented contract: the changes of a batch request go to the stores directly, so the
+// calling context's pending changes are neither saved nor affected. They run through a context
+// of their own that is saved before the result is returned.
+- (id) executeRequest: (NSPersistentStoreRequest *) request
+                error: (NSError **) error
+{
+    NSBatchUpdateRequest *update = nil;
+    NSBatchDeleteRequest *delete = nil;
+
+    if ([request isKindOfClass: [NSBatchUpdateRequest class]])
+        update = (NSBatchUpdateRequest *) request;
+    else if ([request isKindOfClass: [NSBatchDeleteRequest class]])
+        delete = (NSBatchDeleteRequest *) request;
+
+    if ([self _coordinator] == nil || (update == nil && delete == nil)) {
+        if (error != NULL)
+            *error = [NSError errorWithDomain: NSCocoaErrorDomain
+                                         code: NSPersistentStoreOperationError
+                                     userInfo: nil];
+        return nil;
+    }
+
+    NSManagedObjectContext *context =
+            [[[NSManagedObjectContext alloc] init] autorelease];
+    [context setPersistentStoreCoordinator: [self _coordinator]];
+
+    NSArray *objects;
+    NSFetchRequest *fetch;
+
+    if (update != nil) {
+        fetch = [NSFetchRequest fetchRequestWithEntityName: [update entityName]];
+        [fetch setEntity: [update _entityIfKnown]];
+        [fetch setPredicate: [update predicate]];
+        [fetch setIncludesSubentities: [update includesSubentities]];
+    } else if ([delete _objectIDs] != nil) {
+        NSMutableArray *found = [NSMutableArray array];
+
+        for (NSManagedObjectID *objectID in [delete _objectIDs])
+            [found addObject: [context objectWithID: objectID]];
+        objects = found;
+        fetch = nil;
+    } else {
+        // The fetch request only selects the rows: whatever it says about the result type, the
+        // pending changes or batching does not change which objects are deleted.
+        fetch = [delete fetchRequest];
+        [fetch setResultType: NSManagedObjectResultType];
+        [fetch setIncludesPendingChanges: YES];
+        [fetch setFetchBatchSize: 0];
+    }
+
+    if (fetch != nil) {
+        if ([request affectedStores] != nil)
+            [fetch setAffectedStores: [request affectedStores]];
+        objects = [context executeFetchRequest: fetch error: error];
+        if (objects == nil)
+            return nil;
+    }
+
+    NSMutableArray *objectIDs = [NSMutableArray array];
+
+    if (update != nil) {
+        NSDictionary *changes = [update propertiesToUpdate];
+
+        for (NSManagedObject *object in objects) {
+            for (NSString *key in changes)
+                [object setValue: [changes objectForKey: key] forKey: key];
+            [objectIDs addObject: [object objectID]];
+        }
+    } else {
+        for (NSManagedObject *object in objects) {
+            [objectIDs addObject: [object objectID]];
+            [context deleteObject: object];
+        }
+    }
+
+    if (![context save: error])
+        return nil;
+
+    if (update != nil) {
+        id value;
+
+        switch ([update resultType]) {
+        case NSUpdatedObjectIDsResultType:
+            value = objectIDs;
+            break;
+        case NSUpdatedObjectsCountResultType:
+            value = [NSNumber numberWithUnsignedInteger: [objectIDs count]];
+            break;
+        default:
+            value = [NSNumber numberWithBool: YES];
+            break;
+        }
+        return [[[NSBatchUpdateResult alloc] _initWithResult: value
+                                                        type: [update resultType]] autorelease];
+    }
+
+    id value;
+
+    switch ([delete resultType]) {
+    case NSBatchDeleteResultTypeObjectIDs:
+        value = objectIDs;
+        break;
+    case NSBatchDeleteResultTypeCount:
+        value = [NSNumber numberWithUnsignedInteger: [objectIDs count]];
+        break;
+    default:
+        value = [NSNumber numberWithBool: YES];
+        break;
+    }
+    return [[[NSBatchDeleteResult alloc] _initWithResult: value
+                                                    type: [delete resultType]] autorelease];
+}
+
+- (void) insertObject: (NSManagedObject *) object {
+    NSPersistentStore *store =
+            [[self _coordinator] _persistentStoreForObject: object];
+
+    [[object objectID] setStoreIdentifier: [store identifier]];
+    [[object objectID] setPersistentStore: store];
+
+    [_insertedObjects addObject: object];
+    [object _setInserted:YES updated:NO deleted:NO];
+    _hasChanges = YES;
+    [_pendingInserted addObject:object];
+    [self _registerObject:object];
+    [self _registerUndoWithSelector: @selector(undoInsert:) object: object];
+    [self _requestProcessPendingChanges];
+}
+
+- (void) deleteObject: (NSManagedObject *) object {
+    if ([object managedObjectContext] != self)
+        [NSException raise:NSInvalidArgumentException format:@"The object belongs to another context."];
+    for (NSRelationshipDescription *relationship in [[[object entity] relationshipsByName] allValues]) {
+        if ([relationship deleteRule] != NSNullifyDeleteRule)
+            [NSException raise:NSInvalidArgumentException format:@"Unsupported delete rule."];
+        [object setValue:([relationship isToMany] ? (id)[NSSet set] : nil) forKey:[relationship name]];
+    }
+    [self _markDeleted:object];
+    [self _registerUndoWithSelector: @selector(undoDelete:) object: object];
+}
+
+// The undo and redo of insertions and deletions (see -undo). Undoing an insertion forgets the
+// object as a rollback does for it, redoing it inserts the object again; undoing a deletion makes
+// the object a registered object again, redoing it deletes it. Each records the inverse with the
+// undo manager, which files it as the redo or the undo according to the manager's state. An
+// object that the context has meanwhile saved or lost is left alone.
+// Records an action with the undo manager. A manager that does not group by event and has no open group
+// would raise: the context then records each action in a group of its own, as macOS does (observed on
+// macOS 10.14.4 and 26.7.3, probe und2.m of batch11b: an undo step per change, no group left open).
+- (void) _registerUndoWithSelector: (SEL) selector object: (id) object {
+    BOOL ownGroup = [_undoManager groupingLevel] == 0 && ![_undoManager groupsByEvent];
+
+    if (ownGroup)
+        [_undoManager beginUndoGrouping];
+    [_undoManager registerUndoWithTarget: _undoTarget selector: selector object: object];
+    if (ownGroup)
+        [_undoManager endUndoGrouping];
+}
+
+- (void) _undoInsertOfObject: (NSManagedObject *) object {
+    if (![_insertedObjects containsObject: object])
+        return;
+    for (NSString *key in [[[object entity] propertiesByName] allKeys])
+        [object removeObserver: self forKeyPath: key];
+    [_registeredObjects removeObject: object];
+    NSMapRemove(_objectIdToObject, [object objectID]);
+    [_insertedObjects removeObject: object];
+    [_updatedObjects removeObject: object];
+    [_pendingInserted removeObject: object];
+    [_pendingUpdated removeObject: object];
+    [object _setInserted: NO updated: NO deleted: NO];
+    [self _recomputeHasChanges];
+    [self _registerUndoWithSelector: @selector(redoInsert:) object: object];
+    [self _requestProcessPendingChanges];
+}
+
+- (void) _redoInsertOfObject: (NSManagedObject *) object {
+    if ([_registeredObjects containsObject: object])
+        return;
+    [self insertObject: object];
+}
+
+- (void) _undoDeleteOfObject: (NSManagedObject *) object {
+    if (![_deletedObjects containsObject: object])
+        return;
+    [_deletedObjects removeObject: object];
+    [_pendingDeleted removeObject: object];
+    [object _setInserted: [_insertedObjects containsObject: object] updated: NO deleted: NO];
+    [self _recomputeHasChanges];
+    [self _registerUndoWithSelector: @selector(redoDelete:) object: object];
+    [self _requestProcessPendingChanges];
+}
+
+- (void) _redoDeleteOfObject: (NSManagedObject *) object {
+    if ([_registeredObjects containsObject: object] && ![_deletedObjects containsObject: object])
+        [self deleteObject: object];
+}
+
+// An object whose values were all set back to the committed ones by an undo is not updated any more.
+- (void) _objectDidChangeThroughUndo: (NSManagedObject *) object {
+    [object _dropChangedValuesEqualToCommitted];
+    if ([_insertedObjects containsObject: object] || [_deletedObjects containsObject: object] || [[object changedValues] count] > 0)
+        return;
+    [_updatedObjects removeObject: object];
+    [_pendingUpdated removeObject: object];
+    [object _setInserted: NO updated: NO deleted: NO];
+    [self _recomputeHasChanges];
+}
+
+- (void) _recomputeHasChanges {
+    _hasChanges = [_insertedObjects count] > 0 || [_updatedObjects count] > 0 || [_deletedObjects count] > 0;
+}
+
+- (void) _markDeleted: (NSManagedObject *) object {
+    [_deletedObjects addObject:object];
+    [_pendingDeleted addObject:object];
+    [_pendingUpdated removeObject:object];
+    [object _setInserted:[_insertedObjects containsObject:object] updated:NO deleted:YES];
+    _hasChanges = YES;
+    [self _requestProcessPendingChanges];
+}
+
+- (void) assignObject: object toPersistentStore: (NSPersistentStore *) store {
+    [object retain];
+
+    NSMapRemove(_objectIdToObject, [object objectID]);
+
+    [[object objectID] setStoreIdentifier: [store identifier]];
+
+    [[object objectID] setPersistentStore: store];
+
+    NSMapInsert(_objectIdToObject, [object objectID], object);
+    [object release];
+}
+
+- (void) detectConflictsForObject: (NSManagedObject *) object {
+    // NOT NEEDED
+    NSUnimplementedMethod();
+}
+
+// Documented: the object's values are reloaded from the store (here the atomic store's cache, the
+// only place such a store keeps its values, so the staleness interval has nothing to decide).
+// With flag NO the object's own changes, including those to transient properties, are discarded;
+// with YES they are kept on top of the reloaded values and transient properties are untouched.
+// Observed on macOS 10.14.4 and 26.7.3 (probes ref1.m and ref2.m of batch11b): the object is
+// reported as refreshed in the change notification in both cases; NO also drops a pending delete;
+// an object that is inserted and not yet saved is left alone with YES and with NO loses its values
+// and its insertion (it stays registered and is not stored by the next save); hasChanges is not
+// recomputed by a refresh (it stays YES until a save or rollback); an object that is not
+// registered with this context, or nil, is ignored (macOS 26.7.3 raises for another context's
+// object, 10.14.4 does not: the widest behaviour is kept). Not done: the object does not become a
+// fault again (the tree does not track that state reliably).
+- (void) refreshObject: (NSManagedObject *) object mergeChanges: (BOOL) flag {
+    if (object == nil || [self objectRegisteredForID: [object objectID]] != object)
+        return;
+
+    BOOL inserted = [_insertedObjects containsObject: object];
+
+    if (inserted && flag)
+        return;
+
+    BOOL wasMerging = _mergingChanges;
+
+    _mergingChanges = YES;
+    @try {
+        if (inserted) {
+            // QUIRK: refreshing an unsaved inserted object without merging discards its values and
+            // its insertion. Evidence: macOS 10.14.4 and 26.7.3 (tier 2), probe ref2.m. Test:
+            // tests/coredata-context-refresh-object.m, "inserted object (QUIRK)".
+            [object _discardInsertedValues];
+            [_insertedObjects removeObject: object];
+            [_pendingInserted removeObject: object];
+        } else {
+            [object _reloadCommittedValuesDiscardingChanges: !flag];
+        }
+    } @finally {
+        _mergingChanges = wasMerging;
+    }
+    if (!flag) {
+        [_updatedObjects removeObject: object];
+        [_deletedObjects removeObject: object];
+        [_pendingUpdated removeObject: object];
+        [_pendingDeleted removeObject: object];
+    }
+    [_pendingRefreshed addObject: object];
+    [self _requestProcessPendingChanges];
+}
+
+- (void) _requestProcessPendingChanges {
+    if (!_requestedProcessPendingChanges) {
+        if (_contextQueue) {
+            _requestedProcessPendingChanges = YES;
+            dispatch_async(_contextQueue, ^{ [self _processPendingChangesForRequest]; });
+            return;
+        }
+        NSRunLoop *runLoop = [NSRunLoop mainRunLoop];
+        [runLoop performSelector: @selector(_processPendingChangesForRequest)
+                          target: self
+                        argument: nil
+                           order: 0
+                           modes: [NSArray arrayWithObject:
+                                                   NSRunLoopCommonModes]];
+        _requestedProcessPendingChanges = YES;
+    }
+}
+
+- (void) _processPendingChanges {
+    _requestedProcessPendingChanges = NO;
+    if ([_pendingInserted count] || [_pendingUpdated count] || [_pendingDeleted count] || [_pendingRefreshed count]) {
+        NSDictionary *changes = _DarlingChangeNotificationInfo(_pendingInserted, _pendingUpdated, _pendingDeleted, _pendingRefreshed);
+        [_pendingInserted removeAllObjects]; [_pendingUpdated removeAllObjects]; [_pendingDeleted removeAllObjects]; [_pendingRefreshed removeAllObjects];
+        [[NSNotificationCenter defaultCenter] postNotificationName:NSManagedObjectContextObjectsDidChangeNotification object:self userInfo:changes];
+    }
+}
+
+- (void) processPendingChanges {
+    if (_requestedProcessPendingChanges && !_contextQueue) {
+        [[NSRunLoop mainRunLoop] cancelPerformSelector: @selector
+                                 (_processPendingChangesForRequest)
+                                                target: self
+                                              argument: nil];
+    }
+
+    [self _processPendingChanges];
+}
+
+- (void) _processPendingChangesForRequest {
+    if (_requestedProcessPendingChanges)
+        [self _processPendingChanges];
+}
+
+- (void) observeValueForKeyPath: (NSString *) keyPath
+                       ofObject: (id) object
+                         change: (NSDictionary *) change
+                        context: (void *) context
+{
+    if (!_mergingChanges && NSMapGet(_objectIdToObject, [object objectID]) == object && ![_deletedObjects containsObject:object]) {
+        if (![_insertedObjects containsObject:object]) {
+            [_updatedObjects addObject:object];
+            [object _setInserted:NO updated:YES deleted:NO];
+        }
+        if (![_pendingInserted containsObject:object])
+            [_pendingUpdated addObject:object];
+        if (_undoManager != nil && [[[object entity] attributesByName] objectForKey: keyPath] != nil) {
+            id old = [change objectForKey: NSKeyValueChangeOldKey];
+
+            [self _registerUndoWithSelector: @selector(undoChange:)
+                                     object: [NSDictionary dictionaryWithObjectsAndKeys:
+                                                                   object, @"object", keyPath, @"key",
+                                                                   old ?: [NSNull null], @"value", nil]];
+        }
+        _hasChanges = YES;
+        [self _requestProcessPendingChanges];
+    }
+}
+
+- (BOOL) obtainPermanentIDsForObjects: (NSArray *) objects
+                                error: (NSError **) error
+{
+
+    for (NSManagedObject *check in objects) {
+        NSManagedObjectID *checkID = [check objectID];
+
+        if ([checkID isTemporaryID]) {
+            NSAtomicStore *store = (NSAtomicStore *) [checkID persistentStore];
+
+            NSMapRemove(_objectIdToObject, checkID);
+
+            if (!store) {
+                NSMapInsert(_objectIdToObject, checkID, check);
+                if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSPersistentStoreIncompleteSaveError userInfo:nil];
+                return NO;
+            }
+
+            id referenceObject =
+                    [store newReferenceObjectForManagedObject: check];
+
+            [checkID setReferenceObject:referenceObject];
+            [referenceObject release];
+
+            [store _uniqueObjectID: checkID];
+
+            NSMapInsert(_objectIdToObject, checkID, check);
+        }
+    }
+
+    return YES;
+}
+
+// Takes over the changes of a child context that is saving: objects inserted there appear here
+// as inserted (with the same temporary IDs), updated ones receive the changed values, deleted
+// ones are deleted. Nothing reaches the stores until this context is saved.
+- (void) _adoptChangesInserted: (NSSet *) inserted updated: (NSSet *) updated deleted: (NSSet *) deleted {
+    for (NSManagedObject *child in inserted) {
+        NSManagedObject *object = [self objectRegisteredForID: [child objectID]];
+
+        if (object == nil)
+            object = [[[NSManagedObject alloc] initWithObjectID: [child objectID]
+                                           managedObjectContext: self] autorelease];
+
+        NSDictionary *values = [child changedValues];
+
+        for (NSString *key in values)
+            [object setPrimitiveValue: [values objectForKey: key] forKey: key];
+        [_insertedObjects addObject: object];
+        [object _setInserted: YES updated: NO deleted: NO];
+        _hasChanges = YES;
+        [_pendingInserted addObject: object];
+        if (NSMapGet(_objectIdToObject, [object objectID]) != object)
+            [self _registerObject: object];
+        [self _requestProcessPendingChanges];
+    }
+    for (NSManagedObject *child in updated) {
+        NSManagedObject *object = [self objectWithID: [child objectID]];
+        NSDictionary *values = [[[child changedValues] copy] autorelease];
+
+        for (NSString *key in values) {
+            [object willChangeValueForKey: key];
+            [object setPrimitiveValue: [values objectForKey: key] forKey: key];
+            [object didChangeValueForKey: key];
+        }
+    }
+    for (NSManagedObject *child in deleted) {
+        NSManagedObject *object = [self objectWithID: [child objectID]];
+
+        if (![_deletedObjects containsObject: object])
+            [self _markDeleted: object];
+    }
+    [self processPendingChanges];
+}
+
+// The save of a child context: the changes move into the parent context.
+- (BOOL) _saveToParent: (NSError **) error {
+    [[NSNotificationCenter defaultCenter] postNotificationName:NSManagedObjectContextWillSaveNotification object:self];
+    [self processPendingChanges];
+
+    NSMutableSet *inserted = [NSMutableSet setWithSet: _insertedObjects];
+    NSMutableSet *updated = [NSMutableSet setWithSet: _updatedObjects];
+    NSMutableSet *deleted = [NSMutableSet setWithSet: _deletedObjects];
+
+    [inserted minusSet: _deletedObjects];
+    [updated minusSet: _deletedObjects];
+    [updated minusSet: _insertedObjects];
+
+    // Objects that were inserted and deleted again never existed for the parent.
+    NSMutableSet *pushedDeletes = [NSMutableSet setWithSet: deleted];
+
+    [pushedDeletes minusSet: _insertedObjects];
+    if ([inserted count] || [updated count] || [pushedDeletes count]) {
+        [_parentContext _performSync: ^{
+            [_parentContext _adoptChangesInserted: inserted updated: updated deleted: pushedDeletes];
+        }];
+    }
+
+    for (NSManagedObject *object in _registeredObjects) {
+        if ([_deletedObjects containsObject: object])
+            continue;
+        if ([inserted containsObject: object] || [updated containsObject: object])
+            [object _didCommit];
+    }
+    for (NSManagedObject *object in _deletedObjects) {
+        for (NSString *key in [[[object entity] propertiesByName] allKeys])
+            [object removeObserver: self forKeyPath: key];
+        NSMapRemove(_objectIdToObject, [object objectID]);
+        [_registeredObjects removeObject: object];
+    }
+    [_insertedObjects removeAllObjects];
+    [_updatedObjects removeAllObjects];
+    [_deletedObjects removeAllObjects];
+    _hasChanges = NO;
+    [[NSNotificationCenter defaultCenter] postNotificationName: NSManagedObjectContextDidSaveNotification
+                                                        object: self
+                                                      userInfo: _DarlingChangeNotificationInfo(inserted, updated, deleted, nil)];
+    return YES;
+}
+
+- (BOOL)save:(NSError **)error {
+    if (_parentContext != nil)
+        return [self _saveToParent: error];
+    [[NSNotificationCenter defaultCenter] postNotificationName:NSManagedObjectContextWillSaveNotification object:self];
+    [self processPendingChanges];
+    NSMutableSet *inserted = [NSMutableSet setWithSet:_insertedObjects];
+    [inserted minusSet:_deletedObjects];
+    if (![self obtainPermanentIDsForObjects:[inserted allObjects] error:error]) return NO;
+    NSDictionary *changes = _DarlingChangeNotificationInfo(inserted, _updatedObjects, _deletedObjects, nil);
+    BOOL success = YES;
+    [_storeCoordinator lock];
+    @try {
+        for (NSAtomicStore *store in [_storeCoordinator persistentStores]) {
+            NSMutableSet *storeInserted = [NSMutableSet set], *storeUpdated = [NSMutableSet set], *storeDeleted = [NSMutableSet set];
+            for (NSManagedObject *object in inserted) if ([[object objectID] persistentStore] == store) [storeInserted addObject:object];
+            for (NSManagedObject *object in _updatedObjects) if ([[object objectID] persistentStore] == store) [storeUpdated addObject:object];
+            for (NSManagedObject *object in _deletedObjects)
+                if ([[object objectID] persistentStore] == store && ![_insertedObjects containsObject:object])
+                    [storeDeleted addObject:object];
+            if (![storeInserted count] && ![storeUpdated count] && ![storeDeleted count]) continue;
+            if ([store isKindOfClass:[NSSQLitePersistentStore class]]) {
+                success = [(NSSQLitePersistentStore *)store _commitInserted:storeInserted updated:storeUpdated deleted:storeDeleted error:error];
+            } else {
+                for (NSManagedObject *object in storeDeleted) {
+                    NSAtomicStoreCacheNode *node = [store cacheNodeForObjectID:[object objectID]];
+                    if (node) [store willRemoveCacheNodes:[NSSet setWithObject:node]];
+                }
+                for (NSManagedObject *object in storeInserted) {
+                    NSAtomicStoreCacheNode *node = [store newCacheNodeForManagedObject:object];
+                    [store addCacheNodes:[NSSet setWithObject:node]];
+                    [node release];
+                }
+                // Objects saved together may refer to each other, so the properties are set once
+                // all their nodes exist.
+                for (NSManagedObject *object in storeInserted)
+                    [store updateCacheNode:[store cacheNodeForObjectID:[object objectID]] fromManagedObject:object];
+                for (NSManagedObject *object in storeUpdated) if (![storeDeleted containsObject:object]) [store updateCacheNode:[store cacheNodeForObjectID:[object objectID]] fromManagedObject:object];
+                success = [store save:error];
+            }
+            if (!success) break;
+        }
+        if (success) {
+            for (NSManagedObject *object in _registeredObjects) {
+                if ([_deletedObjects containsObject:object]) continue;
+                if ([inserted containsObject:object] || [_updatedObjects containsObject:object]) [object _didCommit];
+            }
+            for (NSManagedObject *object in _deletedObjects) {
+                NSMapRemove(_objectIdToObject, [object objectID]);
+                [_registeredObjects removeObject:object];
+            }
+            [_insertedObjects removeAllObjects]; [_updatedObjects removeAllObjects]; [_deletedObjects removeAllObjects];
+            _hasChanges = NO;
+        }
+    } @finally { [_storeCoordinator unlock]; }
+    if (!success) return NO;
+    [[NSNotificationCenter defaultCenter] postNotificationName:NSManagedObjectContextDidSaveNotification object:self userInfo:changes];
+    return YES;
+}
+
+- (BOOL) commitEditing {
+    NSUnimplementedMethod();
+    return NO;
+}
+
+- (void) commitEditingWithDelegate: (id) delegate
+                 didCommitSelector: (SEL) didCommitSelector
+                       contextInfo: (void *) contextInfo
+{
+    NSUnimplementedMethod();
+}
+
+- (void) discardEditing {
+    NSUnimplementedMethod();
+}
+
+- (void) objectDidBeginEditing: (id) editor {
+    NSUnimplementedMethod();
+}
+
+- (void) objectDidEndEditing: (id) editor {
+    NSUnimplementedMethod();
+}
+
+@end

@@ -1,0 +1,478 @@
+/* Copyright (c) 2006-2007 Christopher J. W. Lloyd
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+
+#import <AppKit/NSButtonCell.h>
+#import <AppKit/NSComboBoxCell.h>
+#import <AppKit/NSComboBoxWindow.h>
+#import <AppKit/NSGraphicsStyle.h>
+#import <AppKit/NSRaise.h>
+#import <AppKit/NSTableView.h>
+#import <Foundation/NSKeyedArchiver.h>
+
+@interface NSComboTableView : NSTableView
+@end
+
+@implementation NSComboTableView
+@end
+
+@implementation NSComboBoxCell
+
+// QUIRK: a new combo box cell keeps its text on one line, clipped, and scrolls it, where a text field
+// wraps it. Not documented. Evidence: black-box observation of NSComboBox on macOS 10.14.4 and
+// 26.7.3 (tier 2), probe mac-probes/aqua-metric-followups.m of the research notes.
+// Test: appkit-combobox-search-field-cell-size.m (test_quirk_single_line_defaults)
+- (instancetype) initTextCell: (NSString *) string {
+    if ((self = [super initTextCell: string])) {
+        [self setWraps: NO];
+        [self setScrollable: YES];
+        _objectValues = [NSMutableArray new];
+        _numberOfVisibleItems = 5;
+        _isButtonBordered = YES;
+        _buttonEnabled = YES;
+        _buttonPressed = NO;
+    }
+    return self;
+}
+
+- (instancetype) initImageCell: (NSImage *) image {
+    if ((self = [super initImageCell: image])) {
+        _objectValues = [NSMutableArray new];
+        _numberOfVisibleItems = 5;
+        _isButtonBordered = YES;
+        _buttonEnabled = YES;
+        _buttonPressed = NO;
+    }
+    return self;
+}
+
+- (void) encodeWithCoder: (NSCoder *) coder {
+    NSUnimplementedMethod();
+}
+
+- initWithCoder: (NSCoder *) coder {
+    [super initWithCoder: coder];
+
+    if ([coder allowsKeyedCoding]) {
+        NSKeyedUnarchiver *keyed = (NSKeyedUnarchiver *) coder;
+
+        _dataSource = [keyed decodeObjectForKey: @"NSDataSource"];
+        _objectValues = [[NSMutableArray alloc]
+                initWithArray: [keyed decodeObjectForKey: @"NSPopUpListData"]];
+        _numberOfVisibleItems = [keyed decodeIntForKey: @"NSVisibleItemCount"];
+        _usesDataSource = [keyed decodeBoolForKey: @"NSUsesDataSource"];
+        _hasVerticalScroller =
+                [keyed decodeBoolForKey: @"NSHasVerticalScroller"];
+        _completes = [keyed decodeBoolForKey: @"NSCompletes"];
+        _isButtonBordered = YES;
+        _buttonEnabled = YES;
+        _buttonPressed = NO;
+    } else {
+        // Layout per class version as recorded from Mac archives (the text field cell's part
+        // comes first): the visible item count and the vertical scroller, uses-data-source
+        // and (from version 2) completes bytes in one group, then the pop-up list, the data
+        // source (only when the cell uses one), the delegate, the button cell and the table
+        // view. The delegate, button cell and table view are not kept.
+        NSInteger version = [coder versionForClassName: @"NSComboBoxCell"];
+        int visibleItems = 0;
+        char hasVerticalScroller = 0, usesDataSource = 0, completes = 0;
+
+        if (version >= 2) {
+            [coder decodeValuesOfObjCTypes: "iccc", &visibleItems, &hasVerticalScroller, &usesDataSource, &completes];
+        } else {
+            [coder decodeValuesOfObjCTypes: "icc", &visibleItems, &hasVerticalScroller, &usesDataSource];
+        }
+
+        id popUpList = [coder decodeObject];
+        id dataSource = usesDataSource ? [coder decodeObject] : nil;
+        [coder decodeObject]; // delegate
+        [coder decodeObject]; // button cell
+        [coder decodeObject]; // table view
+
+        _numberOfVisibleItems = visibleItems;
+        _hasVerticalScroller = hasVerticalScroller ? YES : NO;
+        _usesDataSource = usesDataSource ? YES : NO;
+        _completes = completes ? YES : NO;
+        _objectValues = [popUpList isKindOfClass: [NSArray class]] ? [popUpList mutableCopy] : [[NSMutableArray alloc] init];
+        _dataSource = usesDataSource ? dataSource : nil;
+        _isButtonBordered = YES;
+        _buttonEnabled = YES;
+        _buttonPressed = NO;
+    }
+
+    return self;
+}
+
+- (void) dealloc {
+    [_objectValues release];
+    [super dealloc];
+}
+
+- copyWithZone: (NSZone *) zone {
+    NSComboBoxCell *copy = [super copyWithZone: zone];
+
+    copy->_objectValues = [_objectValues copy];
+
+    return copy;
+}
+
+- dataSource {
+    return _dataSource;
+}
+
+- (BOOL) usesDataSource {
+    return _usesDataSource;
+}
+
+- (BOOL) isButtonBordered {
+    return _isButtonBordered;
+}
+
+- (CGFloat) itemHeight {
+    return _itemHeight;
+}
+
+- (BOOL) hasVerticalScroller {
+    return _hasVerticalScroller;
+}
+
+- (NSSize) intercellSpacing {
+    return _intercellSpacing;
+}
+
+- (BOOL) completes {
+    return _completes;
+}
+
+- (NSInteger) numberOfVisibleItems {
+    return _numberOfVisibleItems;
+}
+
+- (void) setDataSource: value {
+    _dataSource = value;
+}
+
+- (void) setUsesDataSource: (BOOL) value {
+    _usesDataSource = value;
+}
+
+- (void) setButtonBordered: (BOOL) value {
+    _isButtonBordered = value;
+}
+
+- (void) setItemHeight: (CGFloat) value {
+    _itemHeight = value;
+}
+
+- (void) setHasVerticalScroller: (BOOL) value {
+    _hasVerticalScroller = value;
+}
+
+- (void) setIntercellSpacing: (NSSize) value {
+    _intercellSpacing = value;
+}
+
+- (void) setCompletes: (BOOL) flag {
+    _completes = flag;
+}
+
+- (void) setNumberOfVisibleItems: (NSInteger) value {
+    _numberOfVisibleItems = value;
+}
+
+- (NSInteger) numberOfItems {
+    return [_objectValues count];
+}
+
+- (NSArray *) objectValues {
+    return _objectValues;
+}
+
+- itemObjectValueAtIndex: (NSInteger) index {
+    return [_objectValues objectAtIndex: index];
+}
+
+- (NSInteger) indexOfItemWithObjectValue: (id) object {
+    return [_objectValues indexOfObjectIdenticalTo: object];
+}
+
+- (void) addItemWithObjectValue: (id) object {
+    [_objectValues addObject: object];
+    _buttonEnabled = ([_objectValues count] > 0) ? YES : NO;
+}
+
+- (void) addItemsWithObjectValues: (NSArray *) objects {
+    [_objectValues addObjectsFromArray: objects];
+    _buttonEnabled = ([_objectValues count] > 0) ? YES : NO;
+}
+
+- (void) removeAllItems {
+    [_objectValues removeAllObjects];
+    _buttonEnabled = ([_objectValues count] > 0) ? YES : NO;
+}
+
+- (void) removeItemAtIndex: (NSInteger) index {
+    [_objectValues removeObjectAtIndex: index];
+    _buttonEnabled = ([_objectValues count] > 0) ? YES : NO;
+}
+
+- (void) removeItemWithObjectValue: value {
+    [_objectValues removeObject: value];
+    _buttonEnabled = ([_objectValues count] > 0) ? YES : NO;
+}
+
+- (void) insertItemWithObjectValue: (id) object atIndex: (NSInteger) index {
+    [_objectValues insertObject: object atIndex: index];
+    _buttonEnabled = ([_objectValues count] > 0) ? YES : NO;
+}
+
+- (NSInteger) indexOfSelectedItem {
+    NSInteger index = [_objectValues indexOfObject: [self objectValue]];
+    return (index != NSNotFound) ? index : -1;
+}
+
+- objectValueOfSelectedItem {
+    if (!_usesDataSource)
+        return [self objectValue];
+    else {
+        NSLog(@"*** -[%@ %s] should not be called when usesDataSource is set "
+              @"to YES",
+              [self class], sel_getName(_cmd));
+        return NULL;
+    }
+}
+
+- (void) selectItemAtIndex: (NSInteger) index {
+    if (index < 0 || index >= [_objectValues count])
+        return;
+
+    [self setObjectValue: [_objectValues objectAtIndex: index]];
+}
+
+- (void) selectItemWithObjectValue: value {
+    if (!_usesDataSource) {
+        NSInteger index = [_objectValues indexOfObject: value];
+        [self selectItemAtIndex: (index != NSNotFound) ? index : -1];
+    } else
+        NSLog(@"*** -[%@ %s] should not be called when usesDataSource is set "
+              @"to YES",
+              [self class], sel_getName(_cmd));
+}
+
+- (void) deselectItemAtIndex: (NSInteger) index {
+    NSUnimplementedMethod();
+}
+
+- (void) scrollItemAtIndexToTop: (NSInteger) index {
+    NSUnimplementedMethod();
+}
+
+- (void) scrollItemAtIndexToVisible: (NSInteger) index {
+    NSUnimplementedMethod();
+}
+
+- (void) noteNumberOfItemsChanged {
+    NSUnimplementedMethod();
+}
+
+- (void) reloadData {
+    NSUnimplementedMethod();
+}
+
+- (NSString *) completedString: (NSString *) string {
+    NSInteger i, count = [_objectValues count];
+
+    if (_usesDataSource == YES) // not supported yet, well...
+        if ([_dataSource respondsToSelector: @selector(comboBoxCell:
+                                                     completedString:)] == YES)
+            return [_dataSource comboBoxCell: self completedString: string];
+
+    for (i = 0; i < count; ++i) {
+        NSString *stringValue;
+
+        //        NSLog(@"checking %@",  [_objectValues objectAtIndex:i]);
+        if ([[_objectValues objectAtIndex: i] isKindOfClass: [NSString class]])
+            stringValue = [_objectValues objectAtIndex: i];
+        else
+            stringValue = [[_objectValues objectAtIndex: i] stringValue];
+
+        if ([stringValue hasPrefix: string])
+            return stringValue;
+    }
+
+    return nil;
+}
+
+// The size the list window and the drawing are given: that of the control's frame, less room
+// for the button's edge. Not the cell's content size (see -cellSize).
+- (NSSize) _frameSizeForListAndDrawing {
+    NSSize size = [_controlView frame].size;
+    size.width -= 3.0;
+    size.height -= 2.0;
+    return size;
+}
+
+// QUIRK: the size of a combo box's content is the text plus 28, 26 or 23 points across at the
+// regular, small and mini control sizes (rounded up to whole points), and 26, 22 or 18 points
+// high at the system font sizes of those control sizes (13, 11 and 9 points), 19 when the mini
+// size's text is empty. Mojave's height follows the font at other sizes, which is not modelled.
+// It does not depend on the cell's frame. Not documented. Evidence: black-box observation of
+// cellSize and sizeToFit of NSComboBox on macOS 10.14.4 (tier 2; macOS 26.7.3 differs: 42, 32 and
+// 28 across, 24, 20 and 16 high, and Mojave's values are used), probe
+// mac-probes/combobox-searchfield-cellsize.m of the research notes.
+// Test: appkit-combobox-search-field-cell-size.m (test_quirk_combo_box_cell_size)
+- (NSSize) cellSize {
+    static const CGFloat insets[3] = {28, 26, 23}, heights[3] = {26, 22, 18};
+    NSControlSize controlSize = [self controlSize];
+    int index = controlSize == NSSmallControlSize ? 1 : (controlSize == NSMiniControlSize ? 2 : 0);
+    NSSize text = [[self attributedStringValue] size];
+    CGFloat height = heights[index];
+
+    if (index == 2 && [[self stringValue] length] == 0)
+        height = 19;
+    return NSMakeSize(ceil(text.width + insets[index]), height);
+}
+
+- (NSRect) buttonRectForBounds: (NSRect) rect {
+    rect.origin.x = (rect.origin.x + rect.size.width) - rect.size.height;
+    rect.size.width = rect.size.height;
+    return rect;
+}
+
+- (BOOL) trackMouse: (NSEvent *) event
+              inRect: (NSRect) cellFrame
+              ofView: (NSView *) controlView
+        untilMouseUp: (BOOL) flag
+{
+    NSComboBoxWindow *window;
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    NSPoint origin = [controlView bounds].origin;
+    NSSize size = [self _frameSizeForListAndDrawing];
+    NSPoint check = [controlView convertPoint: [event locationInWindow]
+                                     fromView: nil];
+    NSUInteger selectedIndex =
+            [_objectValues indexOfObject: [self objectValue]];
+
+    if ([_objectValues count] == 0)
+        return NO;
+
+    if ([self isEditable] && !NSMouseInRect(check, [self buttonRectForBounds: cellFrame],
+                                            [controlView isFlipped]))
+        return NO;
+
+    origin.y += size.height;
+    origin = [controlView convertPoint: origin toView: nil];
+    origin = [[controlView window] convertBaseToScreen: origin];
+    size.width += 1.0;
+
+    window = [[NSComboBoxWindow alloc] initWithFrame: (NSRect){origin, size}];
+
+    [window setObjectArray: _objectValues];
+    [window setSelectedIndex: selectedIndex];
+    if ([self font] != nil)
+        [window setFont: [self font]];
+
+    _buttonPressed = YES;
+    [nc postNotificationName: NSComboBoxWillPopUpNotification object: controlView];
+    [window makeKeyAndOrderFront: self];
+    selectedIndex = [window runTrackingWithEvent: event];
+    [nc postNotificationName: NSComboBoxWillDismissNotification object: controlView];
+    [window close]; // release when closed=YES
+    _buttonPressed = NO;
+
+    if (selectedIndex != NSNotFound && selectedIndex < [_objectValues count]) {
+        id object = [_objectValues objectAtIndex: selectedIndex];
+        [self setObjectValue: object];
+        [nc postNotificationName: NSComboBoxSelectionDidChangeNotification object: controlView];
+
+        NSString *string = nil;
+        NSAttributedString *attstr = nil;
+
+        if (NS_EXTRA(NSCell, self)->_formatter)
+            string = [NS_EXTRA(NSCell, self)->_formatter stringForObjectValue: object];
+
+        if (!string) {
+            if ([object isKindOfClass: [NSString class]])
+                string = (NSString *) object;
+            else if ([object isKindOfClass: [NSAttributedString class]]) {
+                attstr = (NSAttributedString *) object;
+                string = [attstr string];
+            } else if ([object respondsToSelector: @selector(descriptionWithLocale:)])
+                string = [object descriptionWithLocale: [NSLocale currentLocale]];
+            else if ([object respondsToSelector: @selector(description)])
+                string = [object description];
+            else
+                string = @"";
+        }
+
+        NSTextView *editor = nil;
+        if ([controlView respondsToSelector: @selector(currentEditor)]) {
+            id currentEd = [(NSControl *) controlView currentEditor];
+            if ([currentEd isKindOfClass: [NSTextView class]])
+                editor = (NSTextView *) currentEd;
+        }
+
+        if (editor) {
+            if (attstr && [editor isRichText])
+                [[editor textStorage] setAttributedString: attstr];
+            else
+                [editor setString: string];
+
+            [editor setSelectedRange: NSMakeRange(0, [[editor string] length])];
+            [self endEditing: editor];
+        } else {
+            [self setStringValue: string];
+        }
+
+        [controlView setNeedsDisplay: YES];
+
+        if (NS_EXTRA(NSCell, self)->_sendsActionOnEndEditing || [(NSControl *) controlView action] != NULL)
+            [(NSControl *) controlView
+                    sendAction: [(NSControl *) controlView action]
+                            to: [(NSControl *) controlView target]];
+    }
+
+    return YES;
+}
+
+- (NSRect) titleRectForBounds: (NSRect) rect {
+    // Keep some room for the button
+    NSRect buttonFrame = [self buttonRectForBounds: rect];
+    rect.size.width = NSMinX(buttonFrame) - rect.origin.x;
+    rect = [super titleRectForBounds: rect];
+
+    return rect;
+}
+
+- (void) drawInteriorWithFrame: (NSRect) frame inView: (NSView *) controlView {
+    frame.size = [self _frameSizeForListAndDrawing];
+    [super drawInteriorWithFrame: frame inView: controlView];
+}
+
+- (void) drawWithFrame: (NSRect) frame inView: (NSView *) controlView {
+    frame.size = [self _frameSizeForListAndDrawing];
+    [super drawWithFrame: frame inView: controlView];
+
+    [[controlView graphicsStyle]
+            drawComboBoxButtonInRect: [self buttonRectForBounds: frame]
+                             enabled: _buttonEnabled
+                            bordered: _isButtonBordered
+                             pressed: _buttonPressed];
+}
+
+@end

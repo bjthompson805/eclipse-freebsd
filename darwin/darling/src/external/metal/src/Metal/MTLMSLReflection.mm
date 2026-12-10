@@ -1,0 +1,576 @@
+// SPDX-FileCopyrightText: 2026 Darling Developers
+// SPDX-License-Identifier: MPL-2.0
+
+#include <algorithm>
+#include <array>
+#import <Metal/MTLMSLReflection.h>
+#import <Metal/stubs.h>
+#import <CoreFoundation/CoreFoundation.h>
+#import <stdarg.h>
+#include <cmath>
+#include <initializer_list>
+#include <numeric>
+#include <vector>
+
+#if DARLING_METAL_ENABLED
+
+// Schema: mslc c745234 src/sema.cpp resource and embedded sampler emission.
+// Descriptor sets are stage-owned in Indium; embedded sampler indices are local
+// to each entry point. Buffer-only version 2 documents remain supported.
+
+static NSString* MTLReflectionError(NSString* format, ...) {
+	va_list args;
+	va_start(args, format);
+	NSString* reason = [[NSString alloc] initWithFormat: format arguments: args];
+	va_end(args);
+	return [reason autorelease];
+}
+
+// A JSON number that is not an integer. Reading 2.5 as 2 would put a binding at
+// an index the shader never asked for, so it is refused rather than rounded.
+static bool MTLReadIndex(id value, size_t& outIndex) {
+	if (![value isKindOfClass: [NSNumber class]] ||
+		value == (id)kCFBooleanTrue || value == (id)kCFBooleanFalse) {
+		return false;
+	}
+
+	if (CFNumberIsFloatType((CFNumberRef)value)) {
+		return false;
+	}
+
+	long long read = [value longLongValue];
+
+	if (read < 0) {
+		return false;
+	}
+
+	outIndex = (size_t)read;
+	return true;
+}
+
+static bool MTLReadString(NSDictionary* object, NSString* key, NSString*& outValue) {
+	id value = [object objectForKey: key];
+
+	if (![value isKindOfClass: [NSString class]]) {
+		return false;
+	}
+
+	outValue = (NSString*)value;
+	return true;
+}
+
+static bool MTLReadOptionalString(NSDictionary* object, NSString* key, std::string& outValue) {
+	id value = [object objectForKey: key];
+
+	if (value == nil) {
+		outValue.clear();
+		return true;
+	}
+
+	if (![value isKindOfClass: [NSString class]]) {
+		return false;
+	}
+
+	outValue = [(NSString*)value UTF8String];
+	return true;
+}
+
+static bool MTLReadStageType(NSString* stage, Indium::FunctionType& outType) {
+	if ([stage isEqualToString: @"compute"] || [stage isEqualToString: @"kernel"]) {
+		outType = Indium::FunctionType::Kernel;
+	} else if ([stage isEqualToString: @"vertex"]) {
+		outType = Indium::FunctionType::Vertex;
+	} else if ([stage isEqualToString: @"fragment"]) {
+		outType = Indium::FunctionType::Fragment;
+	} else {
+		return false;
+	}
+
+	return true;
+}
+
+template<typename T>
+static bool MTLReadEnum(NSDictionary* object, NSString* key, T& value,
+	std::initializer_list<std::pair<NSString*, T>> names)
+{
+	NSString* name = nil;
+	if (!MTLReadString(object, key, name)) return false;
+	for (const auto& item : names) {
+		if ([name isEqualToString: item.first]) {
+			value = item.second;
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool MTLReadLOD(id value, float& outValue) {
+	if (![value isKindOfClass: [NSNumber class]] ||
+		value == (id)kCFBooleanTrue || value == (id)kCFBooleanFalse) return false;
+	double number = [value doubleValue];
+	outValue = (float)number;
+	return std::isfinite(number) && std::isfinite(outValue) && number >= 0;
+}
+
+static bool MTLReadEmbeddedSamplers(id entries, Indium::FunctionReflection& function,
+	NSString*& error)
+{
+	if (entries == nil) return true;
+	if (![entries isKindOfClass: [NSArray class]]) {
+		error = MTLReflectionError(@"embedded_samplers is not an array");
+		return false;
+	}
+	using Sampler = Indium::EmbeddedSamplerDescriptor;
+	for (id entry in (NSArray*)entries) {
+		if (![entry isKindOfClass: [NSDictionary class]]) {
+			error = MTLReflectionError(@"an embedded sampler is not an object");
+			return false;
+		}
+		NSDictionary* object = entry;
+		Sampler sampler;
+		auto address = [&](NSString* key, Sampler::AddressMode& mode) {
+			return MTLReadEnum(object, key, mode, {
+				{@"ClampToZero", Sampler::AddressMode::ClampToZero},
+				{@"ClampToEdge", Sampler::AddressMode::ClampToEdge},
+				{@"Repeat", Sampler::AddressMode::Repeat},
+				{@"MirrorRepeat", Sampler::AddressMode::MirrorRepeat}});
+		};
+		auto filter = [&](NSString* key, Sampler::Filter& mode) {
+			return MTLReadEnum(object, key, mode, {
+				{@"Nearest", Sampler::Filter::Nearest}, {@"Linear", Sampler::Filter::Linear}});
+		};
+		id normalized = [object objectForKey: @"normalized_coordinates"];
+		size_t anisotropy = 0;
+		NSString* compare = nil;
+		NSString* border = nil;
+		if (!address(@"s_address", sampler.widthAddressMode) ||
+			!address(@"t_address", sampler.heightAddressMode) ||
+			!address(@"r_address", sampler.depthAddressMode) ||
+			!filter(@"mag_filter", sampler.magnificationFilter) ||
+			!filter(@"min_filter", sampler.minificationFilter) ||
+			!MTLReadEnum(object, @"mip_filter", sampler.mipmapFilter, {
+				{@"None", Sampler::MipFilter::None}, {@"Nearest", Sampler::MipFilter::Nearest},
+				{@"Linear", Sampler::MipFilter::Linear}}) ||
+			(normalized != (id)kCFBooleanTrue && normalized != (id)kCFBooleanFalse) ||
+			!MTLReadString(object, @"compare_function", compare) || ![compare isEqualToString: @"Never"] ||
+			!MTLReadString(object, @"border_color", border) || ![border isEqualToString: @"TransparentBlack"] ||
+			!MTLReadIndex([object objectForKey: @"anisotropy"], anisotropy) || anisotropy != 1 ||
+			!MTLReadLOD([object objectForKey: @"lod_min"], sampler.lodMin) ||
+			!MTLReadLOD([object objectForKey: @"lod_max"], sampler.lodMax) || sampler.lodMin > sampler.lodMax)
+		{
+			error = MTLReflectionError(@"an embedded sampler has missing or unsupported state");
+			return false;
+		}
+		sampler.usesNormalizedCoordinates = normalized == (id)kCFBooleanTrue;
+		sampler.compareFunction = Sampler::CompareFunction::Never;
+		sampler.borderColor = Sampler::BorderColor::TransparentBlack;
+		sampler.anisotropyLevel = (uint8_t)anisotropy;
+		function.embeddedSamplers.push_back(sampler);
+	}
+	return true;
+}
+
+static bool MTLReadBindings(NSArray* bindings, Indium::FunctionReflection& outFunction,
+	NSString*& outError)
+{
+	// The function lists its arguments in the order it declares its parameters, as Metal does, although mslc lists
+	// the buffers first. argumentOrder holds the sort key of each argument added here: a vertex input first, then
+	// the parameter position mslc gives, then (without one) the order of the document.
+	const size_t firstArgument = outFunction.arguments.size();
+	std::vector<size_t> argumentOrder;
+	for (id entry in bindings) {
+		if (![entry isKindOfClass: [NSDictionary class]]) {
+			outError = MTLReflectionError(@"a reflection binding is not an object");
+			return false;
+		}
+
+		NSDictionary* object = (NSDictionary*)entry;
+		Indium::BindingDescriptor binding;
+
+		NSString* kind = nil;
+		if (!MTLReadString(object, @"kind", kind)) {
+			outError = MTLReflectionError(@"a reflection binding has no string kind");
+			return false;
+		}
+
+		// mslc names every buffer, texture, sampler and vertex input it lists. It gives no type: indium takes
+		// the type of a texture or a vertex input from the module.
+		std::string argName;
+		if (!MTLReadOptionalString(object, @"name", argName)) {
+			outError = MTLReflectionError(@"binding '%@' has a name that is not a string", kind);
+			return false;
+		}
+
+		// The position of the parameter in the function declaration, which mslc gives for buffers, textures and samplers.
+		size_t paramIndex = SIZE_MAX;
+		id rawParamIndex = [object objectForKey: @"param_index"];
+		if (rawParamIndex != nil && (!MTLReadIndex(rawParamIndex, paramIndex) || paramIndex == SIZE_MAX)) {
+			outError = MTLReflectionError(@"binding '%@' has a param_index that is not an index", kind);
+			return false;
+		}
+
+		// Parameters gated by [[function_constant]] may share a Metal index, and each has a binding of its own;
+		// the function declares one argument for the index, which indium rejects a second of.
+		auto pushArgument = [&](Indium::ArgumentKind argKind) {
+			for (const auto& existing: outFunction.arguments) {
+				if (existing.kind == argKind && existing.index == binding.index) {
+					return;
+				}
+			}
+			Indium::ArgumentInfo info;
+			info.kind = argKind;
+			info.index = binding.index;
+			info.name = std::move(argName);
+			outFunction.arguments.push_back(std::move(info));
+			argumentOrder.push_back(argKind == Indium::ArgumentKind::VertexInput ? 0 : paramIndex == SIZE_MAX ? SIZE_MAX : paramIndex + 1);
+		};
+
+		if ([kind isEqualToString: @"Buffer"]) binding.type = Indium::BindingType::Buffer;
+		else if ([kind isEqualToString: @"Texture"]) binding.type = Indium::BindingType::Texture;
+		else if ([kind isEqualToString: @"Sampler"]) binding.type = Indium::BindingType::Sampler;
+		else if ([kind isEqualToString: @"InputAttachment"]) {
+			// A fragment function's framebuffer fetch input, [[color(n)]]. metal_index is the color attachment n, and
+			// the module's InputAttachmentIndex is n as well: indium takes the attachment from the render pass
+			// and has no way to map another index to it, so a document that says otherwise is not usable. Like
+			// a texture, it has a descriptor binding in the fragment stage's set, read below.
+			size_t attachment = 0;
+			if (outFunction.functionType != Indium::FunctionType::Fragment ||
+				!MTLReadIndex([object objectForKey: @"metal_index"], binding.index) || binding.index >= 8 ||
+				!MTLReadIndex([object objectForKey: @"input_attachment_index"], attachment) || attachment != binding.index)
+			{
+				outError = MTLReflectionError(@"invalid input attachment binding");
+				return false;
+			}
+			binding.type = Indium::BindingType::InputAttachment;
+		}
+		else if ([kind isEqualToString: @"VertexInput"]) {
+			// A [[stage_in]] field of a vertex function. Its metal_index is the
+			// field's attribute index, which is also the location of the shader
+			// input, and it has no descriptor: indium keys the vertex descriptor
+			// by that index and ignores the internal index.
+			if (outFunction.functionType != Indium::FunctionType::Vertex ||
+				!MTLReadIndex([object objectForKey: @"metal_index"], binding.index))
+			{
+				outError = MTLReflectionError(@"invalid vertex input binding");
+				return false;
+			}
+			binding.type = Indium::BindingType::VertexInput;
+			outFunction.bindings.push_back(binding);
+			pushArgument(Indium::ArgumentKind::VertexInput);
+			continue;
+		}
+		else if ([kind isEqualToString: @"StageOutput"] || [kind isEqualToString: @"StageInput"]) {
+			// A varying of a vertex function's returned struct, or of a fragment function's stage-in struct.
+			// It is no resource: indium pairs the fragment inputs with the vertex outputs by name when it
+			// makes a pipeline, so the entry only gives name, type and Location.
+			const bool output = [kind isEqualToString: @"StageOutput"];
+			Indium::StageInterfaceField field;
+			size_t location = 0;
+			NSString* name = nil;
+			NSString* type = nil;
+			if (outFunction.functionType != (output ? Indium::FunctionType::Vertex : Indium::FunctionType::Fragment) ||
+				!MTLReadIndex([object objectForKey: @"location"], location) || location > UINT32_MAX ||
+				!MTLReadString(object, @"name", name) || !MTLReadString(object, @"type", type))
+			{
+				outError = MTLReflectionError(@"invalid stage interface entry");
+				return false;
+			}
+			field.name = name.UTF8String;
+			field.type = type.UTF8String;
+			field.location = (uint32_t)location;
+			outFunction.stageInterface.push_back(field);
+			continue;
+		}
+		else if ([kind isEqualToString: @"ThreadgroupMemory"]) {
+			// A kernel's [[threadgroup(n)]] argument. It is no resource either: the module declares it as an
+			// array whose length, in elements of element_size bytes, is the specialization constant spec_id,
+			// which indium sets from setThreadgroupMemoryLength:atIndex: when it creates a pipeline.
+			Indium::ThreadgroupArgumentInfo argument;
+			size_t specializationID = 0;
+			if (outFunction.functionType != Indium::FunctionType::Kernel ||
+				!MTLReadIndex([object objectForKey: @"metal_index"], argument.index) ||
+				!MTLReadIndex([object objectForKey: @"spec_id"], specializationID) || specializationID > UINT32_MAX ||
+				!MTLReadIndex([object objectForKey: @"element_size"], argument.elementSize))
+			{
+				outError = MTLReflectionError(@"invalid threadgroup memory entry");
+				return false;
+			}
+			argument.specializationID = (uint32_t)specializationID;
+			outFunction.threadgroupArguments.push_back(argument);
+			continue;
+		}
+		else {
+			outError = MTLReflectionError(@"unsupported reflection binding kind '%@'", kind);
+			return false;
+		}
+
+		id embedded = [object objectForKey: @"embedded_sampler"];
+		if (embedded != nil) {
+			if (binding.type != Indium::BindingType::Sampler ||
+				[object objectForKey: @"metal_index"] != nil ||
+				!MTLReadIndex(embedded, binding.embeddedSamplerIndex) ||
+				binding.embeddedSamplerIndex >= outFunction.embeddedSamplers.size())
+			{
+				outError = MTLReflectionError(@"invalid embedded sampler binding");
+				return false;
+			}
+			binding.index = SIZE_MAX;
+		} else if (!MTLReadIndex([object objectForKey: @"metal_index"], binding.index)) {
+			outError = MTLReflectionError(@"binding '%@' has no integer metal_index", kind);
+			return false;
+		}
+		// An access::read texture ("Read") is fetched from by coordinate and lod: indium binds it as a sampled image
+		// of every level, and a cube as the 2D array of its faces, which is how mslc declares it.
+		if (binding.type == Indium::BindingType::Texture &&
+			!MTLReadEnum(object, @"texture_access", binding.textureAccessType, {
+				{@"Sample", Indium::TextureAccessType::Sample}, {@"Write", Indium::TextureAccessType::Write},
+				{@"Read", Indium::TextureAccessType::Fetch}}))
+		{
+			outError = MTLReflectionError(@"texture binding has missing or unsupported texture_access");
+			return false;
+		}
+
+		id descriptor = [object objectForKey: @"descriptor"];
+		if (![descriptor isKindOfClass: [NSDictionary class]]) {
+			outError = MTLReflectionError(@"binding '%@' has no descriptor object", kind);
+			return false;
+		}
+
+		// Only the binding number is read. The set is not, because indium builds
+		// the descriptor set layout for the function's stage itself and ignores
+		// it for buffers, whose addresses all arrive through the one uniform
+		// buffer it binds for the stage.
+		if (!MTLReadIndex([(NSDictionary*)descriptor objectForKey: @"binding"],
+			binding.internalIndex))
+		{
+			outError = MTLReflectionError(@"binding '%@' has no integer descriptor binding number", kind);
+			return false;
+		}
+
+		if (binding.type != Indium::BindingType::Buffer) {
+			size_t set = 0;
+			size_t expected = outFunction.functionType == Indium::FunctionType::Fragment ? 1 : 0;
+			if (!MTLReadIndex([(NSDictionary*)descriptor objectForKey: @"set"], set) || set != expected) {
+				outError = MTLReflectionError(@"resource descriptor set does not match its stage");
+				return false;
+			}
+		}
+		outFunction.bindings.push_back(binding);
+		if (binding.type == Indium::BindingType::Buffer) {
+			pushArgument(Indium::ArgumentKind::Buffer);
+		} else if (binding.type == Indium::BindingType::Texture) {
+			pushArgument(Indium::ArgumentKind::Texture);
+		} else if (binding.type == Indium::BindingType::Sampler && embedded == nil) {
+			pushArgument(Indium::ArgumentKind::Sampler);
+		}
+	}
+
+	std::vector<size_t> order(argumentOrder.size());
+	std::iota(order.begin(), order.end(), 0);
+	std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) { return argumentOrder[x] < argumentOrder[y]; });
+	std::vector<Indium::ArgumentInfo> sorted;
+	sorted.reserve(order.size());
+	for (size_t position: order) {
+		sorted.push_back(std::move(outFunction.arguments[firstArgument + position]));
+	}
+	std::move(sorted.begin(), sorted.end(), outFunction.arguments.begin() + firstArgument);
+
+	return true;
+}
+
+bool MTLReadMSLReflection(const char* document, size_t length,
+	Indium::LibraryReflection& outReflection, NSString*& outError)
+{
+	std::map<std::string, std::string> unusable;
+	if (!MTLReadMSLReflection(document, length, outReflection, unusable, outError)) {
+		return false;
+	}
+	if (!unusable.empty()) {
+		outError = MTLReflectionError(@"function '%s' cannot be used: %s", unusable.begin()->first.c_str(), unusable.begin()->second.c_str());
+		return false;
+	}
+	return true;
+}
+
+bool MTLReadMSLReflection(const char* document, size_t length,
+	Indium::LibraryReflection& outReflection, std::map<std::string, std::string>& outUnusable,
+	NSString*& outError)
+{
+	outError = nil;
+	outUnusable.clear();
+
+	if (document == NULL || length == 0) {
+		outError = MTLReflectionError(@"mslc returned an empty reflection document");
+		return false;
+	}
+
+	NSData* data = [NSData dataWithBytes: document length: length];
+	NSError* parseError = nil;
+
+	// No NSJSONReadingAllowFragments: a reflection document that is not an
+	// object is not a reflection, and the flag would let a bare array through.
+	id root = [NSJSONSerialization JSONObjectWithData: data options: 0 error: &parseError];
+
+	if (root == nil) {
+		outError = MTLReflectionError(@"mslc's reflection is not JSON: %@",
+			[parseError localizedDescription]);
+		return false;
+	}
+
+	if (![root isKindOfClass: [NSDictionary class]]) {
+		outError = MTLReflectionError(@"mslc's reflection is not a JSON object");
+		return false;
+	}
+
+	NSDictionary* object = (NSDictionary*)root;
+
+	size_t version = 0;
+	if (!MTLReadIndex([object objectForKey: @"reflection_version"], version) || (version != 1 && version != 2)) {
+		outError = MTLReflectionError(@"mslc's reflection is version %lu, not a supported version (1 or 2)", (unsigned long)version);
+		return false;
+	}
+
+	NSArray* entryPoints = nil;
+	if (version == 1) {
+		entryPoints = [NSArray arrayWithObject: object];
+	} else {
+		id ep = [object objectForKey: @"entry_points"];
+		if (![ep isKindOfClass: [NSArray class]]) {
+			outError = MTLReflectionError(@"mslc's reflection has no entry_points array");
+			return false;
+		}
+		entryPoints = (NSArray*)ep;
+	}
+
+	for (id entry in entryPoints) {
+		if (![entry isKindOfClass: [NSDictionary class]]) {
+			outError = MTLReflectionError(@"mslc's reflection has an entry point that is not an object");
+			return false;
+		}
+
+		NSDictionary* entryObject = (NSDictionary*)entry;
+		Indium::FunctionReflection functionReflection;
+
+		NSString* stage = nil;
+		if (!MTLReadString(entryObject, @"stage", stage)) {
+			outError = MTLReflectionError(@"mslc's reflection has no string stage");
+			return false;
+		}
+
+		if (!MTLReadStageType(stage, functionReflection.functionType)) {
+			outError = MTLReflectionError(@"mslc reported the stage '%@', which indium cannot run", stage);
+			return false;
+		}
+
+		id bindings = [entryObject objectForKey: @"bindings"];
+		if (![bindings isKindOfClass: [NSArray class]]) {
+			outError = MTLReflectionError(@"mslc's reflection has no bindings array");
+			return false;
+		}
+
+		if (!MTLReadEmbeddedSamplers([entryObject objectForKey: @"embedded_samplers"],
+			functionReflection, outError) ||
+			!MTLReadBindings((NSArray*)bindings, functionReflection, outError)) {
+			return false;
+		}
+
+		// the specialization constants that hold the grid size of a kernel that skips the threads beyond it
+		id gridSizeIDs = [entryObject objectForKey: @"grid_size_spec_ids"];
+		if (gridSizeIDs != nil) {
+			if (![gridSizeIDs isKindOfClass: [NSArray class]] || [(NSArray*)gridSizeIDs count] != 3) {
+				outError = MTLReflectionError(@"mslc's reflection has grid_size_spec_ids that is not an array of three numbers");
+				return false;
+			}
+			std::array<uint32_t, 3> ids;
+			for (NSUInteger i = 0; i < 3; i++) {
+				id number = [(NSArray*)gridSizeIDs objectAtIndex: i];
+				if (![number isKindOfClass: [NSNumber class]] || [number longLongValue] < 3 || [number longLongValue] > UINT32_MAX) {
+					outError = MTLReflectionError(@"mslc's reflection has grid_size_spec_ids that is not an array of three numbers");
+					return false;
+				}
+				ids[i] = (uint32_t)[number longLongValue];
+			}
+			functionReflection.gridSizeSpecializationIDs = ids;
+		}
+
+		// the specialization constant that holds a fragment function's sample count, get_num_samples()
+		id numSamplesID = [entryObject objectForKey: @"num_samples_spec_id"];
+		if (numSamplesID != nil) {
+			if (![numSamplesID isKindOfClass: [NSNumber class]] || [numSamplesID longLongValue] < 0 || [numSamplesID longLongValue] > UINT32_MAX) {
+				outError = MTLReflectionError(@"mslc's reflection has a num_samples_spec_id that is not a specialization ID");
+				return false;
+			}
+			functionReflection.numSamplesSpecializationID = (uint32_t)[numSamplesID longLongValue];
+		}
+
+		// the function constants the entry point reads: the SpecIds of each one's value and of the flag that says
+		// whether it was given one (is_function_constant_defined)
+		id constants = [entryObject objectForKey: @"function_constants"];
+		NSString* unusableReason = nil;
+		if (constants != nil) {
+			if (![constants isKindOfClass: [NSArray class]]) {
+				outError = MTLReflectionError(@"mslc's reflection has function_constants that is not an array");
+				return false;
+			}
+			for (id object in (NSArray*)constants) {
+				Indium::FunctionConstantInfo constant;
+				NSString* name = nil;
+				NSString* type = nil;
+				size_t specializationID = 0;
+				size_t definedSpecializationID = 0;
+				if (![object isKindOfClass: [NSDictionary class]] ||
+					!MTLReadString(object, @"name", name) || !MTLReadString(object, @"type", type) ||
+					!MTLReadIndex([object objectForKey: @"index"], constant.index) ||
+					!MTLReadIndex([object objectForKey: @"spec_id"], specializationID) || specializationID > UINT32_MAX ||
+					!MTLReadIndex([object objectForKey: @"defined_spec_id"], definedSpecializationID) || definedSpecializationID > UINT32_MAX)
+				{
+					outError = MTLReflectionError(@"invalid function constant entry");
+					return false;
+				}
+				if ([type isEqualToString: @"bool"]) {
+					constant.type = Indium::FunctionConstantType::Bool;
+				} else if ([type isEqualToString: @"int"]) {
+					constant.type = Indium::FunctionConstantType::Int;
+				} else if ([type isEqualToString: @"uint"]) {
+					constant.type = Indium::FunctionConstantType::UInt;
+				} else if ([type isEqualToString: @"float"]) {
+					constant.type = Indium::FunctionConstantType::Float;
+				} else {
+					// Implementation limit: indium specializes 32-bit constants only. Only the functions that read
+					// such a constant are unusable, so the library is still made and they are refused by name.
+					if (unusableReason == nil) {
+						unusableReason = [NSString stringWithFormat: @"function constant '%@' has the type %@, which is not supported yet; bool, int, uint and float are", name, type];
+					}
+					continue;
+				}
+				constant.name = name.UTF8String;
+				constant.specializationID = (uint32_t)specializationID;
+				constant.definedSpecializationID = (uint32_t)definedSpecializationID;
+				functionReflection.functionConstants.push_back(constant);
+			}
+		}
+
+		NSString* entryPoint = nil;
+		if (!MTLReadString(entryObject, @"name", entryPoint) || [entryPoint length] == 0) {
+			if (!MTLReadString(entryObject, @"entry_point", entryPoint) || [entryPoint length] == 0) {
+				outError = MTLReflectionError(@"mslc's reflection has no entry point name");
+				return false;
+			}
+		}
+
+		if (unusableReason != nil) {
+			outUnusable[std::string([entryPoint UTF8String])] = std::string([unusableReason UTF8String]);
+		}
+		outReflection.functions.emplace(
+			std::string([entryPoint UTF8String]), std::move(functionReflection));
+	}
+
+	if (outReflection.functions.empty()) {
+		outError = MTLReflectionError(@"mslc's reflection describes no entry point");
+		return false;
+	}
+
+	return true;
+}
+
+#endif // DARLING_METAL_ENABLED

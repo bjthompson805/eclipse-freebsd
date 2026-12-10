@@ -1,0 +1,73 @@
+/* Copyright (c) 2006-2007 Christopher J. W. Lloyd
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+
+#import <Foundation/Foundation.h>
+
+@interface NSRichTextReader : NSString {
+    NSString *_imageDirectory;
+    NSDictionary *_attachmentWrappers;
+    NSData *_data;
+    const unsigned char *_bytes;
+    NSUInteger _length;
+    NSRange _range;
+
+    NSStringEncoding _encoding;
+    int _state;
+    unichar _univalue;
+
+    NSInteger _currentCharset;
+
+    NSRange _letterRange;
+    int _argValue;
+    int _argSign;
+
+    // The current parsed part of buffer
+    NSMutableData *_bufferIn;
+
+    NSMutableDictionary *_fontTable;
+    NSMutableDictionary *_currentFontInfo;
+    NSMutableDictionary *_colorTable;
+    NSMutableDictionary *_currentColorInfo;
+
+    NSMutableDictionary *_currentAttributes;
+    NSMutableAttributedString *_attributedString;
+
+    // Stack of the current parser states - only contains the chars destination
+    // for now but should be extended to contains the whole current state for a
+    // more complete parser
+    NSMutableArray *_states;
+
+    // Bytes after the last attachment group, up to the enclosing group's end,
+    // which are not document text
+    NSRange _attachmentTail;
+}
+
+- initWithData: (NSData *) data;
+- initWithContentsOfFile: (NSString *) path;
+
++ (NSAttributedString *) attributedStringWithData: (NSData *) data;
+// RTF whose attachments are taken from the given file wrappers, by file name (the children
+// of an RTFD directory wrapper).
++ (NSAttributedString *) attributedStringWithData: (NSData *) data
+                           attachmentFileWrappers: (NSDictionary *) wrappers;
++ (NSAttributedString *) attributedStringWithContentsOfFile: (NSString *) path;
+
+- (NSAttributedString *) parseAttributedString;
+
+@end

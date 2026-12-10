@@ -1,0 +1,129 @@
+project(ld64)
+
+if(CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+    add_compile_definitions(__arm64__)
+endif()
+
+add_definitions(-DHAVE_BCMP=1  -DHAVE_BCOPY=1  )
+if (CMAKE_HOST_SYSTEM_NAME STREQUAL "FreeBSD")
+	# FreeBSD's libc has these; include/foreign/strings.h would redefine them.
+	add_definitions(-DHAVE_BZERO=1 -DHAVE_INDEX=1 -DHAVE_RINDEX=1 -DHAVE_STRMODE=1)
+endif()
+
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wno-everything")
+
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fblocks -std=c++11 -Wno-long-long -Wno-import -Wno-format -Wno-deprecated -Wno-unused-variable -Wno-unused-private-field -Wno-unused-function -Wno-invalid-offsetof -Wno-int-conversion -Wno-char-subscripts -Wno-shift-negative-value")
+
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../../include)
+if (CMAKE_HOST_SYSTEM_NAME STREQUAL "FreeBSD")
+	# After the system headers (-idirafter; include_directories(AFTER) still puts it ahead of them):
+	# FreeBSD has the BSD functions these headers add for glibc, and with libc++ a foreign stdlib.h
+	# ahead of libc++'s wrapper headers breaks <cstdlib>.
+	add_compile_options(-idirafter ${CMAKE_CURRENT_SOURCE_DIR}/../../include/foreign)
+else()
+	include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../../include/foreign)
+endif()
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/ld)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/ld/parsers)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/3rd)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/3rd/BlocksRuntime)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/3rd/include)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/abstraction)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR})
+
+add_definitions(-U__APPLE__
+	-D__STDC_LIMIT_MACROS=1
+	-D__STDC_CONSTANT_MACROS=1
+	-D__DARWIN_UNIX03
+	-DPROGRAM_PREFIX="${APPLE_TARGET_TRIPLET_PRIMARY}-"
+	-DSTDC_HEADERS=1 -DHAVE_SYS_TYPES_H=1 -DHAVE_SYS_STAT_H=1 -DHAVE_STDLIB_H=1 -DHAVE_STRING_H=1 -DHAVE_MEMORY_H=1 -DHAVE_STRINGS_H=1 -DHAVE_INTTYPES_H=1 -DHAVE_STDINT_H=1 -DHAVE_UNISTD_H=1 -DHAVE_DLFCN_H=1
+	-Du_short=uint16_t)
+
+if(NOT (ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Android"))
+	add_definitions(-DHAVE_EXECINFO_H=1)
+endif()
+
+# i386 has a different CPU type/subtype, but Darling only supports x86_64
+include(${CMAKE_CURRENT_SOURCE_DIR}/../../emulated_host.cmake)
+if (NOT CCTOOLS_EMULATED_HOST_ARM)
+	add_definitions(
+		-DEMULATED_HOST_CPU_TYPE=16777223
+		-DEMULATED_HOST_CPU_SUBTYPE=3
+	)
+else ()
+	add_definitions(
+		-DEMULATED_HOST_CPU_TYPE=16777228
+		-DEMULATED_HOST_CPU_SUBTYPE=0
+	)
+endif (NOT CCTOOLS_EMULATED_HOST_ARM)
+
+set(ld64_sources
+	./ld/InputFiles.cpp
+	./ld/OutputFile.cpp
+	./ld/SymbolTable.cpp
+	./ld/code-sign-blobs/blob.cpp
+	./ld/parsers/lto_file.cpp
+	./ld/parsers/opaque_section_file.cpp
+	./ld/parsers/macho_relocatable_file.cpp
+	./ld/parsers/macho_dylib_file.cpp
+	./ld/parsers/textstub_dylib_file.cpp
+	./ld/parsers/archive_file.cpp
+	./ld/Options.cpp
+	./ld/Resolver.cpp
+	./ld/ld.cpp
+	./ld/Snapshot.cpp
+	./ld/passes/branch_island.cpp
+	./ld/passes/compact_unwind.cpp
+	./ld/passes/code_dedup.cpp
+	./ld/passes/got.cpp
+	ld/passes/inits.cpp
+	ld/passes/thread_starts.cpp
+	./ld/passes/tlvp.cpp
+	./ld/passes/branch_shim.cpp
+	./ld/passes/dtrace_dof.cpp
+	./ld/passes/order.cpp
+	./ld/passes/dylibs.cpp
+	./ld/passes/stubs/stubs.cpp
+	./ld/passes/huge.cpp
+	./ld/passes/bitcode_bundle.cpp
+	./ld/passes/objc.cpp
+	ld/PlatformSupport.cpp
+	./3rd/md5.c
+	./3rd/strlcat.c
+	./3rd/BlocksRuntime/runtime.c
+	./3rd/BlocksRuntime/data.c
+	./3rd/helper.c
+	./3rd/strlcpy.c
+	./3rd/qsort_r.c
+	./3rd/eprintf.c
+	3rd/mkpath_np.c
+	./ld/debugline.c
+)
+
+add_executable(${APPLE_TARGET_TRIPLET_PRIMARY}-ld ${ld64_sources})
+if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Android")
+	target_link_libraries(${APPLE_TARGET_TRIPLET_PRIMARY}-ld -ldl)
+else()
+	target_link_libraries(${APPLE_TARGET_TRIPLET_PRIMARY}-ld -lpthread -ldl)
+endif()
+
+# musl libc systems need libexecinfo
+find_library(EXECINFO
+	NAMES
+		execinfo
+	PATHS
+		/usr/lib
+		/usr/local/lib
+		/opt/local/lib
+		/sw/lib
+)
+
+if(EXECINFO)
+	target_link_libraries(${APPLE_TARGET_TRIPLET_PRIMARY}-ld "${EXECINFO}")
+endif()
+
+# install(TARGETS) has no RENAME, so install the built file as a program
+install(PROGRAMS $<TARGET_FILE:${APPLE_TARGET_TRIPLET_PRIMARY}-ld>
+	DESTINATION libexec/darling/Library/Developer/DarlingCLT/usr/bin
+	RENAME ld
+)
