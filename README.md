@@ -1,0 +1,128 @@
+# Eclipse FreeBSD
+
+FreeBSD on the Apple M5 MacBook Air, with the hardware working and a native
+Darwin layer that runs macOS programs — everything needed to build and
+install it, in one repository.
+
+```
+power on → iBoot → m1n1 → U-Boot → FreeBSD loader → FreeBSD 15.1 (M5 kernel)
+                                                     ├─ drivers for the M5's hardware
+                                                     ├─ Hyprland desktop (Wayland, GPU-accelerated)
+                                                     └─ mach.ko + darwin.ko → Darling userland → macOS programs
+```
+
+Every piece is here as source: the bootloaders, the FreeBSD kernel and
+userland, the display and GPU drivers, Mesa, the Darwin userland, the
+patched desktop ports, the tools, and the notes on how it was all made to
+work. What the builds still fetch is ordinary distribution material:
+FreeBSD's packages and release files, the source releases of the
+open-source libraries the Darwin GUI links, and Rust crates. Apple's
+firmware stays on your Mac, where the scripts here extract it
+([details](docs/provenance.md)).
+
+The reference machine is a MacBook Air with the M5 (Mac17,4, board J815,
+SoC T8142), 16 GB, macOS 26.4 as the main system.
+
+## What works
+
+| | |
+|---|---|
+| CPU | All 10 cores (6 efficiency, 4 performance), per-cluster frequency scaling |
+| Storage | Internal SSD (ANS2 NVMe) with ZFS root |
+| Display | Built-in panel through the DCP display coprocessor (`appledrm`) |
+| GPU | `agxdrm` kernel driver; Vulkan (Honeykrisp) and OpenGL (asahi) through Mesa |
+| Input | Keyboard, multitouch trackpad with haptic click, keyboard backlight |
+| Wireless | Wi-Fi (WPA2) and Bluetooth on the N1 chip |
+| Audio | Headphone jack, speakers with speaker protection (`speakersafetyd`) |
+| Camera | FaceTime camera through the ISP, as V4L2 `/dev/video0` |
+| Power | Battery and AC status, charge limit, thermal sensors, reboot and power-off |
+| USB | USB-C host (xHCI behind the USB DART) |
+| Desktop | Hyprland on Wayland |
+| macOS programs | Native arm64 Mach-O programs, including AppKit windows, Metal, CoreAudio, networking and TLS |
+
+Not working: the ambient light sensor. Not covered so far: suspend and
+resume, external displays, Touch ID. See [docs/hardware.md](docs/hardware.md)
+for each device, its driver, and what is still open.
+
+## The Darwin layer
+
+macOS programs run directly on the FreeBSD kernel, with no Linux layer and
+no virtual machine:
+
+1. **`mach.ko`**: Mach IPC (ports, messages, tasks and threads), from NextBSD.
+2. **`darwin.ko`**: the Mach-O loader, Darwin's arm64 system-call ABI, the
+   commpage, and the kernel side of libpthread, workqueues and kqueue.
+3. **Apple's open-source userland** (dyld, libSystem, libdispatch, objc4,
+   CoreFoundation, launchd), built by Darling's build system for this kernel.
+4. **Darling's frameworks** (Foundation, AppKit on Wayland, CoreAudio,
+   Security, IOKit), adapted to run natively.
+5. **Metal** on the M5 GPU: Darling's Metal.framework over a Metal backend in
+   Mesa that compiles Apple's shader IR (AIR) through NIR to AGX machine code.
+
+World of Warcraft's macOS client was the test case that drove this: it
+starts, opens its window, and plays its intro cinematic with sound. See
+[docs/darwin.md](docs/darwin.md).
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `boot/` | m1n1 and U-Boot sources, the J815 device tree, and the scripts that build the boot object macOS installs |
+| `freebsd/src/` | FreeBSD 15.1 source with the M5 drivers, Mach and the Darwin ABI |
+| `freebsd/drm-kmod/` | The display (`appledrm`) and GPU (`agxdrm`) drivers |
+| `freebsd/ports/` | The ports this system patches (libdrm, libinput, aquamarine, Hyprland) |
+| `graphics/mesa/` | Mesa: Honeykrisp on FreeBSD, the asahi GL driver, Metal on AGX |
+| `darwin/darling/` | Darling, built for the native kernel |
+| `darwin/` | The Darwin layer's build, install and tests |
+| `audio/speakersafetyd/` | Speaker protection daemon |
+| `src/` | Programs written for this system (`n1wifi`, `m5diag`) |
+| `system/` | Loader and rc settings, rc.d services |
+| `tools/` | Build scripts, the hypervisor workflow, firmware extraction |
+| `tests/` | GPU tests and the Vulkan CTS runner |
+| `research/` | The probes and tracers used to bring the M5 up |
+| `reference/` | World of Warcraft notes, for reference |
+| `docs/` | How it works and how to install it |
+
+## Getting started
+
+Installing needs the Mac, a second computer running FreeBSD, and a USB-C
+cable between them. The second computer builds everything and drives the
+Mac through m1n1's USB proxy until FreeBSD runs on the SSD.
+
+1. [docs/install.md](docs/install.md): partition the Mac, install m1n1,
+   build and install FreeBSD, then install the boot object.
+2. [docs/building.md](docs/building.md): what each build script makes, and
+   how to rebuild one part.
+3. [docs/darwin.md](docs/darwin.md): build and start the Darwin layer.
+
+On the M5 itself, the kernel and its modules build in about six minutes,
+Darling in about twenty, and Mesa in a few.
+
+## Getting the repository
+
+The repository is a few gigabytes, almost all of it the imported source
+trees. To fetch only part of it:
+
+```sh
+git clone --filter=blob:none --sparse <url> eclipse-freebsd
+cd eclipse-freebsd
+git sparse-checkout set boot freebsd/src tools docs system
+```
+
+## Documentation
+
+- [docs/install.md](docs/install.md): installing, from an empty Mac to the desktop
+- [docs/building.md](docs/building.md): building each part
+- [docs/hardware.md](docs/hardware.md): every device, its driver and status
+- [docs/boot.md](docs/boot.md): the boot chain in detail
+- [docs/darwin.md](docs/darwin.md): the Darwin layer
+- [docs/porting.md](docs/porting.md): how the M5 was brought up, for the next Mac
+- [docs/roadmap.md](docs/roadmap.md): what is still open
+- [docs/provenance.md](docs/provenance.md): where each source tree came from, and its licence
+
+## Thanks
+
+This system stands on the work of the Asahi Linux project (m1n1, U-Boot,
+the Linux drivers and Mesa's AGX support), Aurora Silicon (M4 and M5 support
+in Linux and Mesa), the Darling project, NextBSD and ravynOS (Mach on
+FreeBSD), HakiOS (AIR to NIR), and FreeBSD.
