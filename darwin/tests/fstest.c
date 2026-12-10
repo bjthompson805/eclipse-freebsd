@@ -1,0 +1,235 @@
+/*
+ * Darwin statfs64/fstatfs64/getfsstat64 and getdirentries64 under darwin.ko
+ * (darwin_file.c): the statfs of / and of an open fd agree, getfsstat
+ * counts and lists mounts, and readdir sees every entry of a directory
+ * (count given by the caller from FreeBSD's ls), with names, d_type,
+ * rewinddir and telldir/seekdir.
+ * Build: semtest.sh fstest.  Run: fstest [dir count], dir as the Darwin
+ * process sees it (inside /compat/darwin), count = entries incl. . and ..
+ */
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/fsgetpath.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/acl.h>
+#include <sys/xattr.h>
+
+/* lstatx_np without ACL handling: lstat64_extended through Libc's wrapper */
+static int
+lstat64_extended_test(const char *path, struct stat *st, uint64_t *xsize)
+{
+	filesec_t fsec = filesec_init();
+	int r;
+
+	r = lstatx_np(path, st, fsec);
+	if (r == 0) {
+		size_t sz = 0;
+
+		/* no ACL: filesec_get_property says ENOENT for the ACL */
+		*xsize = filesec_get_property(fsec, FILESEC_ACL_ALLOCSIZE,
+		    &sz) == 0 ? sz : 0;
+	}
+	filesec_free(fsec);
+	return (r);
+}
+
+static int fails, checks;
+
+#define CHECK(cond, ...) do {						\
+	checks++;							\
+	if (cond)							\
+		printf("ok   ");					\
+	else {								\
+		printf("FAIL ");					\
+		fails++;						\
+	}								\
+	printf(__VA_ARGS__);						\
+	printf("\n");							\
+	fflush(stdout);							\
+} while (0)
+
+int
+main(int argc, char **argv)
+{
+	struct statfs sf, sf2, *list;
+	struct dirent *de;
+	const char *dir = argc > 2 ? argv[1] : "/usr/lib";
+	int want = argc > 2 ? atoi(argv[2]) : -1;
+	int fd, n, m, i, r, ndir, nreg, dot, dotdot, found;
+	long pos;
+	char name3[1024];
+	DIR *d;
+
+	/* statfs / fstatfs */
+	memset(&sf, 0, sizeof(sf));
+	r = statfs("/", &sf);
+	CHECK(r == 0, "statfs / (errno %d)", r ? errno : 0);
+	CHECK(sf.f_bsize > 0 && sf.f_blocks > 0 && sf.f_bfree <= sf.f_blocks,
+	    "sizes: bsize %u blocks %llu bfree %llu", sf.f_bsize,
+	    (unsigned long long)sf.f_blocks, (unsigned long long)sf.f_bfree);
+	CHECK(sf.f_fstypename[0] != 0 && strlen(sf.f_mntonname) > 0,
+	    "type %s on %s from %s flags %#x", sf.f_fstypename,
+	    sf.f_mntonname, sf.f_mntfromname, sf.f_flags);
+	CHECK(sf.f_flags & MNT_LOCAL, "MNT_LOCAL set");
+	fd = open("/usr/lib", O_RDONLY);
+	CHECK(fd >= 0, "open /usr/lib");
+	memset(&sf2, 0, sizeof(sf2));
+	r = fstatfs(fd, &sf2);
+	CHECK(r == 0 && strcmp(sf2.f_fstypename, sf.f_fstypename) == 0,
+	    "fstatfs: type %s on %s", sf2.f_fstypename, sf2.f_mntonname);
+	close(fd);
+	r = statfs("/nonexistent/x", &sf2);
+	CHECK(r == -1 && errno == ENOENT, "statfs missing -> ENOENT (%d)",
+	    errno);
+
+	/* getfsstat */
+	n = getfsstat(NULL, 0, MNT_NOWAIT);
+	CHECK(n > 0, "getfsstat count = %d", n);
+	list = calloc(n + 4, sizeof(*list));
+	m = getfsstat(list, (n + 4) * sizeof(*list), MNT_NOWAIT);
+	CHECK(m == n, "getfsstat list = %d", m);
+	found = 0;
+	for (i = 0; i < m; i++) {
+		if (strcmp(list[i].f_mntonname, "/") == 0)
+			found = 1;
+		if (i < 4)
+			printf("     %s on %s (%s)\n", list[i].f_mntfromname,
+			    list[i].f_mntonname, list[i].f_fstypename);
+	}
+	CHECK(found, "/ is listed");
+	m = getfsstat(list, sizeof(*list), MNT_WAIT);
+	CHECK(m == 1, "getfsstat with room for one = %d", m);
+
+	/* readdir */
+	d = opendir(dir);
+	CHECK(d != NULL, "opendir %s (errno %d)", dir, d ? 0 : errno);
+	if (d == NULL)
+		goto done;
+	n = ndir = nreg = dot = dotdot = 0;
+	pos = -1;
+	name3[0] = 0;
+	while ((de = readdir(d)) != NULL) {
+		/* telldir after the 4th entry; remember the 5th's name */
+		if (n == 4)
+			strlcpy(name3, de->d_name, sizeof(name3));
+		n++;
+		if (n == 4)
+			pos = telldir(d);
+		if (strcmp(de->d_name, ".") == 0)
+			dot++;
+		if (strcmp(de->d_name, "..") == 0)
+			dotdot++;
+		if (de->d_type == DT_DIR)
+			ndir++;
+		if (de->d_type == DT_REG)
+			nreg++;
+		if (de->d_namlen != strlen(de->d_name))
+			CHECK(0, "d_namlen %d for %s", de->d_namlen,
+			    de->d_name);
+	}
+	CHECK(dot == 1 && dotdot == 1, ". and .. once each");
+	if (want >= 0)
+		CHECK(n == want, "%d entries (FreeBSD's ls: %d)", n, want);
+	else
+		CHECK(n > 2, "%d entries", n);
+	CHECK(ndir >= 2 && nreg + ndir <= n, "d_type: %d dirs, %d files",
+	    ndir, nreg);
+	if (pos >= 0) {
+		seekdir(d, pos);
+		de = readdir(d);
+		CHECK(de != NULL && strcmp(de->d_name, name3) == 0,
+		    "seekdir/telldir: %s", de ? de->d_name : "(null)");
+	}
+	rewinddir(d);
+	m = 0;
+	while (readdir(d) != NULL)
+		m++;
+	CHECK(m == n, "rewinddir: %d again", m);
+	closedir(d);
+done:
+	/* fsgetpath: (st_dev, st_ino) back to the path, as the caller sees it */
+	{
+		struct stat st;
+		fsid_t fsid;
+		char path[1024];
+		ssize_t len;
+
+		stat("/usr/lib/libSystem.B.dylib", &st);
+		fsid.val[0] = st.st_dev;
+		fsid.val[1] = 0;
+		len = fsgetpath(path, sizeof(path), &fsid, st.st_ino);
+		CHECK(len == (ssize_t)strlen("/usr/lib/libSystem.B.dylib") + 1 &&
+		    strcmp(path, "/usr/lib/libSystem.B.dylib") == 0,
+		    "fsgetpath = %zd \"%s\"", len, len > 0 ? path : "");
+		len = fsgetpath(path, 8, &fsid, st.st_ino);
+		CHECK(len == -1 && errno == ENOSPC, "short buffer -> ENOSPC (%d)",
+		    errno);
+		fsid.val[0] = 0x7eadbeef;
+		len = fsgetpath(path, sizeof(path), &fsid, st.st_ino);
+		CHECK(len == -1 && errno == ENOTSUP, "unknown volume -> ENOTSUP "
+		    "(%d)", errno);
+	}
+
+	/* extended attributes, extended stat, rmdir through unlinkat */
+	if (argc > 3) {
+		char f[1024], d[1024], list[256], val[64];
+		struct stat st;
+		uint64_t xsize = 99;
+		ssize_t n;
+		int fd;
+
+		snprintf(d, sizeof(d), "%s/fstest.x", argv[3]);
+		snprintf(f, sizeof(f), "%s/file", d);
+		mkdir(d, 0755);
+		fd = open(f, O_CREAT | O_RDWR, 0644);
+		CHECK(setxattr(f, "com.example.a", "hello", 5, 0, 0) == 0,
+		    "setxattr (errno %d)", errno);
+		CHECK(fsetxattr(fd, "com.example.b", "xy", 2, 0, 0) == 0,
+		    "fsetxattr");
+		CHECK(setxattr(f, "com.example.a", "z", 1, 0, XATTR_CREATE) == -1 &&
+		    errno == EEXIST, "XATTR_CREATE on an existing one -> EEXIST");
+		CHECK(setxattr(f, "com.example.c", "z", 1, 0, XATTR_REPLACE) ==
+		    -1 && errno == ENOATTR, "XATTR_REPLACE on a missing one -> "
+		    "ENOATTR (%d)", errno);
+		n = getxattr(f, "com.example.a", NULL, 0, 0, 0);
+		CHECK(n == 5, "getxattr size = %zd", n);
+		memset(val, 0, sizeof(val));
+		n = getxattr(f, "com.example.a", val, sizeof(val), 0, 0);
+		CHECK(n == 5 && memcmp(val, "hello", 5) == 0, "getxattr = %.*s",
+		    (int)(n > 0 ? n : 0), val);
+		n = getxattr(f, "com.example.a", val, 2, 0, 0);
+		CHECK(n == -1 && errno == ERANGE, "short buffer -> ERANGE (%d)",
+		    errno);
+		n = fgetxattr(fd, "com.example.missing", val, sizeof(val), 0, 0);
+		CHECK(n == -1 && errno == ENOATTR, "missing -> ENOATTR (%d)",
+		    errno);
+		n = listxattr(f, NULL, 0, 0);
+		CHECK(n == (ssize_t)(strlen("com.example.a") + 1 +
+		    strlen("com.example.b") + 1), "listxattr size = %zd", n);
+		memset(list, 0, sizeof(list));
+		n = flistxattr(fd, list, sizeof(list), 0);
+		CHECK(n > 0 && memchr(list, 0, n) != NULL &&
+		    (strcmp(list, "com.example.a") == 0 ||
+		    strcmp(list, "com.example.b") == 0),
+		    "listxattr names: %s, %s", list, list + strlen(list) + 1);
+		CHECK(removexattr(f, "com.example.a", 0) == 0 &&
+		    fremovexattr(fd, "com.example.b", 0) == 0 &&
+		    listxattr(f, NULL, 0, 0) == 0, "removexattr");
+		close(fd);
+		CHECK(lstat64_extended_test(f, &st, &xsize) == 0 && xsize == 0 &&
+		    st.st_size == 0, "lstat_extended: no ACL (size %llu)",
+		    (unsigned long long)xsize);
+		unlink(f);
+		CHECK(unlinkat(AT_FDCWD, d, 0x100 /* AT_REMOVEDIR_DATALESS */) ==
+		    0, "unlinkat AT_REMOVEDIR_DATALESS removes a directory (%d)",
+		    errno);
+	}
+	printf("%d/%d checks passed\n", checks - fails, checks);
+	return (fails != 0);
+}

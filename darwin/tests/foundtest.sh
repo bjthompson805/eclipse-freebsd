@@ -1,0 +1,21 @@
+#!/bin/sh
+# Builds foundtest, or the test named as $1 (nettest), in Objective-C against
+# Darling's SDK headers, linked against the frameworks installed in
+# /compat/darwin.
+set -e
+cd "$(dirname "$0")"
+T=${1:-foundtest}
+ROOT=$(cd ../.. && pwd)
+. "$ROOT/tools/env.sh"
+SDK=$DARWIN_SDK
+R=/compat/darwin
+# Stock clang doesn't look inside umbrella frameworks (<AE/AE.h>): -F to them.
+clang19 -target arm64-apple-macos11 -isysroot $SDK -fobjc-arc -O1 \
+    -F$SDK/System/Library/Frameworks/CoreServices.framework/Frameworks \
+    -F$SDK/System/Library/Frameworks/ApplicationServices.framework/Frameworks \
+    -c $T.m -o $T.o
+ld64.lld19 -arch arm64 -platform_version macos 11.0 11.0 -syslibroot $R \
+    -F$R/System/Library/Frameworks -o $T $T.o \
+    -framework Foundation -framework CoreServices -framework CoreFoundation \
+    -framework Security -lSystem -lobjc
+rm -f $T.o

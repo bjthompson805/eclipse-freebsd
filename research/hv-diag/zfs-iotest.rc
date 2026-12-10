@@ -1,0 +1,60 @@
+#!/rescue/sh
+# Write-path diagnosis on nda0p3 (the zroot0 partition only): a raw dd at the
+# partition's end, then ZFS pools written, exported and re-imported (which
+# drops the ARC, so the check reads the media) with scatter ABDs on and off.
+PATH=/rescue:/usr/bin:/usr/sbin
+export PATH
+
+finish() {
+	echo "=== ZFS iotest: $1 ==="
+	sync
+	sleep 10
+	reboot
+	exit 0
+}
+
+echo "=== ZFS iotest RAM root ==="
+mount -o rw -u /
+remaining=30
+until [ -c /dev/gpt/zroot0 ]; do
+	[ "$remaining" -gt 0 ] || finish "no gpt/zroot0"
+	sleep 1
+	remaining=$((remaining - 1))
+done
+# The label must still sit on the authorized partition.
+gpart list nda0 | awk '$2 == "Name:" { n = $3 } $1 == "label:" && $2 == "zroot0" { print n }' |
+    grep -qx nda0p3 || finish "ABORT: zroot0 is not nda0p3"
+gpart list nda0 | awk '$2 == "Name:" { n = $3 } n == "nda0p3" && $1 == "rawuuid:" { print $2 }' |
+    grep -qx "$(cat /install/target-uuid)" || finish "ABORT: nda0p3 UUID"
+p=/dev/nda0p3
+kldload /boot/kernel/zfs.ko || finish "zfs.ko"
+
+echo "--- raw end-of-partition dd"
+size=$(diskinfo $p | awk '{ print $3 }')
+blocks=$((size / 4096))
+dd if=/dev/random of=/tmp/pat bs=1m count=1 2>/dev/null
+want=$(sha256 -q /tmp/pat)
+dd if=/tmp/pat of=$p bs=4k seek=$((blocks - 256)) conv=sync 2>&1 | tail -1
+dd if=$p of=/tmp/back bs=4k skip=$((blocks - 256)) count=256 2>/dev/null
+[ "$(sha256 -q /tmp/back)" = "$want" ] && echo "raw end dd: PASS" || echo "raw end dd: FAIL"
+
+pooltest() {
+	echo "--- pool on $1"
+	zpool create -f -o ashift=12 -O compression=off -m /zt zt $1 || { echo "$1: create failed"; return; }
+	dd if=/dev/random of=/zt/file bs=1m count=16 2>/dev/null
+	want=$(sha256 -q /zt/file)
+	sync
+	zpool export zt
+	zdb -l $1 2>&1 | grep -a "failed to unpack\|LABEL\|txg:" | head -8
+	if zpool import -f -d $1 zt; then
+		[ "$(sha256 -q /zt/file)" = "$want" ] && echo "$1: file PASS" || echo "$1: file FAIL"
+		zpool export zt
+	else
+		echo "$1: import FAILED"
+	fi
+}
+md=$(mdconfig -a -t malloc -s 1g -S 4096)
+pooltest /dev/$md
+mdconfig -d -u $md
+pooltest $p
+finish "done"

@@ -1,0 +1,5 @@
+Remote desktop test tools for the M5 (built and run on the Mac):
+  vkbd          uinput virtual keyboard: vkbd k:LEFTMETA+Q t:echo s:500 (root)
+  scanout-dump  the CRTC's current framebuffer as PPM, plus alpha histogram (root)
+  snap.sh NAME  grim (compositor) + scanout-dump (panel) into /tmp/snap
+Comparing the two caught the one-frame scanout lag (since fixed).

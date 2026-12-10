@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=World of Warcraft (macOS client)
+GenericName=World of Warcraft: Forever
+Comment=WoW: Forever's macOS client, running natively through the Darwin layer
+Exec=wow-macos
+Icon=wow-macos
+Categories=Game;
+Terminal=false

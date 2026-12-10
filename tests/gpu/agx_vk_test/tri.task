@@ -1,0 +1,13 @@
+#version 450
+#extension GL_EXT_mesh_shader : require
+// One task workgroup hands tri.vert's corners to one mesh workgroup.
+layout(local_size_x = 1) in;
+struct Task { vec2 corners[3]; };
+taskPayloadSharedEXT Task task;
+void main()
+{
+   task.corners[0] = vec2(-1.0, -1.0);
+   task.corners[1] = vec2(1.0, -1.0);
+   task.corners[2] = vec2(-1.0, 1.0);
+   EmitMeshTasksEXT(1, 1, 1);
+}

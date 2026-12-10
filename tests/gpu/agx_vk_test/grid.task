@@ -1,0 +1,29 @@
+#version 450
+#extension GL_EXT_mesh_shader : require
+#ifndef KEYS
+#define KEYS 4092
+#endif
+// An 8x8 grid of task workgroups, each with a payload near the 16 KiB
+// limit: the mesh workgroup draws the task's tile only if both ends of the
+// payload carry the task's key.
+layout(local_size_x = 32) in;
+struct Task { float key[KEYS]; uvec2 tile; };
+taskPayloadSharedEXT Task task;
+void main()
+{
+   const float key = float(gl_WorkGroupID.y * 8 + gl_WorkGroupID.x + 1);
+#ifdef SPARSE
+   if (gl_LocalInvocationIndex == 0) {
+      task.key[0] = key;
+      task.key[KEYS / 2] = key;
+      task.key[KEYS - 1] = key;
+   }
+#else
+   for (uint i = gl_LocalInvocationIndex; i < KEYS; i += 32)
+      task.key[i] = key;
+#endif
+   if (gl_LocalInvocationIndex == 0)
+      task.tile = gl_WorkGroupID.xy;
+   barrier();
+   EmitMeshTasksEXT(1, 1, 1);
+}

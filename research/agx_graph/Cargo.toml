@@ -1,0 +1,15 @@
+[package]
+name = "agx_graph"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "agx_graph"
+path = "src/main.rs"
+
+[[bin]]
+name = "agx_compute"
+path = "src/compute/main.rs"
+
+[dependencies]
+kernel = { path = "kshim" }

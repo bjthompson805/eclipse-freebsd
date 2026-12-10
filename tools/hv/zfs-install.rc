@@ -1,0 +1,115 @@
+#!/rescue/sh
+# Install the FreeBSD world on ZFS in the partition set aside for it on the
+# internal SSD. Built into a RAM root by mk-zfs-install-mfs.sh, which writes
+# the target partition's GPT UUID (TARGET_UUID) to /install/target-uuid.
+# Nothing is written unless exactly one internal-SSD partition has that
+# UUID and it is still the APFS placeholder macOS created (or, after a
+# partial run, already freebsd-zfs).
+PATH=/rescue:/usr/bin:/usr/sbin
+export PATH
+target_uuid=$(cat /install/target-uuid)
+
+matches_disk() {
+	layout=$(gpart show "$1") || return 1
+	part=$(gpart list "$1" | awk -v u="$target_uuid" '
+	    $2 == "Name:" { name = $3 } $1 == "rawuuid:" && $2 == u { print name }')
+	[ -n "$part" ] || return 1
+	index=${part#${1}p}
+	type=$(gpart show "$1" | awk -v i="$index" '$3 == i { print $4 }')
+	case "$type" in
+	apple-apfs|freebsd-zfs) ;;
+	*) echo "target $part is $type, not the APFS placeholder"; return 1;;
+	esac
+	printf 'SSD: %s, target %s (index %s, %s)\n%s\n' \
+	    "$1" "$part" "$index" "$type" "$layout"
+}
+
+verify_disk() {
+	disk=
+	for provider in $(geom disk list | awk '$1 == "Geom" && $2 == "name:" &&
+	    $3 ~ /^nda[0-9]+$/ { print $3 }'); do
+		if matches_disk "$provider"; then
+			[ -z "$disk" ] || { echo "target UUID is ambiguous"; return 1; }
+			disk=$provider
+			tindex=$index
+		fi
+	done
+	[ -n "$disk" ] && [ -c "/dev/${disk}p$tindex" ]
+}
+
+finish() {
+	echo "=== ZFS install: $1 ==="
+	sync
+	sleep 10
+	reboot
+	exit 0
+}
+
+echo "=== ZFS install RAM root ==="
+mount -o rw -u /
+remaining=30
+until verify_disk; do
+	[ "$remaining" -gt 0 ] || { gpart show; finish "ABORT: identity"; }
+	sleep 1
+	remaining=$((remaining - 1))
+done
+p=${disk}p$tindex
+mode=$(geom part list "$disk" | awk '$2 == "Name:" { n = $3 } n == "'"$p"'" && $1 == "Mode:" { print $2; exit }')
+[ "$mode" = "r0w0e0" ] || finish "ABORT: $p is open ($mode)"
+kldload /boot/kernel/zfs.ko || finish "ABORT: zfs.ko"
+# Only this installer's diagnostic test pool (zt) may be overwritten.
+pools=$(zpool import 2>&1 | awk '$1 == "pool:" { print $2 }' | sort -u | tr '\n' ' ')
+for pool in $pools; do
+	[ "$pool" = zt ] || finish "ABORT: existing pool $pool"
+done
+force=
+[ -n "$pools" ] && force=-f && echo "overwriting test pool(s): $pools"
+
+echo "--- GPT: $p -> freebsd-zfs, label zroot0"
+gpart modify -i "$tindex" -t freebsd-zfs -l zroot0 "$disk" || finish "ABORT: gpart modify"
+gpart show -l "$disk"
+echo "--- pool"
+create() {
+	zpool create "$@" -o ashift=12 -O compression=lz4 -O atime=off -O mountpoint=none \
+    -R /mnt zroot "/dev/$p"
+}
+if ! create 2> /tmp/create.err; then
+	cat /tmp/create.err
+	# Only this installer's diagnostic test pool (zt) may be overwritten.
+	grep -q "is part of exported pool 'zt'" /tmp/create.err && [ "$(grep -c "pool '" /tmp/create.err)" -eq 1 ] ||
+	    finish "ABORT: zpool create"
+	echo "overwriting the exported test pool zt"
+	create -f || finish "ABORT: zpool create -f"
+fi
+zfs create -o mountpoint=none zroot/ROOT
+zfs create -o mountpoint=/ zroot/ROOT/default
+zfs create -o mountpoint=/home zroot/home
+zfs create -o mountpoint=/var zroot/var
+zfs create -o mountpoint=/cts zroot/cts
+zpool set bootfs=zroot/ROOT/default zroot
+zfs list -o name,mountpoint,mounted
+echo "--- extract"
+for t in base kernel config; do
+	tar -xpzf "/install/$t.tar.gz" -C /mnt || finish "ABORT: extract $t"
+	echo "extracted $t"
+done
+sync
+echo "--- verify from the media: export, re-import (drops the ARC), mtree"
+zpool export zroot || finish "ABORT: export"
+zpool import -N -R /mnt zroot || finish "FAILED: re-import"
+zfs mount zroot/ROOT/default && zfs mount -a
+zfs list -o name,mounted,mountpoint
+if mtree -e -f /install/target.mtree -p /mnt > /tmp/mtree.out 2>&1; then
+	echo "mtree: target matches ($(grep -c . /install/target.mtree) entries)"
+else
+	head -40 /tmp/mtree.out
+	echo "mtree: MISMATCH"
+fi
+if [ -f /install/cts.tar ]; then
+	tar -xf /install/cts.tar -C /mnt/cts && echo "CTS unpacked into zroot/cts"
+	sync
+fi
+zpool status zroot
+zfs list -o name,used,refer,mountpoint
+zpool export zroot || finish "ABORT: export"
+finish "done"

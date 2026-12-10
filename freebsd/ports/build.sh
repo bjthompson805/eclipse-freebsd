@@ -1,18 +1,22 @@
 #!/bin/sh
-# Build and install the M5-patched ports on the Mac. /usr/ports is a git
-# checkout of the m5 branch of github.com/bjthompson805/freebsd-ports (a fork
-# of freebsd-ports main whose ports carry files/patch-m5).
-# Usage (on the Mac): sh build-m5-ports.sh [origin...]   default: aquamarine hyprland
-# Update from upstream: rebase m5 onto freebsd-ports main (on the host, in
-# ~/code/freebsd-ports), push, then here: git -C /usr/ports pull; rerun.
+# Build and install the ports Eclipse FreeBSD patches, on the Mac. Each
+# directory here is a complete port (Makefile, distinfo, files/patch-m5)
+# that replaces the one in the FreeBSD ports tree ($PORTSDIR, default
+# /usr/ports), which supplies the framework and the dependencies.
+# Usage (on the Mac): sh freebsd/ports/build.sh [origin...]
+#   default: graphics/libdrm x11/libinput x11-toolkits/aquamarine x11-wm/hyprland
 set -eu
-[ $# -gt 0 ] || set -- x11-toolkits/aquamarine x11-wm/hyprland
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+. "$ROOT/tools/env.sh"
+PORTSDIR=${PORTSDIR:-/usr/ports}
+export PORTSDIR
+[ $# -gt 0 ] || set -- graphics/libdrm x11/libinput x11-toolkits/aquamarine x11-wm/hyprland
 for o in "$@"; do
-	d=/usr/ports/$o
+	d=$PORTS_OVERLAY/$o
 	# Build dependencies come from packages, never from ports, and only the
 	# missing ones: installed ones may be locked (our Mesa).
 	deps=$({ make -C "$d" build-depends-list; make -C "$d" run-depends-list; } |
-	    sed 's|^/usr/ports/||' | grep -v "^$o\$" | sort -u)
+	    sed "s|^$PORTSDIR/||" | grep -v "^$o\$" | sort -u)
 	missing=$(for p in $deps; do pkg info -e -O "$p" || echo "$p"; done)
 	[ -z "$missing" ] || sudo pkg install -y -q $missing
 	sudo pkg unlock -y -q "$(make -C "$d" -V PKGBASE)" 2>/dev/null || :

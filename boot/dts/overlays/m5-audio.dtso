@@ -1,0 +1,15 @@
+/*
+ * Enable audio stage 1 (headphone jack) on J815: the AOP audio service and the
+ * sound card, which the base DTB (older aurora tree) leaves disabled.
+ * Loaded by FreeBSD's loader: fdt_overlays="m5-audio.dtbo".
+ */
+/dts-v1/;
+/plugin/;
+
+&{/soc/aop@390c00000/audio} {
+	status = "okay";
+};
+
+&{/sound} {
+	status = "okay";
+};

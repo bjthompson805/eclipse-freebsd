@@ -1,0 +1,37 @@
+# Eclipse FreeBSD: rc.conf settings for the M5 MacBook Air, as the
+# reference machine runs them. The installer sets the network, SSH and
+# desktop lines; add the rest with sysrc(8).
+
+zfs_enable="YES"
+
+# Wi-Fi: apple_n1 joins the network from loader.conf; n1w0 (system/rc.d)
+# waits for the interface and starts DHCP.
+ifconfig_n1w0="DHCP"
+n1w0_enable="YES"
+defaultroute_delay="0"
+sshd_enable="YES"
+
+# Display (appledrm), GPU (agxdrm), I2C, the headphone codec (cs42l84),
+# the speaker amps (tas2764), the always-on processor and audio DMA, and
+# the sound card (apple_macaudio).
+kld_list="appledrm agxdrm uinput apple_i2c cs42l84 tas2764 apple_aop apple_admac apple_macaudio"
+
+# Speaker protection: required before the speakers play loud
+# (audio/speakersafetyd).
+speakersafetyd_enable="YES"
+
+# CPU frequency: apple_cpufreq drives each cluster (E: CPUs 0-5, P: 6-9);
+# this tree's powerd(8) gives each cluster its own policy and reads AC
+# status from the SMC. (A system whose world predates it can run that
+# powerd from another path with powerd_program.)
+powerd_enable="YES"
+powerd_flags="-a adaptive -b adaptive"
+
+# Desktop session (Hyprland).
+dbus_enable="YES"
+seatd_enable="YES"
+
+# Darwin: mach.ko and darwin.ko, launchd and the Darwin daemons, run for
+# this user (system/rc.d/darwin).
+darwin_enable="YES"
+darwin_user="you"

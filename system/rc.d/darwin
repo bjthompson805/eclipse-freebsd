@@ -1,0 +1,131 @@
+#!/bin/sh
+#
+# The Darwin layer for macOS programs: loads mach.ko and darwin.ko, sets
+# the layer's switches, and starts Darling's launchd as the Darwin
+# bootstrap server for one user.
+#
+# rc.conf:
+#   darwin_enable="YES"
+#   darwin_user="you"           # the user launchd and its jobs run as
+#
+# launchd starts as root only to publish its bootstrap port as mach.ko's
+# host-wide one (DARLING_HOST_BOOTSTRAP), then becomes darwin_user for good
+# (DARLING_LAUNCHD_USER; it takes HOME and the rest from the password
+# database). Installed into /usr/local/etc/rc.d from system/rc.d/darwin.
+
+# PROVIDE: darwin
+# REQUIRE: LOGIN
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name="darwin"
+desc="Darwin layer: mach.ko, darwin.ko and launchd"
+rcvar="darwin_enable"
+
+start_cmd="darwin_start"
+stop_cmd="darwin_stop"
+status_cmd="darwin_status"
+extra_commands="status"
+
+load_rc_config $name
+
+: ${darwin_enable:="NO"}
+: ${darwin_user:=""}
+: ${darwin_root:="/compat/darwin"}
+: ${darwin_log:="/var/log/darwin-launchd.log"}
+
+launchd="${darwin_root}/sbin/launchd"
+pidfile="/var/run/darwin-launchd.pid"
+
+# launchd's pid, from the pidfile when it is still launchd
+darwin_launchd_pid()
+{
+	local pid
+	[ -f "$pidfile" ] || return 1
+	pid=$(cat "$pidfile")
+	[ -n "$pid" ] && [ "$(ps -o command= -p "$pid" 2>/dev/null)" = "$launchd" ] || return 1
+	echo "$pid"
+}
+
+darwin_start()
+{
+	local m pid
+
+	if [ -z "$darwin_user" ]; then
+		warn "darwin_user is not set"
+		return 1
+	fi
+	# darwin.ko depends on mach.ko; /dev/ptmx (Darwin's posix_openpt) is
+	# FreeBSD's pty.ko. Modules already loaded (a developer's own build)
+	# are kept.
+	for m in pty mach darwin; do
+		kldstat -q -m "$m" || kldload "$m" || return 1
+	done
+	sysctl -q compat.darwin.nodyld=0 compat.darwin.debug=0 > /dev/null
+
+	if pid=$(darwin_launchd_pid); then
+		echo "launchd is running as pid $pid."
+		return 0
+	fi
+	# the system MDS databases (CSSM's module directory), which a root
+	# securityd installs at boot on macOS; once
+	if [ ! -f "${darwin_root}/private/var/db/mds/system/mdsDirectory.db" ]; then
+		"${darwin_root}/usr/bin/security" install-mds
+	fi
+	# securityd's notification ring (SharedMemoryServer) lives in
+	# mds/messages/<uid>/. A root securityd makes these on macOS; ours runs
+	# as darwin_user and can only create the file, so the user owns the
+	# <uid> directory (my choice). Without it securityd keeps unset ring
+	# pointers and crashes or fails keychain calls (-67671).
+	install -d -o root -m 755 "${darwin_root}/private/var/db/mds/messages"
+	install -d -o "$darwin_user" -g "$(id -gn "$darwin_user")" -m 755 \
+	    "${darwin_root}/private/var/db/mds/messages/$(id -u "$darwin_user")"
+	echo "Starting Darwin launchd for ${darwin_user}."
+	touch "$darwin_log" && chmod 644 "$darwin_log"
+	# -f: daemon's own stdin/stdout/stderr to /dev/null, so it keeps no
+	# descriptor of whatever started the service (a caller's pipe never
+	# closed); launchd's output still goes to the log (-o)
+	daemon -f -p "$pidfile" -o "$darwin_log" env DARLING_NONROOT=1 \
+	    DARLING_HOST_BOOTSTRAP=1 DARLING_LAUNCHD_USER="$darwin_user" "$launchd"
+	# readable, so status works without root
+	for pid in 1 2 3 4 5; do
+		[ -s "$pidfile" ] && break
+		sleep 0.2
+	done
+	chmod 644 "$pidfile" 2> /dev/null
+}
+
+darwin_stop()
+{
+	local pid kids
+
+	pid=$(darwin_launchd_pid) || { echo "launchd is not running."; return 0; }
+	# launchd's jobs are its children; SIGTERM lets it stop them. Jobs still
+	# there after launchd has gone would hold Mach state (mach.ko could not
+	# unload): they get SIGKILL. The modules stay loaded.
+	kids=$(pgrep -P "$pid")
+	echo "Stopping Darwin launchd."
+	kill -TERM "$pid" 2> /dev/null
+	sleep 2
+	kill -KILL "$pid" 2> /dev/null
+	[ -z "$kids" ] || kill -KILL $kids 2> /dev/null
+	rm -f "$pidfile"
+}
+
+darwin_status()
+{
+	local pid m
+
+	for m in mach darwin; do
+		kldstat -q -m "$m" && echo "$m.ko is loaded." || echo "$m.ko is not loaded."
+	done
+	if pid=$(darwin_launchd_pid); then
+		echo "launchd is running as pid $pid."
+	else
+		echo "launchd is not running."
+		return 1
+	fi
+}
+
+run_rc_command "$1"

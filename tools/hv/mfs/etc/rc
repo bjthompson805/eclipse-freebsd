@@ -1,0 +1,436 @@
+#!/rescue/sh
+PATH=/usr/bin:/usr/sbin:/rescue; export PATH
+gpu_only=$(kenv -q m1n1.gpu_only)
+echo "=== M5 mfsroot rc: userland is alive ==="
+sysctl kern.version
+mount -o rw -u /
+mount
+sysctl hw.ncpu hw.physmem kern.timecounter.hardware kern.eventtimer.timer
+sysctl kern.boottime
+zfscheck() {
+	# Read-only look at the SSD's pool: nothing here writes to it.
+	echo "=== ZFSCHECK ==="
+	kldload -v /boot/modules/zfs.ko 2>&1
+	# nvme0 (ANS) attaches late: wait for the SSD's partitions.
+	i=0
+	while [ ! -e /dev/nda0p3 ] && [ $i -lt 60 ]; do sleep 1; i=$((i + 1)); done
+	echo "-- nda0p3 after ${i} s"
+	gpart show nda0
+	echo "-- zpool import (scan)"
+	zpool import 2>&1
+	echo "-- read-only import"
+	if zpool import -N -f -o readonly=on zroot 2>&1; then
+		echo "ZFSCHECK: read-only import OK"
+	else
+		echo "-- read-only rewind import (-F; read-only, so no writes)"
+		zpool import -N -f -F -o readonly=on zroot 2>&1 &&
+		    echo "ZFSCHECK: read-only rewind import OK"
+	fi
+	zpool status -v zroot 2>&1
+	zpool history zroot 2>&1 | tail -25
+	zfs list -o name,used,avail,mountpoint,canmount 2>&1 | head -30
+	zpool get bootfs zroot 2>&1
+	# Can each root be mounted and read? (read-only pool: ro mounts)
+	mkdir -p /mnt/r
+	for ds in zroot/ROOT/default zroot/ROOT/eclipse-pre-update-20261124-221905 zroot/home zroot/var; do
+		echo "-- mount $ds"
+		if mount -t zfs -o ro "$ds" /mnt/r 2>&1; then
+			ls /mnt/r 2>&1 | head -20 | tr '\n' ' '; echo
+			ls -la /mnt/r/boot 2>&1 | head -20
+			umount /mnt/r
+		fi
+	done
+	zpool export zroot 2>&1
+	dmesg | grep -a -iE "nvme|nda0|zio|checksum|zfs" | tail -40
+	echo "=== ZFSCHECK done ==="
+}
+zfsrewind() {
+	# The one writing step: rewind zroot to its last good state (zpool import -F), then export.
+	echo "=== ZFSREWIND ==="
+	kldload /boot/modules/zfs.ko 2>/dev/null
+	i=0
+	while [ ! -e /dev/nda0p3 ] && [ $i -lt 60 ]; do sleep 1; i=$((i + 1)); done
+	echo "-- nda0p3 after ${i} s"
+	if zpool import -N -f -F zroot 2>&1; then
+		echo "ZFSREWIND: rewind import OK"
+		zpool status -v zroot 2>&1
+		zpool history zroot 2>&1 | tail -3
+		zfs list -o name,used,mountpoint 2>&1 | head -20
+		zpool export zroot 2>&1 && echo "ZFSREWIND: exported cleanly"
+	else
+		echo "ZFSREWIND: rewind import FAILED"
+	fi
+	echo "=== ZFSREWIND done ==="
+}
+if [ "$(kenv -q m1n1.zfsrewind)" = 1 ]; then
+	zfsrewind 2>&1 | tee /zfsrewind.txt
+	sync
+	echo "Report saved to /zfsrewind.txt; power off with the power button."
+	while :; do sleep 3600; done
+fi
+if [ "$(kenv -q m1n1.zfscheck)" = 1 ]; then
+	# The report also goes to /zfscheck.txt (on the USB stick when it is the root).
+	zfscheck 2>&1 | tee /zfscheck.txt
+	sync
+	echo "Report saved to /zfscheck.txt; power off with the power button."
+	while :; do sleep 3600; done
+fi
+if [ "$(kenv -q m1n1.audio)" = 1 ]; then
+	# Audio stage 1 (headphone jack), one module at a time. Speakers stay off.
+	echo "=== AUDIO ==="
+	for m in apple_i2c cs42l84 apple_aop apple_admac apple_macaudio; do
+		echo "-- kldload $m"
+		kldload -v /boot/modules/$m.ko 2>&1
+		sleep 3
+		dmesg | grep -a -iE "apple_i2c|iicbus|cs42l84|apple_aop|aop|admac|macaudio|pcm|DART" | tail -40
+	done
+	echo "-- devices"
+	devinfo -v | grep -a -iE "aop|admac|cs42l84|pcm|i2c"
+	cat /dev/sndstat 2>&1
+	sysctl dev.pcm 2>&1 | head -30
+	echo "-- 3 s of silence to the jack (DMA and period interrupts)"
+	dd if=/dev/zero of=/dev/dsp bs=8k count=72 2>&1
+	dmesg | grep -a -iE "aop|admac|macaudio|cs42l84|pcm" | tail -30
+	echo "=== AUDIO done ==="
+	reboot
+	exit $?
+fi
+if [ "$gpu_only" = 1 ]; then
+	echo "=== GPU-only mode ==="
+else
+	echo "=== DISK TEST (read-only) ==="
+	ls /dev/nda* /dev/diskid 2>&1
+	gpart show nda0
+	geom disk list nda0 | grep -E "Mediasize|Sectorsize|descr"
+	dd if=/dev/nda0 of=/dev/null bs=1m count=256 2>&1
+	# A shell on the screen (vt), fed by the built-in keyboard through kbdmux. +m: no job control,
+	# which would take the console's foreground process group and make the read below fail (EIO).
+	# The loader passes no font in this boot path, so vt starts with its 8x16 one: load a 24x48 one
+	# (tools/ttf2bdf_cell.py DejaVuSansMono[-Bold].ttf 24 48 40 → vtfontcvt).
+	vidcontrol -f /usr/share/vt/fonts/24x48.fnt < /dev/ttyv0 > /dev/ttyv0 2>&1
+	(while :; do HOME=/root PS1='m5(vt)# ' TERM=xterm /rescue/sh +m -i < /dev/ttyv0 > /dev/ttyv0 2>&1; done) &
+fi
+echo "=== GPU DT (m1n1 T8142 handoff) ==="
+/usr/sbin/ofwdump -p /soc/gpu@582600000 2>&1
+for r in uat-ttbs uat-pagetables uat-l2-pagetables uat-handoff gfx-data gfx1-data fw-data fw-text; do
+	echo "-- $r"; /usr/sbin/ofwdump -P reg /reserved-memory/$r 2>&1
+done
+for o in 00 01 06 12; do /usr/sbin/ofwdump -P opp-hz /opp-table-gpu/opp$o; /usr/sbin/ofwdump -P opp-microvolt /opp-table-gpu/opp$o; done 2>&1
+echo "=== GPU DT done ==="
+echo "=== GPU (apple_agx stage 1) ==="
+dmesg | grep -a "apple_agx\|power domain 0x580e8"
+devinfo -v | grep -a agx
+echo "-- GPU control via sysctl (IRQ path)"
+sysctl dev.apple_agx.0.control dev.apple_agx.0.gfx_irqs dev.apple_agx.0.gfx1_irqs
+sysctl dev.apple_agx.0.idle_policy=0; sleep 1
+sysctl dev.apple_agx.0.control
+sysctl dev.apple_agx.0.idle_policy=0; sleep 1
+sysctl dev.apple_agx.0
+sleep 20; echo "-- GPU after 20 s"; sysctl dev.apple_agx.0.control dev.apple_agx.0.gfx_irqs dev.apple_agx.0.gfx1_irqs dev.apple_agx.0.gfx_events dev.apple_agx.0.gfx1_events
+dmesg | grep -a "apple_agx0: .*crash" | head -3
+echo "=== GPU done ==="
+if [ "$gpu_only" != 1 ]; then
+	echo "=== DISPLAY (drm/apple DCP port: appledrm.ko) ==="
+	sysctl kern.module_path
+fi
+for m in linuxkpi_video dmabuf lindebugfs drm ttm; do kldstat -q -n $m || kldload -v /boot/modules/$m.ko 2>&1; done
+if [ "$gpu_only" != 1 ]; then
+	kldstat -q -n appledrm || kldload -v /boot/modules/appledrm.ko 2>&1
+	kldstat
+	# probes defer while DART/mailbox/RTKit come up; give them time, then report
+	i=0; while [ $i -lt 60 ] && ! ls /dev/dri/card0 > /dev/null 2>&1; do sleep 1; i=$((i + 1)); done
+	echo "dri after ${i} s:"; ls -la /dev/dri 2>&1
+	sysctl hw.appledrm 2>&1
+	sysctl hw.dri 2>&1 | head -20
+	sleep 10
+	echo "=== DISPLAY done ==="
+fi
+echo "=== GPU DRM (agxdrm.ko, drm/asahi UAPI) ==="
+kldload -v /boot/modules/agxdrm.ko 2>&1
+ls -la /dev/dri 2>&1
+dmesg | grep -a agxdrm | tail -3
+/root/agxtest 2>&1
+sysctl dev.apple_agx.0.compute_peak_in_flight
+if [ -x /root/vkstore ]; then
+	LD_LIBRARY_PATH=/root/vkstore-libs VK_DRIVER_FILES=/root/vkstore-libs/hk.json \
+		/root/vkstore 2>&1
+fi
+if [ -x /root/vkdraw ]; then
+	for args in "64 4" "512 2" "1000 1" "4096 1" "256 2 16" "2048 1 8" "128 2 1 2"; do
+		LD_LIBRARY_PATH=/root/vkstore-libs VK_DRIVER_FILES=/root/vkstore-libs/hk.json \
+			/root/vkdraw $args 2>&1
+	done
+	if [ -x /root/vkmesh ]; then
+		for args in "64 2" "512 1"; do
+			LD_LIBRARY_PATH=/root/vkstore-libs \
+			    VK_DRIVER_FILES=/root/vkstore-libs/hk.json \
+			    /root/vkmesh $args 2>&1
+		done
+		# Cull-distance and coefficient-binding regressions (mesa fb977af271f).
+		for e in cull1pos cull2pos cull2mix0 cull2mix1 cull2read linvec2 \
+		    smoothvec2 linsplit; do
+			LD_LIBRARY_PATH=/root/vkstore-libs VK_DRIVER_FILES=/root/vkstore-libs/hk.json \
+			    /root/vkdraw-$e 64 1 2>&1 | grep -a "passes" | sed "s/^vkdraw/vkdraw-$e/"
+		done
+		dmesg | grep -a "agxdrm: render" | tail -5
+	fi
+	for args in "1" "4" "1 s" "4 s" "1 d 2" "4 d 2" "1 s 2" "4 s 2" \
+	    "1 d 1 persist" "4 d 1 persist" "1 s 1 persist" "4 s 1 persist" \
+	    "1 d 2 persist" "4 d 2 persist" "1 s 2 persist" "4 s 2 persist" \
+	    "2 d 1 persist" "8 d 1 persist" "2 s 1 persist" "8 s 1 persist" \
+	    "2 d 2 persist" "8 d 2 persist" "2 s 2 persist" "8 s 2 persist"; do
+		LD_LIBRARY_PATH=/root/vkstore-libs VK_DRIVER_FILES=/root/vkstore-libs/hk.json \
+			/root/vkdepth $args 2>&1
+	done
+	echo "vkdepth: 4x without lossless compression"
+	ASAHI_MESA_DEBUG=nocompress LD_LIBRARY_PATH=/root/vkstore-libs \
+		VK_DRIVER_FILES=/root/vkstore-libs/hk.json /root/vkdepth 4 2>&1
+	echo "=== parallel: two vkdraw processes and vkstore ==="
+	export LD_LIBRARY_PATH=/root/vkstore-libs VK_DRIVER_FILES=/root/vkstore-libs/hk.json
+	/root/vkdraw 256 8 > /tmp/p-a.txt 2>&1 & pa=$!
+	/root/vkdraw 384 8 > /tmp/p-b.txt 2>&1 & pb=$!
+	/root/vkstore > /tmp/p-s.txt 2>&1 & ps=$!
+	/root/agxtest > /tmp/p-t.txt 2>&1 & pt=$!
+	# Only these jobs: rc runs other background jobs. A live, non-zombie
+	# process keeps the loop going; 120 s, then a dump.
+	alive() { st=$(ps -o state= -p $1 2>/dev/null); [ -n "$st" ] && [ "${st#Z}" = "$st" ]; }
+	any() { alive $pa || alive $pb || alive $ps || alive $pt; }
+	i=0
+	while [ $i -lt 120 ] && any; do sleep 1; i=$((i + 1)); done
+	if any; then
+		echo ">>> parallel still running after ${i} s:"
+		ps -axHo pid,lwp,state,wchan,mwchan,time,comm | grep -E 'vk|agxtest'
+		kill -9 $pa $pb $ps $pt 2>/dev/null
+	fi
+	wait $pa $pb $ps $pt 2>/dev/null
+	sed 's/^/[A] /' /tmp/p-a.txt | grep -v "#"
+	sed 's/^/[B] /' /tmp/p-b.txt | grep -v "#"
+	sed 's/^/[S] /' /tmp/p-s.txt
+	sed 's/^/[T] /' /tmp/p-t.txt
+	echo "=== parallel done after ${i} s ==="
+	sysctl dev.apple_agx.0.renders dev.apple_agx.0.renders_retired \
+	    dev.apple_agx.0.render_peak_in_flight
+	unset LD_LIBRARY_PATH VK_DRIVER_FILES
+	dmesg | grep -a "agxdrm: render" | tail -80
+fi
+if [ -x /root/vktask ]; then
+	echo "=== vktask (task -> mesh, last: no reference on this board) ==="
+	for args in "64 2" "512 1"; do
+		LD_LIBRARY_PATH=/root/vkstore-libs \
+		    VK_DRIVER_FILES=/root/vkstore-libs/hk.json \
+		    /root/vktask $args 2>&1
+	done
+	export LD_LIBRARY_PATH=/root/vkstore-libs VK_DRIVER_FILES=/root/vkstore-libs/hk.json
+	for t in vktaskgrid vktaskgrid-k512 vktaskgrid-sparse; do
+		/root/$t 64 1 2>&1 | grep -a "tiles\|passes"
+	done
+	echo "--- single-client task burst"
+	/root/vktaskgrid 128 4 8 2>&1 | grep -a "passes"
+	sysctl dev.apple_agx.0.renders dev.apple_agx.0.renders_retired
+	pair() {
+		echo "--- pair: $1 | $2"
+		/root/$1 > /tmp/p1.txt 2>&1 & p1=$!
+		/root/$2 > /tmp/p2.txt 2>&1 & p2=$!
+		wait $p1 $p2
+		grep -a "passes" /tmp/p1.txt /tmp/p2.txt
+		sysctl dev.apple_agx.0.renders dev.apple_agx.0.renders_retired
+	}
+	trio() {
+		echo "--- trio: $1 | $2 | $3"
+		/root/$1 > /tmp/p1.txt 2>&1 & p1=$!
+		/root/$2 > /tmp/p2.txt 2>&1 & p2=$!
+		/root/$3 > /tmp/p3.txt 2>&1 & p3=$!
+		wait $p1 $p2 $p3
+		grep -a "passes" /tmp/p1.txt /tmp/p2.txt /tmp/p3.txt
+		sysctl dev.apple_agx.0.renders dev.apple_agx.0.renders_retired
+	}
+	echo "--- single 384"
+	/root/vktaskgrid 384 4 8 2>&1 | grep -a passes
+	sysctl dev.apple_agx.0.renders dev.apple_agx.0.renders_retired
+	trio "vktaskgrid 128 4 8" "vktaskgrid 128 4 8" "vktaskgrid 128 4 8"
+	trio "vktaskgrid 256 4 8" "vktaskgrid 384 4 8" "vktaskgrid 128 4 8"
+	echo "=== task parallel: three vktaskgrid bursts and vkdraw ==="
+	/root/vktaskgrid 256 4 8 > /tmp/t-a.txt 2>&1 & ta=$!
+	/root/vktaskgrid 384 4 8 > /tmp/t-b.txt 2>&1 & tb=$!
+	/root/vktaskgrid 128 4 8 > /tmp/t-c.txt 2>&1 & tc=$!
+	/root/vkdraw 256 4 8 > /tmp/t-d.txt 2>&1 & td=$!
+	alive() { st=$(ps -o state= -p $1 2>/dev/null); [ -n "$st" ] && [ "${st#Z}" = "$st" ]; }
+	i=0
+	while [ $i -lt 120 ] && { alive $ta || alive $tb || alive $tc || alive $td; }; do
+		sleep 1; i=$((i + 1))
+	done
+	if alive $ta || alive $tb || alive $tc || alive $td; then
+		echo ">>> task parallel still running after ${i} s"
+		kill -9 $ta $tb $tc $td 2>/dev/null
+	fi
+	wait $ta $tb $tc $td 2>/dev/null
+	for f in a b c d; do grep -v "#" /tmp/t-$f.txt | sed "s/^/[$f] /"; done
+	echo "=== task parallel done after ${i} s ==="
+	unset LD_LIBRARY_PATH VK_DRIVER_FILES
+	dmesg | grep -a "agxdrm: render\|apple_agx0: render" | grep -v "render cap" | tail -8
+	sysctl dev.apple_agx.0.renders dev.apple_agx.0.renders_retired \
+	    dev.apple_agx.0.render_peak_in_flight
+fi
+# touch $HV/mfs/root/cts.enable to run the CTS from zroot/cts.
+if [ -f /root/cts.enable ]; then
+	echo "=== CTS (zroot/cts on nda0p3) ==="
+	if kldload /boot/modules/zfs.ko && zpool import -f -N zroot &&
+	    zpool status zroot | grep -q "nda0p3  *ONLINE"; then
+		zfs mount zroot/cts
+		# /root/cts.lists names the case lists to run (default mesh-shader);
+		# lists shipped in /root/cts-lists are copied into the pool first.
+		# A "triage:" prefix triages that list's earlier run instead.
+		cts_lists=$(cat /root/cts.lists 2>/dev/null)
+		for f in /root/cts-lists/*.txt; do
+			[ -f "$f" ] && cp "$f" /cts/mustpass/
+		done
+		cts_budget=$(cat /root/cts.budget 2>/dev/null)
+		cts_end=$(( $(date +%s) + ${cts_budget:-420} ))
+		for l in ${cts_lists:-mesh-shader}; do
+			if [ -f /root/cts.triage ]; then
+				TRIAGE_FAILS=${triage_fails:-8} TRIAGE_NO_REST=1 \
+				    sh /root/cts-triage.sh $l 2>&1
+			elif [ "${l#triage:}" != "$l" ]; then
+				TRIAGE_FAILS=24 sh /root/cts-triage.sh ${l#triage:} 2>&1
+			else
+				left=$(( cts_end - $(date +%s) ))
+				[ $left -gt 0 ] && /cts/cts-run.sh $l $left 2>&1
+			fi
+		done
+		sync
+		zfs umount zroot/cts
+		zpool export zroot && echo "CTS: zroot exported"
+	else
+		echo "CTS: zroot import failed"
+		zpool import 2>&1 | head -20
+	fi
+fi
+echo "=== GPU DRM done ==="
+if [ "$gpu_only" = 1 ]; then
+	reboot
+	exit $?
+fi
+: <<'SKIP_BT'
+echo "=== BLUETOOTH (apple_n1 beta) ==="
+i=0; while [ $i -lt 20 ] && ! ngctl info n1bt0: > /dev/null 2>&1; do sleep 1; i=$((i + 1)); done
+if ngctl info n1bt0: > /dev/null 2>&1; then
+	ngctl mkpeer n1bt0: hci hook drv
+	ngctl name n1bt0:hook n1bt0hci
+	ngctl mkpeer n1bt0hci: l2cap acl hci
+	ngctl name n1bt0hci:acl n1bt0l2cap
+	ngctl connect n1bt0hci: btsock_hci_raw: raw n1bt0raw
+	ngctl connect n1bt0l2cap: btsock_l2c_raw: ctl n1bt0ctl
+	ngctl connect n1bt0l2cap: btsock_l2c: l2c n1bt0l2c
+	H="hccontrol -n n1bt0hci"
+	$H reset
+	$H read_bd_addr
+	$H read_local_version_information
+	$H read_buffer_size
+	$H initialize
+	$H write_scan_enable 0
+	$H read_node_state
+	echo "=== inquiry ==="
+	$H inquiry 9e:8b:33 5 8
+	echo "=== l2ping (0x0405 sent as vendor 0xff7b) ==="
+	l2ping -a 34:39:16:71:9d:cf -c 3 > /tmp/l2p0 2>&1 & p=$!
+	sleep 15; kill $p 2> /dev/null; cat /tmp/l2p0
+	sysctl -q dev.apple_n1.0.bt_debug=0 > /dev/null
+	$H read_connection_list
+	# Headset test. Physical steps are announced as ">>> ACTION" on the serial log and the
+	# Mac's screen; every wait is on the actual event, with a generous timeout.
+	HS=44:5e:cd:73:95:06
+	say() { echo ">>> $*"; echo ">>> $*" > /dev/ttyv0 2>&1; }
+	connected() { $H read_connection_list | grep $HS | grep -q OPEN; }
+	answers() { l2ping -a $HS -c 1 2>&1 | grep -q '^44 bytes from'; }
+	echo "=== headset $HS: encryption, then inbound reconnect ==="
+	mkdir -p /var/db
+	printf 'device {\n\tbdaddr 44:5e:cd:73:95:06;\n\tname "headset";\n\tkey nokey;\n\tpin "0000";\n}\n' > /tmp/hcsecd.conf
+	hcsecd -d -f /tmp/hcsecd.conf & hp=$!
+	sleep 1
+	$H read_bd_addr
+	$H write_authentication_enable 1
+	say "ACTION: put the headset in pairing mode (waiting up to 3 min)"
+	i=0; ok=0; while [ $i -lt 36 ]; do answers && { ok=1; break; }; i=$((i + 1)); sleep 1; done
+	if [ $ok = 1 ]; then
+		say "headset answered; testing encryption, no action needed"
+		l2ping -a $HS -c 10 > /tmp/l2h 2>&1 & lp=$!
+		i=0; while [ $i -lt 15 ] && ! connected; do sleep 1; i=$((i + 1)); done
+		hb=$($H read_connection_list | awk -v a=$HS '$1 == a { printf "%02x %02x", $2 % 256, int($2 / 256) }')
+		echo "handle bytes: $hb"
+		sysctl -q dev.apple_n1.0.bt_debug=1 > /dev/null
+		sysctl -q dev.apple_n1.0.bt_cmd="13 04 03 $hb 01" > /dev/null
+		sleep 3
+		sysctl -q dev.apple_n1.0.bt_debug=0 > /dev/null
+		$H read_connection_list
+		wait $lp; cat /tmp/l2h
+		h=$($H read_connection_list | awk -v a=$HS '$1 == a { print $2 }')
+		[ -n "$h" ] && $H disconnect $h 13
+		i=0; while [ $i -lt 30 ] && connected; do sleep 1; i=$((i + 1)); done
+		connected && echo "link still up after disconnect" || echo "link down"
+		echo "=== inbound reconnect: page + inquiry scan, vendor scan agent types 1 and 2 ==="
+		$H write_scan_enable 3
+		for c in "42 ff 0c 01 00 01 02 01 01 e0 01 30 00 1e 00" "42 ff 0c 01 00 01 02 02 01 e0 01 2b 00 1e 00" "3e ff 09 01 02 00 02 0b 00 00 00 00" "3f ff 01 0b"; do
+			sysctl -q dev.apple_n1.0.bt_cmd="$c" > /dev/null; sleep 0.2
+		done
+		# SDP server: the headset browses it right after reconnecting
+		mkdir -p /var/run; sdpd; sleep 1
+		c0=$(sysctl -n dev.apple_n1.0.bt_connects)
+		msg="ACTION: turn the headset OFF, then back ON normally - not pairing mode (waiting up to 3 min)"
+		i=0; while [ $i -lt 180 ] && [ "$(sysctl -n dev.apple_n1.0.bt_connects)" = "$c0" ]; do
+			[ $((i % 20)) = 0 ] && say "$msg"
+			sleep 1; i=$((i + 1))
+		done
+		if [ "$(sysctl -n dev.apple_n1.0.bt_connects)" != "$c0" ]; then
+			say "headset reconnected after $i s; no action needed"
+			j=0; while [ $j -lt 20 ] && connected; do sleep 1; j=$((j + 1)); done
+			echo "reconnected link stayed up ${j}+ s"
+		else
+			say "no reconnect within 3 min"
+		fi
+		$H read_connection_list
+		[ -n "$(answers && echo y)" ] && echo "reconnected link answers l2ping"
+		cat /var/db/hcsecd.keys 2>/dev/null | sed 's/key .*/key (stored)/'
+		$H write_scan_enable 0
+	else
+		say "headset did not answer within 3 min; skipping"
+	fi
+	say "DONE with the headset"
+	kill $hp 2> /dev/null
+	$H write_authentication_enable 0
+	echo "=== hccontrol le_scan (driver runs the vendor scan) ==="
+	$H le_scan -n 5 & p=$!
+	sleep 8; kill $p 2> /dev/null
+	sysctl -q dev.apple_n1.0.bt_debug=0 > /dev/null
+	$H read_connection_list
+	ngctl list
+fi
+SKIP_BT
+echo "=== WIFI (apple_n1 alpha, n1w0) ==="
+i=0; while [ $i -lt 30 ] && ! ifconfig n1w0 > /dev/null 2>&1; do sleep 1; i=$((i + 1)); done
+if ifconfig n1w0 > /dev/null 2>&1; then
+	ifconfig n1w0 up
+	mkdir -p /var/db /var/run /var/empty; dhclient n1w0
+	i=0; while [ $i -lt 30 ] && ! ifconfig n1w0 | grep -q 'inet '; do sleep 1; i=$((i + 1)); done
+	ifconfig n1w0; sysctl dev.apple_n1.0 | grep wifi_
+	gw=$(route -n get default 2>/dev/null | awk '/gateway:/ {print $2}')
+	echo "gateway: $gw"
+	[ -n "$gw" ] && ping -c 5 $gw
+	ping -c 3 1.1.1.1
+	# dhclient-script leaves no resolv.conf on the MFS: take the lease's servers
+	[ -s /etc/resolv.conf ] || awk -F'[ ,;]+' '/domain-name-servers/ {
+	    for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]/) print "nameserver", $i }' \
+	    /var/db/dhclient.leases.n1w0 | head -3 > /etc/resolv.conf
+	cat /etc/resolv.conf
+	fetch -o - http://neverssl.com/ 2>&1 | head -5
+	ifconfig -v n1w0 | head -3
+	sysctl dev.apple_n1.0 | grep wifi_
+else
+	echo "n1w0 missing"
+fi
+echo "=== press Enter within 5 s for a shell ==="
+if read -t 5 line; then
+	echo "=== interactive shell (exit to reboot) ==="
+	HOME=/root PS1='m5# ' TERM=vt100 /rescue/sh -i
+fi
+echo "=== rc done, rebooting ==="
+reboot

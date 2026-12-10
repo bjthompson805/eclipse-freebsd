@@ -1,0 +1,1 @@
+import builtins, os; builtins.exec(open(os.environ["ECLIPSE_ROOT"] + "/tools/hv/hv_stall_dump.py").read(), globals())

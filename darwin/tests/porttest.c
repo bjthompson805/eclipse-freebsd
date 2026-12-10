@@ -1,0 +1,333 @@
+/*
+ * porttest: mach_port_construct/destruct and port-set membership as xnu
+ * (a port in any number of sets), the calls CFRunLoop's modes and
+ * libdispatch use; plus gethostuuid.
+ */
+#include <mach/mach.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <uuid/uuid.h>
+
+static int passed, failed;
+
+static void
+expect(int ok, const char *what)
+{
+	printf("%s: %s\n", ok ? "ok" : "FAIL", what);
+	if (ok)
+		passed++;
+	else
+		failed++;
+}
+
+static void
+expect_kr(kern_return_t kr, kern_return_t want, const char *what)
+{
+	char buf[160];
+
+	snprintf(buf, sizeof(buf), "%s (0x%x)", what, kr);
+	expect(kr == want, buf);
+}
+
+typedef struct {
+	mach_msg_header_t	header;
+	int			value;
+} msg_t;
+
+typedef struct {
+	mach_msg_header_t	header;
+	int			value;
+	mach_msg_trailer_t	trailer;
+} rcv_t;
+
+static kern_return_t
+send_value(mach_port_t port, int value)
+{
+	msg_t m;
+
+	memset(&m, 0, sizeof(m));
+	m.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MAKE_SEND, 0);
+	m.header.msgh_size = sizeof(m);
+	m.header.msgh_remote_port = port;
+	m.header.msgh_id = 1000 + value;
+	m.value = value;
+	return (mach_msg(&m.header, MACH_SEND_MSG, sizeof(m), 0,
+	    MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL));
+}
+
+/* Receive with a timeout (ms) on a port or set; the value, or -1. */
+static int
+receive_value(mach_port_t name, mach_msg_timeout_t ms, mach_port_t *from)
+{
+	rcv_t r;
+	kern_return_t kr;
+
+	memset(&r, 0, sizeof(r));
+	kr = mach_msg(&r.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0,
+	    sizeof(r), name, ms, MACH_PORT_NULL);
+	if (kr != KERN_SUCCESS)
+		return (-1);
+	if (from != NULL)
+		*from = r.header.msgh_local_port;
+	return (r.value);
+}
+
+static int
+set_has(mach_port_t set, mach_port_t port)
+{
+	mach_port_name_array_t members;
+	mach_msg_type_number_t n, i;
+	kern_return_t kr;
+	int found = 0;
+
+	kr = mach_port_get_set_status(mach_task_self(), set, &members, &n);
+	if (kr != KERN_SUCCESS) {
+		printf("  get_set_status(0x%x): 0x%x\n", set, kr);
+		return (-1);
+	}
+	for (i = 0; i < n; i++)
+		if (members[i] == port)
+			found = 1;
+	vm_deallocate(mach_task_self(), (vm_address_t)members,
+	    n * sizeof(*members));
+	return (found);
+}
+
+static int
+in_a_set(mach_port_t port)
+{
+	mach_port_status_t st;
+	mach_msg_type_number_t cnt = MACH_PORT_RECEIVE_STATUS_COUNT;
+
+	if (mach_port_get_attributes(mach_task_self(), port,
+	    MACH_PORT_RECEIVE_STATUS, (mach_port_info_t)&st, &cnt) !=
+	    KERN_SUCCESS)
+		return (-1);
+	return (st.mps_pset);
+}
+
+static mach_port_t blocked_set;
+static int blocked_value = -2;
+
+static void *
+blocked_receiver(void *arg)
+{
+
+	blocked_value = receive_value(blocked_set, 5000, NULL);
+	return (NULL);
+}
+
+int
+main(void)
+{
+	mach_port_t self = mach_task_self();
+	mach_port_options_t opts;
+	mach_port_t port, setA, setB, p2, from;
+	mach_port_type_t type;
+	mach_port_limits_t lim;
+	mach_msg_type_number_t cnt;
+	mach_port_context_t ctx;
+	const uint64_t guard = 0x6775617264ULL;
+	pthread_t th;
+	uuid_t u, zero;
+	struct timespec ts = { 0, 0 };
+	kern_return_t kr;
+
+	/* construct: guarded receive right + send right + qlimit */
+	memset(&opts, 0, sizeof(opts));
+	opts.flags = MPO_CONTEXT_AS_GUARD | MPO_INSERT_SEND_RIGHT | MPO_QLIMIT;
+	opts.mpl.mpl_qlimit = 3;
+	kr = mach_port_construct(self, &opts, guard, &port);
+	expect_kr(kr, KERN_SUCCESS, "construct guarded, send right, qlimit 3");
+	kr = mach_port_type(self, port, &type);
+	expect(kr == KERN_SUCCESS && (type & MACH_PORT_TYPE_SEND_RECEIVE) ==
+	    MACH_PORT_TYPE_SEND_RECEIVE, "construct: name has send+receive");
+	cnt = MACH_PORT_LIMITS_INFO_COUNT;
+	kr = mach_port_get_attributes(self, port, MACH_PORT_LIMITS_INFO,
+	    (mach_port_info_t)&lim, &cnt);
+	expect(kr == KERN_SUCCESS && lim.mpl_qlimit == 3, "construct: qlimit 3");
+	kr = mach_port_get_context(self, port, &ctx);
+	expect(kr == KERN_SUCCESS && ctx == guard, "construct: context = guard");
+	kr = mach_port_construct(self, &(mach_port_options_t){
+	    .flags = MPO_TG_BLOCK_TRACKING }, 0, &p2);
+	expect_kr(kr, KERN_DENIED, "construct MPO_TG_BLOCK_TRACKING denied");
+
+	/*
+	 * Traps -76 and -40 called directly (libsystem falls back to MIG on
+	 * MACH_SEND_INVALID_DEST, so the calls above pass either way).
+	 */
+	type = 0;
+	kr = _kernelrpc_mach_port_type_trap(self, port, &type);
+	expect(kr == KERN_SUCCESS && (type & MACH_PORT_TYPE_SEND_RECEIVE) ==
+	    MACH_PORT_TYPE_SEND_RECEIVE, "type trap (-76): send+receive");
+	kr = _kernelrpc_mach_port_type_trap(port, port, &type);
+	expect_kr(kr, MACH_SEND_INVALID_DEST, "type trap: target not a task");
+	cnt = 100;		/* clamped to 17, then the flavor's count */
+	memset(&lim, 0, sizeof(lim));
+	kr = _kernelrpc_mach_port_get_attributes_trap(self, port,
+	    MACH_PORT_LIMITS_INFO, (mach_port_info_t)&lim, &cnt);
+	expect(kr == KERN_SUCCESS && lim.mpl_qlimit == 3 &&
+	    cnt == MACH_PORT_LIMITS_INFO_COUNT,
+	    "get_attributes trap (-40): qlimit 3, count 1");
+	kr = _kernelrpc_mach_port_get_attributes_trap(self, port,
+	    MACH_PORT_LIMITS_INFO, (mach_port_info_t)&lim,
+	    (mach_msg_type_number_t *)8);
+	expect_kr(kr, MACH_SEND_INVALID_DATA, "get_attributes trap: bad count");
+
+	/*
+	 * Trap -77 through libsystem: a dead-name request on a name that holds
+	 * the receive right, as launchd makes for its own bootstrap port. It
+	 * was KERN_INVALID_VALUE while darwin.ko passed xnu's arguments (target
+	 * first) to NextBSD's handler (no target) one off.
+	 */
+	{
+		mach_port_t np, prev = MACH_PORT_NULL;
+
+		mach_port_allocate(self, MACH_PORT_RIGHT_RECEIVE, &np);
+		kr = mach_port_request_notification(self, port,
+		    MACH_NOTIFY_DEAD_NAME, 1, np, MACH_MSG_TYPE_MAKE_SEND_ONCE,
+		    &prev);
+		expect(kr == KERN_SUCCESS && prev == MACH_PORT_NULL,
+		    "request_notification DEAD_NAME on a receive right (-77)");
+		kr = _kernelrpc_mach_port_request_notification_trap(port, port,
+		    MACH_NOTIFY_DEAD_NAME, 1, np, MACH_MSG_TYPE_MAKE_SEND_ONCE,
+		    &prev);
+		expect_kr(kr, MACH_SEND_INVALID_DEST,
+		    "request_notification trap: target not a task");
+		/* cancel: the send-once right registered above comes back */
+		kr = mach_port_request_notification(self, port,
+		    MACH_NOTIFY_DEAD_NAME, 0, MACH_PORT_NULL,
+		    MACH_MSG_TYPE_MAKE_SEND_ONCE, &prev);
+		expect(kr == KERN_SUCCESS && prev != MACH_PORT_NULL,
+		    "request_notification cancel returns the previous right");
+		if (prev != MACH_PORT_NULL)
+			mach_port_deallocate(self, prev);
+		mach_port_mod_refs(self, np, MACH_PORT_RIGHT_RECEIVE, -1);
+	}
+
+	/* one port in two sets */
+	kr = mach_port_allocate(self, MACH_PORT_RIGHT_PORT_SET, &setA);
+	expect_kr(kr, KERN_SUCCESS, "allocate set A");
+	kr = mach_port_allocate(self, MACH_PORT_RIGHT_PORT_SET, &setB);
+	expect_kr(kr, KERN_SUCCESS, "allocate set B");
+	expect(in_a_set(port) == 0, "receive status: in no set");
+	kr = mach_port_insert_member(self, port, setA);
+	expect_kr(kr, KERN_SUCCESS, "insert_member A");
+	kr = mach_port_insert_member(self, port, setB);
+	expect_kr(kr, KERN_SUCCESS, "insert_member B (still in A)");
+	kr = mach_port_insert_member(self, port, setA);
+	expect_kr(kr, KERN_ALREADY_IN_SET, "insert_member A again");
+	expect(set_has(setA, port) == 1 && set_has(setB, port) == 1,
+	    "get_set_status: in A and in B");
+	expect(in_a_set(port) == 1, "receive status: in a set (1)");
+
+	/* messages through each set */
+	send_value(port, 1);
+	send_value(port, 2);
+	from = MACH_PORT_NULL;
+	expect(receive_value(setA, 0, &from) == 1 && from == port,
+	    "receive through A: first message, from the port");
+	expect(receive_value(setB, 0, NULL) == 2, "receive through B: second");
+	expect(receive_value(setA, 0, NULL) == -1, "A empty: times out");
+
+	/* a thread blocked on B wakes for a send */
+	blocked_set = setB;
+	pthread_create(&th, NULL, blocked_receiver, NULL);
+	usleep(200 * 1000);
+	send_value(port, 3);
+	pthread_join(th, NULL);
+	expect(blocked_value == 3, "blocked receiver on B woken by a send");
+
+	/* extract, move */
+	kr = mach_port_extract_member(self, port, setA);
+	expect_kr(kr, KERN_SUCCESS, "extract_member A");
+	kr = mach_port_extract_member(self, port, setA);
+	expect_kr(kr, KERN_NOT_IN_SET, "extract_member A again");
+	expect(set_has(setA, port) == 0 && set_has(setB, port) == 1,
+	    "after extract: only in B");
+	kr = mach_port_insert_member(self, port, setA);
+	expect_kr(kr, KERN_SUCCESS, "insert_member A back");
+	kr = mach_port_move_member(self, port, setA);
+	expect_kr(kr, KERN_SUCCESS, "move_member to A");
+	expect(set_has(setA, port) == 1 && set_has(setB, port) == 0,
+	    "move_member: only in A");
+	kr = mach_port_move_member(self, port, MACH_PORT_NULL);
+	expect_kr(kr, KERN_SUCCESS, "move_member to none");
+	kr = mach_port_move_member(self, port, MACH_PORT_NULL);
+	expect_kr(kr, KERN_NOT_IN_SET, "move_member to none again");
+
+	/* destroying one set leaves the other membership */
+	mach_port_insert_member(self, port, setA);
+	mach_port_insert_member(self, port, setB);
+	kr = mach_port_mod_refs(self, setA, MACH_PORT_RIGHT_PORT_SET, -1);
+	expect_kr(kr, KERN_SUCCESS, "destroy set A");
+	expect(set_has(setB, port) == 1 && in_a_set(port) == 1,
+	    "port still in B");
+	send_value(port, 4);
+	expect(receive_value(setB, 0, NULL) == 4, "receive through B after");
+
+	/* destruct */
+	kr = mach_port_destruct(self, port, -1, guard + 1);
+	expect_kr(kr, KERN_INVALID_ARGUMENT, "destruct with the wrong guard");
+	kr = mach_port_destruct(self, port, -1, guard);
+	expect_kr(kr, KERN_SUCCESS, "destruct with the guard, srdelta -1");
+	kr = mach_port_type(self, port, &type);
+	expect(kr == KERN_INVALID_NAME, "name gone after destruct");
+	expect(set_has(setB, port) == 0, "destructed port left set B");
+	mach_port_mod_refs(self, setB, MACH_PORT_RIGHT_PORT_SET, -1);
+
+	/* plain construct; destruct with no send delta */
+	memset(&opts, 0, sizeof(opts));
+	kr = mach_port_construct(self, &opts, 0x1234, &p2);
+	expect_kr(kr, KERN_SUCCESS, "construct plain");
+	kr = mach_port_destruct(self, p2, 0, 0);
+	expect_kr(kr, KERN_SUCCESS, "destruct unguarded (any guard)");
+
+	/*
+	 * A set too big for get_set_status's first buffer (one 16 KiB page =
+	 * 4096 names): the retry translated the set again with its out pointer
+	 * still holding the set, so it was never locked, then unlocked.
+	 */
+	{
+		enum { NBIG = 5000 };
+		static mach_port_t big[NBIG];
+		mach_port_name_array_t members;
+		mach_msg_type_number_t n = 0;
+		int i, ok = 1;
+
+		kr = mach_port_allocate(self, MACH_PORT_RIGHT_PORT_SET, &setA);
+		for (i = 0; i < NBIG && ok; i++)
+			ok = mach_port_allocate(self, MACH_PORT_RIGHT_RECEIVE,
+			    &big[i]) == KERN_SUCCESS &&
+			    mach_port_insert_member(self, big[i], setA) ==
+			    KERN_SUCCESS;
+		expect(kr == KERN_SUCCESS && ok, "5000 ports into one set");
+		kr = mach_port_get_set_status(self, setA, &members, &n);
+		expect(kr == KERN_SUCCESS && n == NBIG,
+		    "get_set_status of 5000 members (the retry)");
+		if (kr == KERN_SUCCESS)
+			vm_deallocate(self, (vm_address_t)members,
+			    n * sizeof(*members));
+		for (i = 0; i < NBIG; i++)
+			if (big[i] != MACH_PORT_NULL)
+				mach_port_mod_refs(self, big[i],
+				    MACH_PORT_RIGHT_RECEIVE, -1);
+		mach_port_mod_refs(self, setA, MACH_PORT_RIGHT_PORT_SET, -1);
+	}
+
+	/* gethostuuid */
+	memset(u, 0, sizeof(u));
+	memset(zero, 0, sizeof(zero));
+	expect(gethostuuid(u, &ts) == 0 && memcmp(u, zero, sizeof(u)) != 0,
+	    "gethostuuid: a non-zero UUID");
+	{
+		uuid_string_t s;
+		uuid_unparse_lower(u, s);
+		printf("  host uuid %s\n", s);
+	}
+
+	printf("porttest: %d/%d passed\n", passed, passed + failed);
+	return (failed != 0);
+}

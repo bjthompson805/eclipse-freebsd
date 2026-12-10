@@ -1,0 +1,44 @@
+#version 450
+#extension GL_EXT_mesh_shader : require
+// tri.vert's triangle from one mesh workgroup: x + y < 63 in pixels.
+layout(local_size_x = 1) in;
+layout(triangles, max_vertices = 3, max_primitives = 1) out;
+#ifdef CULL
+out gl_MeshPerVertexEXT {
+   vec4 gl_Position;
+#ifdef CULL2
+   float gl_CullDistance[2];
+#else
+   float gl_CullDistance[1];
+#endif
+} gl_MeshVerticesEXT[];
+#endif
+#ifdef TASK
+// With tri.task, the corners come from the task payload.
+struct Task { vec2 corners[3]; };
+taskPayloadSharedEXT Task task;
+#define CORNER(i, x, y) task.corners[i]
+#else
+#define CORNER(i, x, y) vec2(x, y)
+#endif
+void main()
+{
+   SetMeshOutputsEXT(3, 1);
+   gl_MeshVerticesEXT[0].gl_Position = vec4(CORNER(0, -1.0, -1.0), 0.0, 1.0);
+   gl_MeshVerticesEXT[1].gl_Position = vec4(CORNER(1, 1.0, -1.0), 0.0, 1.0);
+   gl_MeshVerticesEXT[2].gl_Position = vec4(CORNER(2, -1.0, 1.0), 0.0, 1.0);
+#ifdef CULL
+   // vkmesh-cull*: cull distances per vertex. CULL is plane 0 at every
+   // vertex, CULL0V0 overrides vertex 0's, and CULL2 sets plane 1 too.
+   for (int v = 0; v < 3; v++)
+      gl_MeshVerticesEXT[v].gl_CullDistance[0] = CULL;
+#ifdef CULL0V0
+   gl_MeshVerticesEXT[0].gl_CullDistance[0] = CULL0V0;
+#endif
+#ifdef CULL2
+   for (int v = 0; v < 3; v++)
+      gl_MeshVerticesEXT[v].gl_CullDistance[1] = CULL2;
+#endif
+#endif
+   gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0, 1, 2);
+}

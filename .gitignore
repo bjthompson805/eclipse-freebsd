@@ -1,0 +1,19 @@
+# Build output: every build script writes under obj/ (see tools/env.sh)
+/obj/
+
+# Crash dumps
+*.core
+
+# Local settings that hold private values (Wi-Fi key, host addresses)
+/local.env
+/system/loader.conf.local
+
+# Build products inside source trees
+/boot/m1n1/build/
+/research/agx_graph/target/
+/research/agx_graph/out/
+/tools/apfs-fuse/build/
+__pycache__/
+
+# Downloads made by scripts (Apple firmware, Metal toolchain, FreeBSD dists)
+/dl/

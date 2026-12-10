@@ -1,0 +1,33 @@
+#version 450
+#extension GL_EXT_mesh_shader : require
+#ifndef KEYS
+#define KEYS 4092
+#endif
+// grid.task's tile: one quad of an 8x8 grid covering the target.
+layout(local_size_x = 1) in;
+layout(triangles, max_vertices = 4, max_primitives = 2) out;
+struct Task { float key[KEYS]; uvec2 tile; };
+taskPayloadSharedEXT Task task;
+void main()
+{
+   const float key = float(task.tile.y * 8 + task.tile.x + 1);
+#ifndef NOCHECK
+#ifndef MASK
+#define MASK 7
+#endif
+   if (((MASK & 1) != 0 && task.key[0] != key) ||
+       ((MASK & 2) != 0 && task.key[KEYS / 2] != key) ||
+       ((MASK & 4) != 0 && task.key[KEYS - 1] != key)) {
+      SetMeshOutputsEXT(0, 0);
+      return;
+   }
+#endif
+   SetMeshOutputsEXT(4, 2);
+   const vec2 lo = vec2(task.tile) * 0.25 - 1.0, hi = lo + 0.25;
+   gl_MeshVerticesEXT[0].gl_Position = vec4(lo.x, lo.y, 0.0, 1.0);
+   gl_MeshVerticesEXT[1].gl_Position = vec4(hi.x, lo.y, 0.0, 1.0);
+   gl_MeshVerticesEXT[2].gl_Position = vec4(lo.x, hi.y, 0.0, 1.0);
+   gl_MeshVerticesEXT[3].gl_Position = vec4(hi.x, hi.y, 0.0, 1.0);
+   gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0, 1, 2);
+   gl_PrimitiveTriangleIndicesEXT[1] = uvec3(2, 1, 3);
+}

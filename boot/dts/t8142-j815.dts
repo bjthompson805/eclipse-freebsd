@@ -1,0 +1,3641 @@
+# 1 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j815.dts"
+# 1 "<built-in>" 1
+# 1 "<built-in>" 3
+# 10 "<built-in>" 3
+# 1 "<command line>" 1
+# 1 "<built-in>" 2
+# 1 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j815.dts" 2
+# 20 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j815.dts"
+/dts-v1/;
+
+# 1 "aurora-linux/arch/arm64/boot/dts/apple/t8142.dtsi" 1
+
+
+
+
+
+
+# 1 "aurora-linux/arch/arm64/boot/dts/apple/../../../../../include/dt-bindings/interrupt-controller/apple-aic.h" 1
+
+
+
+
+# 1 "aurora-linux/arch/arm64/boot/dts/apple/../../../../../include/dt-bindings/interrupt-controller/irq.h" 1
+# 6 "aurora-linux/arch/arm64/boot/dts/apple/../../../../../include/dt-bindings/interrupt-controller/apple-aic.h" 2
+# 8 "aurora-linux/arch/arm64/boot/dts/apple/t8142.dtsi" 2
+
+
+/ {
+ #address-cells = <2>;
+ #size-cells = <2>;
+ interrupt-parent = <&aic>;
+
+ reserved-memory {
+  #address-cells = <2>;
+  #size-cells = <2>;
+  ranges;
+ };
+
+ memory@10000000000 {
+  device_type = "memory";
+  reg = <0x100 0 0 0>;
+ };
+
+ cpus {
+  #address-cells = <2>;
+  #size-cells = <0>;
+
+  cpu0: cpu@0 {
+   status = "disabled";
+   compatible = "apple,t8142-e";
+   device_type = "cpu";
+   reg = <0 0x0>;
+   enable-method = "spin-table";
+   cpu-release-addr = <0 0>;
+  };
+
+  cpu1: cpu@1 {
+   status = "disabled";
+   compatible = "apple,t8142-e";
+   device_type = "cpu";
+   reg = <0 0x1>;
+   enable-method = "spin-table";
+   cpu-release-addr = <0 0>;
+  };
+
+  cpu2: cpu@2 {
+   status = "disabled";
+   compatible = "apple,t8142-e";
+   device_type = "cpu";
+   reg = <0 0x2>;
+   enable-method = "spin-table";
+   cpu-release-addr = <0 0>;
+  };
+
+  cpu3: cpu@3 {
+   status = "disabled";
+   compatible = "apple,t8142-e";
+   device_type = "cpu";
+   reg = <0 0x3>;
+   enable-method = "spin-table";
+   cpu-release-addr = <0 0>;
+  };
+
+  cpu4: cpu@4 {
+   status = "disabled";
+   compatible = "apple,t8142-e";
+   device_type = "cpu";
+   reg = <0 0x4>;
+   enable-method = "spin-table";
+   cpu-release-addr = <0 0>;
+  };
+
+  cpu5: cpu@5 {
+   status = "disabled";
+   compatible = "apple,t8142-e";
+   device_type = "cpu";
+   reg = <0 0x5>;
+   enable-method = "spin-table";
+   cpu-release-addr = <0 0>;
+  };
+
+  cpu6: cpu@10100 {
+   status = "disabled";
+   compatible = "apple,t8142-p";
+   device_type = "cpu";
+   reg = <0 0x10100>;
+   enable-method = "spin-table";
+   cpu-release-addr = <0 0>;
+  };
+
+  cpu7: cpu@10101 {
+   status = "disabled";
+   compatible = "apple,t8142-p";
+   device_type = "cpu";
+   reg = <0 0x10101>;
+   enable-method = "spin-table";
+   cpu-release-addr = <0 0>;
+  };
+
+  cpu8: cpu@10102 {
+   status = "disabled";
+   compatible = "apple,t8142-p";
+   device_type = "cpu";
+   reg = <0 0x10102>;
+   enable-method = "spin-table";
+   cpu-release-addr = <0 0>;
+  };
+
+  cpu9: cpu@10103 {
+   status = "disabled";
+   compatible = "apple,t8142-p";
+   device_type = "cpu";
+   reg = <0 0x10103>;
+   enable-method = "spin-table";
+   cpu-release-addr = <0 0>;
+  };
+ };
+
+ timer {
+  status = "disabled";
+  compatible = "arm,armv8-timer";
+  interrupts = <1 2 4>,
+        <1 3 4>,
+        <1 0 4>,
+        <1 1 4>;
+  interrupt-names = "phys", "virt", "hyp-phys", "hyp-virt";
+ };
+
+ cpu_pmu: pmu {
+  status = "disabled";
+  compatible = "apple,t8142-pmu";
+  interrupt-parent = <&aic>;
+
+  interrupts = <1 5 4>;
+ };
+
+ clkref: clock-ref {
+  compatible = "fixed-clock";
+  #clock-cells = <0>;
+  clock-frequency = <24000000>;
+ };
+
+ soc {
+  compatible = "simple-bus";
+  #address-cells = <2>;
+  #size-cells = <2>;
+  ranges;
+  nonposted-mmio;
+
+  aic: interrupt-controller@381000000 {
+   status = "disabled";
+   compatible = "apple,t8142-aic3", "apple,t8122-aic3";
+   interrupt-controller;
+   #interrupt-cells = <3>;
+   reg = <3 0x81000000 0 0x1cc000>,
+         <3 0x81040000 0 0x4000>;
+   reg-names = "core", "event";
+  };
+# 170 "aurora-linux/arch/arm64/boot/dts/apple/t8142.dtsi"
+  mcc: memory-controller@220000000 {
+   compatible = "apple,t8142-mcc", "apple,t8140-mcc";
+   reg = <0x2 0x20000000 0x0 0x4000>,
+         <0x2 0x20040000 0x0 0x4000>,
+         <0x2 0x20080000 0x0 0x4000>,
+         <0x2 0x200c0000 0x0 0x4000>;
+   status = "disabled";
+  };
+
+  serial0: serial@3a5200000 {
+   status = "disabled";
+   compatible = "apple,s5l-uart";
+   reg = <3 0xa5200000 0 0x4000>;
+   reg-io-width = <4>;
+   interrupts = <0 1231 4>;
+   clocks = <&clkref>, <&clkref>;
+   clock-names = "uart", "clk_uart_baud0";
+  };
+
+  dockchannel: serial@38812c000 {
+   status = "disabled";
+   compatible = "apple,dockchannel-uart";
+   reg = <3 0x8812c000 0 0x4000>,
+         <3 0x88128000 0 0x4000>,
+         <3 0x8810c000 0 0x1000>;
+   reg-names = "data", "config", "irq";
+   interrupts = <0 571 4>;
+  };
+ };
+};
+
+&{/soc} {
+ pmgr: power-management@380700000 {
+  compatible = "apple,t8142-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd";
+  reg = <0x3 0x80700000 0 0xd0000>;
+  #address-cells = <1>;
+  #size-cells = <1>;
+  status = "disabled";
+ };
+};
+
+
+&{/soc} {
+ pcie0_dart: iommu@488000000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x4 0x88000000 0x0 0x20000>;
+  interrupts = <0 1463 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+ aop_dart: iommu@390fc0000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x3 0x90fc0000 0x0 0xc000>;
+  interrupts = <0 528 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+ pmp_dart: iommu@380300000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x3 0x80300000 0x0 0xc000>;
+  interrupts = <0 1004 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+ mtp_dart: iommu@394800000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x3 0x94800000 0x0 0xc000>,
+        <0x3 0x94810000 0x0 0x4000>;
+  reg-names = "dart", "dapf";
+  interrupts = <0 1275 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+ dwc3_0_dart: iommu@402f00000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x4 0x2f00000 0x0 0xc000>,
+        <0x4 0x2f80000 0x0 0xc000>;
+  interrupts = <0 1515 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+ dwc3_1_dart: iommu@40af00000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x4 0xaf00000 0x0 0xc000>,
+        <0x4 0xaf80000 0x0 0xc000>;
+  interrupts = <0 1578 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+ dcp_dart: iommu@286340000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x2 0x86340000 0x0 0x20000>;
+  interrupts = <0 800 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+ disp0_dart: iommu@286300000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x2 0x86300000 0x0 0xc000>,
+        <0x2 0x86314000 0x0 0x4000>;
+  interrupts = <0 800 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+ avd_dart: iommu@501020000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x5 0x1020000 0x0 0x20000>;
+  interrupts = <0 1084 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+};
+
+# 1 "aurora-linux/arch/arm64/boot/dts/apple/t8142-peripherals.dtsi" 1
+
+
+
+&{/soc} {
+ pcie2_dart: iommu@48a000000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x4 0x8a000000 0x0 0x20000>;
+  interrupts = <0 1481 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+ pciec0_dart: iommu@404000000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x4 0x4000000 0x0 0xc000>;
+  interrupts = <0 1500 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+ acio0_dart: iommu@401a80000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x4 0x1a80000 0x0 0xc000>;
+  interrupts = <0 1546 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+ pciec1_dart: iommu@40c000000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x4 0xc000000 0x0 0xc000>;
+  interrupts = <0 1563 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+ acio1_dart: iommu@409a80000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x4 0x9a80000 0x0 0xc000>;
+  interrupts = <0 1609 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+ pciec3_dart: iommu@41c000000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x4 0x1c000000 0x0 0xc000>;
+  interrupts = <0 1689 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+ acio3_dart: iommu@419a80000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x4 0x19a80000 0x0 0xc000>;
+  interrupts = <0 1735 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+ sep_dart: iommu@308b80000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x3 0x8b80000 0x0 0x20000>;
+  interrupts = <0 455 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+ sio_dart: iommu@3a5060000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x3 0xa5060000 0x0 0x20000>;
+  interrupts = <0 1259 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+ rsm_dart: iommu@3899a0000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x3 0x899a0000 0x0 0xc000>;
+  interrupts = <0 406 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+ dwc3_3_dart: iommu@41af00000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x4 0x1af00000 0x0 0xc000>,
+        <0x4 0x1af80000 0x0 0xc000>;
+  interrupts = <0 1704 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+ disp0_isoc_dart: iommu@286180000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x2 0x86180000 0x0 0x20000>;
+  interrupts = <0 823 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+ dcpext0_dart: iommu@506340000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x5 0x6340000 0x0 0x20000>;
+  interrupts = <0 872 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+ dispext0_dart: iommu@506300000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x5 0x6300000 0x0 0xc000>,
+        <0x5 0x6314000 0x0 0x4000>;
+  interrupts = <0 872 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+ dispext0_isoc_dart: iommu@506180000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x5 0x6180000 0x0 0x20000>;
+  interrupts = <0 895 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+ dcpext1_dart: iommu@3aa340000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x3 0xaa340000 0x0 0x20000>;
+  interrupts = <0 947 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+ dispext1_dart: iommu@3aa300000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x3 0xaa300000 0x0 0xc000>,
+        <0x3 0xaa314000 0x0 0x4000>;
+  interrupts = <0 947 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+ dispext1_isoc_dart: iommu@3aa180000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x3 0xaa180000 0x0 0x20000>;
+  interrupts = <0 970 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+
+
+
+
+
+
+ ane_dart0: iommu@421800000 {
+  compatible = "apple,t8142-ane-dart", "apple,t8142-dart",
+        "apple,t8110-dart";
+  reg = <0x4 0x21800000 0x0 0xc000>;
+  #iommu-cells = <1>;
+  interrupts = <0 752 4>;
+  power-domains = <&ps_ane_sys>;
+
+  apple,dma-range = <0x0 0x0 0x400 0x0>;
+  status = "disabled";
+ };
+
+ ane_dart1: iommu@421820000 {
+  compatible = "apple,t8142-ane-dart", "apple,t8142-dart",
+        "apple,t8110-dart";
+  reg = <0x4 0x21820000 0x0 0xc000>;
+  #iommu-cells = <1>;
+  interrupts = <0 752 4>;
+  power-domains = <&ps_ane_sys>;
+  apple,dma-range = <0x0 0x0 0x400 0x0>;
+  status = "disabled";
+ };
+
+ ane_dart2: iommu@421840000 {
+  compatible = "apple,t8142-ane-dart", "apple,t8142-dart",
+        "apple,t8110-dart";
+  reg = <0x4 0x21840000 0x0 0xc000>;
+  #iommu-cells = <1>;
+  interrupts = <0 752 4>;
+  power-domains = <&ps_ane_sys>;
+  apple,dma-range = <0x0 0x0 0x400 0x0>;
+  status = "disabled";
+ };
+# 199 "aurora-linux/arch/arm64/boot/dts/apple/t8142-peripherals.dtsi"
+ ane: ane@420000000 {
+  compatible = "apple,t8142-ane";
+  reg = <0x4 0x20000000 0x0 0x2000000>,
+        <0x3 0x80700000 0x0 0x18000>,
+        <0x3 0x80727640 0x0 0x34>;
+  reg-names = "engine", "pmgr", "pwgate";
+  interrupts = <0 751 4>,
+        <0 764 4>;
+  iommus = <&ane_dart0 0>, <&ane_dart1 0>, <&ane_dart2 0>;
+  power-domains = <&ps_ane_sys>;
+  apple,firmware-preloaded;
+  apple,firmware-iovas = /bits/ 64 <0x10000000000 0x100000c0000>;
+
+  apple,dapf-ranges = /bits/ 64 <0x4a1668000 0x4a1668003
+          0x3807002e8 0x3807002eb
+          0x38070c008 0x38070c00b
+          0x582668000 0x582668003>;
+  status = "disabled";
+ };
+
+ scaler0_dart: iommu@305260000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x3 0x5260000 0x0 0x20000>;
+  interrupts = <0 1208 4>;
+
+  power-domains = <&ps_msr>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+
+ jpeg_dart: iommu@301020000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x3 0x1020000 0x0 0xc000>;
+  interrupts = <0 1157 4>;
+  #iommu-cells = <1>;
+
+  apple,dma-range = <0x100 0x0 0x300 0x0>;
+  power-domains = <&ps_jpg>;
+  status = "disabled";
+ };
+
+
+
+
+
+ jpeg0: jpeg@301000000 {
+  compatible = "apple,t8142-jpeg", "apple,jpeg";
+  reg = <0x3 0x1000000 0x0 0x4000>;
+  interrupts = <0 1156 4>;
+  iommus = <&jpeg_dart 0>;
+  power-domains = <&ps_jpg>;
+  status = "disabled";
+ };
+
+ jpeg1: jpeg@301060000 {
+  compatible = "apple,t8142-jpeg", "apple,jpeg";
+  reg = <0x3 0x1060000 0x0 0x4000>;
+  interrupts = <0 1159 4>;
+  iommus = <&jpeg_dart 1>;
+  power-domains = <&ps_jpg>;
+  status = "disabled";
+ };
+
+ apr_dart: iommu@3a1020000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x3 0xa1020000 0x0 0xc000>,
+        <0x3 0xa1034000 0x0 0x4000>;
+  interrupts = <0 1381 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+ scdc_dart: iommu@3a1040000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x3 0xa1040000 0x0 0x20000>;
+  interrupts = <0 1381 4>;
+  #iommu-cells = <1>;
+  status = "disabled";
+ };
+
+ apcie2_piodma: dma-controller@48a030000 {
+  compatible = "apple,t8142-pcie-piodma", "apple,pcie-piodma";
+  reg = <0x4 0x8a030000 0x0 0x4000>,
+        <0x4 0x8a034000 0x0 0x4000>,
+        <0x4 0x8a038000 0x0 0x4000>;
+  interrupts = <0 1482 4>;
+  iommus = <&pcie2_dart 17>;
+  status = "disabled";
+ };
+
+ apcie0_piodma: dma-controller@488030000 {
+  compatible = "apple,t8142-pcie-piodma", "apple,pcie-piodma";
+  reg = <0x4 0x88030000 0x0 0x4000>,
+        <0x4 0x88034000 0x0 0x4000>,
+        <0x4 0x88038000 0x0 0x4000>;
+  interrupts = <0 1464 4>;
+  iommus = <&pcie0_dart 17>;
+  status = "disabled";
+ };
+
+ apciec0_piodma: dma-controller@404068000 {
+  compatible = "apple,t8142-pciec-piodma", "apple,pciec-piodma";
+  reg = <0x4 0x4068000 0x0 0x4000>,
+        <0x4 0x406c000 0x0 0x4000>,
+        <0x4 0x4070000 0x0 0x4000>,
+        <0x4 0x403c000 0x0 0x4000>;
+  interrupts = <0 1501 4>;
+  iommus = <&pciec0_dart 254>;
+  status = "disabled";
+ };
+
+ apciec1_piodma: dma-controller@40c068000 {
+  compatible = "apple,t8142-pciec-piodma", "apple,pciec-piodma";
+  reg = <0x4 0xc068000 0x0 0x4000>,
+        <0x4 0xc06c000 0x0 0x4000>,
+        <0x4 0xc070000 0x0 0x4000>,
+        <0x4 0xc03c000 0x0 0x4000>;
+  interrupts = <0 1564 4>;
+  iommus = <&pciec1_dart 254>;
+  status = "disabled";
+ };
+
+ apciec3_piodma: dma-controller@41c068000 {
+  compatible = "apple,t8142-pciec-piodma", "apple,pciec-piodma";
+  reg = <0x4 0x1c068000 0x0 0x4000>,
+        <0x4 0x1c06c000 0x0 0x4000>,
+        <0x4 0x1c070000 0x0 0x4000>,
+        <0x4 0x1c03c000 0x0 0x4000>;
+  interrupts = <0 1690 4>;
+  iommus = <&pciec3_dart 254>;
+  status = "disabled";
+ };
+
+ aic_timebase: aic-timebase@591180000 {
+  compatible = "apple,t8142-aic-timebase", "apple,aic-timebase";
+  reg = <0x5 0x91180000 0x0 0x1000>;
+  status = "disabled";
+ };
+
+ error_handler: error-handler@308d00000 {
+  compatible = "apple,t8142-error-handler", "apple,soc-error-handler";
+  reg = <0x3 0x8d00000 0x0 0x40000>,
+        <0x3 0x8900000 0x0 0x8000>,
+        <0x3 0x80000000 0x0 0x3c000>,
+        <0x3 0x80728000 0x0 0x4000>,
+        <0x3 0x80768000 0x0 0x4000>,
+        <0x3 0x882c8000 0x0 0x4000>,
+        <0x3 0x82000000 0x0 0x1000000>,
+        <0x3 0x803d0000 0x0 0x4000>,
+        <0x2 0x20000000 0x0 0x140000>,
+        <0x2 0x21000000 0x0 0x3c000>,
+        <0x2 0x21200000 0x0 0x3c000>,
+        <0x2 0x21400000 0x0 0x3c000>,
+        <0x2 0x21600000 0x0 0x3c000>,
+        <0x2 0x21800000 0x0 0x3c000>,
+        <0x2 0x21a00000 0x0 0x3c000>,
+        <0x2 0x21c00000 0x0 0x3c000>,
+        <0x2 0x21e00000 0x0 0x3c000>,
+        <0x2 0x4f000000 0x0 0x8000>,
+        <0x2 0x50000000 0x0 0x8000>,
+        <0x2 0x51000000 0x0 0x8000>,
+        <0x2 0x52000000 0x0 0x8000>,
+        <0x2 0x53000000 0x0 0x8000>,
+        <0x2 0x54000000 0x0 0x8000>,
+        <0x2 0x55000000 0x0 0x8000>,
+        <0x2 0x56000000 0x0 0x8000>,
+        <0x2 0x5f000000 0x0 0x8000>,
+        <0x2 0x6f000000 0x0 0x8000>,
+        <0x2 0x57000000 0x0 0x1000000>,
+        <0x2 0x58000000 0x0 0x1000000>,
+        <0x2 0x59000000 0x0 0x1000000>,
+        <0x3 0x80770000 0x0 0x4000>,
+        <0x3 0x80771000 0x0 0x4000>,
+        <0x2 0x5b000000 0x0 0x24000>;
+  interrupts = <0 454 4>,
+               <0 457 4>,
+               <0 453 4>,
+               <0 1069 4>,
+               <0 371 4>,
+               <0 373 4>,
+               <0 375 4>,
+               <0 377 4>,
+               <0 379 4>,
+               <0 382 4>,
+               <0 385 4>,
+               <0 388 4>,
+               <0 391 4>,
+               <0 394 4>,
+               <0 397 4>,
+               <0 400 4>,
+               <0 187 4>,
+               <0 188 4>,
+               <0 189 4>,
+               <0 190 4>,
+               <0 191 4>,
+               <0 192 4>,
+               <0 193 4>,
+               <0 194 4>,
+               <0 201 4>,
+               <0 200 4>,
+               <0 195 4>,
+               <0 196 4>,
+               <0 197 4>,
+               <0 311 4>,
+               <0 198 4>;
+
+  status = "disabled";
+ };
+
+ aop2_secure_mbox: mailbox@5e067c000 {
+  compatible = "apple,t8142-secure-mailbox", "apple,secure-mailbox";
+  reg = <0x5 0xe067c000 0x0 0x4000>;
+  interrupts = <0 497 4>,
+               <0 494 4>;
+  iommus = <&aop_dart 1>;
+  status = "disabled";
+ };
+
+ event_log_handler: event-log@380700000 {
+  compatible = "apple,t8142-event-log", "apple,soc-event-log";
+  reg = <0x3 0x80700000 0x0 0xd0000>,
+        <0x3 0x88280000 0x0 0x80000>,
+        <0x3 0x80000000 0x0 0x3c000>,
+        <0x3 0x88200000 0x0 0x2c000>,
+        <0x3 0x8028c000 0x0 0x4000>,
+        <0x3 0x80280000 0x0 0x8000>,
+        <0x4 0x21878000 0x0 0x4000>,
+        <0x4 0x21868000 0x0 0x8000>,
+        <0x3 0x80340000 0x0 0xc000>,
+        <0x3 0x80350000 0x0 0xc000>,
+        <0x3 0x80208000 0x0 0x4000>,
+        <0x3 0x80208400 0x0 0x4000>,
+        <0x3 0x8020a400 0x0 0x4000>,
+        <0x3 0x8020a600 0x0 0x4000>,
+        <0x3 0x8020a700 0x0 0x4000>,
+        <0x3 0x8020a800 0x0 0x4000>,
+        <0x3 0x8020aa00 0x0 0x4000>,
+        <0x3 0x8020ab00 0x0 0x4000>,
+        <0x3 0x8020ac00 0x0 0x4000>,
+        <0x3 0x8020ae00 0x0 0x4000>,
+        <0x3 0x8020af00 0x0 0x4000>,
+        <0x3 0x8020b000 0x0 0x4000>,
+        <0x3 0x8020b200 0x0 0x4000>,
+        <0x3 0x8020b300 0x0 0x4000>,
+        <0x3 0x8020b400 0x0 0x4000>,
+        <0x3 0x8020b600 0x0 0x4000>,
+        <0x3 0x8020b700 0x0 0x4000>,
+        <0x3 0x8020b800 0x0 0x4000>,
+        <0x3 0x8020ba00 0x0 0x4000>,
+        <0x3 0x8020bb00 0x0 0x4000>,
+        <0x3 0x8020bc00 0x0 0x4000>,
+        <0x3 0x8020be00 0x0 0x4000>,
+        <0x3 0x8020bf00 0x0 0x4000>,
+        <0x3 0x8020c000 0x0 0x4000>,
+        <0x3 0x8020c200 0x0 0x4000>,
+        <0x3 0x8020c300 0x0 0x4000>,
+        <0x3 0x8020c400 0x0 0x4000>,
+        <0x3 0x8020c600 0x0 0x4000>,
+        <0x3 0x8020c700 0x0 0x4000>,
+        <0x3 0x8020c800 0x0 0x4000>,
+        <0x3 0x8020ca00 0x0 0x4000>,
+        <0x3 0x8020cb00 0x0 0x4000>,
+        <0x3 0x8020cc00 0x0 0x4000>,
+        <0x3 0x8020ce00 0x0 0x4000>,
+        <0x3 0x8020d000 0x0 0x4000>,
+        <0x3 0x8020d200 0x0 0x4000>,
+        <0x3 0x8020d400 0x0 0x4000>,
+        <0x3 0x8020d600 0x0 0x4000>,
+        <0x3 0x8020d800 0x0 0x4000>,
+        <0x3 0x8020da00 0x0 0x4000>,
+        <0x3 0x82700000 0x0 0x114000>;
+  interrupts = <0 305 4>,
+               <0 358 4>,
+               <0 345 4>,
+               <0 367 4>,
+               <0 25 4>,
+               <0 26 4>,
+               <0 684 4>,
+               <0 676 4>,
+               <0 313 4>,
+               <0 315 4>,
+               <0 134 4>,
+               <0 1056 4>,
+               <0 1142 4>;
+
+  status = "disabled";
+ };
+
+ esm: esm@55a67c000 {
+  compatible = "apple,t8142-esm", "apple,esm";
+  reg = <0x5 0x5a67c000 0x0 0x4000>;
+  interrupts = <0 452 4>,
+               <0 449 4>;
+  iommus = <&sep_dart 2>;
+  status = "disabled";
+ };
+
+ aon_ptd: aon-ptd@38c840000 {
+  compatible = "apple,t8142-aon-ptd", "apple,aon-ptd";
+  reg = <0x3 0x8c840000 0x0 0x4000>,
+        <0x3 0x8c850000 0x0 0x4000>,
+        <0x3 0x8c858000 0x0 0x4000>,
+        <0x3 0x8c860000 0x0 0x4000>;
+  interrupts = <0 639 4>,
+               <0 640 4>,
+               <0 641 4>,
+               <0 642 4>,
+               <0 643 4>,
+               <0 644 4>,
+               <0 645 4>,
+               <0 646 4>,
+               <0 647 4>,
+               <0 648 4>,
+               <0 649 4>,
+               <0 650 4>,
+               <0 651 4>,
+               <0 652 4>,
+               <0 653 4>,
+               <0 654 4>,
+               <0 655 4>,
+               <0 656 4>,
+               <0 657 4>,
+               <0 658 4>,
+               <0 659 4>,
+               <0 660 4>,
+               <0 661 4>,
+               <0 662 4>,
+               <0 663 4>,
+               <0 664 4>,
+               <0 665 4>,
+               <0 666 4>,
+               <0 667 4>,
+               <0 668 4>,
+               <0 669 4>,
+               <0 670 4>;
+  interrupt-controller;
+  #interrupt-cells = <1>;
+  #address-cells = <0>;
+  status = "disabled";
+ };
+
+ rsm: rsm@389825000 {
+  compatible = "apple,t8142-rsm", "apple,rsm";
+  reg = <0x3 0x89825000 0x0 0x4000>,
+        <0x3 0x898c0000 0x0 0x4>;
+  interrupts = <0 403 4>;
+  iommus = <&rsm_dart 0>;
+  status = "disabled";
+ };
+
+ hib_watchdog: secure-watchdog@5d82b0000 {
+  compatible = "apple,t8142-secure-watchdog", "apple,secure-watchdog";
+  reg = <0x5 0xd82b0000 0x0 0x4000>;
+  status = "disabled";
+ };
+};
+
+&pmgr {
+
+ ps_jpg: power-controller@2a0 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x2a0 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "jpg";
+  status = "disabled";
+ };
+
+
+ ps_ane_sys: power-controller@2e8 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x2e8 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "ane_sys";
+  status = "disabled";
+ };
+
+ ps_msr: power-controller@2a8 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x2a8 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "msr";
+  status = "disabled";
+ };
+ ps_msr_ase_core: power-controller@320 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x320 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "msr-ase-core";
+  power-domains = <&ps_msr>;
+  status = "disabled";
+ };
+
+
+
+
+
+
+ ps_venc_sys: power-controller@298 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x298 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "venc_sys";
+  status = "disabled";
+ };
+
+ ps_venc_dma: power-controller@8000 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x8000 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "venc_dma";
+  power-domains = <&ps_venc_sys>;
+  status = "disabled";
+ };
+
+ ps_venc_pipe4: power-controller@8008 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x8008 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "venc_pipe4";
+  power-domains = <&ps_venc_dma>;
+  status = "disabled";
+ };
+
+ ps_venc_pipe5: power-controller@8010 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x8010 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "venc_pipe5";
+  power-domains = <&ps_venc_dma>;
+  status = "disabled";
+ };
+
+ ps_venc_me0: power-controller@8018 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x8018 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "venc_me0";
+  power-domains = <&ps_venc_dma>;
+  status = "disabled";
+ };
+
+ ps_venc_me1: power-controller@8020 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x8020 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "venc_me1";
+  power-domains = <&ps_venc_me0>;
+  status = "disabled";
+ };
+};
+
+&{/soc} {
+ peripheral_clocks: clock-controller@380700000 {
+  compatible = "apple,t8142-pmgr-clocks", "apple,pmgr-clocks";
+  reg = <0x3 0x80700000 0x0 0xd0000>,
+        <0x3 0x88280000 0x0 0x80000>,
+        <0x3 0x80000000 0x0 0x3c000>,
+        <0x3 0x88200000 0x0 0x2c000>,
+        <0x3 0x88004000 0x0 0x1000>,
+        <0x2 0x10e20000 0x0 0x1268>,
+        <0x2 0x10f00000 0x0 0x40088>,
+        <0x2 0x10e40000 0x0 0xc020>,
+        <0x2 0x10e50000 0x0 0x9048>,
+        <0x2 0x10e70000 0x0 0xffe8>,
+        <0x2 0x10050000 0x0 0x9010>,
+        <0x2 0x10150000 0x0 0x9010>,
+        <0x2 0x10250000 0x0 0x9010>,
+        <0x2 0x10350000 0x0 0x9010>,
+        <0x2 0x10450000 0x0 0x9010>,
+        <0x2 0x10550000 0x0 0x9010>,
+        <0x2 0x11e20000 0x0 0x12e8>,
+        <0x2 0x11f00000 0x0 0x40088>,
+        <0x2 0x11e40000 0x0 0xc020>,
+        <0x2 0x11e50000 0x0 0x9048>,
+        <0x2 0x11e70000 0x0 0xffe8>,
+        <0x2 0x11050000 0x0 0x9018>,
+        <0x2 0x11150000 0x0 0x9018>,
+        <0x2 0x11250000 0x0 0x9018>,
+        <0x2 0x11350000 0x0 0x9018>,
+        <0x3 0x80280000 0x0 0x8000>,
+        <0x3 0x88700000 0x0 0x4000>,
+        <0x3 0x88100000 0x0 0xa8000>,
+        <0x4 0x2195c000 0x0 0x4000>,
+        <0x4 0x21960000 0x0 0x4000>,
+        <0x4 0x21974000 0x0 0x4000>,
+        <0x3 0x80208000 0x0 0x8000>,
+        <0x3 0x80700000 0x0 0x18000>,
+        <0x3 0x80728000 0x0 0x4000>,
+        <0x3 0x80724000 0x0 0x4000>,
+        <0x3 0x80764000 0x0 0x4000>,
+        <0x3 0x80780000 0x0 0x4000>,
+        <0x3 0x80760000 0x0 0x4000>,
+        <0x3 0x882b8000 0x0 0x10000>,
+        <0x3 0x882c8000 0x0 0x4000>,
+        <0x3 0x882d0000 0x0 0x8000>,
+        <0x3 0x803c0000 0x0 0x20000>,
+        <0x3 0x80730000 0x0 0x14000>,
+        <0x2 0x11000000 0x0 0xff4000>,
+        <0x4 0x21954000 0x0 0x4000>,
+        <0x3 0x80768000 0x0 0x4000>,
+        <0x3 0x8002c000 0x0 0x4000>,
+        <0x3 0x82000000 0x0 0x1000000>,
+        <0x5 0x80e80000 0x0 0x30000>,
+        <0x5 0x80ec0000 0x0 0x4000>,
+        <0x5 0x80ec0000 0x0 0x8000>,
+        <0x5 0x80e30000 0x0 0x4000>,
+        <0x5 0x80e30000 0x0 0x8000>,
+        <0x2 0x10000000 0x0 0xff4000>;
+  #clock-cells = <1>;
+  apple,pmgr = <&pmgr>;
+  status = "disabled";
+ };
+# 731 "aurora-linux/arch/arm64/boot/dts/apple/t8142-peripherals.dtsi"
+ ave_dart0: iommu@281080000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x2 0x81080000 0x0 0xc000>;
+  interrupts = <0 1096 4>;
+  power-domains = <&ps_venc_sys>;
+  #iommu-cells = <1>;
+  apple,dma-range = <0x100 0x00004000 0x0 0xffffc000>;
+  status = "disabled";
+ };
+
+ ave_dart1: iommu@2810a0000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x2 0x810a0000 0x0 0xc000>;
+  interrupts = <0 1096 4>;
+  power-domains = <&ps_venc_sys>;
+  #iommu-cells = <1>;
+  apple,dma-range = <0x100 0x00004000 0x0 0xffffc000>;
+  status = "disabled";
+ };
+
+ ave: video-codec@281100000 {
+  compatible = "apple,t8142-ave";
+  reg = <0x2 0x81100000 0x0 0x45c000>,
+        <0x2 0x81050000 0x0 0x4000>,
+        <0x2 0x81800000 0x0 0x800000>;
+  reg-names = "codec", "mailbox", "coproc";
+  interrupts = <0 1099 4>,
+        <0 1093 4>,
+        <0 1092 4>,
+        <0 1095 4>,
+        <0 1094 4>;
+  power-domains = <&ps_venc_dma>, <&ps_venc_pipe4>,
+    <&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>;
+  power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1";
+  iommus = <&ave_dart0 0>, <&ave_dart0 12>,
+    <&ave_dart1 0>, <&ave_dart1 12>;
+  status = "disabled";
+ };
+
+ scaler0: scaler@305000000 {
+  compatible = "apple,t8142-scaler", "apple,scaler-v23";
+  reg = <0x3 0x5000000 0x0 0x14000>,
+        <0x3 0x5210000 0x0 0x4000>,
+        <0x3 0x5204000 0x0 0x4000>,
+        <0x3 0x4000000 0x0 0x8000>,
+        <0x3 0x52c0000 0x0 0x40000>,
+        <0x3 0x5340000 0x0 0x14c000>,
+        <0x3 0x52a0000 0x0 0x4000>,
+        <0x3 0x5208000 0x0 0x4000>,
+        <0x3 0x5210000 0x0 0x4000>,
+        <0x3 0x5220000 0x0 0x4000>;
+  interrupts = <0 1207 4>,
+               <0 1209 4>,
+               <0 1210 4>,
+               <0 1211 4>,
+               <0 1215 4>,
+               <0 1216 4>,
+               <0 1217 4>,
+               <0 1218 4>,
+               <0 1219 4>,
+               <0 1220 4>,
+               <0 1221 4>,
+               <0 1222 4>,
+               <0 1223 4>,
+               <0 1224 4>,
+               <0 1225 4>,
+               <0 1226 4>,
+               <0 1227 4>,
+               <0 1228 4>,
+               <0 1229 4>,
+               <0 1230 4>;
+  iommus = <&scaler0_dart 0>, <&scaler0_dart 1>;
+  clocks = <&peripheral_clocks 399>;
+  power-domains = <&ps_msr>, <&ps_msr_ase_core>;
+  resets = <&ps_msr>;
+  status = "disabled";
+ };
+};
+# 292 "aurora-linux/arch/arm64/boot/dts/apple/t8142.dtsi" 2
+# 23 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j815.dts" 2
+
+/ {
+ compatible = "apple,j815", "apple,t8142", "apple,arm-platform";
+ model = "Apple MacBook Air (15-inch, M5)";
+ chassis-type = "laptop";
+
+ aliases {
+  serial0 = &dockchannel;
+  serial1 = &serial0;
+ };
+
+ chosen {
+  #address-cells = <2>;
+  #size-cells = <2>;
+  ranges;
+
+  stdout-path = "serial0:1500000n8";
+
+  framebuffer0: framebuffer@0 {
+   compatible = "apple,simple-framebuffer", "simple-framebuffer";
+   reg = <0 0 0 0>;
+   status = "disabled";
+  };
+ };
+};
+
+&cpu0 {
+ operating-points-v2 = <&ecluster_opp>;
+ performance-domains = <&cpufreq_e>;
+ status = "okay";
+};
+
+&cpu1 {
+ operating-points-v2 = <&ecluster_opp>;
+ performance-domains = <&cpufreq_e>;
+ status = "okay";
+};
+
+&cpu2 {
+ operating-points-v2 = <&ecluster_opp>;
+ performance-domains = <&cpufreq_e>;
+ status = "okay";
+};
+
+&cpu3 {
+ operating-points-v2 = <&ecluster_opp>;
+ performance-domains = <&cpufreq_e>;
+ status = "okay";
+};
+
+&cpu4 {
+ operating-points-v2 = <&ecluster_opp>;
+ performance-domains = <&cpufreq_e>;
+ status = "okay";
+};
+
+&cpu5 {
+ operating-points-v2 = <&ecluster_opp>;
+ performance-domains = <&cpufreq_e>;
+ status = "okay";
+};
+
+&cpu6 {
+ operating-points-v2 = <&pcluster_opp>;
+ performance-domains = <&cpufreq_p>;
+ status = "okay";
+};
+
+&cpu7 {
+ operating-points-v2 = <&pcluster_opp>;
+ performance-domains = <&cpufreq_p>;
+ status = "okay";
+};
+
+&cpu8 {
+ operating-points-v2 = <&pcluster_opp>;
+ performance-domains = <&cpufreq_p>;
+ status = "okay";
+};
+
+&cpu9 {
+ operating-points-v2 = <&pcluster_opp>;
+ performance-domains = <&cpufreq_p>;
+ status = "okay";
+};
+
+&{/timer} {
+ status = "okay";
+};
+
+&aic {
+ status = "okay";
+};
+
+&cpu_pmu {
+ status = "okay";
+};
+
+&dockchannel {
+ status = "okay";
+};
+
+# 1 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-display.dtsi" 1
+# 11 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-display.dtsi"
+/ {
+ aliases {
+  dcp = &dcp;
+  disp0 = &display;
+
+
+
+
+
+
+  disp0-piodma = &disp0_piodma;
+ };
+
+ display: display-subsystem {
+  compatible = "apple,t8142-display-subsystem", "apple,display-subsystem";
+
+  iommus = <&disp0_dart 0>;
+
+  phandle = <&display>;
+ };
+};
+
+&{/soc} {
+ pmgr_dcp: power-management@382720000 {
+  reg = <3 0x82720000 0 0x8>, <3 0x827a4000 0 0x4>;
+  reg-names = "dcp-bw-scratch", "dcp-bw-doorbell";
+  #apple,bw-scratch-cells = <3>;
+  #apple,bw-doorbell-cells = <2>;
+ };
+
+ dcp_mbox: mailbox@286e08000 {
+  compatible = "apple,t8142-asc-mailbox", "apple,asc-mailbox-v4";
+  reg = <2 0x86e08000 0 0x4000>;
+  interrupts = <0 776 4>,
+        <0 777 4>,
+        <0 778 4>,
+        <0 779 4>;
+  interrupt-names = "send-empty", "send-not-empty",
+      "recv-empty", "recv-not-empty";
+  #mbox-cells = <0>;
+ };
+
+ dcp: dcp@286e00000 {
+  compatible = "apple,t8142-dcp", "apple,dcp";
+  mboxes = <&dcp_mbox>;
+  mbox-names = "mbox";
+  iommus = <&dcp_dart 23>;
+  reg-names = "coproc", "disp-0", "disp-1", "disp-2",
+       "disp-3", "disp-4", "iop-vbar";
+  reg = <2 0x86e00000 0 0x4000>,
+        <2 0x84000000 0 0xb1c000>,
+        <2 0x86240000 0 0x10000>,
+        <2 0x863ac000 0 0x4000>,
+        <2 0x86800000 0 0x800000>,
+        <3 0x82700000 0 0x114000>,
+        <2 0x86850000 0 0x4000>;
+  apple,bw-scratch = <&pmgr_dcp 0 5 0>;
+  apple,bw-doorbell = <&pmgr_dcp 1 6>;
+
+  apple,iomfb-surfaces = <0 0 1 0>;
+
+
+
+
+
+  apple,clock-ids = <585 431>;
+  clocks = <&clkref>, <&dcp_fw_clk585>, <&dcp_fw_clk431>;
+  clock-names = "clock-154", "firmware-0", "firmware-1";
+
+  phandle = <&dcp>;
+  status = "disabled";
+
+  #address-cells = <2>;
+  #size-cells = <2>;
+
+  disp0_piodma: piodma {
+   iommus = <&disp0_dart 16>;
+   phandle = <&disp0_piodma>;
+  };
+
+
+
+
+
+
+  panel: panel {
+   compatible = "apple,panel-j813", "apple,panel";
+   width-mm = <290>;
+   height-mm = <188>;
+   adj-height-mm = <181>;
+   apple,max-brightness = <500>;
+  };
+ };
+};
+
+&disp0_dart {
+ reg = <2 0x86300000 0 0xc000>;
+ apple,dma-range = <0x100 0x0 0x10 0x0>;
+};
+
+&dcp_dart {
+ apple,dma-range = <0x100 0x0 0x10 0x0>;
+ status = "okay";
+};
+
+/ {
+# 126 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-display.dtsi"
+ dcp_fw_clk585: clock-dcp-firmware-585 {
+  compatible = "fixed-clock";
+  #clock-cells = <0>;
+  clock-frequency = <712000000>;
+  clock-output-names = "dcp_firmware_585";
+ };
+
+ dcp_fw_clk431: clock-dcp-firmware-431 {
+  compatible = "fixed-clock";
+  #clock-cells = <0>;
+  clock-frequency = <0>;
+  clock-output-names = "dcp_firmware_431";
+ };
+};
+# 126 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j815.dts" 2
+# 1 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-gpu.dtsi" 1
+# 10 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-gpu.dtsi"
+/ {
+ aliases {
+  gpu = &gpu;
+ };
+
+ reserved-memory {
+
+  gfx_data: gfx-data {
+   reg = <0 0 0 0>;
+  };
+
+  gfx1_data: gfx1-data {
+   reg = <0 0 0 0>;
+  };
+# 32 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-gpu.dtsi"
+  gpu_fw_data: fw-data {
+   reg = <0x100 0x02444000 0x0 0x184000>;
+  };
+
+  uat_handoff: uat-handoff {
+   reg = <0 0 0 0>;
+  };
+
+  uat_l2_pagetables: uat-l2-pagetables {
+   reg = <0 0 0 0>;
+  };
+
+  uat_pagetables: uat-pagetables {
+   reg = <0 0 0 0>;
+  };
+
+  uat_ttbs: uat-ttbs {
+   reg = <0 0 0 0>;
+  };
+ };
+
+ gpu_opp: opp-table-gpu {
+  compatible = "operating-points-v2";
+
+
+  opp00 { opp-hz = /bits/ 64 <0>; opp-microvolt = <0>; };
+  opp01 { opp-hz = /bits/ 64 <0>; opp-microvolt = <0>; };
+  opp02 { opp-hz = /bits/ 64 <0>; opp-microvolt = <0>; };
+  opp03 { opp-hz = /bits/ 64 <0>; opp-microvolt = <0>; };
+  opp04 { opp-hz = /bits/ 64 <0>; opp-microvolt = <0>; };
+  opp05 { opp-hz = /bits/ 64 <0>; opp-microvolt = <0>; };
+  opp06 { opp-hz = /bits/ 64 <0>; opp-microvolt = <0>; };
+  opp07 { opp-hz = /bits/ 64 <0>; opp-microvolt = <0>; };
+  opp08 { opp-hz = /bits/ 64 <0>; opp-microvolt = <0>; };
+  opp09 { opp-hz = /bits/ 64 <0>; opp-microvolt = <0>; };
+  opp10 { opp-hz = /bits/ 64 <0>; opp-microvolt = <0>; };
+  opp11 { opp-hz = /bits/ 64 <0>; opp-microvolt = <0>; };
+  opp12 { opp-hz = /bits/ 64 <0>; opp-microvolt = <0>; };
+ };
+};
+
+&{/soc} {
+ pmgr_gpu: power-management@580e80000 {
+  compatible = "apple,t8142-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd";
+  reg = <5 0x80e80000 0 0x30000>;
+  #address-cells = <1>;
+  #size-cells = <1>;
+
+  ps_gpx: power-controller@0 {
+   compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+   reg = <0x0 4>;
+   #power-domain-cells = <0>;
+   #reset-cells = <0>;
+   label = "gpx";
+   apple,always-on;
+  };
+
+  ps_gfx: power-controller@110 {
+   compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+   reg = <0x110 4>;
+   #power-domain-cells = <0>;
+   #reset-cells = <0>;
+   label = "gfx";
+   power-domains = <&ps_gpx>;
+  };
+ };
+
+ gpu: gpu@582600000 {
+  compatible = "apple,agx-t8142";
+  reg = <0x5 0x82600000 0x0 0x88000>,
+        <0x5 0x80000000 0x0 0x4000000>;
+  reg-names = "asc", "sgx";
+  mboxes = <&gfx_mbox>, <&gfx1_mbox>;
+  power-domains = <&ps_gfx>;
+  memory-region = <&uat_ttbs>, <&uat_pagetables>, <&uat_handoff>,
+    <&uat_l2_pagetables>, <&gfx_data>, <&gfx1_data>,
+    <&gpu_fw_data>;
+  memory-region-names = "ttbs", "pagetables", "handoff",
+          "shared-l2", "gfx-data", "gfx1-data", "fw-data";
+  operating-points-v2 = <&gpu_opp>;
+
+  apple,clpc = <&clpc>;
+ };
+
+ gfx_mbox: mailbox@582600000 {
+  compatible = "apple,t8142-ascwrap-v6";
+  reg = <0x5 0x82600000 0x0 0x88000>,
+        <0x5 0x82050000 0x0 0x8>;
+  reg-names = "wrapper", "iop-vbar";
+  interrupts = <0 1123 4>,
+        <0 1126 4>;
+  interrupt-names = "send-empty", "recv-not-empty";
+  apple,firmware-role = "GFX";
+  power-domains = <&ps_gfx>;
+  #mbox-cells = <0>;
+ };
+
+ gfx1_mbox: mailbox@582e00000 {
+  compatible = "apple,t8142-ascwrap-v6";
+  reg = <0x5 0x82e00000 0x0 0x88000>,
+        <0x5 0x82850000 0x0 0x8>;
+  reg-names = "wrapper", "iop-vbar";
+  interrupts = <0 1127 4>,
+        <0 1130 4>;
+  interrupt-names = "send-empty", "recv-not-empty";
+  apple,firmware-role = "GFX1";
+  power-domains = <&ps_gfx>;
+  #mbox-cells = <0>;
+ };
+};
+# 127 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j815.dts" 2
+# 1 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-peripherals.dtsi" 1
+
+# 1 "aurora-linux/arch/arm64/boot/dts/apple/../../../../../include/dt-bindings/leds/common.h" 1
+# 3 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-peripherals.dtsi" 2
+
+/ {
+ aliases {
+  nvram = &nvram;
+ };
+
+
+ clk_qspi: clock-qspi {
+  compatible = "fixed-clock";
+  #clock-cells = <0>;
+  clock-frequency = <200000000>;
+  clock-output-names = "clk_qspi";
+ };
+
+ led-controller {
+  compatible = "pwm-leds";
+
+  led-0 {
+   pwms = <&fpwm0 0 40000>;
+   label = "kbd_backlight";
+   function = "kbd_backlight";
+   color = <0>;
+   max-brightness = <255>;
+   default-state = "keep";
+  };
+ };
+};
+
+&pmgr {
+
+ reg = <3 0x80700000 0 0x14000>;
+ status = "okay";
+
+ ps_fpwm0: power-controller@330 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x330 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "fpwm0";
+ };
+
+
+ ps_spi_p: power-controller@390 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x390 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "spi_p";
+ };
+
+
+ ps_pmp: power-controller@598 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x598 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "pmp";
+
+  power-domains = <&ps_pms_sram>;
+
+
+
+
+  apple,always-on;
+ };
+
+ ps_pms_sram: power-controller@5a0 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x5a0 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "pms_sram";
+
+  apple,always-on;
+ };
+
+ ps_qspi: power-controller@460 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x460 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "qspi";
+  power-domains = <&ps_spi_p>;
+ };
+};
+
+&{/soc} {
+
+
+
+
+
+
+ pmp: pmp@380500000 {
+  compatible = "apple,t8142-pmp-v2", "apple,t8140-pmp-v2";
+  reg = <0x3 0x80500000 0x0 0xd0000>,
+        <0x3 0x80e00000 0x0 0x4000>;
+  reg-names = "pmp", "asc";
+  mboxes = <&pmp_mbox>;
+  mbox-names = "mbox";
+  iommus = <&pmp_dart 0>;
+  power-domains = <&ps_pmp>;
+
+  apple,board-id = <36>;
+  apple,dram-vendor-id = <1>;
+
+  apple,pmc = <1>;
+  apple,pmc-pmgr = <31>;
+ };
+
+ pmp_mbox: mailbox@380e08000 {
+  compatible = "apple,t8142-asc-mailbox", "apple,asc-mailbox-v4";
+  reg = <0x3 0x80e08000 0x0 0x4000>;
+  interrupt-parent = <&aic>;
+  interrupts = <0 1000 4>,
+        <0 1001 4>,
+        <0 1002 4>,
+        <0 1003 4>;
+  interrupt-names = "send-empty", "send-not-empty",
+      "recv-empty", "recv-not-empty";
+  #mbox-cells = <0>;
+  power-domains = <&ps_pmp>;
+ };
+
+
+ qspi: spi@3a5118000 {
+  compatible = "apple,t8142-qspi", "apple,t8140-qspi";
+  reg = <0x3 0xa5118000 0x0 0x4800>;
+  clocks = <&clk_qspi>;
+  interrupt-parent = <&aic>;
+  interrupts = <0 1245 4>;
+  #address-cells = <1>;
+  #size-cells = <0>;
+  power-domains = <&ps_qspi>;
+
+  flash@0 {
+   compatible = "jedec,spi-nor";
+   reg = <0>;
+
+   spi-max-frequency = <10000000>;
+
+   partitions {
+    compatible = "fixed-partitions";
+    #address-cells = <1>;
+    #size-cells = <1>;
+
+
+    nvram: partition@700000 {
+     label = "nvram";
+     reg = <0x700000 0x100000>;
+    };
+   };
+  };
+ };
+
+ fpwm0: pwm@3a5040000 {
+  compatible = "apple,t8142-fpwm", "apple,s5l-fpwm";
+  reg = <3 0xa5040000 0 0x4000>;
+  power-domains = <&ps_fpwm0>;
+  clocks = <&clkref>;
+  #pwm-cells = <2>;
+ };
+};
+# 1 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-pmp-tunables.dtsi" 1
+
+
+
+
+
+
+
+&pmp {
+ apple,tunable-agx-dcs-bw-constraint = [00 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 07 00 00 00];
+ apple,tunable-mc_quota_req_ptd_count = [08 00 00 00];
+ apple,tunable-mc_cmd_ptd_count = [02 00 00 00];
+ apple,tunable-ane-dcs-bw-dvfs-filter = [ff ff 1f 00];
+ apple,tunable-sochot-sensors = [01 00 00 00 02 00 00 00 03 00 00 00 04 00 00 00 05 00 00 00 06 00 00 00 07 00 00 00 08 00 00 00 09 00 00 00 0a 00 00 00 0b 00 00 00 0c 00 00 00 0d 00 00 00 0e 00 00 00 0f 00 00 00 10 00 00 00 11 00 00 00 12 00 00 00 13 00 00 00 14 00 00 00 15 00 00 00 16 00 00 00 17 00 00 00 18 00 00 00];
+ apple,tunable-soc-ni3-bw-threshold = [cc 0c 1d 00 00 00 00 00 00 00 00 00 00 00 00 00 e1 ba 26 00 01 00 00 00 cc 0c 1c 00 00 00 00 00 00 00 00 00 00 00 00 00 e1 ba 25 00 00 00 00 00 00 00 00 00 00 00 00 00 99 19 39 00 00 00 00 00 00 00 00 00 00 00 00 00 5c 8f 3d 00 00 00 00 00];
+ apple,tunable-agx-af-rd-bw-threshold = [00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 35 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5a 00 00 00 00 00 00 00 34 00 00 00 00 00 00 00 89 00 00 00 00 00 00 00 59 00 00 00 00 00 00 00 93 00 00 00 00 00 00 00 88 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 92 00 00 00 00 00 00 00 3a 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5a 00 00 00 00 00 00 00 39 00 06 00 00 00 00 00 89 00 00 00 00 00 00 00 59 00 06 00 00 00 00 00 93 00 00 00 00 00 00 00 88 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 92 00 06 00 00 00 00 00 2d 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5a 00 00 00 00 00 00 00 2c 00 06 00 00 00 00 00 89 00 00 00 00 00 00 00 59 00 06 00 00 00 00 00 93 00 00 00 00 00 00 00 88 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 92 00 06 00 00 00 00 00 12 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5a 00 00 00 00 00 00 00 11 00 06 00 00 00 00 00 89 00 00 00 00 00 00 00 59 00 06 00 00 00 00 00 93 00 00 00 00 00 00 00 88 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 92 00 06 00 00 00 00 00 0e 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 3c 00 00 00 00 00 00 00 0d 00 06 00 00 00 00 00 89 00 00 00 00 00 00 00 3b 00 06 00 00 00 00 00 93 00 00 00 00 00 00 00 88 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 92 00 06 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 33 00 00 00 00 00 00 00 03 00 06 00 00 00 00 00 7a 00 00 00 00 00 00 00 32 00 06 00 00 00 00 00 93 00 00 00 00 00 00 00 79 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 92 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 2c 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 5a 00 00 00 00 00 00 00 2b 00 06 00 00 00 00 00 8a 00 00 00 00 00 00 00 59 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 89 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 1e 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 3e 00 00 00 00 00 00 00 1d 00 06 00 00 00 00 00 6f 00 00 00 00 00 00 00 3d 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 6e 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 0a 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 34 00 00 00 00 00 00 00 09 00 06 00 00 00 00 00 5a 00 00 00 00 00 00 00 33 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 59 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 2c 00 00 00 00 00 00 00 03 00 06 00 00 00 00 00 41 00 00 00 00 00 00 00 2b 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 40 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 19 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 3c 00 00 00 00 00 00 00 18 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 3b 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 19 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 37 00 00 00 00 00 00 00 18 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 36 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 14 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 32 00 00 00 00 00 00 00 13 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 31 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 14 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 32 00 00 00 00 00 00 00 13 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 31 00 06 00 00 00];
+ apple,tunable-ane-af-bw-dvfs-filter = [ff ff 1f 00];
+ apple,tunable-ans-af-bw-threshold = [70 3d 0c 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 70 3d 0b 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00 00 00 00 00 00 00 00 00 00 00 00 00 cc 0c 1c 00 00 00 00 00 00 00 00 00 00 00 00 00 cc 0c 1c 00 00 00 00 00];
+ apple,tunable-ptd-range = [01 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 50 54 44 2d 4e 55 4c 4c 00 00 00 00 00 00 00 00 02 00 00 00 01 00 00 00 01 00 00 00 0b 00 00 00 50 4d 50 2d 53 54 41 54 55 53 00 00 00 00 00 00 03 00 00 00 02 00 00 00 04 00 00 00 00 00 00 00 44 56 46 53 2d 53 54 41 54 45 00 00 00 00 00 00 04 00 00 00 06 00 00 00 04 00 00 00 00 00 00 00 50 4d 50 54 4f 4f 4c 00 00 00 00 00 00 00 00 00 05 00 00 00 98 00 00 00 08 00 00 00 00 00 00 00 50 4d 53 2d 50 4d 47 52 2d 50 4b 54 00 00 00 00 06 00 00 00 a0 00 00 00 08 00 00 00 00 00 00 00 50 4d 53 2d 44 50 45 2d 50 4b 54 00 00 00 00 00 07 00 00 00 28 02 00 00 18 00 00 00 00 00 00 00 50 4d 53 2d 44 45 56 43 2d 50 4b 54 00 00 00 00 09 00 00 00 a8 00 00 00 80 01 00 00 00 00 00 00 53 4f 43 2d 44 45 56 2d 50 4b 54 00 00 00 00 00 0a 00 00 00 27 00 00 00 08 00 00 00 00 00 00 00 53 4f 43 2d 44 45 56 2d 50 53 2d 52 45 51 00 00 0b 00 00 00 2f 00 00 00 08 00 00 00 00 00 00 00 53 4f 43 2d 44 45 56 2d 50 53 2d 41 43 4b 00 00 0c 00 00 00 37 00 00 00 10 00 00 00 00 00 00 00 53 4f 43 2d 44 45 56 2d 44 56 46 53 00 00 00 00 0d 00 00 00 47 00 00 00 0a 00 00 00 00 00 00 00 53 4f 43 2d 44 45 56 2d 42 57 52 00 00 00 00 00 0e 00 00 00 13 00 00 00 0a 00 00 00 00 00 00 00 4d 43 2d 44 52 56 2d 54 4f 2d 43 54 52 4c 00 00 0f 00 00 00 51 00 00 00 01 00 00 00 00 00 00 00 44 56 46 53 2d 43 45 49 4c 00 00 00 00 00 00 00 14 00 00 00 0a 00 00 00 01 00 00 00 00 00 00 00 41 56 44 2d 4e 52 47 00 00 00 00 00 00 00 00 00 15 00 00 00 0b 00 00 00 01 00 00 00 00 00 00 00 53 4f 43 2d 41 4f 4e 2d 4e 52 47 00 00 00 00 00 16 00 00 00 0c 00 00 00 01 00 00 00 00 00 00 00 53 4f 43 2d 52 45 53 54 2d 4e 52 47 00 00 00 00 1e 00 00 00 1d 00 00 00 09 00 00 00 00 00 00 00 4d 43 2d 43 54 52 4c 2d 54 4f 2d 44 52 56 00 00 1f 00 00 00 0f 00 00 00 02 00 00 00 0c 00 00 00 46 41 53 54 2d 44 49 45 2d 43 45 00 00 00 00 00 20 00 00 00 52 00 00 00 07 00 00 00 0d 00 00 00 53 4d 43 2d 54 4f 2d 50 50 4d 00 00 00 00 00 00 21 00 00 00 0d 00 00 00 01 00 00 00 0a 00 00 00 4c 54 53 2d 56 4f 4c 54 2d 43 41 50 00 00 00 00 40 00 00 00 59 00 00 00 05 00 00 00 0e 00 00 00 50 50 4d 2d 54 4f 2d 53 4d 43 00 00 00 00 00 00 41 00 00 00 5e 00 00 00 05 00 00 00 0f 00 00 00 43 4c 50 43 2d 54 4f 2d 53 4d 43 00 00 00 00 00 43 00 00 00 11 00 00 00 02 00 00 00 00 00 00 00 46 41 53 54 2d 44 49 45 2d 54 4f 2d 53 4d 43 00 44 00 00 00 26 00 00 00 01 00 00 00 00 00 00 00 4d 45 4d 43 2d 54 4f 2d 53 4d 43 00 00 00 00 00 52 00 00 00 0e 00 00 00 01 00 00 00 00 00 00 00 4c 54 53 2d 54 4f 2d 47 46 58 00 00 00 00 00 00];
+ apple,tunable-sram-index = [01 00 00 00];
+ apple,tunable-no-shutdown = [01 00 00 00];
+ apple,tunable-dvfs-domain = [01 00 00 00 08 00 00 00 00 00 00 00 44 43 53 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 05 00 00 00 00 00 00 00 53 4f 43 00 00 00 00 00 00 00 00 00 00 00 00 00 03 00 00 00 06 00 00 00 00 00 00 00 44 49 53 50 00 00 00 00 00 00 00 00 00 00 00 00];
+ apple,tunable-dvfs-disp-min-state = [01 00 00 00];
+ apple,tunable-fast-die-ctrl-ce-map = [01 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 45 41 43 43 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 01 00 00 00 02 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 50 41 43 43 5f 41 4e 45 00 00 00 00 00 00 00 00];
+ apple,tunable-ane-dcs-bw-constraint = [00 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 07 00 00 00];
+ apple,tunable-soc-ni2-bw-threshold = [cc 0c 1d 00 00 00 00 00 00 00 00 00 00 00 00 00 e1 ba 26 00 01 00 00 00 cc 0c 1c 00 00 00 00 00 00 00 00 00 00 00 00 00 e1 ba 25 00 00 00 00 00 00 00 00 00 00 00 00 00 99 19 39 00 00 00 00 00 00 00 00 00 00 00 00 00 5c 8f 3d 00 00 00 00 00];
+ apple,tunable-agx-af-wr-bw-constraint = [00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00];
+ apple,tunable-user-power-managed = [01 00 00 00];
+ apple,tunable-ane-af-bw-threshold = [00 00 1d 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 f4 01 00 00 00 00 00 00 1c 00 00 00 00 00 00 00 f4 01 00 00 00 00 00 00 f3 01 00 00 00 00 00 00 f4 01 00 00 00 00 00 00 f3 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 f3 01 00 00 00 00 00 00 0a 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 f4 01 00 00 00 00 00 00 09 00 00 00 00 00 00 00 f4 01 00 00 00 00 00 00 f3 01 00 00 00 00 00 00 f4 01 00 00 00 00 00 00 f3 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 f3 01 00 00 00 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 f4 01 00 00 00 00 00 00 06 00 06 00 00 00 00 00 f4 01 00 00 00 00 00 00 f3 01 06 00 00 00 00 00 f4 01 00 00 00 00 00 00 f3 01 06 00 00 00 00 00 00 00 00 00 00 00 00 00 f3 01 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 16 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 41 00 00 00 00 00 00 00 15 00 06 00 00 00 00 00 f4 01 00 00 00 00 00 00 40 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 f3 01 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 13 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 3f 00 00 00 00 00 00 00 12 00 06 00 00 00 00 00 f4 01 00 00 00 00 00 00 3e 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 f3 01 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 0d 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 3a 00 00 00 00 00 00 00 0c 00 06 00 00 00 00 00 f4 01 00 00 00 00 00 00 39 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 f3 01 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 0d 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 3a 00 00 00 00 00 00 00 0c 00 06 00 00 00 00 00 f4 01 00 00 00 00 00 00 39 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 f3 01 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 32 00 00 00 00 00 00 00 03 00 06 00 00 00 00 00 f4 01 00 00 00 00 00 00 31 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 f3 01 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 1e 00 00 00 00 00 00 00 03 00 06 00 00 00 00 00 f4 01 00 00 00 00 00 00 1d 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 f3 01 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 0f 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 f4 01 00 00 00 00 00 00 0e 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 f3 01 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 09 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 f4 01 00 00 00 00 00 00 08 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 f3 01 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 03 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 f4 01 00 00 00 00 00 00 02 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 f3 01 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 03 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 f4 01 00 00 00 00 00 00 02 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 f3 01 06 00 00 00];
+ apple,tunable-lts-voltage = [01 00 00 00 03 00 00 00 03 00 00 00 01 00 00 00 45 41 43 43 00 00 00 00 02 00 00 00 03 00 00 00 04 00 00 00 02 00 00 00 50 41 43 43 00 00 00 00 03 00 00 00 01 00 00 00 06 00 00 00 00 00 00 00 41 4e 45 00 00 00 00 00 04 00 00 00 03 00 00 00 05 00 00 00 04 00 00 00 41 47 58 00 00 00 00 00];
+ apple,tunable-ane-dcs-bw-threshold = [a3 f0 13 00 01 00 00 00 00 00 00 00 00 00 00 00 66 e6 27 00 02 00 00 00 a3 f0 12 00 00 00 00 00 1e 05 3a 00 03 00 00 00 66 e6 26 00 00 00 00 00 0a 57 4a 00 04 00 00 00 1e 05 39 00 00 00 00 00 3d 0a 57 00 05 00 00 00 0a 57 49 00 00 00 00 00 3d 8a 65 00 06 00 00 00 3d 0a 56 00 00 00 00 00 5c 0f 74 00 07 00 00 00 3d 8a 64 00 00 00 00 00 00 00 00 00 00 00 00 00 5c 0f 73 00 00 00 00 00 a3 f0 13 00 01 00 00 00 00 00 00 00 00 00 00 00 66 e6 27 00 02 00 00 00 a3 f0 12 00 00 00 00 00 1e 05 3a 00 03 00 00 00 66 e6 26 00 00 00 00 00 0a 57 4a 00 04 00 00 00 1e 05 39 00 00 00 00 00 3d 0a 57 00 05 00 00 00 0a 57 49 00 00 00 00 00 3d 8a 65 00 06 00 00 00 3d 0a 56 00 00 00 00 00 5c 0f 74 00 07 00 00 00 3d 8a 64 00 00 00 00 00 00 00 00 00 00 00 00 00 5c 0f 73 00 00 00 00 00 a3 f0 13 00 00 00 00 00 00 00 00 00 00 00 00 00 66 e6 27 00 00 00 00 00 a3 f0 12 00 06 00 00 00 1e 05 3a 00 00 00 00 00 66 e6 26 00 06 00 00 00 0a 57 4a 00 00 00 00 00 1e 05 39 00 06 00 00 00 3d 0a 57 00 00 00 00 00 0a 57 49 00 06 00 00 00 3d 8a 65 00 00 00 00 00 3d 0a 56 00 06 00 00 00 5c 0f 74 00 00 00 00 00 3d 8a 64 00 06 00 00 00 00 00 00 00 00 00 00 00 5c 0f 73 00 06 00 00 00 00 00 0f 00 00 00 00 00 00 00 00 00 00 00 00 00 66 e6 27 00 00 00 00 00 00 00 0e 00 06 00 00 00 1e 05 3a 00 00 00 00 00 66 e6 26 00 06 00 00 00 0a 57 4a 00 00 00 00 00 1e 05 39 00 06 00 00 00 3d 0a 57 00 00 00 00 00 0a 57 49 00 06 00 00 00 3d 8a 65 00 00 00 00 00 3d 0a 56 00 06 00 00 00 5c 0f 74 00 00 00 00 00 3d 8a 64 00 06 00 00 00 00 00 00 00 00 00 00 00 5c 0f 73 00 06 00 00 00 00 00 0a 00 00 00 00 00 00 00 00 00 00 00 00 00 66 e6 27 00 00 00 00 00 00 00 09 00 06 00 00 00 1e 05 3a 00 00 00 00 00 66 e6 26 00 06 00 00 00 0a 57 4a 00 00 00 00 00 1e 05 39 00 06 00 00 00 3d 0a 57 00 00 00 00 00 0a 57 49 00 06 00 00 00 3d 8a 65 00 00 00 00 00 3d 0a 56 00 06 00 00 00 5c 0f 74 00 00 00 00 00 3d 8a 64 00 06 00 00 00 00 00 00 00 00 00 00 00 5c 0f 73 00 06 00 00 00 00 00 0a 00 00 00 00 00 00 00 00 00 00 00 00 00 66 e6 27 00 00 00 00 00 00 00 09 00 06 00 00 00 1e 05 3a 00 00 00 00 00 66 e6 26 00 06 00 00 00 0a 57 4a 00 00 00 00 00 1e 05 39 00 06 00 00 00 3d 0a 57 00 00 00 00 00 0a 57 49 00 06 00 00 00 3d 8a 65 00 00 00 00 00 3d 0a 56 00 06 00 00 00 5c 0f 74 00 00 00 00 00 3d 8a 64 00 06 00 00 00 00 00 00 00 00 00 00 00 5c 0f 73 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 0f 00 00 00 00 00 00 00 00 00 06 00 00 00 1e 05 3a 00 00 00 00 00 00 00 0e 00 06 00 00 00 0a 57 4a 00 00 00 00 00 1e 05 39 00 06 00 00 00 3d 0a 57 00 00 00 00 00 0a 57 49 00 06 00 00 00 3d 8a 65 00 00 00 00 00 3d 0a 56 00 06 00 00 00 5c 0f 74 00 00 00 00 00 3d 8a 64 00 06 00 00 00 00 00 00 00 00 00 00 00 5c 0f 73 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 0f 00 00 00 00 00 00 00 00 00 06 00 00 00 1e 05 3a 00 00 00 00 00 00 00 0e 00 06 00 00 00 0a 57 4a 00 00 00 00 00 1e 05 39 00 06 00 00 00 3d 0a 57 00 00 00 00 00 0a 57 49 00 06 00 00 00 3d 8a 65 00 00 00 00 00 3d 0a 56 00 06 00 00 00 5c 0f 74 00 00 00 00 00 3d 8a 64 00 06 00 00 00 00 00 00 00 00 00 00 00 5c 0f 73 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 05 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 2a 00 00 00 00 00 00 00 04 00 06 00 00 00 0a 57 4a 00 00 00 00 00 00 00 29 00 06 00 00 00 3d 0a 57 00 00 00 00 00 0a 57 49 00 06 00 00 00 3d 8a 65 00 00 00 00 00 3d 0a 56 00 06 00 00 00 5c 0f 74 00 00 00 00 00 3d 8a 64 00 06 00 00 00 00 00 00 00 00 00 00 00 5c 0f 73 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 2a 00 00 00 00 00 00 00 00 00 06 00 00 00 0a 57 4a 00 00 00 00 00 00 00 29 00 06 00 00 00 3d 0a 57 00 00 00 00 00 0a 57 49 00 06 00 00 00 3d 8a 65 00 00 00 00 00 3d 0a 56 00 06 00 00 00 5c 0f 74 00 00 00 00 00 3d 8a 64 00 06 00 00 00 00 00 00 00 00 00 00 00 5c 0f 73 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 15 00 00 00 00 00 00 00 00 00 06 00 00 00 0a 57 4a 00 00 00 00 00 00 00 14 00 06 00 00 00 3d 0a 57 00 00 00 00 00 0a 57 49 00 06 00 00 00 3d 8a 65 00 00 00 00 00 3d 0a 56 00 06 00 00 00 5c 0f 74 00 00 00 00 00 3d 8a 64 00 06 00 00 00 00 00 00 00 00 00 00 00 5c 0f 73 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 2a 00 00 00 00 00 00 00 00 00 06 00 00 00 3d 0a 57 00 00 00 00 00 00 00 29 00 06 00 00 00 3d 8a 65 00 00 00 00 00 3d 0a 56 00 06 00 00 00 5c 0f 74 00 00 00 00 00 3d 8a 64 00 06 00 00 00 00 00 00 00 00 00 00 00 5c 0f 73 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 2a 00 00 00 00 00 00 00 00 00 06 00 00 00 3d 0a 57 00 00 00 00 00 00 00 29 00 06 00 00 00 3d 8a 65 00 00 00 00 00 3d 0a 56 00 06 00 00 00 5c 0f 74 00 00 00 00 00 3d 8a 64 00 06 00 00 00 00 00 00 00 00 00 00 00 5c 0f 73 00 06 00 00 00];
+ apple,tunable-bwr-catch-up-factor = [00 00 01 00];
+ apple,tunable-controller = [01 00 00 00 1f 00 00 00 43 00 00 00 00 00 00 00 00 00 00 00 44 49 45 2d 54 45 4d 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 44 43 53 2d 42 57 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 41 46 49 2d 54 4f 50 2d 42 57 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 53 4f 43 2d 4e 49 30 2d 42 57 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 05 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 53 4f 43 2d 4e 49 31 2d 42 57 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 53 4f 43 2d 4e 49 32 2d 42 57 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 53 4f 43 2d 4e 49 33 2d 42 57 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 08 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 53 4f 43 2d 4e 49 34 2d 42 57 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 09 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 53 4f 43 2d 4e 49 35 2d 42 57 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 0a 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 41 47 58 2d 41 46 2d 52 44 2d 42 57 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 0b 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 41 47 58 2d 41 46 2d 57 52 2d 42 57 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 0c 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 41 47 58 2d 44 43 53 2d 42 57 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 0d 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 41 4e 45 2d 41 46 2d 42 57 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 0e 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 41 4e 45 2d 44 43 53 2d 42 57 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 0f 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 41 4e 53 2d 41 46 2d 42 57 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00 00 00 0e 00 00 00 1e 00 00 00 00 00 00 00 00 00 00 00 4d 45 4d 2d 43 41 43 48 45 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 11 00 00 00 52 00 00 00 21 00 00 00 00 00 00 00 00 00 00 00 4c 49 46 45 54 49 4d 45 2d 53 45 52 56 4f 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00];
+ apple,tunable-soc-device-ps-group = [00 fc ff 1f 00 00 00 00];
+ apple,tunable-agx-dcs-bw-threshold = [00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 13 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 27 00 00 00 00 00 00 00 12 00 00 00 00 00 00 00 39 00 00 00 00 00 00 00 26 00 00 00 00 00 00 00 e8 03 00 00 00 00 00 00 38 00 00 00 00 00 00 00 e8 03 00 00 00 00 00 00 e7 03 00 00 00 00 00 00 e8 03 00 00 00 00 00 00 e7 03 00 00 00 00 00 00 e8 03 00 00 00 00 00 00 e7 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 e7 03 00 00 00 00 00 00 11 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 27 00 00 00 00 00 00 00 10 00 06 00 00 00 00 00 39 00 00 00 00 00 00 00 26 00 06 00 00 00 00 00 4a 00 00 00 00 00 00 00 38 00 06 00 00 00 00 00 e8 03 00 00 00 00 00 00 49 00 06 00 00 00 00 00 e8 03 00 00 00 00 00 00 e7 03 06 00 00 00 00 00 e8 03 00 00 00 00 00 00 e7 03 06 00 00 00 00 00 00 00 00 00 00 00 00 00 e7 03 06 00 00 00 00 00 0c 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 27 00 00 00 00 00 00 00 0b 00 06 00 00 00 00 00 39 00 00 00 00 00 00 00 26 00 06 00 00 00 00 00 47 00 00 00 00 00 00 00 38 00 06 00 00 00 00 00 e8 03 00 00 00 00 00 00 46 00 06 00 00 00 00 00 e8 03 00 00 00 00 00 00 e7 03 06 00 00 00 00 00 e8 03 00 00 00 00 00 00 e7 03 06 00 00 00 00 00 00 00 00 00 00 00 00 00 e7 03 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 22 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 37 00 00 00 00 00 00 00 21 00 06 00 00 00 00 00 47 00 00 00 00 00 00 00 36 00 06 00 00 00 00 00 e8 03 00 00 00 00 00 00 46 00 06 00 00 00 00 00 e8 03 00 00 00 00 00 00 e7 03 06 00 00 00 00 00 e8 03 00 00 00 00 00 00 e7 03 06 00 00 00 00 00 00 00 00 00 00 00 00 00 e7 03 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 15 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 1f 00 00 00 00 00 00 00 14 00 06 00 00 00 00 00 47 00 00 00 00 00 00 00 1e 00 06 00 00 00 00 00 57 00 00 00 00 00 00 00 46 00 06 00 00 00 00 00 e8 03 00 00 00 00 00 00 56 00 06 00 00 00 00 00 e8 03 00 00 00 00 00 00 e7 03 06 00 00 00 00 00 00 00 00 00 00 00 00 00 e7 03 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 08 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 0e 00 00 00 00 00 00 00 07 00 06 00 00 00 00 00 32 00 00 00 00 00 00 00 0d 00 06 00 00 00 00 00 57 00 00 00 00 00 00 00 31 00 06 00 00 00 00 00 65 00 00 00 00 00 00 00 56 00 06 00 00 00 00 00 e8 03 00 00 00 00 00 00 64 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 e7 03 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 17 00 00 00 00 00 00 00 03 00 06 00 00 00 00 00 43 00 00 00 00 00 00 00 16 00 06 00 00 00 00 00 65 00 00 00 00 00 00 00 42 00 06 00 00 00 00 00 74 00 00 00 00 00 00 00 64 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 73 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 2d 00 00 00 00 00 00 00 03 00 06 00 00 00 00 00 50 00 00 00 00 00 00 00 2c 00 06 00 00 00 00 00 74 00 00 00 00 00 00 00 4f 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 73 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 10 00 00 00 00 00 00 00 03 00 06 00 00 00 00 00 3c 00 00 00 00 00 00 00 0f 00 06 00 00 00 00 00 74 00 00 00 00 00 00 00 3b 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 73 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 05 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 14 00 00 00 00 00 00 00 04 00 06 00 00 00 00 00 1e 00 00 00 00 00 00 00 13 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 1d 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 0a 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 14 00 00 00 00 00 00 00 09 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 13 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 0a 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 09 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 06 00 00 00];
+ apple,tunable-soc-ni1-bw-threshold = [cc 0c 1d 00 00 00 00 00 00 00 00 00 00 00 00 00 e1 ba 26 00 01 00 00 00 cc 0c 1c 00 00 00 00 00 00 00 00 00 00 00 00 00 e1 ba 25 00 00 00 00 00 00 00 00 00 00 00 00 00 99 19 39 00 00 00 00 00 00 00 00 00 00 00 00 00 5c 8f 3d 00 00 00 00 00];
+ apple,tunable-mc_quota_rsp_ptd_count = [08 00 00 00];
+ apple,tunable-lts-ctrl-ts = [00 00 05 00];
+ apple,tunable-temp-sensor = [01 00 00 00 08 00 00 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 80 04 00 00 80 04 00 6e 00 00 00 7d 00 00 00 54 61 30 30 30 69 00 00 00 00 00 00 00 00 00 00 02 00 00 00 08 00 00 00 06 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 33 b3 04 00 00 80 04 00 6e 00 00 00 7d 00 00 00 54 61 30 30 31 69 00 00 00 00 00 00 00 00 00 00 03 00 00 00 08 00 00 00 06 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 66 e6 03 00 00 80 04 00 6e 00 00 00 7d 00 00 00 54 61 30 30 32 69 00 00 00 00 00 00 00 00 00 00 04 00 00 00 08 00 00 00 06 00 00 00 00 00 00 00 05 00 00 00 00 00 00 00 00 80 05 00 00 80 04 00 6e 00 00 00 7d 00 00 00 54 61 30 30 35 69 00 00 00 00 00 00 00 00 00 00 05 00 00 00 08 00 00 00 06 00 00 00 00 00 00 00 06 00 00 00 00 00 00 00 66 e6 04 00 00 80 04 00 6e 00 00 00 7d 00 00 00 54 61 30 30 36 69 00 00 00 00 00 00 00 00 00 00 06 00 00 00 08 00 00 00 06 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 cc 4c 05 00 00 80 04 00 6e 00 00 00 7d 00 00 00 54 61 30 30 37 69 00 00 00 00 00 00 00 00 00 00 07 00 00 00 08 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 07 00 00 80 04 00 6e 00 00 00 7d 00 00 00 54 70 30 30 30 69 00 00 00 00 00 00 00 00 00 00 08 00 00 00 08 00 00 00 04 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 40 04 00 00 80 04 00 6e 00 00 00 7d 00 00 00 54 70 30 30 31 69 00 00 00 00 00 00 00 00 00 00 09 00 00 00 08 00 00 00 04 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 07 00 00 80 04 00 6e 00 00 00 7d 00 00 00 54 70 30 30 33 69 00 00 00 00 00 00 00 00 00 00 0a 00 00 00 08 00 00 00 04 00 00 00 00 00 00 00 03 00 00 00 00 00 00 00 00 40 04 00 00 80 04 00 6e 00 00 00 7d 00 00 00 54 70 30 30 34 69 00 00 00 00 00 00 00 00 00 00 0b 00 00 00 08 00 00 00 04 00 00 00 01 00 00 00 03 00 00 00 00 00 00 00 00 00 01 00 00 80 06 00 6e 00 00 00 7d 00 00 00 54 70 30 30 6c 69 00 00 00 00 00 00 00 00 00 00 0c 00 00 00 08 00 00 00 04 00 00 00 01 00 00 00 04 00 00 00 00 00 00 00 00 00 01 00 00 80 06 00 6e 00 00 00 7d 00 00 00 54 70 30 30 6d 69 00 00 00 00 00 00 00 00 00 00 0d 00 00 00 08 00 00 00 04 00 00 00 01 00 00 00 05 00 00 00 00 00 00 00 33 33 03 00 00 80 06 00 6e 00 00 00 7d 00 00 00 54 70 30 30 6e 69 00 00 00 00 00 00 00 00 00 00 0e 00 00 00 08 00 00 00 04 00 00 00 01 00 00 00 06 00 00 00 00 00 00 00 66 e6 02 00 00 80 06 00 6e 00 00 00 7d 00 00 00 54 70 30 30 6f 69 00 00 00 00 00 00 00 00 00 00 0f 00 00 00 08 00 00 00 04 00 00 00 01 00 00 00 07 00 00 00 00 00 00 00 99 99 02 00 00 80 06 00 6e 00 00 00 7d 00 00 00 54 70 30 30 70 69 00 00 00 00 00 00 00 00 00 00 10 00 00 00 08 00 00 00 04 00 00 00 01 00 00 00 09 00 00 00 00 00 00 00 33 33 02 00 00 80 06 00 6e 00 00 00 7d 00 00 00 54 70 30 30 72 69 00 00 00 00 00 00 00 00 00 00 11 00 00 00 08 00 00 00 04 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 07 00 00 80 04 00 6e 00 00 00 7d 00 00 00 54 70 30 30 39 69 00 00 00 00 00 00 00 00 00 00 12 00 00 00 08 00 00 00 04 00 00 00 02 00 00 00 01 00 00 00 00 00 00 00 00 40 04 00 00 80 04 00 6e 00 00 00 7d 00 00 00 54 70 30 30 61 69 00 00 00 00 00 00 00 00 00 00 13 00 00 00 08 00 00 00 04 00 00 00 02 00 00 00 02 00 00 00 00 00 00 00 00 00 07 00 00 80 04 00 6e 00 00 00 7d 00 00 00 54 70 30 30 36 69 00 00 00 00 00 00 00 00 00 00 14 00 00 00 08 00 00 00 04 00 00 00 02 00 00 00 03 00 00 00 00 00 00 00 00 40 04 00 00 80 04 00 6e 00 00 00 7d 00 00 00 54 70 30 30 37 69 00 00 00 00 00 00 00 00 00 00 15 00 00 00 08 00 00 00 03 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 66 66 08 00 00 80 04 00 6e 00 00 00 7d 00 00 00 54 65 30 30 37 69 00 00 00 00 00 00 00 00 00 00 16 00 00 00 08 00 00 00 03 00 00 00 00 00 00 00 03 00 00 00 00 00 00 00 00 80 04 00 00 80 04 00 6e 00 00 00 7d 00 00 00 54 65 30 30 31 69 00 00 00 00 00 00 00 00 00 00 17 00 00 00 08 00 00 00 03 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 99 99 04 00 00 80 04 00 6e 00 00 00 7d 00 00 00 54 65 30 30 32 69 00 00 00 00 00 00 00 00 00 00 18 00 00 00 08 00 00 00 03 00 00 00 00 00 00 00 05 00 00 00 00 00 00 00 33 b3 04 00 00 80 04 00 6e 00 00 00 7d 00 00 00 54 65 30 30 33 69 00 00 00 00 00 00 00 00 00 00 19 00 00 00 01 00 00 00 05 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 6d 00 00 00 6d 00 00 00 4d 54 52 5f 54 4f 50 5f 41 47 58 00 00 00 00 00];
+ apple,tunable-agx-af-wr-bw-dvfs-filter = [fe 7f 00 00];
+ apple,tunable-dcs-bw-threshold = [a3 f0 13 00 01 00 00 00 00 00 00 00 00 00 00 00 66 e6 27 00 02 00 00 00 a3 f0 12 00 00 00 00 00 1e 05 3a 00 03 00 00 00 66 e6 26 00 00 00 00 00 0a 57 4a 00 04 00 00 00 1e 05 39 00 00 00 00 00 3d 0a 57 00 05 00 00 00 0a 57 49 00 00 00 00 00 3d 8a 65 00 06 00 00 00 3d 0a 56 00 00 00 00 00 5c 0f 74 00 07 00 00 00 3d 8a 64 00 00 00 00 00 00 00 00 00 00 00 00 00 5c 0f 73 00 00 00 00 00];
+ apple,tunable-mc_cmd_ack_ptd_count = [01 00 00 00];
+ apple,tunable-soc-ni0-bw-threshold = [cc 0c 1d 00 00 00 00 00 00 00 00 00 00 00 00 00 e1 ba 26 00 01 00 00 00 cc 0c 1c 00 00 00 00 00 00 00 00 00 00 00 00 00 e1 ba 25 00 00 00 00 00 00 00 00 00 00 00 00 00 99 19 39 00 00 00 00 00 00 00 00 00 00 00 00 00 5c 8f 3d 00 00 00 00 00];
+ apple,tunable-fast-die-ctrl-loop = [01 00 00 00 00 00 00 00 00 00 00 00 66 06 00 00 47 41 00 00 00 00 6e 00 00 00 01 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 01 00 16 00 00 00 15 00 00 00 16 00 00 00 17 00 00 00 18 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 45 41 43 43 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 01 00 00 00 66 06 00 00 47 41 00 00 00 00 6e 00 00 00 01 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 01 00 16 00 00 00 07 00 00 00 08 00 00 00 09 00 00 00 0a 00 00 00 0b 00 00 00 0c 00 00 00 0d 00 00 00 0e 00 00 00 0f 00 00 00 10 00 00 00 11 00 00 00 12 00 00 00 13 00 00 00 14 00 00 00 00 00 00 00 00 00 00 00 50 41 43 43 00 00 00 00 00 00 00 00 00 00 00 00 03 00 00 00 00 00 00 00 02 00 00 00 66 06 00 00 47 41 00 00 00 00 6e 00 00 00 01 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 01 00 16 00 00 00 01 00 00 00 02 00 00 00 03 00 00 00 04 00 00 00 05 00 00 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 41 4e 45 00 00 00 00 00 00 00 00 00 00 00 00 00];
+ apple,tunable-agx-dcs-bw-dvfs-filter = [fe 7f 00 00];
+ apple,tunable-agx-af-rd-bw-dvfs-filter = [fe 7f 00 00];
+ apple,tunable-firmware-name = [74 38 31 34 32 70 6d 70 00];
+ apple,tunable-lts-clpc-voltage = [01 00 00 00 98 03 00 00 00 00 69 00 33 33 69 00 00 00 00 00 50 41 43 43 00 00 00 00];
+ apple,tunable-soc-ni5-bw-threshold = [cc 0c 1d 00 00 00 00 00 00 00 00 00 00 00 00 00 e1 ba 26 00 01 00 00 00 cc 0c 1c 00 00 00 00 00 00 00 00 00 00 00 00 00 e1 ba 25 00 00 00 00 00 00 00 00 00 00 00 00 00 99 19 39 00 00 00 00 00 00 00 00 00 00 00 00 00 5c 8f 3d 00 00 00 00 00];
+ apple,tunable-energy-counter = [01 00 00 00 01 00 00 00 05 00 00 00 01 00 00 00 41 47 58 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 01 00 00 00 05 00 00 00 02 00 00 00 41 47 58 2d 53 52 41 4d 00 00 00 00 00 00 00 00 03 00 00 00 01 00 00 00 06 00 00 00 01 00 00 00 41 4e 45 00 00 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 14 00 00 00 00 00 00 00 56 44 45 43 00 00 00 00 00 00 00 00 00 00 00 00 05 00 00 00 00 00 00 00 15 00 00 00 00 00 00 00 53 4f 43 5f 41 4f 4e 00 00 00 00 00 00 00 00 00];
+ apple,tunable-lts-config = [01 00 00 00 3b 01 00 00 a6 72 0f 00 00 00 00 00 b5 d5 0f 00 6e 00 00 00 69 00 00 00 00 00 11 00 33 b3 00 00 b0 32 47 01 02 00 00 00 47 03 00 00 3b 61 00 00 00 00 00 00 f7 dd 0f 00 6e 00 00 00 69 00 00 00 00 00 11 00 33 b3 00 00 d7 43 ef 02];
+ apple,tunable-agx-af-rd-bw-constraint = [00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00];
+ apple,tunable-ane-af-bw-constraint = [00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00];
+ apple,tunable-mcache-stream = [0e 00 00 00 04 00 00 00 01 00 00 00 0d 00 00 00 0d 00 00 00 38 00 00 00 38 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 11 00 00 00 04 00 00 00 01 00 00 00 0e 00 00 00 0e 00 00 00 3c 00 00 00 3c 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 01 00 00 00 1b 00 00 00 04 00 00 00 01 00 00 00 0e 00 00 00 0e 00 00 00 3d 00 00 00 3d 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 01 00 00 00 13 00 00 00 04 00 00 00 01 00 00 00 0f 00 00 00 0f 00 00 00 40 00 00 00 40 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 01 00 00 00 24 00 00 00 04 00 00 00 01 00 00 00 0f 00 00 00 0f 00 00 00 41 00 00 00 41 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 01 00 00 00 1c 00 00 00 04 00 00 00 01 00 00 00 0f 00 00 00 0f 00 00 00 42 00 00 00 42 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 01 00 00 00 1e 00 00 00 03 00 00 00 01 00 00 00 02 00 00 00 02 00 00 00 0c 00 00 00 0c 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 01 00 00 00 2b 00 00 00 03 00 00 00 01 00 00 00 02 00 00 00 02 00 00 00 0e 00 00 00 0e 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 01 00 00 00 05 00 00 00 01 00 00 00 01 00 00 00 07 00 00 00 07 00 00 00 20 00 00 00 20 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 01 00 00 00 06 00 00 00 02 00 00 00 01 00 00 00 08 00 00 00 08 00 00 00 24 00 00 00 24 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 0b 00 00 00 05 00 00 00 01 00 00 00 0b 00 00 00 0b 00 00 00 30 00 00 00 30 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 05 00 00 00 01 00 00 00 04 00 00 00 00 00 00 00 01 00 00 00 11 00 00 00 11 00 00 00 48 00 00 00 48 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 05 00 00 00 01 00 00 00 02 00 00 00 00 00 00 00 01 00 00 00 13 00 00 00 13 00 00 00 50 00 00 00 50 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 01 00 00 00 01 00 00 00 00 00 00 00 01 00 00 00 15 00 00 00 15 00 00 00 58 00 00 00 5a 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 01 00 00 00 10 00 00 00 04 00 00 00 01 00 00 00 1f 00 00 00 1f 00 00 00 80 00 00 00 bf 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 01 00 00 00 0f 00 00 00 04 00 00 00 02 00 00 00 10 00 00 00 10 00 00 00 44 00 00 00 44 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 01 00 00 00 20 00 00 00 03 00 00 00 02 00 00 00 03 00 00 00 06 00 00 00 10 00 00 00 1f 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 05 00 00 00 01 00 00 00 1f 00 00 00 03 00 00 00 02 00 00 00 1e 00 00 00 1e 00 00 00 7c 00 00 00 7c 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 01 00 00 00 12 00 00 00 05 00 00 00 02 00 00 00 09 00 00 00 09 00 00 00 28 00 00 00 28 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 01 00 00 00 0a 00 00 00 05 00 00 00 02 00 00 00 0c 00 00 00 0c 00 00 00 34 00 00 00 34 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 05 00 00 00 00 00 00 00 15 00 00 00 07 00 00 00 02 00 00 00 16 00 00 00 16 00 00 00 5d 00 00 00 5d 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 01 00 00 00 36 00 00 00 07 00 00 00 02 00 00 00 16 00 00 00 16 00 00 00 5e 00 00 00 5e 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 01 00 00 00 37 00 00 00 07 00 00 00 02 00 00 00 16 00 00 00 16 00 00 00 5f 00 00 00 5f 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 01 00 00 00 19 00 00 00 08 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 04 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 01 00 00 00 1a 00 00 00 08 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 05 00 00 00 05 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 01 00 00 00 29 00 00 00 08 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 06 00 00 00 06 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 01 00 00 00 2a 00 00 00 08 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 07 00 00 00 07 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 01 00 00 00 0d 00 00 00 0b 00 00 00 03 00 00 00 01 00 00 00 01 00 00 00 08 00 00 00 08 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 0c 00 00 00 0b 00 00 00 03 00 00 00 01 00 00 00 01 00 00 00 09 00 00 00 09 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 14 00 00 00 04 00 00 00 03 00 00 00 01 00 00 00 01 00 00 00 0a 00 00 00 0a 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 27 00 00 00 04 00 00 00 03 00 00 00 1d 00 00 00 1d 00 00 00 78 00 00 00 78 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 2c 00 00 00 03 00 00 00 03 00 00 00 18 00 00 00 18 00 00 00 64 00 00 00 64 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 2f 00 00 00 02 00 00 00 03 00 00 00 1a 00 00 00 1a 00 00 00 6c 00 00 00 6c 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 26 00 00 00 05 00 00 00 03 00 00 00 1c 00 00 00 1c 00 00 00 74 00 00 00 74 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 23 00 00 00 00 00 00 00 03 00 00 00 14 00 00 00 14 00 00 00 54 00 00 00 54 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 01 00 00 00 28 00 00 00 00 00 00 00 03 00 00 00 1b 00 00 00 1b 00 00 00 70 00 00 00 70 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 31 00 00 00 0f 00 00 00 03 00 00 00 17 00 00 00 17 00 00 00 60 00 00 00 60 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 30 00 00 00 0e 00 00 00 03 00 00 00 17 00 00 00 17 00 00 00 61 00 00 00 61 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 33 00 00 00 11 00 00 00 03 00 00 00 17 00 00 00 17 00 00 00 62 00 00 00 62 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 34 00 00 00 12 00 00 00 03 00 00 00 17 00 00 00 17 00 00 00 63 00 00 00 63 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 35 00 00 00 09 00 00 00 03 00 00 00 19 00 00 00 19 00 00 00 68 00 00 00 68 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 1d 00 00 00 09 00 00 00 03 00 00 00 19 00 00 00 19 00 00 00 69 00 00 00 6b 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 2d 00 00 00 0c 00 00 00 03 00 00 00 18 00 00 00 18 00 00 00 65 00 00 00 65 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 16 00 00 00 0b 00 00 00 03 00 00 00 ff ff 00 00 ff ff 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00];
+ apple,tunable-ptd-driver-version = [01 00 00 00];
+ apple,tunable-afi-top-bw-threshold = [99 19 3a 00 00 00 00 00 00 00 00 00 00 00 00 00 51 78 4d 00 01 00 00 00 99 19 39 00 00 00 00 00 00 00 00 00 00 00 00 00 51 78 4c 00 00 00 00 00 00 00 00 00 00 00 00 00 33 33 73 00 00 00 00 00 00 00 00 00 00 00 00 00 b8 1e 7c 00 00 00 00 00];
+ apple,tunable-region-size = [00 00 0d 00 00 00 00 00];
+ apple,tunable-coredump-enable = [40 00 00 00];
+ apple,tunable-soc-ni4-bw-threshold = [cc 0c 1d 00 00 00 00 00 00 00 00 00 00 00 00 00 e1 ba 26 00 01 00 00 00 cc 0c 1c 00 00 00 00 00 00 00 00 00 00 00 00 00 e1 ba 25 00 00 00 00 00 00 00 00 00 00 00 00 00 99 19 39 00 00 00 00 00 00 00 00 00 00 00 00 00 5c 8f 3d 00 00 00 00 00];
+ apple,tunable-pm-ptd-ranges = [01 00 00 00 02 00 00 00 03 00 00 00 04 00 00 00 05 00 00 00 06 00 00 00 07 00 00 00 00 00 00 00 00 00 00 00 09 00 00 00 0a 00 00 00 0b 00 00 00 0c 00 00 00 0d 00 00 00 00 00 00 00 0f 00 00 00];
+ apple,tunable-fast-die-ctrl-ts-avg-temp = [00 00 64 00];
+ apple,tunable-lts-ctrl-loop = [02 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 01 00 00 00 02 00 00 00 01 00 00 00 07 00 00 00 08 00 00 00 09 00 00 00 0a 00 00 00 0b 00 00 00 0c 00 00 00 0d 00 00 00 0e 00 00 00 0f 00 00 00 10 00 00 00 11 00 00 00 12 00 00 00 13 00 00 00 14 00 00 00 00 00 00 00 00 00 00 00 50 41 43 43 00 00 00 00 00 00 00 00 00 00 00 00 03 00 00 00 00 00 00 00 01 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 19 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 47 50 55 00 00 00 00 00 00 00 00 00 00 00 00 00];
+ apple,tunable-soc-device = [01 00 00 00 45 4e 4f 4e 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 44 43 53 00 00 00 00 00 02 00 00 00 45 4e 4f 4e 01 00 00 00 16 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 41 4d 43 43 00 00 00 00 17 00 00 00 45 4e 4f 4e 01 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 53 4f 43 2d 4e 49 30 00 18 00 00 00 45 4e 4f 4e 01 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 53 4f 43 2d 4e 49 31 00 19 00 00 00 45 4e 4f 4e 01 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 53 4f 43 2d 4e 49 32 00 1a 00 00 00 45 4e 4f 4e 01 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 53 4f 43 2d 4e 49 33 00 1b 00 00 00 45 4e 4f 4e 01 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 53 4f 43 2d 4e 49 34 00 1c 00 00 00 45 4e 4f 4e 01 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 53 4f 43 2d 4e 49 35 00 10 00 00 00 45 4e 4f 4e 01 00 00 00 00 00 00 00 15 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 53 4f 43 2d 41 4f 4e 00 11 00 00 00 45 4e 4f 4e 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 53 4f 43 2d 52 45 53 54 03 00 00 00 45 4e 4f 4e 03 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 45 41 43 43 30 00 00 00 04 00 00 00 45 4e 4f 4e 03 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 50 41 43 43 30 00 00 00 05 00 00 00 5f 58 46 47 03 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 41 47 58 00 00 00 00 00 06 00 00 00 45 4e 4f 4e 03 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 41 4e 45 30 00 00 00 00 07 00 00 00 45 4e 4f 4e 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 49 53 50 00 00 00 00 00 08 00 00 00 45 4e 4f 4e 0a 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 03 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 44 49 53 50 00 00 00 00 09 00 00 00 45 4e 4f 4e 0a 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 03 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 44 49 53 50 45 58 54 30 0a 00 00 00 45 4e 4f 4e 0a 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 03 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 44 49 53 50 45 58 54 31 0b 00 00 00 45 4e 4f 4e 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 41 56 45 00 00 00 00 00 0c 00 00 00 45 4e 4f 4e 01 00 00 00 00 00 00 00 14 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 41 56 44 00 00 00 00 00 0d 00 00 00 45 4e 4f 4e 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 4d 53 52 00 00 00 00 00 0e 00 00 00 45 4e 4f 4e 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 4a 50 45 47 00 00 00 00 0f 00 00 00 45 4e 4f 4e 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 53 43 4f 44 45 43 00 00 1d 00 00 00 5f 52 54 4c 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 4c 54 52 00 00 00 00 00 1e 00 00 00 45 4e 4f 4e 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 41 54 43 30 00 00 00 00 1f 00 00 00 45 4e 4f 4e 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 41 54 43 31 00 00 00 00 20 00 00 00 45 4e 4f 4e 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 41 54 43 32 00 00 00 00 21 00 00 00 45 4e 4f 4e 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 41 54 43 33 00 00 00 00 22 00 00 00 45 4e 4f 4e 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 41 4e 53 00 00 00 00 00 23 00 00 00 45 4e 4f 4e 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 50 43 49 45 00 00 00 00 24 00 00 00 45 4e 4f 4e 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 53 42 52 00 00 00 00 00 25 00 00 00 45 4e 4f 4e 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 53 45 50 00 00 00 00 00 26 00 00 00 45 4e 4f 4e 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 53 49 4f 00 00 00 00 00];
+ apple,tunable-fast-die-ctrl-ts = [00 00 05 00];
+ apple,tunable-region-base = [00 00 50 80 03 00 00 00];
+ apple,tunable-agx-af-wr-bw-threshold = [00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 35 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5a 00 00 00 00 00 00 00 34 00 00 00 00 00 00 00 89 00 00 00 00 00 00 00 59 00 00 00 00 00 00 00 93 00 00 00 00 00 00 00 88 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 92 00 00 00 00 00 00 00 3a 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5a 00 00 00 00 00 00 00 39 00 06 00 00 00 00 00 89 00 00 00 00 00 00 00 59 00 06 00 00 00 00 00 93 00 00 00 00 00 00 00 88 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 92 00 06 00 00 00 00 00 2d 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5a 00 00 00 00 00 00 00 2c 00 06 00 00 00 00 00 89 00 00 00 00 00 00 00 59 00 06 00 00 00 00 00 93 00 00 00 00 00 00 00 88 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 92 00 06 00 00 00 00 00 12 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5a 00 00 00 00 00 00 00 11 00 06 00 00 00 00 00 89 00 00 00 00 00 00 00 59 00 06 00 00 00 00 00 93 00 00 00 00 00 00 00 88 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 92 00 06 00 00 00 00 00 0e 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 3c 00 00 00 00 00 00 00 0d 00 06 00 00 00 00 00 89 00 00 00 00 00 00 00 3b 00 06 00 00 00 00 00 93 00 00 00 00 00 00 00 88 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 92 00 06 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 33 00 00 00 00 00 00 00 03 00 06 00 00 00 00 00 7a 00 00 00 00 00 00 00 32 00 06 00 00 00 00 00 93 00 00 00 00 00 00 00 79 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 92 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 2c 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 5a 00 00 00 00 00 00 00 2b 00 06 00 00 00 00 00 8a 00 00 00 00 00 00 00 59 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 89 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 1e 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 3e 00 00 00 00 00 00 00 1d 00 06 00 00 00 00 00 6f 00 00 00 00 00 00 00 3d 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 6e 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 0a 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 34 00 00 00 00 00 00 00 09 00 06 00 00 00 00 00 5a 00 00 00 00 00 00 00 33 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 59 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 2c 00 00 00 00 00 00 00 03 00 06 00 00 00 00 00 41 00 00 00 00 00 00 00 2b 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 40 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 19 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 3c 00 00 00 00 00 00 00 18 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 3b 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 19 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 37 00 00 00 00 00 00 00 18 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 36 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 14 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 32 00 00 00 00 00 00 00 13 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 31 00 06 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 14 00 00 00 00 00 00 00 00 00 06 00 00 00 00 00 32 00 00 00 00 00 00 00 13 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 31 00 06 00 00 00];
+ apple,tunable-uuid = [30 41 37 44 41 39 43 33 2d 45 37 46 36 2d 33 31 35 31 2d 41 43 44 45 2d 44 41 30 31 37 42 45 42 45 36 34 35 00];
+ apple,tunable-segment-names = [5f 5f 54 45 58 54 3b 5f 5f 44 41 54 41 00];
+ apple,tunable-segment-ranges = [00 00 50 80 03 00 00 00 00 00 00 01 00 00 00 00 00 00 50 80 03 00 00 00 00 c0 03 00 03 00 00 00 00 c0 53 80 03 00 00 00 00 c0 03 01 00 00 00 00 00 c0 53 80 03 00 00 00 00 e0 06 00 06 00 00 00];
+ apple,tunable-pre-loaded = [01 00 00 00];
+};
+# 167 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-peripherals.dtsi" 2
+
+&pmp_dart {
+ apple,dma-range = /bits/ 64 <0x10000000000 0xbff00000>;
+ power-domains = <&ps_pmp>;
+ status = "okay";
+};
+
+&mtp_dart {
+ reg = <3 0x94800000 0 0xc000>;
+ /delete-property/ reg-names;
+
+ apple,dma-range = <0 0x02000000 0 0x10000000>;
+ status = "okay";
+};
+# 128 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j815.dts" 2
+# 1 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-j815.dtsi" 1
+# 10 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-j815.dtsi"
+# 1 "aurora-linux/arch/arm64/boot/dts/apple/../../../../../include/dt-bindings/gpio/gpio.h" 1
+# 11 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-j815.dtsi" 2
+
+/ {
+ aliases {
+  mtp = &mtp;
+  keyboard = &keyboard;
+ };
+# 33 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-j815.dtsi"
+ ecluster_opp: opp-table-0 {
+  compatible = "operating-points-v2";
+  opp-shared;
+
+  opp-300000000 {
+   opp-hz = /bits/ 64 <300000000>;
+   opp-level = <1>;
+   opp-microwatt = <31000>;
+  };
+
+  opp-972000000 {
+   opp-hz = /bits/ 64 <972000000>;
+   opp-level = <2>;
+   opp-microwatt = <88000>;
+  };
+
+  opp-1152000000 {
+   opp-hz = /bits/ 64 <1152000000>;
+   opp-level = <3>;
+   opp-microwatt = <109000>;
+  };
+
+  opp-1584000000 {
+   opp-hz = /bits/ 64 <1584000000>;
+   opp-level = <4>;
+   opp-microwatt = <178000>;
+  };
+
+  opp-1992000000 {
+   opp-hz = /bits/ 64 <1992000000>;
+   opp-level = <5>;
+   opp-microwatt = <252000>;
+  };
+
+  opp-2352000000 {
+   opp-hz = /bits/ 64 <2352000000>;
+   opp-level = <6>;
+   opp-microwatt = <330000>;
+  };
+
+  opp-2700000000 {
+   opp-hz = /bits/ 64 <2700000000>;
+   opp-level = <7>;
+   opp-microwatt = <463000>;
+  };
+
+  opp-2964000000 {
+   opp-hz = /bits/ 64 <2964000000>;
+   opp-level = <8>;
+   opp-microwatt = <630000>;
+  };
+ };
+
+ pcluster_opp: opp-table-1 {
+  compatible = "operating-points-v2";
+  opp-shared;
+
+  opp-300000000 {
+   opp-hz = /bits/ 64 <300000000>;
+   opp-level = <1>;
+   opp-microwatt = <109000>;
+  };
+
+  opp-1308000000 {
+   opp-hz = /bits/ 64 <1308000000>;
+   opp-level = <2>;
+   opp-microwatt = <467000>;
+  };
+
+  opp-1608000000 {
+   opp-hz = /bits/ 64 <1608000000>;
+   opp-level = <3>;
+   opp-microwatt = <643000>;
+  };
+
+  opp-1932000000 {
+   opp-hz = /bits/ 64 <1932000000>;
+   opp-level = <4>;
+   opp-microwatt = <869000>;
+  };
+
+  opp-2220000000 {
+   opp-hz = /bits/ 64 <2220000000>;
+   opp-level = <5>;
+   opp-microwatt = <1076000>;
+  };
+
+  opp-2508000000 {
+   opp-hz = /bits/ 64 <2508000000>;
+   opp-level = <6>;
+   opp-microwatt = <1293000>;
+  };
+
+  opp-2820000000 {
+   opp-hz = /bits/ 64 <2820000000>;
+   opp-level = <7>;
+   opp-microwatt = <1577000>;
+  };
+
+  opp-3072000000 {
+   opp-hz = /bits/ 64 <3072000000>;
+   opp-level = <8>;
+   opp-microwatt = <1927000>;
+  };
+
+  opp-3300000000 {
+   opp-hz = /bits/ 64 <3300000000>;
+   opp-level = <9>;
+   opp-microwatt = <2180000>;
+  };
+
+  opp-3516000000 {
+   opp-hz = /bits/ 64 <3516000000>;
+   opp-level = <10>;
+   opp-microwatt = <2651000>;
+  };
+
+
+
+  opp-3720000000 {
+   opp-hz = /bits/ 64 <3720000000>;
+   opp-level = <11>;
+   opp-microwatt = <3001000>;
+  };
+
+  opp-3876000000 {
+   opp-hz = /bits/ 64 <3876000000>;
+   opp-level = <12>;
+   opp-microwatt = <3451000>;
+  };
+
+  opp-4020000000 {
+   opp-hz = /bits/ 64 <4020000000>;
+   opp-level = <13>;
+   opp-microwatt = <3841000>;
+  };
+
+  opp-4176000000 {
+   opp-hz = /bits/ 64 <4176000000>;
+   opp-level = <14>;
+   opp-microwatt = <4520000>;
+  };
+
+  opp-4248000000 {
+   opp-hz = /bits/ 64 <4248000000>;
+   opp-level = <15>;
+   opp-microwatt = <4828000>;
+  };
+
+  opp-4272000000 {
+   opp-hz = /bits/ 64 <4272000000>;
+   opp-level = <16>;
+   opp-microwatt = <4855000>;
+  };
+
+  opp-4332000000 {
+   opp-hz = /bits/ 64 <4332000000>;
+   opp-level = <17>;
+   opp-microwatt = <4924000>;
+  };
+
+  opp-4428000000 {
+   opp-hz = /bits/ 64 <4428000000>;
+   opp-level = <18>;
+   opp-microwatt = <5033000>;
+  };
+
+  opp-4464000000 {
+   opp-hz = /bits/ 64 <4464000000>;
+   opp-level = <20>;
+   opp-microwatt = <5074000>;
+  };
+ };
+};
+
+&{/soc} {
+ cpufreq_e: performance-controller@210e20000 {
+  compatible = "apple,t8142-cluster-cpufreq";
+  reg = <0x2 0x10e20000 0 0x1000>;
+  #performance-domain-cells = <0>;
+ };
+
+ cpufreq_p: performance-controller@211e20000 {
+  compatible = "apple,t8142-cluster-cpufreq";
+  reg = <0x2 0x11e20000 0 0x1000>;
+  #performance-domain-cells = <0>;
+ };
+# 229 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-j815.dtsi"
+ pmc: power-management@382700000 {
+  compatible = "apple,t8142-pmc";
+  reg = <0x3 0x82700000 0x0 0x10000>,
+        <0x3 0x82806000 0x0 0x3000>;
+  reg-names = "voters", "rails";
+  #address-cells = <1>;
+  #size-cells = <0>;
+
+  apple,static-voters = <0 1 3>;
+
+  clpc: performance-controller@1 {
+   compatible = "apple,t8142-clpc";
+   reg = <1>;
+  };
+ };
+
+ smc_mbox: mailbox@38c608000 {
+  compatible = "apple,t8142-asc-mailbox", "apple,asc-mailbox-v4";
+  reg = <3 0x8c608000 0 0x4000>;
+  interrupts = <0 633 4>,
+        <0 634 4>,
+        <0 635 4>,
+        <0 636 4>;
+  interrupt-names = "send-empty", "send-not-empty", "recv-empty", "recv-not-empty";
+  #mbox-cells = <0>;
+ };
+
+ smc: smc@38c600000 {
+  compatible = "apple,t8142-smc", "apple,t8103-smc";
+  reg = <3 0x8c600000 0 0x4000>, <3 0x8de00000 0 0x120000>;
+  reg-names = "smc", "sram";
+  mboxes = <&smc_mbox>;
+
+  hwmon {
+   compatible = "apple,smc-hwmon";
+   apple,discover-temperatures;
+  };
+
+  smc_gpio: gpio {
+   compatible = "apple,smc-gpio";
+   gpio-controller;
+   #gpio-cells = <2>;
+  };
+ };
+
+ mtp: mtp@394600000 {
+  compatible = "apple,t8142-mtp", "apple,t8142-rtk-helper-asc4",
+        "apple,mtp", "apple,rtk-helper-asc4";
+
+  reg = <3 0x94600000 0 0x4000>, <3 0x94c00000 0 0x100000>;
+  reg-names = "asc", "sram";
+  mboxes = <&mtp_mbox>;
+  iommus = <&mtp_dart 0>;
+ };
+
+ mtp_mbox: mailbox@394608000 {
+  compatible = "apple,t8142-asc-mailbox", "apple,asc-mailbox-v4";
+  reg = <3 0x94608000 0 0x4000>;
+  interrupts = <0 1299 4>,
+        <0 1300 4>,
+        <0 1301 4>,
+        <0 1302 4>;
+  interrupt-names = "send-empty", "send-not-empty", "recv-empty", "recv-not-empty";
+  #mbox-cells = <0>;
+ };
+
+ mtp_dockchannel: fifo@394b14000 {
+  compatible = "apple,t8142-dockchannel", "apple,dockchannel";
+  reg = <3 0x94b14000 0 0x1000>;
+  reg-names = "irq";
+  interrupts = <0 1277 4>;
+  ranges = <0 3 0x94b28000 0x20000>;
+  nonposted-mmio;
+  #address-cells = <1>;
+  #size-cells = <1>;
+  interrupt-controller;
+  #interrupt-cells = <2>;
+
+  mtp_hid: input@8000 {
+   compatible = "apple,dockchannel-hid";
+   reg = <0x8000 0x1000>, <0xc000 0x1000>,
+         <0x0000 0x1000>, <0x4000 0x1000>;
+   reg-names = "config", "data", "rmt-config", "rmt-data";
+   iommus = <&mtp_dart 0>;
+   interrupt-parent = <&mtp_dockchannel>;
+   interrupts = <2 4>, <3 4>;
+   interrupt-names = "tx", "rx";
+   apple,fifo-size = <0x800>;
+   apple,helper-cpu = <&mtp>;
+
+
+
+
+
+
+
+   apple,afe-reset-gpios = <&smc_gpio 28 1>;
+
+   stm { };
+
+
+   multi-touch {
+    apple,power-method = <2>;
+   };
+
+
+   keyboard: keyboard { };
+
+
+
+
+
+
+   actuator { };
+  };
+ };
+};
+
+# 1 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-psci-idle.dtsi" 1
+# 10 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-psci-idle.dtsi"
+&{/cpus} {
+ idle-states {
+  entry-method = "psci";
+
+  cpu_retention: cpu-retention {
+   compatible = "arm,idle-state";
+   arm,psci-suspend-param = <0x0>;
+   entry-latency-us = <10>;
+   exit-latency-us = <10>;
+   min-residency-us = <100>;
+  };
+ };
+};
+
+&cpu0 {
+ cpu-idle-states = <&cpu_retention>;
+};
+
+&cpu1 {
+ cpu-idle-states = <&cpu_retention>;
+};
+
+&cpu2 {
+ cpu-idle-states = <&cpu_retention>;
+};
+
+&cpu3 {
+ cpu-idle-states = <&cpu_retention>;
+};
+
+&cpu4 {
+ cpu-idle-states = <&cpu_retention>;
+};
+
+&cpu5 {
+ cpu-idle-states = <&cpu_retention>;
+};
+
+&cpu6 {
+ cpu-idle-states = <&cpu_retention>;
+};
+
+&cpu7 {
+ cpu-idle-states = <&cpu_retention>;
+};
+
+&cpu8 {
+ cpu-idle-states = <&cpu_retention>;
+};
+
+&cpu9 {
+ cpu-idle-states = <&cpu_retention>;
+};
+# 348 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-j815.dtsi" 2
+# 1 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-nvme.dtsi" 1
+# 14 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-nvme.dtsi"
+&pmgr {
+ ps_apcie_gp: power-controller@2f0 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x2f0 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "apcie_gp";
+ };
+
+ ps_ans: power-controller@300 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x300 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "ans";
+  apple,always-on;
+ };
+
+ ps_apcie_sys_gp: power-controller@408 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x408 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "apcie_sys_gp";
+  power-domains = <&ps_apcie_gp>;
+ };
+
+ ps_apcie_st: power-controller@410 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x410 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "apcie_st";
+  power-domains = <&ps_ans>;
+ };
+
+ ps_apcie_sys_st: power-controller@520 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x520 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "apcie_sys_st";
+  power-domains = <&ps_ans>, <&ps_apcie_st>;
+ };
+
+ ps_apcie_phy_sw: power-controller@560 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x560 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "apcie_phy_sw";
+  power-domains = <&ps_apcie_sys_st>, <&ps_apcie_sys_gp>;
+ };
+};
+
+&{/soc} {
+ ans_mbox: mailbox@481608000 {
+  compatible = "apple,t8142-asc-mailbox", "apple,asc-mailbox-v4";
+  reg = <0x4 0x81608000 0x0 0x4000>;
+  interrupt-parent = <&aic>;
+  interrupts = <0 1143 4>,
+        <0 1144 4>,
+        <0 1145 4>,
+        <0 1146 4>;
+  interrupt-names = "send-empty", "send-not-empty",
+      "recv-empty", "recv-not-empty";
+  power-domains = <&ps_ans>;
+  #mbox-cells = <0>;
+ };
+
+ sart: iommu@485c50000 {
+  compatible = "apple,t8142-sart", "apple,t6000-sart";
+  reg = <0x4 0x85c50000 0x0 0xc000>;
+  power-domains = <&ps_ans>;
+ };
+
+ nvme: nvme@4c5cc0000 {
+  compatible = "apple,t8142-nvme-ans2", "apple,t8140-nvme-ans2";
+  reg = <0x4 0xc5cc0000 0x0 0x30000>,
+        <0x4 0x81600000 0x0 0x4000>,
+        <0x4 0x85cc0000 0x0 0x60000>;
+  reg-names = "nvme", "ans", "nvmmu";
+  interrupt-parent = <&aic>;
+  interrupts = <0 1155 4>;
+  mboxes = <&ans_mbox>;
+  apple,sart = <&sart>;
+  power-domains = <&ps_ans>, <&ps_apcie_sys_st>,
+    <&ps_apcie_phy_sw>;
+  power-domain-names = "ans", "apcie0", "apcie_phy";
+  resets = <&ps_ans>;
+ };
+};
+# 349 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-j815.dtsi" 2
+# 1 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-power.dtsi" 1
+
+
+
+
+
+# 1 "aurora-linux/arch/arm64/boot/dts/apple/../../../../../include/dt-bindings/spmi/spmi.h" 1
+# 7 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-power.dtsi" 2
+
+&{/soc} {
+
+ wdt: watchdog@3882b0000 {
+  compatible = "apple,t8142-wdt", "apple,t8103-wdt";
+  reg = <0x3 0x882b0000 0x0 0x4000>;
+  clocks = <&clkref>;
+  interrupt-parent = <&aic>;
+  interrupts = <0 361 4>;
+ };
+};
+
+&{/soc} {
+
+
+
+
+
+
+ nub_spmi0: spmi@388714000 {
+  compatible = "apple,t8142-spmi";
+  reg = <0x3 0x88714000 0x0 0x4000>;
+  #address-cells = <2>;
+  #size-cells = <0>;
+
+  pmic@e {
+   compatible = "apple,abbey-pmic", "apple,spmi-nvmem";
+   reg = <0xe 0>;
+
+   nvmem-layout {
+    compatible = "fixed-layout";
+    #address-cells = <1>;
+    #size-cells = <1>;
+
+
+    rtc_offset: rtc-offset@2100 {
+     reg = <0x2100 0x6>;
+    };
+
+    boot_stage: boot-stage@f801 {
+     reg = <0xf801 0x1>;
+    };
+
+    boot_error_count: boot-error-count@f802,0 {
+     reg = <0xf802 0x1>;
+     bits = <0 4>;
+    };
+
+    panic_count: panic-count@f802,4 {
+     reg = <0xf802 0x1>;
+     bits = <4 4>;
+    };
+
+
+    shutdown_flag: shutdown-flag@f80f,3 {
+     reg = <0xf80f 0x1>;
+     bits = <3 1>;
+    };
+   };
+  };
+ };
+};
+
+&smc {
+
+ reboot {
+  compatible = "apple,smc-reboot";
+  nvmem-cells = <&shutdown_flag>, <&boot_stage>,
+         <&boot_error_count>, <&panic_count>;
+  nvmem-cell-names = "shutdown_flag", "boot_stage",
+       "boot_error_count", "panic_count";
+ };
+
+ rtc {
+  compatible = "apple,smc-rtc";
+  nvmem-cells = <&rtc_offset>;
+  nvmem-cell-names = "rtc_offset";
+ };
+};
+# 350 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-j815.dtsi" 2
+# 362 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-j815.dtsi"
+&{/cpus} {
+ cpu-map {
+  cluster0 {
+   core0 { cpu = <&cpu0>; };
+   core1 { cpu = <&cpu1>; };
+   core2 { cpu = <&cpu2>; };
+   core3 { cpu = <&cpu3>; };
+   core4 { cpu = <&cpu4>; };
+   core5 { cpu = <&cpu5>; };
+  };
+
+  cluster1 {
+   core0 { cpu = <&cpu6>; };
+   core1 { cpu = <&cpu7>; };
+   core2 { cpu = <&cpu8>; };
+   core3 { cpu = <&cpu9>; };
+  };
+ };
+};
+
+&cpu0 { capacity-dmips-mhz = <671>; };
+&cpu1 { capacity-dmips-mhz = <671>; };
+&cpu2 { capacity-dmips-mhz = <671>; };
+&cpu3 { capacity-dmips-mhz = <671>; };
+&cpu4 { capacity-dmips-mhz = <671>; };
+&cpu5 { capacity-dmips-mhz = <671>; };
+&cpu6 { capacity-dmips-mhz = <1024>; };
+&cpu7 { capacity-dmips-mhz = <1024>; };
+&cpu8 { capacity-dmips-mhz = <1024>; };
+&cpu9 { capacity-dmips-mhz = <1024>; };
+# 129 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j815.dts" 2
+# 1 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-usb.dtsi" 1
+
+# 1 "aurora-linux/arch/arm64/boot/dts/apple/../../../../../include/dt-bindings/phy/phy.h" 1
+# 3 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-usb.dtsi" 2
+
+
+/ {
+ aliases {
+  atcphy0 = &atcphy0;
+  usb0 = &dwc3_0;
+  atcphy1 = &atcphy1;
+  usb1 = &dwc3_1;
+ };
+};
+
+&pmgr {
+ ps_atc0_common: power-controller@2c8 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x2c8 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "atc0-common";
+ };
+};
+
+&{/soc} {
+ pmgr_nub: power-management@388280000 {
+  compatible = "apple,t8142-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd";
+  reg = <3 0x88280000 0 0x4000>;
+  #address-cells = <1>;
+  #size-cells = <1>;
+
+  ps_nub_spmi_a0: power-controller@70 {
+   compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+   reg = <0x70 4>;
+   #power-domain-cells = <0>;
+   #reset-cells = <0>;
+   label = "nub-spmi-a0";
+  };
+
+  ps_atc0_usb_aon: power-controller@c8 {
+   compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+   reg = <0xc8 4>;
+   #power-domain-cells = <0>;
+   #reset-cells = <0>;
+   label = "atc0-usb-aon";
+  };
+
+  ps_atc0_usb: power-controller@d0 {
+   compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+   reg = <0xd0 4>;
+   #power-domain-cells = <0>;
+   #reset-cells = <0>;
+   power-domains = <&ps_atc0_common>, <&ps_atc0_usb_aon>;
+   label = "atc0-usb";
+  };
+ };
+
+ nub_spmi_a0: spmi@388908000 {
+  compatible = "apple,t8142-spmi";
+  reg = <3 0x88908000 0 0x4000>;
+  #address-cells = <2>;
+  #size-cells = <0>;
+  power-domains = <&ps_nub_spmi_a0>;
+
+  hpm0: usb-pd@c {
+   compatible = "apple,sn201202x";
+   reg = <0xc 0>;
+
+   typec0: connector {
+    compatible = "usb-c-connector";
+    label = "USB-C Left-front";
+    power-role = "dual";
+    data-role = "host";
+
+    ports {
+     #address-cells = <1>;
+     #size-cells = <0>;
+
+     port@0 {
+      reg = <0>;
+      typec0_hs: endpoint {
+       remote-endpoint = <&dwc3_0_hs>;
+      };
+     };
+
+     port@1 {
+      reg = <1>;
+      typec0_ss: endpoint {
+       remote-endpoint = <&atcphy0_typec>;
+      };
+     };
+    };
+   };
+  };
+ };
+
+ dwc3_0: usb@402280000 {
+  compatible = "apple,t8142-dwc3", "apple,t8103-dwc3";
+  reg = <4 0x02280000 0 0xcd00>, <4 0x0228cd00 0 0x4b00>;
+  reg-names = "dwc3-core", "dwc3-apple";
+  interrupts = <0 1511 4>;
+  dr_mode = "host";
+  usb-role-switch;
+  role-switch-default-mode = "host";
+  iommus = <&dwc3_0_dart_0 0>, <&dwc3_0_dart_1 1>;
+  power-domains = <&ps_atc0_usb>;
+  resets = <&atcphy0>;
+  phys = <&atcphy0 3>, <&atcphy0 4>;
+  phy-names = "usb2-phy", "usb3-phy";
+
+  ports {
+   #address-cells = <1>;
+   #size-cells = <0>;
+   port@0 {
+    reg = <0>;
+    dwc3_0_hs: endpoint {
+     remote-endpoint = <&typec0_hs>;
+    };
+   };
+   port@1 {
+    reg = <1>;
+    dwc3_0_ss: endpoint {
+     remote-endpoint = <&atcphy0_usb>;
+    };
+   };
+  };
+ };
+
+ dwc3_0_dart_0: iommu@402f00000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <4 0x02f00000 0 0xc000>;
+  interrupts = <0 1515 4>;
+  power-domains = <&ps_atc0_usb>;
+  #iommu-cells = <1>;
+  apple,dma-range = <0x100 0x4000 0 0xffff0000>;
+  status = "okay";
+ };
+
+ dwc3_0_dart_1: iommu@402f80000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <4 0x02f80000 0 0xc000>;
+  interrupts = <0 1515 4>;
+  power-domains = <&ps_atc0_usb>;
+  #iommu-cells = <1>;
+  apple,dma-range = <0x100 0x4000 0 0xffff0000>;
+ };
+
+ atcphy0: phy@403000000 {
+  compatible = "apple,t8142-atcphy";
+  reg = <4 0x03000000 0 0x4c000>,
+        <4 0x03050000 0 0x8000>,
+        <4 0x00000000 0 0x8000>,
+        <4 0x02a90000 0 0x4000>,
+        <4 0x02a84000 0 0x4000>;
+  reg-names = "core", "lpdptx", "axi2af", "usb2phy", "pipehandler";
+  #phy-cells = <1>;
+  #reset-cells = <0>;
+  orientation-switch;
+  mode-switch;
+  power-domains = <&ps_atc0_usb>;
+
+  ports {
+   #address-cells = <1>;
+   #size-cells = <0>;
+   port@0 {
+    reg = <0>;
+    atcphy0_typec: endpoint {
+     remote-endpoint = <&typec0_ss>;
+    };
+   };
+   port@1 {
+    reg = <1>;
+    atcphy0_usb: endpoint {
+     remote-endpoint = <&dwc3_0_ss>;
+    };
+   };
+  };
+ };
+};
+
+&pmgr {
+ ps_atc1_common: power-controller@2d0 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x2d0 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "atc1-common";
+ };
+};
+
+&pmgr_nub {
+ ps_atc1_usb_aon: power-controller@d8 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0xd8 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "atc1-usb-aon";
+ };
+
+ ps_atc1_usb: power-controller@e0 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0xe0 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  power-domains = <&ps_atc1_common>, <&ps_atc1_usb_aon>;
+  label = "atc1-usb";
+ };
+};
+
+&nub_spmi_a0 {
+ hpm1: usb-pd@a {
+  compatible = "apple,sn201202x";
+  reg = <0xa 0>;
+
+  typec1: connector {
+   compatible = "usb-c-connector";
+   label = "USB-C Left-rear";
+   power-role = "dual";
+   data-role = "host";
+
+   ports {
+    #address-cells = <1>;
+    #size-cells = <0>;
+
+    port@0 {
+     reg = <0>;
+     typec1_hs: endpoint {
+      remote-endpoint = <&dwc3_1_hs>;
+     };
+    };
+
+    port@1 {
+     reg = <1>;
+     typec1_ss: endpoint {
+      remote-endpoint = <&atcphy1_typec>;
+     };
+    };
+   };
+  };
+ };
+};
+
+&{/soc} {
+ dwc3_1: usb@40a280000 {
+  compatible = "apple,t8142-dwc3", "apple,t8103-dwc3";
+  reg = <4 0x0a280000 0 0xcd00>, <4 0x0a28cd00 0 0x4b00>;
+  reg-names = "dwc3-core", "dwc3-apple";
+  interrupts = <0 1574 4>;
+  dr_mode = "host";
+  usb-role-switch;
+  role-switch-default-mode = "host";
+  iommus = <&dwc3_1_dart_0 0>, <&dwc3_1_dart_1 1>;
+  power-domains = <&ps_atc1_usb>;
+  resets = <&atcphy1>;
+  phys = <&atcphy1 3>, <&atcphy1 4>;
+  phy-names = "usb2-phy", "usb3-phy";
+
+  ports {
+   #address-cells = <1>;
+   #size-cells = <0>;
+   port@0 {
+    reg = <0>;
+    dwc3_1_hs: endpoint {
+     remote-endpoint = <&typec1_hs>;
+    };
+   };
+   port@1 {
+    reg = <1>;
+    dwc3_1_ss: endpoint {
+     remote-endpoint = <&atcphy1_usb>;
+    };
+   };
+  };
+ };
+
+ dwc3_1_dart_0: iommu@40af00000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <4 0x0af00000 0 0xc000>;
+  interrupts = <0 1578 4>;
+  power-domains = <&ps_atc1_usb>;
+  #iommu-cells = <1>;
+  apple,dma-range = <0x100 0x4000 0 0xffff0000>;
+  status = "okay";
+ };
+
+ dwc3_1_dart_1: iommu@40af80000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <4 0x0af80000 0 0xc000>;
+  interrupts = <0 1578 4>;
+  power-domains = <&ps_atc1_usb>;
+  #iommu-cells = <1>;
+  apple,dma-range = <0x100 0x4000 0 0xffff0000>;
+ };
+
+ atcphy1: phy@40b000000 {
+  compatible = "apple,t8142-atcphy";
+  reg = <4 0x0b000000 0 0x4c000>,
+        <4 0x0b050000 0 0x8000>,
+        <4 0x08000000 0 0x8000>,
+        <4 0x0aa90000 0 0x4000>,
+        <4 0x0aa84000 0 0x4000>;
+  reg-names = "core", "lpdptx", "axi2af", "usb2phy", "pipehandler";
+  #phy-cells = <1>;
+  #reset-cells = <0>;
+  orientation-switch;
+  mode-switch;
+  power-domains = <&ps_atc1_usb>;
+
+  ports {
+   #address-cells = <1>;
+   #size-cells = <0>;
+   port@0 {
+    reg = <0>;
+    atcphy1_typec: endpoint {
+     remote-endpoint = <&typec1_ss>;
+    };
+   };
+   port@1 {
+    reg = <1>;
+    atcphy1_usb: endpoint {
+     remote-endpoint = <&dwc3_1_ss>;
+    };
+   };
+  };
+ };
+};
+# 130 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j815.dts" 2
+# 1 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-avd.dtsi" 1
+# 11 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-avd.dtsi"
+&pmgr {
+ ps_avd_sys: power-controller@310 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x310 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "avd_sys";
+ };
+};
+
+&{/soc} {
+ avd: avd@501080000 {
+  compatible = "apple,t8142-avd";
+  interrupt-parent = <&aic>;
+  interrupts = <0 1077 4>,
+        <0 1078 4>;
+  power-domains = <&ps_avd_sys>;
+  resets = <&ps_avd_sys>;
+  reg = <0x5 0x01080000 0x0 0x14000>,
+        <0x5 0x01094000 0x0 0x14000>,
+        <0x5 0x010a8000 0x0 0x4000>,
+        <0x5 0x01100000 0x0 0x10000>;
+  reg-names = "code", "sram", "mbox", "ctrl";
+  iommus = <&avd_dart 0>, <&avd_dart 1>, <&avd_dart 2>;
+ };
+};
+
+&avd_dart {
+ power-domains = <&ps_avd_sys>;
+ status = "okay";
+};
+# 131 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j815.dts" 2
+# 1 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-isp.dtsi" 1
+# 14 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-isp.dtsi"
+/ {
+ aliases {
+  isp = &isp;
+ };
+};
+
+&pmgr {
+ ps_isp_sys: power-controller@2f8 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x2f8 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "isp_sys";
+ };
+
+ ps_ispsens0: power-controller@190 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x190 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "ispsens0";
+ };
+
+ ps_ispsens1: power-controller@198 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x198 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "ispsens1";
+ };
+
+ ps_isp_cpu: power-controller@4000 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x4000 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "isp_cpu";
+  power-domains = <&ps_isp_sys>;
+ };
+
+ ps_isp_cpu_core0: power-controller@4008 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x4008 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "isp_cpu_core0";
+  power-domains = <&ps_isp_cpu>;
+ };
+# 70 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-isp.dtsi"
+ ps_isp_fe: power-controller@4018 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x4018 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "isp_fe";
+  power-domains = <&ps_isp_sys>;
+ };
+
+
+ ps_isp_dprx: power-controller@4020 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x4020 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "isp_dprx";
+  power-domains = <&ps_isp_fe>;
+ };
+
+ ps_isp_sts0: power-controller@4030 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x4030 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "isp_sts0";
+  power-domains = <&ps_isp_fe>;
+ };
+
+ ps_isp_be: power-controller@4048 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x4048 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "isp_be";
+  power-domains = <&ps_isp_fe>;
+ };
+
+ ps_isp_clr: power-controller@4050 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x4050 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "isp_clr";
+  power-domains = <&ps_isp_be>;
+ };
+
+};
+
+&{/soc} {
+ isp_dart0: iommu@4a28c0000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x4 0xa28c0000 0x0 0xc000>,
+        <0x4 0xa28d0000 0x0 0x4000>;
+  reg-names = "dart", "dapf";
+# 133 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-isp.dtsi"
+  apple,dapf-ranges = /bits/ 64 <0x380704000 0x380704063
+          0x380730000 0x380733fff
+          0x380e3c000 0x380e3c003
+          0x39062c000 0x390658003
+          0x421660000 0x421660003
+          0x220104000 0x2201162fc
+          0x3803c0000 0x3803e4000
+          0x382724000 0x382724004
+          0x3a1340000 0x3a13409fc
+          0x3a1358000 0x3a1363ffc>;
+  apple,dapf-r20 = <0xcc3 0xcc3 0xcc3 0xcc3 0xcc3
+      0xcc3 0xcc3 0xcc3 0xcc3 0xcc3>;
+  #iommu-cells = <1>;
+  interrupt-parent = <&aic>;
+  interrupts = <0 443 4>;
+  power-domains = <&ps_isp_sys>;
+
+
+  apple,dma-range = <0x0 0x0 0x8 0x0>;
+  apple,remap-streams = <1 0>, <2 0>, <3 0>, <6 0>, <7 0>,
+          <10 0>, <11 0>;
+ };
+
+ isp_dart1: iommu@4a28e0000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x4 0xa28e0000 0x0 0xc000>;
+  #iommu-cells = <1>;
+  interrupt-parent = <&aic>;
+  interrupts = <0 443 4>;
+  power-domains = <&ps_isp_sys>;
+  apple,dma-range = <0x0 0x0 0x8 0x0>;
+  apple,remap-streams = <1 0>, <2 0>, <3 0>, <6 0>, <7 0>,
+          <10 0>, <11 0>;
+ };
+
+ isp_dart2: iommu@4a2900000 {
+  compatible = "apple,t8142-dart", "apple,t8110-dart";
+  reg = <0x4 0xa2900000 0x0 0xc000>;
+  #iommu-cells = <1>;
+  interrupt-parent = <&aic>;
+  interrupts = <0 443 4>;
+  power-domains = <&ps_isp_sys>;
+  apple,dma-range = <0x0 0x0 0x8 0x0>;
+  apple,remap-streams = <1 0>, <2 0>, <3 0>, <6 0>, <7 0>,
+          <10 0>, <11 0>;
+ };
+
+
+
+
+
+
+ isp: isp@4a0000000 {
+  compatible = "apple,t8142-isp", "apple,isp";
+  iommus = <&isp_dart0 0>, <&isp_dart1 0>, <&isp_dart2 0>;
+  reg-names = "coproc", "mbox", "gpio", "wdt";
+  reg = <0x4 0xa0000000 0x0 0x1801000>,
+        <0x4 0xa2920000 0x0 0x1000>,
+        <0x4 0xa2921000 0x0 0x100>,
+        <0x4 0xe3b10000 0x0 0x8000>;
+  interrupt-parent = <&aic>;
+  interrupts = <0 425 4>;
+  power-domains = <&ps_isp_sys>, <&ps_isp_cpu>,
+    <&ps_isp_cpu_core0>, <&ps_isp_fe>,
+    <&ps_isp_dprx>, <&ps_isp_sts0>,
+    <&ps_isp_be>, <&ps_isp_clr>;
+  apple,dart-vm-size = <0x0 0xe0000000>;
+  apple,platform-id = <0x71>;
+  apple,temporal-filter = <1>;
+ };
+};
+
+
+
+
+
+
+
+# 1 "aurora-linux/arch/arm64/boot/dts/apple/isp-common.dtsi" 1
+
+
+
+
+
+
+
+/ {
+ aliases {
+  isp = &isp;
+ };
+
+ reserved-memory {
+  #address-cells = <2>;
+  #size-cells = <2>;
+  ranges;
+
+  isp_heap: isp-heap@0 {
+   compatible = "apple,asc-mem";
+
+   reg = <0 0 0 0>;
+   no-map;
+  };
+ };
+};
+
+&isp {
+ memory-region = <&isp_heap>;
+ memory-region-names = "heap";
+ status = "okay";
+};
+
+&isp_dart0 {
+ status = "okay";
+};
+
+&isp_dart1 {
+ status = "okay";
+};
+
+&isp_dart2 {
+ status = "okay";
+};
+
+&ps_isp_sys {
+ status = "okay";
+};
+# 212 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-isp.dtsi" 2
+
+&isp {
+ apple,temporal-filter = <1>;
+
+
+
+
+
+
+
+ sensor-presets {
+
+  preset0 {
+   apple,config-index = <7>;
+   apple,input-size = <3040 2880>;
+   apple,output-size = <1280 720>;
+   apple,crop = <0 584 3040 1710>;
+  };
+
+  preset1 {
+   apple,config-index = <7>;
+   apple,input-size = <3040 2880>;
+   apple,output-size = <1440 1080>;
+   apple,crop = <80 360 2880 2160>;
+  };
+
+  preset2 {
+   apple,config-index = <7>;
+   apple,input-size = <3040 2880>;
+   apple,output-size = <1080 1080>;
+   apple,crop = <440 360 2160 2160>;
+  };
+
+  preset3 {
+   apple,config-index = <7>;
+   apple,input-size = <3040 2880>;
+   apple,output-size = <1920 1080>;
+   apple,crop = <0 584 3040 1710>;
+  };
+ };
+};
+# 132 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j815.dts" 2
+# 1 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-n1.dtsi" 1
+
+
+
+
+
+
+
+&{/} {
+ pcie0: pcie@1cb0000000 {
+  compatible = "pci-host-ecam-generic";
+  device_type = "pci";
+  #address-cells = <3>;
+  #size-cells = <2>;
+  bus-range = <0 1>;
+  reg = <0x1c 0xb0000000 0 0x200000>;
+  ranges = <0x43000000 0xb 0xc0000000 0xb 0xc0000000 0 0x20000000>,
+    <0x02000000 0 0x80000000 0xb 0x80000000 0 0x40000000>;
+  dma-coherent;
+  msi-parent = <&pcie0_msi>;
+
+  iommu-map = <0x100 &pcie0_dart 0 1>,
+       <0x101 &pcie0_dart 0 1>,
+       <0x102 &pcie0_dart 0 1>;
+ };
+};
+
+&{/soc} {
+
+
+
+
+
+ pcie0_msi: msi-controller@488028000 {
+  compatible = "apple,t8142-pcie-msi";
+  reg = <4 0x88028000 0 0x8000>;
+  msi-controller;
+  msi-ranges = <&aic 0 1741 1 32>;
+ };
+};
+
+&pcie0_dart {
+ status = "okay";
+};
+# 133 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j815.dts" 2
+# 1 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-audio.dtsi" 1
+# 16 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-audio.dtsi"
+&pmgr {
+ ps_i2c1: power-controller@350 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x350 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "i2c1";
+ };
+
+ ps_i2c3: power-controller@360 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x360 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  label = "i2c3";
+ };
+};
+
+&{/soc} {
+ pinctrl_ap: pinctrl@39a000000 {
+  compatible = "apple,t8142-pinctrl", "apple,t8140-pinctrl", "apple,t8103-pinctrl";
+  reg = <0x3 0x9a000000 0x0 0x100000>;
+  gpio-controller;
+  #gpio-cells = <2>;
+  gpio-ranges = <&pinctrl_ap 0 0 224>;
+  apple,npins = <224>;
+
+
+
+
+
+  gpio-reserved-ranges = <0 100>, <101 49>, <152 72>;
+  interrupt-controller;
+  #interrupt-cells = <2>;
+  interrupt-parent = <&aic>;
+  interrupts = <0 347 4>,
+        <0 348 4>,
+        <0 349 4>,
+        <0 350 4>,
+        <0 351 4>,
+        <0 352 4>,
+        <0 353 4>;
+ };
+
+ pinctrl_nub: pinctrl@3881f0000 {
+  compatible = "apple,t8142-pinctrl", "apple,t8140-pinctrl", "apple,t8103-pinctrl";
+  reg = <0x3 0x881f0000 0x0 0x4000>;
+  gpio-controller;
+  #gpio-cells = <2>;
+  gpio-ranges = <&pinctrl_nub 0 0 40>;
+  apple,npins = <40>;
+
+  gpio-reserved-ranges = <0 18>, <19 21>;
+  interrupt-controller;
+  #interrupt-cells = <2>;
+  interrupt-parent = <&aic>;
+  interrupts = <0 574 4>,
+        <0 575 4>,
+        <0 576 4>,
+        <0 577 4>,
+        <0 578 4>,
+        <0 579 4>,
+        <0 580 4>;
+ };
+
+ pmgr_aop: power-management@388284000 {
+  compatible = "apple,t8142-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd";
+  reg = <0x3 0x88284000 0x0 0x4000>;
+  #address-cells = <1>;
+  #size-cells = <1>;
+# 102 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-audio.dtsi"
+  ps_audio_leap_mca: power-controller@100 {
+   compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+   reg = <0x100 4>;
+   #power-domain-cells = <0>;
+   #reset-cells = <0>;
+   label = "audio_leap_mca";
+  };
+
+  ps_audio_mca0_m: power-controller@108 {
+   compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+   reg = <0x108 4>;
+   #power-domain-cells = <0>;
+   #reset-cells = <0>;
+   label = "audio_mca0_m";
+  };
+
+  ps_audio_mca1_m: power-controller@110 {
+   compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+   reg = <0x110 4>;
+   #power-domain-cells = <0>;
+   #reset-cells = <0>;
+   label = "audio_mca1_m";
+  };
+
+  ps_audio_mca2_m: power-controller@118 {
+   compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+   reg = <0x118 4>;
+   #power-domain-cells = <0>;
+   #reset-cells = <0>;
+   label = "audio_mca2_m";
+  };
+
+  ps_audio_mca3_m: power-controller@120 {
+   compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+   reg = <0x120 4>;
+   #power-domain-cells = <0>;
+   #reset-cells = <0>;
+   label = "audio_mca3_m";
+  };
+
+  ps_audio_mca4_m: power-controller@128 {
+   compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+   reg = <0x128 4>;
+   #power-domain-cells = <0>;
+   #reset-cells = <0>;
+   label = "audio_mca4_m";
+  };
+
+  ps_audio_mca5_m: power-controller@130 {
+   compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+   reg = <0x130 4>;
+   #power-domain-cells = <0>;
+   #reset-cells = <0>;
+   label = "audio_mca5_m";
+  };
+
+  ps_audio_leap_s_a: power-controller@140 {
+   compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+   reg = <0x140 4>;
+   #power-domain-cells = <0>;
+   #reset-cells = <0>;
+   label = "audio_leap_s_a";
+  };
+
+  ps_audio_leap_rx0: power-controller@150 {
+   compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+   reg = <0x150 4>;
+   #power-domain-cells = <0>;
+   #reset-cells = <0>;
+   label = "audio_leap_rx0";
+  };
+ };
+
+ aop_mbox: mailbox@390608000 {
+  compatible = "apple,t8142-asc-mailbox", "apple,asc-mailbox-v4";
+  reg = <0x3 0x90608000 0x0 0x4000>;
+  interrupt-parent = <&aic>;
+  interrupts = <0 490 4>,
+        <0 491 4>,
+        <0 492 4>,
+        <0 493 4>;
+  interrupt-names = "send-empty", "send-not-empty",
+      "recv-empty", "recv-not-empty";
+  #mbox-cells = <0>;
+ };
+
+
+
+
+
+
+
+ aop_setup_mbox: mailbox@3d067c000 {
+  compatible = "apple,t8142-aop-setup-mailbox", "apple,t8140-aop-setup-mailbox";
+  reg = <0x3 0xd067c000 0x0 0x4000>;
+  interrupt-parent = <&aic>;
+  interrupts = <0 494 4>,
+        <0 497 4>;
+  interrupt-names = "send-empty", "recv-not-empty";
+
+  iommus = <&aop_dart 1>;
+  apple,dma-range = <0x200 0x0 0x10 0x0>;
+  #mbox-cells = <0>;
+ };
+# 214 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-audio.dtsi"
+ admac_base_ns: dma-controller@393800000 {
+  compatible = "apple,t8140-admac";
+  reg = <0x3 0x93800000 0x0 0x34000>;
+  dma-channels = <13>;
+  interrupts-extended = <&aic 0 549 4>,
+          <0>, <0>, <0>;
+  #dma-cells = <1>;
+  iommus = <&aop_dart 8>;
+  apple,dma-range = <0x110 0x00000000 0x0 0x10000000>;
+ };
+# 235 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-audio.dtsi"
+ admac_leap_s: dma-controller@3d3200000 {
+  compatible = "apple,t8140-admac";
+  reg = <0x3 0xd3200000 0x0 0x34000>;
+  dma-channels = <9>;
+  interrupts-extended = <&aic 0 551 4>,
+          <0>, <0>, <0>;
+  #dma-cells = <1>;
+  iommus = <&aop_dart 11>;
+  apple,dma-range = <0x100 0x40000000 0x0 0xffff0000>;
+ };
+
+ i2c1: i2c@3a5014000 {
+  compatible = "apple,t8142-i2c", "apple,t8103-i2c";
+  reg = <0x3 0xa5014000 0x0 0x4000>;
+  clocks = <&clkref>;
+  interrupt-parent = <&aic>;
+  interrupts = <0 1248 4>;
+  #address-cells = <1>;
+  #size-cells = <0>;
+  power-domains = <&ps_i2c1>;
+
+  jack_codec: codec@4b {
+   compatible = "cirrus,cs42l84";
+   reg = <0x4b>;
+   reset-gpios = <&pinctrl_nub 18 0>;
+   interrupts-extended = <&pinctrl_ap 100 8>;
+   #sound-dai-cells = <0>;
+   sound-name-prefix = "Jack";
+  };
+ };
+# 278 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j813-audio.dtsi"
+ i2c3: i2c@3a501c000 {
+  compatible = "apple,t8142-i2c", "apple,t8103-i2c";
+  reg = <0x3 0xa501c000 0x0 0x4000>;
+  clocks = <&clkref>;
+  interrupt-parent = <&aic>;
+  interrupts = <0 1250 4>;
+  #address-cells = <1>;
+  #size-cells = <0>;
+  power-domains = <&ps_i2c3>;
+
+  speaker_left_woofer: codec@38 {
+   compatible = "ti,sn012776", "ti,tas2764";
+   reg = <0x38>;
+   shutdown-gpios = <&pinctrl_ap 151 0>;
+   interrupts-extended = <&pinctrl_ap 150 8>;
+   #sound-dai-cells = <0>;
+   sound-name-prefix = "Left Woofer";
+   ti,imon-slot-no = <2>;
+   ti,vmon-slot-no = <0>;
+   ti,bclk-ratio = <250>;
+  };
+
+  speaker_left_tweeter: codec@39 {
+   compatible = "ti,sn012776", "ti,tas2764";
+   reg = <0x39>;
+   shutdown-gpios = <&pinctrl_ap 151 0>;
+   #sound-dai-cells = <0>;
+   sound-name-prefix = "Left Tweeter";
+   ti,imon-slot-no = <10>;
+   ti,vmon-slot-no = <8>;
+   ti,bclk-ratio = <250>;
+  };
+
+  speaker_right_woofer: codec@3b {
+   compatible = "ti,sn012776", "ti,tas2764";
+   reg = <0x3b>;
+   shutdown-gpios = <&pinctrl_ap 151 0>;
+   #sound-dai-cells = <0>;
+   sound-name-prefix = "Right Woofer";
+   ti,imon-slot-no = <6>;
+   ti,vmon-slot-no = <4>;
+   ti,bclk-ratio = <250>;
+  };
+
+  speaker_right_tweeter: codec@3c {
+   compatible = "ti,sn012776", "ti,tas2764";
+   reg = <0x3c>;
+   shutdown-gpios = <&pinctrl_ap 151 0>;
+   #sound-dai-cells = <0>;
+   sound-name-prefix = "Right Tweeter";
+   ti,imon-slot-no = <14>;
+   ti,vmon-slot-no = <12>;
+   ti,bclk-ratio = <250>;
+  };
+ };
+
+ aop: aop@390c00000 {
+  compatible = "apple,t8142-aop", "apple,t8152-aop";
+  reg = <0x3 0x90c00000 0x0 0x1e0000>,
+        <0x3 0x90600000 0x0 0x4000>;
+  reg-names = "mmio", "asc";
+  mboxes = <&aop_mbox>, <&aop_setup_mbox>;
+  mbox-names = "mbox", "setup";
+  iommus = <&aop_dart 0>;
+  apple,dma-range = <0x110 0x0 0x10 0x0>;
+
+  aop_audio: audio {
+   compatible = "apple,t8142-aop-audio", "apple,t8152-aop-audio";
+
+   apple,chassis-name = "J813";
+   apple,machine-kind = "MacBook Air";
+
+   dmas = <&admac_base_ns 4>, <&admac_base_ns 5>,
+          <&admac_base_ns 0>, <&admac_base_ns 1>,
+          <&admac_leap_s 1>;
+   dma-names = "cout", "cin", "spkr", "sense", "hpai";
+   power-domains = <&ps_audio_mca0_m>, <&ps_audio_mca1_m>,
+     <&ps_audio_mca2_m>, <&ps_audio_mca3_m>,
+     <&ps_audio_mca4_m>, <&ps_audio_mca5_m>,
+     <&ps_audio_leap_s_a>, <&ps_audio_leap_rx0>,
+     <&ps_audio_leap_mca>;
+   power-domain-names = "mca0", "mca1", "mca2",
+          "mca3", "mca4", "mca5",
+          "leap_s_a", "leap_rx0", "leap_mca";
+   #sound-dai-cells = <1>;
+  };
+ };
+};
+
+/ {
+ sound {
+  compatible = "apple,j813-macaudio", "apple,macaudio";
+  model = "MacBook Air J813";
+  #address-cells = <1>;
+  #size-cells = <0>;
+
+  dai-link@0 {
+   reg = <0>;
+   link-name = "Headphone Jack";
+
+   cpu {
+    sound-dai = <&aop_audio 0>;
+   };
+
+   codec {
+    sound-dai = <&jack_codec>;
+   };
+  };
+
+  dai-link@1 {
+   reg = <1>;
+   link-name = "Speaker";
+
+
+
+
+
+   dai-tdm-idle-mode-0 = "zero";
+   dai-tdm-slot-tx-idle-mask-0 = <0xfff0f0f0>;
+   dai-tdm-idle-mode-1 = "zero";
+   dai-tdm-slot-tx-idle-mask-1 = <0xff0f0f0f>;
+
+   cpu {
+    sound-dai = <&aop_audio 3>;
+   };
+
+   codec {
+    sound-dai = <&speaker_left_woofer>, <&speaker_right_woofer>,
+         <&speaker_left_tweeter>, <&speaker_right_tweeter>;
+   };
+  };
+ };
+};
+
+&aop_dart {
+ status = "okay";
+};
+# 134 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j815.dts" 2
+
+&mtp_hid {
+ multi-touch {
+
+  firmware-name = "apple/tpmtfw-j815.bin";
+ };
+};
+
+&pmp {
+
+ apple,board-id = <38>;
+};
+
+&panel {
+ compatible = "apple,panel-j815", "apple,panel";
+ width-mm = <326>;
+ height-mm = <211>;
+ adj-height-mm = <204>;
+};
+
+&isp {
+
+ apple,platform-id = <0x72>;
+};
+# 166 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j815.dts"
+&aop {
+ aop_als: als {
+  compatible = "apple,t8142-aop-als", "apple,aop-als";
+ };
+
+
+
+
+
+
+
+ aop_las: las {
+  compatible = "apple,t8142-aop-las", "apple,aop-las";
+ };
+};
+
+
+
+
+
+
+
+/ {
+ aliases {
+  wifi0 = &n1_alpha;
+  bluetooth0 = &n1_beta;
+
+
+
+
+
+  sep = &sep;
+ };
+};
+
+&pcie0 {
+ n1_port: pci@0,0 {
+  device_type = "pci";
+  reg = <0x0 0x0 0x0 0x0 0x0>;
+  bus-range = <1 1>;
+  #address-cells = <3>;
+  #size-cells = <2>;
+  ranges;
+
+  n1_control: control@0,0 {
+   compatible = "apple,t8142-centauri-control", "pci106b,1900";
+   reg = <0x10000 0x0 0x0 0x0 0x0>;
+  };
+
+  n1_alpha: wifi@0,1 {
+   compatible = "pci106b,1902";
+   reg = <0x10100 0x0 0x0 0x0 0x0>;
+
+   local-mac-address = [00 00 00 00 00 00];
+  };
+
+  n1_beta: bluetooth@0,2 {
+   compatible = "pci106b,1903";
+   reg = <0x10200 0x0 0x0 0x0 0x0>;
+
+   local-bd-address = [00 00 00 00 00 00];
+  };
+ };
+};
+# 238 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j815.dts"
+&smc {
+ hwmon {
+  apple,soc-die-keys = "Te04", "Te08", "Te0C", "Te0R",
+         "Tp00", "Tp04", "Tp0C", "Tp0G", "Tp0O",
+         "Tp0R", "Tp0X", "Tp0a", "Tp0p", "Tp0u",
+         "Tp0y", "Tp12", "Tp16", "Tp1E",
+         "Tg0U", "Tg0X", "Tg0d", "Tg0g", "Tg0j",
+         "Tg1Y", "Tg1c", "Tg1g";
+  apple,thermal-pressure-key = "mTPL";
+
+  power-PSTR {
+   apple,key-id = "PSTR";
+   label = "Total System Power";
+  };
+
+  power-PDTR {
+   apple,key-id = "PDTR";
+   label = "AC Input Power";
+  };
+
+  power-PMVR {
+   apple,key-id = "PMVR";
+   label = "3.8 V Rail Power";
+  };
+
+  voltage-VD0R {
+   apple,key-id = "VD0R";
+   label = "AC Input Voltage";
+  };
+
+  voltage-SBAV {
+   apple,key-id = "SBAV";
+   label = "Battery Voltage";
+  };
+
+  current-ID0R {
+   apple,key-id = "ID0R";
+   label = "AC Input Current";
+  };
+ };
+};
+# 297 "aurora-linux/arch/arm64/boot/dts/apple/t8142-j815.dts"
+&pmgr {
+ ps_spi2: power-controller@440 {
+  compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+  reg = <0x440 4>;
+  #power-domain-cells = <0>;
+  #reset-cells = <0>;
+  power-domains = <&ps_spi_p>;
+  label = "spi2";
+ };
+};
+
+&{/soc} {
+ sep: sep@30a600000 {
+  compatible = "apple,sep";
+  reg = <0x3 0x0a600000 0x0 0x88000>;
+  mboxes = <&sep_mbox>;
+  mbox-names = "mbox";
+  iommus = <&sep_dart 0>;
+  status = "disabled";
+ };
+
+ sep_mbox: mbox@30a608000 {
+  compatible = "apple,t8142-asc-mailbox", "apple,asc-mailbox-v4";
+  reg = <0x3 0x0a608000 0x0 0x4000>;
+  interrupt-parent = <&aic>;
+  interrupts = <0 445 4>,
+        <0 446 4>,
+        <0 447 4>,
+        <0 448 4>;
+  interrupt-names = "send-empty", "send-not-empty",
+      "recv-empty", "recv-not-empty";
+  #mbox-cells = <0>;
+  status = "okay";
+ };
+
+ spi2: spi@3a5108000 {
+  compatible = "apple,t8142-spi", "apple,t8103-spi";
+  reg = <0x3 0xa5108000 0x0 0x4000>;
+  interrupt-parent = <&aic>;
+  interrupts = <0 1241 4>;
+  clocks = <&clkref>;
+  power-domains = <&ps_spi2>;
+  #address-cells = <1>;
+  #size-cells = <0>;
+  status = "okay";
+
+  mesa: fingerprint@0 {
+   compatible = "apple,mesa-fingerprint";
+   reg = <0>;
+   spi-max-frequency = <8000000>;
+   spi-cpol;
+   spi-cs-setup-delay-ns = <20>;
+   spi-cs-hold-delay-ns = <20>;
+   enable-gpios = <&pinctrl_nub 36 0>;
+   interrupt-parent = <&pinctrl_ap>;
+   interrupts = <200 1>;
+
+   firmware-name = "apple/mesacal-j815.bin", "apple/msrk-j815.bin";
+   status = "okay";
+  };
+ };
+};
+
+&sep_dart {
+ apple,dma-range = /bits/ 64 <0x10000004000 0xffff0000>;
+ apple,dma-offset = /bits/ 64 <0x0>;
+};
+
+
+&pinctrl_ap {
+ gpio-reserved-ranges = <0 100>, <101 49>, <152 48>, <201 23>;
+};
+
+&pinctrl_nub {
+ gpio-reserved-ranges = <0 18>, <19 17>, <37 3>;
+};
+
+
+
+
+
+&aop_audio {
+ status = "disabled";
+};
+
+/ {
+ sound {
+  status = "disabled";
+ };
+};
+
+
+&mcc {
+ status = "okay";
+};
+
+
+
+
+
+
+&ps_venc_sys {
+ status = "okay";
+};
+
+&ps_venc_dma {
+ status = "okay";
+};
+
+&ps_venc_pipe4 {
+ status = "okay";
+};
+
+&ps_venc_pipe5 {
+ status = "okay";
+};
+
+&ps_venc_me0 {
+ status = "okay";
+};
+
+&ps_venc_me1 {
+ status = "okay";
+};
+
+&ave_dart0 {
+ status = "okay";
+};
+
+&ave_dart1 {
+ status = "okay";
+};
+
+&ave {
+ status = "okay";
+};
+
+
+
+
+
+&ps_ane_sys {
+ status = "okay";
+};
+
+&ane_dart0 {
+ status = "okay";
+};
+
+&ane_dart1 {
+ status = "okay";
+};
+
+&ane_dart2 {
+ status = "okay";
+};
+
+&ane {
+ status = "okay";
+};
+
+
+&ps_jpg {
+ status = "okay";
+};
+
+&jpeg_dart {
+ status = "okay";
+};
+
+&jpeg0 {
+ status = "okay";
+};
+
+&jpeg1 {
+ status = "okay";
+};

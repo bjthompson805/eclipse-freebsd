@@ -1,0 +1,97 @@
+#!/rescue/sh
+# Read-only SSD check from the bring-up. The geometry and layout below are
+# the reference Mac's; SSD_SERIAL stands for its SSD serial number.
+PATH=/rescue:/usr/bin:/usr/sbin
+export PATH
+
+matches_disk() {
+	geometry=$(geom disk list "$1") || return 1
+	printf '%s\n' "$geometry" | awk '
+	    $1 == "ident:" && $2 == "SSD_SERIAL" { id = 1 }
+	    $1 == "Mediasize:" && $2 == 500277792768 { size = 1 }
+	    $1 == "Sectorsize:" && $2 == 4096 { sector = 1 }
+	    END { exit !(id && size && sector) }' || return 1
+	layout=$(gpart show "$1") || return 1
+	printf '%s\n' "$layout" | awk '
+	    $1 == "=>" && $2 == 6 && $3 == 122138122 && $5 == "GPT" { gpt = 1 }
+	    $1 == 6 && $2 == 140800 && $3 == 1 && $4 == "!69646961-6700-11aa-aa11-00306543ecac" { p1 = 1 }
+	    $1 == 140806 && $2 == 91389738 && $3 == 2 && $4 == "apple-apfs" { p2 = 1 }
+	    $1 == 91530544 && $2 == 29296875 && $3 == 3 && $4 == "apple-apfs" { p3 = 1 }
+	    $1 == 120827419 && $2 == 1310709 && $3 == 4 && $4 == "!52637672-7900-11aa-aa11-00306543ecac" { p4 = 1 }
+	    END { exit !(gpt && p1 && p2 && p3 && p4) }' || return 1
+	printf 'SSD identity: serial SSD_SERIAL -> %s\n%s\n%s\n' "$1" "$geometry" "$layout"
+}
+
+verify_disk() {
+	disk=
+	providers=$(geom disk list | awk '$1 == "Geom" && $2 == "name:" && $3 ~ /^nda[0-9]+$/ { print $3 }')
+	for provider in $providers; do
+		if matches_disk "$provider"; then
+			[ -z "$disk" ] || { echo "SSD identity is ambiguous"; return 1; }
+			disk=/dev/$provider
+		fi
+	done
+	[ -n "$disk" ] && [ -c "$disk" ]
+}
+
+wait_for_disk() {
+	# The RAM root can reach rc while CAM is still probing NVMe namespaces.
+	remaining=30
+	until verify_disk; do
+		if [ "$remaining" -eq 0 ]; then
+			echo "SSD identity did not resolve within 30 seconds"
+			geom disk list
+			gpart show
+			return 1
+		fi
+		sleep 1
+		remaining=$((remaining - 1))
+	done
+	echo "SSD identity verified after $((30 - remaining)) seconds of waiting"
+}
+
+run_reads() {
+	mount -u -o rw / || return 1
+	wait_for_disk || return 1
+
+	pids=
+	for offset in 0 1024 2048 4096; do
+		dd if="$disk" of=/dev/null bs=1m skip="$offset" count=512 > "/tmp/ssd-read-$offset" 2>&1 &
+		pids="$pids $!"
+	done
+	ok=1
+	for offset in 0 1024 2048 4096; do
+		set -- $pids
+		pid=$1
+		shift
+		pids="$*"
+		output=/tmp/ssd-read-$offset
+		if wait "$pid" && grep -q '^512+0 records in$' "$output" &&
+		    grep -q '^536870912 bytes transferred' "$output"; then
+			echo "SSD read offset $offset MiB passed"
+		else
+			echo "SSD read offset $offset MiB failed"
+			ok=0
+		fi
+		cat "$output"
+	done
+	[ "$ok" = 1 ] || return 1
+
+	dd if="$disk" of=/tmp/ssd-hash.bin bs=1m count=4 2>/tmp/ssd-hash-dd
+	status=$?
+	cat /tmp/ssd-hash-dd
+	[ "$status" = 0 ] && grep -q '^4+0 records in$' /tmp/ssd-hash-dd || return 1
+	hash=$(sha256 -q /tmp/ssd-hash.bin) || return 1
+	echo "SSD SHA256 first 4 MiB: $hash"
+}
+
+echo "=== baseline userland ==="
+sysctl kern.version hw.ncpu
+if run_reads; then
+	echo "=== baseline test passed ==="
+else
+	echo "=== baseline test failed ==="
+fi
+# Give the virtual serial console time to emit the result before shutdown.
+sleep 1
+reboot

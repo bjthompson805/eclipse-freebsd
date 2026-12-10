@@ -1,0 +1,22 @@
+#!/rescue/sh
+# Report rc: join Wi-Fi, send the kernel's state to the host's listener, reboot.
+PATH=/usr/bin:/usr/sbin:/rescue; export PATH
+mount -o rw -u /
+mkdir -p /var/db /var/run /var/empty /tmp
+i=0; while [ $i -lt 30 ] && ! ifconfig n1w0 > /dev/null 2>&1; do sleep 1; i=$((i + 1)); done
+ifconfig n1w0 up; dhclient n1w0
+i=0; while [ $i -lt 30 ] && ! ifconfig n1w0 | grep -q 'inet '; do sleep 1; i=$((i + 1)); done
+{
+	echo "=== report"; sysctl hw.ncpu kern.smp.active kern.smp.cpus
+	ls /dev/nda* /dev/nvme* 2>&1
+	vmstat -i
+	sysctl dev.nvme 2>&1 | head -40
+	echo "=== dmesg"; dmesg
+} > /tmp/report.txt 2>&1
+for i in 1 2 3 4 5 6 7 8 9 10; do
+	# HOST_IP: the host's address, written into /etc/report-host when the RAM root is built.
+	nc -N -w 10 "$(cat /etc/report-host)" 9999 < /tmp/report.txt && break
+	sleep 3
+done
+sleep 5
+reboot

@@ -1,0 +1,81 @@
+/*
+ * J815 speaker layout, as upstream aurora's t8142-j815.dts: six SN012776
+ * (J813's four plus left/right woofer 2 at 0x3a/0x3d), the AOP speaker
+ * stream with six slots, and the six-amp speaker link in ADT speaker-config
+ * order.
+ *
+ * apple,speaker-config: each amp's row of the ADT's
+ * arm-io/.../audio-speaker speaker-config (rx_slot, amp_gain, vsense_slot,
+ * isense_slot; adt/j815-tahoe26.adt.txt), which on Linux the boot loader
+ * copies to the amp node. macaudio admits the speakers only when every amp
+ * has it (macaudio_sn012776_levels_present()); tas2764 takes byte 1 as an
+ * upper bound on the amp gain (it caps the gain at its lowest step anyway).
+ *
+ * The base DTB (older aurora tree) has no symbols, so this uses its phandles
+ * directly: 0x84 pinctrl_ap, 0x9c/0x9d/0x9e/0x9f the amps at 0x38/0x3b/
+ * 0x39/0x3c. Rebuild with the new values if the base DTB changes. The new amp
+ * nodes are referenced by label: the loader renumbers an overlay's phandles
+ * when it merges it and fixes up only label references (__local_fixups__).
+ * Loaded by FreeBSD's loader after m5-audio.dtbo.
+ */
+/dts-v1/;
+/plugin/;
+
+&{/soc/aop@390c00000/audio} {
+	/* ADT iop-audio-controller/audio-speaker: 6 slots, 12 sense words. */
+	apple,speaker-amps = <6>;
+};
+
+&{/soc/i2c@3a501c000/codec@38} {
+	sound-name-prefix = "Left Woofer 1";
+	apple,speaker-config = [00 0f 00 02];
+};
+
+&{/soc/i2c@3a501c000/codec@3b} {
+	sound-name-prefix = "Right Woofer 1";
+	apple,speaker-config = [01 0f 04 06];
+};
+
+&{/soc/i2c@3a501c000/codec@39} {
+	apple,speaker-config = [02 0f 08 0a];
+};
+
+&{/soc/i2c@3a501c000/codec@3c} {
+	apple,speaker-config = [03 0f 0c 0e];
+};
+
+&{/soc/i2c@3a501c000} {
+	speaker_left_woofer_2: codec@3a {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3a>;
+		shutdown-gpios = <0x84 151 0>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left Woofer 2";
+		ti,imon-slot-no = <18>;
+		ti,vmon-slot-no = <16>;
+		ti,bclk-ratio = <250>;
+		apple,speaker-config = [04 0f 10 12];
+	};
+
+	speaker_right_woofer_2: codec@3d {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3d>;
+		shutdown-gpios = <0x84 151 0>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right Woofer 2";
+		ti,imon-slot-no = <22>;
+		ti,vmon-slot-no = <20>;
+		ti,bclk-ratio = <250>;
+		apple,speaker-config = [05 0f 14 16];
+	};
+};
+
+&{/sound} {
+	compatible = "apple,j815-macaudio", "apple,macaudio";
+	model = "MacBook Air J815";
+};
+
+&{/sound/dai-link@1/codec} {
+	sound-dai = <0x9c 0x9d 0x9e 0x9f &speaker_left_woofer_2
+		     &speaker_right_woofer_2>;
+};

@@ -1,0 +1,94 @@
+#!/rescue/sh
+# Install one batch of aarch64 packages into zroot on the internal SSD, as
+# pkg(8) would on the installed system: pkg-static add, chrooted into the
+# imported pool. Built into a RAM root by mk-pkg-install-mfs.sh, which
+# writes the zroot partition's GPT UUID (TARGET_UUID) to
+# /install/target-uuid. Nothing is written unless exactly one
+# internal-SSD partition has that UUID and it is freebsd-zfs.
+PATH=/rescue:/usr/bin:/usr/sbin
+export PATH
+target_uuid=$(cat /install/target-uuid)
+
+matches_disk() {
+	part=$(gpart list "$1" | awk -v u="$target_uuid" '
+	    $2 == "Name:" { name = $3 } $1 == "rawuuid:" && $2 == u { print name }')
+	[ -n "$part" ] || return 1
+	index=${part#${1}p}
+	type=$(gpart show "$1" | awk -v i="$index" '$3 == i { print $4 }')
+	[ "$type" = freebsd-zfs ] || { echo "target $part is $type, not freebsd-zfs"; return 1; }
+	printf 'SSD: %s, target %s\n' "$1" "$part"
+}
+
+verify_disk() {
+	disk=
+	for provider in $(geom disk list | awk '$1 == "Geom" && $2 == "name:" &&
+	    $3 ~ /^nda[0-9]+$/ { print $3 }'); do
+		if matches_disk "$provider"; then
+			[ -z "$disk" ] || { echo "target UUID is ambiguous"; return 1; }
+			disk=$provider
+			tindex=$index
+		fi
+	done
+	[ -n "$disk" ] && [ -c "/dev/${disk}p$tindex" ]
+}
+
+finish() {
+	echo "=== package install: $1 ==="
+	umount /mnt/dev 2>/dev/null
+	zpool export zroot 2>/dev/null
+	sync
+	sleep 10
+	reboot
+	exit 0
+}
+
+echo "=== package install RAM root, batch $(cat /install/batch) ==="
+mount -o rw -u /
+remaining=30
+until verify_disk; do
+	[ "$remaining" -gt 0 ] || { gpart show; finish "ABORT: identity"; }
+	sleep 1
+	remaining=$((remaining - 1))
+done
+kldload /boot/kernel/zfs.ko || finish "ABORT: zfs.ko"
+zpool import -f -N -R /mnt zroot || finish "ABORT: import zroot"
+zpool status zroot | grep -q "${disk}p$tindex *ONLINE" || finish "ABORT: zroot is not on ${disk}p$tindex"
+zfs mount zroot/ROOT/default && zfs mount -a || finish "ABORT: mount"
+[ -x /mnt/bin/sh ] && [ -f /mnt/etc/rc.conf ] || finish "ABORT: zroot holds no system"
+mount -t devfs devfs /mnt/dev || finish "ABORT: devfs"
+
+stage=/var/cache/pkg-install
+mkdir -p "/mnt$stage" || finish "ABORT: stage"
+cp /install/pkg-static "/mnt$stage/pkg-static"
+cp /install/pkgs/*.pkg "/mnt$stage/" || finish "ABORT: copy packages"
+sync
+added=0 failed=0
+while read -r f; do
+	if ASSUME_ALWAYS_YES=yes IGNORE_OSVERSION=yes \
+	    chroot /mnt "$stage/pkg-static" add "$stage/$f" > /tmp/add.out 2>&1; then
+		added=$((added + 1))
+	else
+		failed=$((failed + 1))
+		echo "--- FAILED: $f"
+		tail -5 /tmp/add.out
+	fi
+done < /install/order
+rm -f "/mnt$stage"/*.pkg "/mnt$stage/pkg-static"
+echo "added $added, failed $failed"
+# Optional overlay over the packages (our Mesa over the ports one).
+if [ -f /install/overlay.tar.xz ]; then
+	tar -xpJf /install/overlay.tar.xz -C /mnt && echo "overlay unpacked" ||
+	    echo "overlay FAILED"
+	# Keep pkg upgrade from putting the ports Mesa back.
+	chroot /mnt /usr/local/sbin/pkg-static lock -y mesa-libs mesa-dri 2>&1
+fi
+# Optional system configuration (zroot-config.sh and its inputs).
+if [ -f /install/config/zroot-config.sh ]; then
+	mkdir -p "/mnt$stage/config"
+	cp /install/config/* "/mnt$stage/config/"
+	chroot /mnt /bin/sh "$stage/config/zroot-config.sh" 2>&1
+	rm -rf "/mnt$stage/config"
+fi
+chroot /mnt /usr/local/sbin/pkg-static info -q 2>/dev/null | wc -l | awk '{ print "installed packages: " $1 }'
+zfs list -o name,used,avail,mountpoint
+finish "batch $(cat /install/batch) done"

@@ -1,0 +1,19 @@
+#!/bin/sh
+# Builds metalwin (Objective-C: AppKit, QuartzCore's CAMetalLayer, Metal)
+# against Darling's SDK, linked against the frameworks installed in
+# /compat/darwin.
+set -e
+cd "$(dirname "$0")"
+ROOT=$(cd ../.. && pwd)
+. "$ROOT/tools/env.sh"
+SDK=$DARWIN_SDK
+R=/compat/darwin
+clang19 -target arm64-apple-macos11 -isysroot $SDK -fobjc-arc -O1 \
+    -F$SDK/System/Library/Frameworks/CoreServices.framework/Frameworks \
+    -F$SDK/System/Library/Frameworks/ApplicationServices.framework/Frameworks \
+    -c metalwin.m -o metalwin.o
+ld64.lld19 -arch arm64 -platform_version macos 11.0 11.0 -syslibroot $R \
+    -F$R/System/Library/Frameworks -o metalwin metalwin.o \
+    -framework AppKit -framework QuartzCore -framework Metal -framework Foundation \
+    -framework CoreFoundation -lSystem -lobjc
+rm -f metalwin.o

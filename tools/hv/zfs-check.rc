@@ -1,0 +1,64 @@
+#!/rescue/sh
+# Read-only check of zroot on nda0p3: labels, a read-only import and the
+# installed tree against its mtree. Writes nothing to the SSD.
+PATH=/rescue:/usr/bin:/usr/sbin
+export PATH
+
+finish() {
+	echo "=== ZFS check: $1 ==="
+	sleep 10
+	reboot
+	exit 0
+}
+
+echo "=== ZFS check RAM root ==="
+mount -o rw -u /
+remaining=30
+until [ -c /dev/gpt/zroot0 ]; do
+	[ "$remaining" -gt 0 ] || { gpart show -l; finish "no gpt/zroot0"; }
+	sleep 1
+	remaining=$((remaining - 1))
+done
+gpart show -l nda0
+kldload /boot/kernel/zfs.ko || finish "zfs.ko"
+echo "--- labels"
+zdb -l /dev/nda0p3 2>&1 | head -60
+echo "--- importable"
+zpool import 2>&1 | head -30
+echo "--- read-only import"
+if zpool import -f -N -o readonly=on -R /mnt zroot; then
+	zpool status -v zroot
+	zfs mount zroot/ROOT/default && zfs mount -a
+	zfs list -o name,used,mounted,mountpoint
+	if mtree -e -f /install/target.mtree -p /mnt > /tmp/mtree.out 2>&1; then
+		echo "mtree: target matches"
+	else
+		head -40 /tmp/mtree.out
+		echo "mtree: MISMATCH"
+	fi
+	zpool export zroot
+	finish "read-only import OK"
+fi
+echo "--- raw label areas (read-only)"
+p=/dev/nda0p3
+size=$(diskinfo "$p" | awk '{ print $3 }')
+dd if=$p of=/tmp/head bs=1m count=4 2>/dev/null
+dd if=$p of=/tmp/tail bs=1m skip=$((size / 1048576 - 4)) count=4 2>/dev/null
+for f in head tail; do
+	echo "$f: zroot at $(grep -a -b -o zroot /tmp/$f | head -8 | cut -d: -f1 | tr '\n' ' ')"
+	echo "$f: version at $(grep -a -b -o 'version' /tmp/$f | head -4 | cut -d: -f1 | tr '\n' ' ')"
+done
+for off in 0 16384 131072 262144 278528 393216; do
+	echo "head +$off:"
+	dd if=/tmp/head bs=1 skip=$off count=64 2>/dev/null | od -A x -t x1 | head -4
+done
+echo "head: nonzero 4K blocks in first 1 MiB:"
+i=0; while [ $i -lt 256 ]; do
+	if dd if=/tmp/head bs=4k skip=$i count=1 2>/dev/null | od -A n -t x1 | grep -qv '^[ 0]*$'; then
+		printf '%d ' $i
+	fi
+	i=$((i + 1))
+done; echo
+echo "--- read-only import failed; uberblocks"
+zdb -ul /dev/nda0p3 2>&1 | grep -a "txg\|timestamp\|labels\|checksum" | head -40
+finish "read-only import FAILED"

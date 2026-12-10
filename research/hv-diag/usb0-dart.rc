@@ -1,0 +1,23 @@
+#!/rescue/sh
+# USB0 translated-DART regression: enumeration and two detach/reattach cycles.
+PATH=/rescue:/usr/bin:/usr/sbin; export PATH
+echo "=== USB0 DART TEST ==="
+sysctl hw.pagesize
+dmesg | grep -e "isolated DART" -e "identity table" -e "DART fault" -e "dart.*error"
+sleep 6
+usbconfig list
+usbconfig -d ugen0.2 dump_device_desc
+ok=0
+for n in 1 2; do
+	if devctl disable snps_dwc3_fdt0 && devctl enable snps_dwc3_fdt0; then
+		sleep 6
+		echo "--- USB0 cycle $n ---"
+		usbconfig list
+		usbconfig -d ugen0.2 dump_device_desc && ok=$((ok + 1))
+	fi
+done
+dmesg | grep -c "isolated DART" | sed 's/^/isolated attaches: /'
+dmesg | grep -i -e "DART fault" -e "dart.*error" -e "USB DART"
+echo "USB0 cycles ok: $ok/2"
+echo "=== USB0 DART TEST COMPLETE ==="
+reboot

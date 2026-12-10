@@ -1,0 +1,409 @@
+=====MSGBUF-START=====
+---<<BOOT>>---
+WARNING: Cannot find freebsd,dts-version property, cannot check DTB compliance
+                   Type     Physical      Virtual   #Pages Attr
+               Reserved 010000e6c000 010000e6c000 00000e50 WB 
+       BootServicesData 010002444000 010002444000 00000184 WB 
+               Reserved 010002700000 010002700000 0000089c WB 
+     ConventionalMemory 010017bcc000 010017bcc000 00002000 WB 
+       BootServicesData 010019bcc000 010019bcc000 0000007c WB 
+     ConventionalMemory 010019c48000 010019c48000 00000060 WB 
+               Reserved 010019ca8000 010019ca8000 000004d0 WB 
+     ConventionalMemory 01001a178000 01001a178000 0000090c WB 
+       BootServicesData 01001aa84000 01001aa84000 000005b4 WB 
+     ConventionalMemory 01001b038000 01001b038000 000019c8 WB 
+               Reserved 01001ca00000 01001ca00000 00002001 WB 
+     ConventionalMemory 01001ea01000 01001ea01000 0000031f WB 
+               Reserved 01001ed20000 01001ed20000 0000002c WB 
+     ConventionalMemory 01001ed4c000 01001ed4c000 003156ed WB 
+             LoaderCode 010334439000 010334439000 00004000 WB 
+             LoaderData 010338439000 010338439000 000053c7 WB 
+    RuntimeServicesData 01033d800000 01033d800000 00000001 WB RUNTIME
+     ConventionalMemory 01033d801000 01033d801000 0000012d WB 
+             LoaderCode 01033d92e000 01033d92e000 000000d2 WB 
+       BootServicesData 01033da00000 01033da00000 00098a00 WB 
+     ConventionalMemory 0103d6400000 0103d6400000 00000086 WB 
+             LoaderData 0103d6486000 0103d6486000 00000001 WB 
+       BootServicesData 0103d6487000 0103d6487000 00000008 WB 
+      ACPIReclaimMemory 0103d648f000 0103d648f000 0000001b WB 
+       BootServicesData 0103d64aa000 0103d64aa000 00000001 WB 
+    RuntimeServicesData 0103d64ab000 0103d64ab000 00000001 WB RUNTIME
+       BootServicesData 0103d64ac000 0103d64ac000 00000001 WB 
+    RuntimeServicesData 0103d64ad000 0103d64ad000 00000021 WB RUNTIME
+       BootServicesData 0103d64ce000 0103d64ce000 00000002 WB 
+    RuntimeServicesData 0103d64d0000 0103d64d0000 00000001 WB RUNTIME
+       BootServicesData 0103d64d1000 0103d64d1000 00000006 WB 
+       BootServicesCode 0103d64d7000 0103d64d7000 00001026 WB 
+    RuntimeServicesData 0103d74fd000 0103d74fd000 00000001 WB RUNTIME
+       BootServicesCode 0103d74fe000 0103d74fe000 00004002 WB 
+    RuntimeServicesCode 0103db500000 0103db500000 00000010 WB RUNTIME
+       BootServicesCode 0103db510000 0103db510000 000000e8 WB 
+       BootServicesData 0103db5fc000 0103db5fc000 00000004 WB 
+               Reserved 0103e0354000 0103e0354000 00000020 WB 
+               Reserved 0103e0db8000 0103e0db8000 00000008 WB 
+               Reserved 0103e0e04000 0103e0e04000 00005c6c WB 
+Physical memory chunk(s):
+  0x10002444000 - 0x100025c7fff,     1 MB (    388 pages)
+  0x10017bcc000 - 0x10019ca7fff,    32 MB (   8412 pages)
+  0x1001a178000 - 0x1001c9fffff,    40 MB (  10376 pages)
+  0x1001ea01000 - 0x1001ed1ffff,     3 MB (    799 pages)
+  0x1001ed4c000 - 0x103db5f7fff, 15304 MB (3917996 pages)
+  0x103db5fc000 - 0x103db5fffff,     0 MB (      4 pages)
+Excluded memory regions:
+  0x00000000 - 0xffffffffffffffff,     0 MB (      0 pages) NoAlloc NoDump
+  0x10000e6c000 - 0x10001cbbfff,    14 MB (   3664 pages) NoAlloc NoDump
+  0x10002700000 - 0x10002f9bfff,     8 MB (   2204 pages) NoAlloc NoDump
+  0x1001ed4c000 - 0x1001ef7dfff,     2 MB (    562 pages) NoAlloc 
+  0x10334600000 - 0x10335a9dfff,    20 MB (   5278 pages) NoAlloc 
+  0x1033d800000 - 0x1033d800fff,     0 MB (      1 pages) NoAlloc 
+  0x103d648f000 - 0x103d64a9fff,     0 MB (     27 pages) NoAlloc 
+  0x103d64ab000 - 0x103d64abfff,     0 MB (      1 pages) NoAlloc 
+  0x103d64ad000 - 0x103d64cdfff,     0 MB (     33 pages) NoAlloc 
+  0x103d64d0000 - 0x103d64d0fff,     0 MB (      1 pages) NoAlloc 
+  0x103d74fd000 - 0x103d74fdfff,     0 MB (      1 pages) NoAlloc 
+  0x103db500000 - 0x103db50ffff,     0 MB (     16 pages) NoAlloc 
+  0x103e0354000 - 0x103e0373fff,     0 MB (     32 pages) NoAlloc NoDump
+  0x103e0db8000 - 0x103e0dbffff,     0 MB (      8 pages) NoAlloc NoDump
+  0x103e0e04000 - 0x103e6a6ffff,    92 MB (  23660 pages) NoAlloc NoDump
+  0x103e0eb8000 - 0x103e227efff,    19 MB (   5063 pages) NoAlloc 
+Found 1 CPUs in the device tree
+Copyright (c) 1992-2025 The FreeBSD Project.
+Copyright (c) 1979, 1980, 1983, 1986, 1988, 1989, 1991, 1992, 1993, 1994
+	The Regents of the University of California. All rights reserved.
+FreeBSD is a registered trademark of The FreeBSD Foundation.
+FreeBSD 15.1-RELEASE releng/15.1-n283562-96841ea08dcf GENERIC arm64
+FreeBSD clang version 19.1.7 (https://github.com/llvm/llvm-project.git llvmorg-19.1.7-0-gcd708029e0b2)
+VT(simplefb): resolution 2880x1800
+Preloaded elf kernel "/boot/kernel/kernel" at 0xffff00000148a000.
+Preloaded TSLOG data "TSLOG" at 0xffff000001493718.
+real memory  = 16129945600 (15382 MB)
+Physical memory chunk(s):
+0x00010002444000 - 0x000100025c7fff, 1589248 bytes (388 pages)
+0x00010017bcc000 - 0x00010019ca7fff, 34455552 bytes (8412 pages)
+0x0001001a178000 - 0x0001001c9fffff, 42500096 bytes (10376 pages)
+0x0001001ea01000 - 0x0001001ed1ffff, 3272704 bytes (799 pages)
+0x0001001ef7e000 - 0x0001032014efff, 12903583744 bytes (3150289 pages)
+0x00010335a9e000 - 0x0001033d7fffff, 131473408 bytes (32098 pages)
+0x0001033d801000 - 0x000103d648efff, 2563301376 bytes (625806 pages)
+0x000103d64aa000 - 0x000103d64aafff, 4096 bytes (1 pages)
+0x000103d64ac000 - 0x000103d64acfff, 4096 bytes (1 pages)
+0x000103d64ce000 - 0x000103d64cffff, 8192 bytes (2 pages)
+0x000103d64d1000 - 0x000103d74fcfff, 16957440 bytes (4140 pages)
+0x000103d74fe000 - 0x000103db4fffff, 67117056 bytes (16386 pages)
+0x000103db510000 - 0x000103db5f7fff, 950272 bytes (232 pages)
+0x000103db5fc000 - 0x000103db5fffff, 16384 bytes (4 pages)
+avail memory = 15761559552 (15031 MB)
+No PSCI/SMCCC call function found
+FreeBSD/SMP: Multiprocessor System Detected: 1 CPUs
+Enabling IDC ICache sync
+Enabling BTI
+random: no preloaded entropy cache
+random: no platform bootloader entropy
+arc4random: WARNING: initial seeding bypassed the cryptographic random device because it was not yet seeded and the knob 'bypass_before_seeding' was enabled.
+VIMAGE (virtualized network stack) enabled
+hostuuid: using 00000000-0000-0000-0000-000000000000
+ULE: setup cpu 0
+random: entropy device external interface
+firmware: 'tegra210_xusb_fw' version 0: 132608 bytes loaded at 0xffff000000bdfc50
+MAP 1033d800000 mode 2 pages 1
+MAP 103d64ab000 mode 2 pages 1
+MAP 103d64ad000 mode 2 pages 33
+MAP 103d64d0000 mode 2 pages 1
+MAP 103d74fd000 mode 2 pages 1
+MAP 103db500000 mode 2 pages 16
+kbd0 at kbdmux0
+mem: <memory>
+null: <full device, null device, zero device>
+openfirm: <Open Firmware control device>
+sound_global_init: snd_unit=-1 snd_vchans_enable=1 latency=2 feeder_rate_min=1 feeder_rate_max=2016000 feeder_rate_round=25
+tcp_log: tcp_log device
+crypto: <crypto core>
+ram0: reserving memory region:   10002444000-100025c8000
+ram0: reserving memory region:   10017bcc000-10019ca8000
+ram0: reserving memory region:   1001a178000-1001ca00000
+ram0: reserving memory region:   1001ea01000-1001ed20000
+ram0: reserving memory region:   1001ef7e000-10334600000
+ram0: reserving memory region:   10335a9e000-1033d800000
+ram0: reserving memory region:   1033d801000-103d648f000
+ram0: reserving memory region:   103d64aa000-103d64ab000
+ram0: reserving memory region:   103d64ac000-103d64ad000
+ram0: reserving memory region:   103d64ce000-103d64d0000
+ram0: reserving memory region:   103d64d1000-103d74fd000
+ram0: reserving memory region:   103d74fe000-103db500000
+ram0: reserving memory region:   103db510000-103db5f8000
+ram0: reserving memory region:   103db5fc000-103db600000
+ofwbus0: <Open Firmware Device Tree>
+clk_fixed0: <Fixed clock> on ofwbus0
+Clock: clock-ref, parent: none, freq: 24000000
+simplebus0: <Flattened device tree simple bus> on ofwbus0
+simplebus0: Missing #interrupt-cells property
+simplebus0: Missing #interrupt-cells property
+clk_fixed1: <Fixed clock> on ofwbus0
+Clock: dcp_firmware_585, parent: none, freq: 712000000
+clk_fixed2: <Fixed clock> on ofwbus0
+Clock: dcp_firmware_431, parent: none, freq: 0
+clk_fixed3: <Fixed clock> on ofwbus0
+Clock: clk_qspi, parent: none, freq: 200000000
+simple_mfd0: <Simple MFD (Multi-Functions Device)> mem 0x380700000-0x380713fff on simplebus0
+simple_mfd1: <Simple MFD (Multi-Functions Device)> mem 0x580e80000-0x580eaffff on simplebus0
+simple_mfd2: <Simple MFD (Multi-Functions Device)> mem 0x388280000-0x388283fff on simplebus0
+simple_mfd3: <Simple MFD (Multi-Functions Device)> mem 0x388284000-0x388287fff on simplebus0
+cpulist0: <Open Firmware CPU Group> on ofwbus0
+cpu0: <Open Firmware CPU> on cpulist0
+cpu0: missing 'clock-frequency' property
+generic_timer0: <ARMv8 Generic Timer> irq 0,1,2,3 on ofwbus0
+generic_timer0: could not find irq for optional interrupt 'sec-phys'
+generic_timer0: could not allocate irq for required interrupt 'phys'
+device_attach: generic_timer0 attach returned 6
+generic_timer0: <ARMv8 Generic Timer> irq 0,1,2,3 on ofwbus0
+generic_timer0: could not find irq for optional interrupt 'sec-phys'
+generic_timer0: could not allocate irq for required interrupt 'phys'
+device_attach: generic_timer0 attach returned 6
+generic_timer0: <ARMv8 Generic Timer> irq 0,1,2,3 on ofwbus0
+generic_timer0: could not find irq for optional interrupt 'sec-phys'
+generic_timer0: could not allocate irq for required interrupt 'phys'
+device_attach: generic_timer0 attach returned 6
+generic_timer0: <ARMv8 Generic Timer> irq 0,1,2,3 on ofwbus0
+generic_timer0: could not find irq for optional interrupt 'sec-phys'
+generic_timer0: could not allocate irq for required interrupt 'phys'
+device_attach: generic_timer0 attach returned 6
+generic_timer0: <ARMv8 Generic Timer> irq 0,1,2,3 on ofwbus0
+generic_timer0: could not find irq for optional interrupt 'sec-phys'
+generic_timer0: could not allocate irq for required interrupt 'phys'
+device_attach: generic_timer0 attach returned 6
+generic_timer0: <ARMv8 Generic Timer> irq 0,1,2,3 on ofwbus0
+generic_timer0: could not find irq for optional interrupt 'sec-phys'
+generic_timer0: could not allocate irq for required interrupt 'phys'
+device_attach: generic_timer0 attach returned 6
+generic_timer0: <ARMv8 Generic Timer> irq 0,1,2,3 on ofwbus0
+generic_timer0: could not find irq for optional interrupt 'sec-phys'
+generic_timer0: could not allocate irq for required interrupt 'phys'
+device_attach: generic_timer0 attach returned 6
+generic_timer0: <ARMv8 Generic Timer> irq 0,1,2,3 on ofwbus0
+generic_timer0: could not find irq for optional interrupt 'sec-phys'
+generic_timer0: could not allocate irq for required interrupt 'phys'
+device_attach: generic_timer0 attach returned 6
+generic_timer0: <ARMv8 Generic Timer> irq 0,1,2,3 on ofwbus0
+generic_timer0: could not find irq for optional interrupt 'sec-phys'
+generic_timer0: could not allocate irq for required interrupt 'phys'
+device_attach: generic_timer0 attach returned 6
+generic_timer0: <ARMv8 Generic Timer> irq 0,1,2,3 on ofwbus0
+generic_timer0: could not find irq for optional interrupt 'sec-phys'
+generic_timer0: could not allocate irq for required interrupt 'phys'
+device_attach: generic_timer0 attach returned 6
+generic_timer0: <ARMv8 Generic Timer> irq 0,1,2,3 on ofwbus0
+generic_timer0: could not find irq for optional interrupt 'sec-phys'
+generic_timer0: could not allocate irq for required interrupt 'phys'
+device_attach: generic_timer0 attach returned 6
+generic_timer0: <ARMv8 Generic Timer> irq 0,1,2,3 on ofwbus0
+generic_timer0: could not find irq for optional interrupt 'sec-phys'
+generic_timer0: could not allocate irq for required interrupt 'phys'
+device_attach: generic_timer0 attach returned 6
+efirtc0: cannot read EFI realtime clock, error 78
+smbios0: <System Management BIOS>
+smbios0: Entry point: v3 (64-bit), Version: 3.7
+smbios0: Docrev: 0, Entry Point Revision: 1
+ofwbus0: <smbios> compat u-boot,sysinfo-smbios (no driver attached)
+generic_timer0: <ARMv8 Generic Timer> irq 0,1,2,3 on ofwbus0
+generic_timer0: could not find irq for optional interrupt 'sec-phys'
+generic_timer0: could not allocate irq for required interrupt 'phys'
+device_attach: generic_timer0 attach returned 6
+ofwbus0: <pmu> irq 4 compat apple,t8142-pmu (no driver attached)
+simplebus0: <interrupt-controller@381000000> mem 0x381000000-0x3811cbfff,0x381040000-0x381043fff compat apple,t8142-aic3 (no driver attached)
+simplebus0: <memory-controller@220000000> mem 0x220000000-0x220003fff,0x220040000-0x220043fff,0x220080000-0x220083fff,0x2200c0000-0x2200c3fff compat apple,t8142-mcc (no driver attached)
+simplebus0: no default resources for rid = 0, type = 4
+uart0: <s5l class> mem 0x3a5200000-0x3a5203fff irq 5 on simplebus0
+uart0: polled mode (50Hz)
+uart0: PPS capture mode: DCD
+simplebus0: <serial@38812c000> mem 0x38812c000-0x38812ffff,0x388128000-0x38812bfff,0x38810c000-0x38810cfff irq 6 compat apple,dockchannel-uart (no driver attached)
+simple_mfd0: <power-controller@2a0> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@2e8> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@2a8> mem 0x3-0x80700002,0-0x13fff disabled compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@320> mem 0x3-0x80700002,0-0x13fff disabled compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@298> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@8000> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@8008> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@8010> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@8018> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@8020> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@330> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@390> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@598> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@5a0> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@460> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@2f0> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@300> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@408> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@410> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@520> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@560> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@2c8> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@2d0> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@310> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@2f8> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@190> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@198> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@4000> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@4008> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@4018> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@4020> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@4030> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@4048> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@4050> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@350> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@360> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd0: <power-controller@440> mem 0x3-0x80700002,0-0x13fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simplebus0: <iommu@488000000> mem 0x488000000-0x48801ffff irq 7 compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@390fc0000> mem 0x390fc0000-0x390fcbfff irq 8 compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@380300000> mem 0x380300000-0x38030bfff irq 9 compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@394800000> mem 0x394800000-0x39480bfff irq 10 compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@402f00000> mem 0x402f00000-0x402f0bfff irq 11 compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@40af00000> mem 0x40af00000-0x40af0bfff irq 12 disabled compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@286340000> mem 0x286340000-0x28635ffff irq 13 compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@286300000> mem 0x286300000-0x28630bfff irq 14 compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@501020000> mem 0x501020000-0x50103ffff irq 15 compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@48a000000> mem 0x48a000000-0x48a01ffff irq 16 disabled compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@404000000> mem 0x404000000-0x40400bfff irq 17 disabled compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@401a80000> mem 0x401a80000-0x401a8bfff irq 18 disabled compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@40c000000> mem 0x40c000000-0x40c00bfff irq 19 disabled compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@409a80000> mem 0x409a80000-0x409a8bfff irq 20 disabled compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@41c000000> mem 0x41c000000-0x41c00bfff irq 21 disabled compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@419a80000> mem 0x419a80000-0x419a8bfff irq 22 disabled compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@308b80000> mem 0x308b80000-0x308b9ffff irq 23 disabled compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@3a5060000> mem 0x3a5060000-0x3a507ffff irq 24 disabled compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@3899a0000> mem 0x3899a0000-0x3899abfff irq 25 disabled compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@41af00000> mem 0x41af00000-0x41af0bfff,0x41af80000-0x41af8bfff irq 26 disabled compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@286180000> mem 0x286180000-0x28619ffff irq 27 disabled compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@506340000> mem 0x506340000-0x50635ffff irq 28 disabled compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@506300000> mem 0x506300000-0x50630bfff,0x506314000-0x506317fff irq 29 disabled compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@506180000> mem 0x506180000-0x50619ffff irq 30 disabled compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@3aa340000> mem 0x3aa340000-0x3aa35ffff irq 31 disabled compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@3aa300000> mem 0x3aa300000-0x3aa30bfff,0x3aa314000-0x3aa317fff irq 32 disabled compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@3aa180000> mem 0x3aa180000-0x3aa19ffff irq 33 disabled compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@421800000> mem 0x421800000-0x42180bfff irq 34 compat apple,t8142-ane-dart (no driver attached)
+simplebus0: <iommu@421820000> mem 0x421820000-0x42182bfff irq 35 compat apple,t8142-ane-dart (no driver attached)
+simplebus0: <iommu@421840000> mem 0x421840000-0x42184bfff irq 36 compat apple,t8142-ane-dart (no driver attached)
+simplebus0: <ane@420000000> mem 0x420000000-0x421ffffff,0x380700000-0x380717fff,0x380727640-0x380727673 irq 37,38 compat apple,t8142-ane (no driver attached)
+simplebus0: <iommu@305260000> mem 0x305260000-0x30527ffff irq 39 disabled compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@301020000> mem 0x301020000-0x30102bfff irq 40 compat apple,t8142-dart (no driver attached)
+simplebus0: <jpeg@301000000> mem 0x301000000-0x301003fff irq 41 compat apple,t8142-jpeg (no driver attached)
+simplebus0: <jpeg@301060000> mem 0x301060000-0x301063fff irq 42 compat apple,t8142-jpeg (no driver attached)
+simplebus0: <iommu@3a1020000> mem 0x3a1020000-0x3a102bfff,0x3a1034000-0x3a1037fff irq 43 disabled compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@3a1040000> mem 0x3a1040000-0x3a105ffff irq 44 disabled compat apple,t8142-dart (no driver attached)
+simplebus0: <dma-controller@48a030000> mem 0x48a030000-0x48a033fff,0x48a034000-0x48a037fff,0x48a038000-0x48a03bfff irq 45 disabled compat apple,t8142-pcie-piodma (no driver attached)
+simplebus0: <dma-controller@488030000> mem 0x488030000-0x488033fff,0x488034000-0x488037fff,0x488038000-0x48803bfff irq 46 disabled compat apple,t8142-pcie-piodma (no driver attached)
+simplebus0: <dma-controller@404068000> mem 0x404068000-0x40406bfff,0x40406c000-0x40406ffff,0x404070000-0x404073fff,0x40403c000-0x40403ffff irq 47 disabled compat apple,t8142-pciec-piodma (no driver attached)
+simplebus0: <dma-controller@40c068000> mem 0x40c068000-0x40c06bfff,0x40c06c000-0x40c06ffff,0x40c070000-0x40c073fff,0x40c03c000-0x40c03ffff irq 48 disabled compat apple,t8142-pciec-piodma (no driver attached)
+simplebus0: <dma-controller@41c068000> mem 0x41c068000-0x41c06bfff,0x41c06c000-0x41c06ffff,0x41c070000-0x41c073fff,0x41c03c000-0x41c03ffff irq 49 disabled compat apple,t8142-pciec-piodma (no driver attached)
+simplebus0: <aic-timebase@591180000> mem 0x591180000-0x591180fff disabled compat apple,t8142-aic-timebase (no driver attached)
+simplebus0: <error-handler@308d00000> mem 0x308d00000-0x308d3ffff,0x308900000-0x308907fff,0x380000000-0x38003bfff,0x380728000-0x38072bfff,0x380768000-0x38076bfff,0x3882c8000-0x3882cbfff,0x382000000-0x382ffffff,0x3803d0000-0x3803d3fff,0x220000000-0x22013ffff,0x221000000-0x22103bfff,0x221200000-0x22123bfff,0x221400000-0x22143bfff,0x221600000-0x22163bfff,0x221800000-0x22183bfff,0x221a00000-0x221a3bfff,0x221c00000-0x221c3bfff,0x221e00000-0x221e3bfff,0x24f000000-0x24f007fff,0x250000000-0x250007fff,0x251000000-0x251007fff,0x252000000-0x252007fff,0x253000000-0x253007fff,0x254000000-0x254007fff,0x255000000-0x255007fff,0x256000000-0x256007fff,0x25f000000-0x25f007fff,0x26f000000-0x26f007fff,0x257000000-0x257ffffff,0x258000000-0x258ffffff,0x259000000-0x259ffffff,0x380770000-0x380773fff,0x380771000-0x380774fff,0x25b000000-0x25b023fff irq 50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80 disabled compat apple,t8142-error-handler (no driver attached)
+simplebus0: <mailbox@5e067c000> mem 0x5e067c000-0x5e067ffff irq 81,82 disabled compat apple,t8142-secure-mailbox (no driver attached)
+simplebus0: <event-log@380700000> mem 0x380700000-0x3807cffff,0x388280000-0x3882fffff,0x380000000-0x38003bfff,0x388200000-0x38822bfff,0x38028c000-0x38028ffff,0x380280000-0x380287fff,0x421878000-0x42187bfff,0x421868000-0x42186ffff,0x380340000-0x38034bfff,0x380350000-0x38035bfff,0x380208000-0x38020bfff,0x380208400-0x38020c3ff,0x38020a400-0x38020e3ff,0x38020a600-0x38020e5ff,0x38020a700-0x38020e6ff,0x38020a800-0x38020e7ff,0x38020aa00-0x38020e9ff,0x38020ab00-0x38020eaff,0x38020ac00-0x38020ebff,0x38020ae00-0x38020edff,0x38020af00-0x38020eeff,0x38020b000-0x38020efff,0x38020b200-0x38020f1ff,0x38020b300-0x38020f2ff,0x38020b400-0x38020f3ff,0x38020b600-0x38020f5ff,0x38020b700-0x38020f6ff,0x38020b800-0x38020f7ff,0x38020ba00-0x38020f9ff,0x38020bb00-0x38020faff,0x38020bc00-0x38020fbff,0x38020be00-0x38020fdff,0x38020bf00-0x38020feff,0x38020c000-0x38020ffff,0x38020c200-0x3802101ff,0x38020c300-0x3802102ff,0x38020c400-0x3802103ff,0x38020c600-0x3802105ff,0x38020c700-0x3802106ff,0x38020c800-0x3802107ff,0x38020ca00-0x3802109ff,0x38020cb00-0x380210aff,0x38020cc00-0x380210bff,0x38020ce00-0x380210dff,0x38020d000-0x380210fff,0x38020d200-0x3802111ff,0x38020d400-0x3802113ff,0x38020d600-0x3802115ff,0x38020d800-0x3802117ff,0x38020da00-0x3802119ff,0x382700000-0x382813fff irq 83,84,85,86,87,88,89,90,91,92,93,94,95 disabled compat apple,t8142-event-log (no driver attached)
+simplebus0: <esm@55a67c000> mem 0x55a67c000-0x55a67ffff irq 96,97 disabled compat apple,t8142-esm (no driver attached)
+simplebus0: <aon-ptd@38c840000> mem 0x38c840000-0x38c843fff,0x38c850000-0x38c853fff,0x38c858000-0x38c85bfff,0x38c860000-0x38c863fff irq 98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129 disabled compat apple,t8142-aon-ptd (no driver attached)
+simplebus0: <rsm@389825000> mem 0x389825000-0x389828fff,0x3898c0000-0x3898c0003 irq 130 disabled compat apple,t8142-rsm (no driver attached)
+simplebus0: <secure-watchdog@5d82b0000> mem 0x5d82b0000-0x5d82b3fff disabled compat apple,t8142-secure-watchdog (no driver attached)
+simplebus0: <clock-controller@380700000> mem 0x380700000-0x3807cffff,0x388280000-0x3882fffff,0x380000000-0x38003bfff,0x388200000-0x38822bfff,0x388004000-0x388004fff,0x210e20000-0x210e21267,0x210f00000-0x210f40087,0x210e40000-0x210e4c01f,0x210e50000-0x210e59047,0x210e70000-0x210e7ffe7,0x210050000-0x21005900f,0x210150000-0x21015900f,0x210250000-0x21025900f,0x210350000-0x21035900f,0x210450000-0x21045900f,0x210550000-0x21055900f,0x211e20000-0x211e212e7,0x211f00000-0x211f40087,0x211e40000-0x211e4c01f,0x211e50000-0x211e59047,0x211e70000-0x211e7ffe7,0x211050000-0x211059017,0x211150000-0x211159017,0x211250000-0x211259017,0x211350000-0x211359017,0x380280000-0x380287fff,0x388700000-0x388703fff,0x388100000-0x3881a7fff,0x42195c000-0x42195ffff,0x421960000-0x421963fff,0x421974000-0x421977fff,0x380208000-0x38020ffff,0x380700000-0x380717fff,0x380728000-0x38072bfff,0x380724000-0x380727fff,0x380764000-0x380767fff,0x380780000-0x380783fff,0x380760000-0x380763fff,0x3882b8000-0x3882c7fff,0x3882c8000-0x3882cbfff,0x3882d0000-0x3882d7fff,0x3803c0000-0x3803dffff,0x380730000-0x380743fff,0x211000000-0x211ff3fff,0x421954000-0x421957fff,0x380768000-0x38076bfff,0x38002c000-0x38002ffff,0x382000000-0x382ffffff,0x580e80000-0x580eaffff,0x580ec0000-0x580ec3fff,0x580ec0000-0x580ec7fff,0x580e30000-0x580e33fff,0x580e30000-0x580e37fff,0x210000000-0x210ff3fff disabled compat apple,t8142-pmgr-clocks (no driver attached)
+simplebus0: <iommu@281080000> mem 0x281080000-0x28108bfff irq 131 compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@2810a0000> mem 0x2810a0000-0x2810abfff irq 132 compat apple,t8142-dart (no driver attached)
+simplebus0: <video-codec@281100000> mem 0x281100000-0x28155bfff,0x281050000-0x281053fff,0x281800000-0x281ffffff irq 133,134,135,136,137 compat apple,t8142-ave (no driver attached)
+simplebus0: <scaler@305000000> mem 0x305000000-0x305013fff,0x305210000-0x305213fff,0x305204000-0x305207fff,0x304000000-0x304007fff,0x3052c0000-0x3052fffff,0x305340000-0x30548bfff,0x3052a0000-0x3052a3fff,0x305208000-0x30520bfff,0x305210000-0x305213fff,0x305220000-0x305223fff irq 138,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157 disabled compat apple,t8142-scaler (no driver attached)
+simplebus0: <mailbox@286e08000> mem 0x286e08000-0x286e0bfff irq 158,159,160,161 compat apple,t8142-asc-mailbox (no driver attached)
+simplebus0: <dcp@286e00000> mem 0x286e00000-0x286e03fff,0x284000000-0x284b1bfff,0x286240000-0x28624ffff,0x2863ac000-0x2863affff,0x286800000-0x286ffffff,0x382700000-0x382813fff,0x286850000-0x286853fff compat apple,t8142-dcp (no driver attached)
+simple_mfd1: <power-controller@0> mem 0x5-0x80e80004,0-0x2ffff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd1: <power-controller@110> mem 0x5-0x80e80004,0-0x2ffff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simplebus0: <gpu@582600000> mem 0x582600000-0x582687fff,0x580000000-0x583ffffff compat apple,agx-t8142 (no driver attached)
+simplebus0: <mailbox@582600000> mem 0x582600000-0x582687fff,0x582050000-0x582050007 irq 162,163 compat apple,t8142-ascwrap-v6 (no driver attached)
+simplebus0: <mailbox@582e00000> mem 0x582e00000-0x582e87fff,0x582850000-0x582850007 irq 164,165 compat apple,t8142-ascwrap-v6 (no driver attached)
+simplebus0: <pmp@380500000> mem 0x380500000-0x3805cffff,0x380e00000-0x380e03fff compat apple,t8142-pmp-v2 (no driver attached)
+simplebus0: <mailbox@380e08000> mem 0x380e08000-0x380e0bfff irq 166,167,168,169 compat apple,t8142-asc-mailbox (no driver attached)
+simplebus0: <spi@3a5118000> mem 0x3a5118000-0x3a511c7ff irq 170 compat apple,t8142-qspi (no driver attached)
+simplebus0: <pwm@3a5040000> mem 0x3a5040000-0x3a5043fff compat apple,t8142-fpwm (no driver attached)
+simplebus0: <performance-controller@210e20000> mem 0x210e20000-0x210e20fff compat apple,t8142-cluster-cpufreq (no driver attached)
+simplebus0: <performance-controller@211e20000> mem 0x211e20000-0x211e20fff compat apple,t8142-cluster-cpufreq (no driver attached)
+simplebus0: <power-management@382700000> mem 0x382700000-0x38270ffff,0x382806000-0x382808fff compat apple,t8142-pmc (no driver attached)
+simplebus0: <mailbox@38c608000> mem 0x38c608000-0x38c60bfff irq 171,172,173,174 compat apple,t8142-asc-mailbox (no driver attached)
+simplebus0: <smc@38c600000> mem 0x38c600000-0x38c603fff,0x38de00000-0x38df1ffff compat apple,t8142-smc (no driver attached)
+simplebus0: <mtp@394600000> mem 0x394600000-0x394603fff,0x394c00000-0x394cfffff compat apple,t8142-mtp (no driver attached)
+simplebus0: <mailbox@394608000> mem 0x394608000-0x39460bfff irq 175,176,177,178 compat apple,t8142-asc-mailbox (no driver attached)
+simplebus0: <fifo@394b14000> mem 0x394b14000-0x394b14fff irq 179 compat apple,t8142-dockchannel (no driver attached)
+simplebus0: <mailbox@481608000> mem 0x481608000-0x48160bfff irq 180,181,182,183 compat apple,t8142-asc-mailbox (no driver attached)
+simplebus0: <iommu@485c50000> mem 0x485c50000-0x485c5bfff compat apple,t8142-sart (no driver attached)
+simplebus0: <nvme@4c5cc0000> mem 0x4c5cc0000-0x4c5ceffff,0x481600000-0x481603fff,0x485cc0000-0x485d1ffff irq 184 compat apple,t8142-nvme-ans2 (no driver attached)
+simplebus0: <watchdog@3882b0000> mem 0x3882b0000-0x3882b3fff irq 185 compat apple,t8142-wdt (no driver attached)
+simplebus0: <spmi@388714000> mem 0x388714000-0x388717fff compat apple,t8142-spmi (no driver attached)
+simple_mfd2: <power-controller@70> mem 0x3-0x88280002,0-0x3fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd2: <power-controller@c8> mem 0x3-0x88280002,0-0x3fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd2: <power-controller@d0> mem 0x3-0x88280002,0-0x3fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd2: <power-controller@d8> mem 0x3-0x88280002,0-0x3fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd2: <power-controller@e0> mem 0x3-0x88280002,0-0x3fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simplebus0: <spmi@388908000> mem 0x388908000-0x38890bfff compat apple,t8142-spmi (no driver attached)
+simplebus0: <usb@402280000> mem 0x402280000-0x40228ccff,0x40228cd00-0x4022917ff irq 186 compat apple,t8142-dwc3 (no driver attached)
+simplebus0: <iommu@402f80000> mem 0x402f80000-0x402f8bfff irq 187 compat apple,t8142-dart (no driver attached)
+simplebus0: <phy@403000000> mem 0x403000000-0x40304bfff,0x403050000-0x403057fff,0x400000000-0x400007fff,0x402a90000-0x402a93fff,0x402a84000-0x402a87fff compat apple,t8142-atcphy (no driver attached)
+simplebus0: <usb@40a280000> mem 0x40a280000-0x40a28ccff,0x40a28cd00-0x40a2917ff irq 188 disabled compat apple,t8142-dwc3 (no driver attached)
+simplebus0: <iommu@40af80000> mem 0x40af80000-0x40af8bfff irq 189 disabled compat apple,t8142-dart (no driver attached)
+simplebus0: <phy@40b000000> mem 0x40b000000-0x40b04bfff,0x40b050000-0x40b057fff,0x408000000-0x408007fff,0x40aa90000-0x40aa93fff,0x40aa84000-0x40aa87fff disabled compat apple,t8142-atcphy (no driver attached)
+simplebus0: <avd@501080000> mem 0x501080000-0x501093fff,0x501094000-0x5010a7fff,0x5010a8000-0x5010abfff,0x501100000-0x50110ffff irq 190,191 compat apple,t8142-avd (no driver attached)
+simplebus0: <iommu@4a28c0000> mem 0x4a28c0000-0x4a28cbfff,0x4a28d0000-0x4a28d3fff irq 192 compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@4a28e0000> mem 0x4a28e0000-0x4a28ebfff irq 193 compat apple,t8142-dart (no driver attached)
+simplebus0: <iommu@4a2900000> mem 0x4a2900000-0x4a290bfff irq 194 compat apple,t8142-dart (no driver attached)
+simplebus0: <isp@4a0000000> mem 0x4a0000000-0x4a1800fff,0x4a2920000-0x4a2920fff,0x4a2921000-0x4a29210ff,0x4e3b10000-0x4e3b17fff irq 195 disabled compat apple,t8142-isp (no driver attached)
+simplebus0: <msi-controller@488028000> mem 0x488028000-0x48802ffff compat apple,t8142-pcie-msi (no driver attached)
+simplebus0: <pinctrl@39a000000> mem 0x39a000000-0x39a0fffff irq 196,197,198,199,200,201,202 compat apple,t8142-pinctrl (no driver attached)
+simplebus0: <pinctrl@3881f0000> mem 0x3881f0000-0x3881f3fff irq 203,204,205,206,207,208,209 compat apple,t8142-pinctrl (no driver attached)
+simple_mfd3: <power-controller@100> mem 0x3-0x88284002,0-0x3fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd3: <power-controller@108> mem 0x3-0x88284002,0-0x3fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd3: <power-controller@110> mem 0x3-0x88284002,0-0x3fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd3: <power-controller@118> mem 0x3-0x88284002,0-0x3fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd3: <power-controller@120> mem 0x3-0x88284002,0-0x3fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd3: <power-controller@128> mem 0x3-0x88284002,0-0x3fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd3: <power-controller@130> mem 0x3-0x88284002,0-0x3fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd3: <power-controller@140> mem 0x3-0x88284002,0-0x3fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simple_mfd3: <power-controller@150> mem 0x3-0x88284002,0-0x3fff compat apple,t8142-pmgr-pwrstate (no driver attached)
+simplebus0: <mailbox@390608000> mem 0x390608000-0x39060bfff irq 210,211,212,213 compat apple,t8142-asc-mailbox (no driver attached)
+simplebus0: <mailbox@3d067c000> mem 0x3d067c000-0x3d067ffff irq 214,215 compat apple,t8142-aop-setup-mailbox (no driver attached)
+simplebus0: <dma-controller@393800000> mem 0x393800000-0x393833fff irq 216 compat apple,t8140-admac (no driver attached)
+simplebus0: <dma-controller@3d3200000> mem 0x3d3200000-0x3d3233fff irq 217 compat apple,t8140-admac (no driver attached)
+simplebus0: <i2c@3a5014000> mem 0x3a5014000-0x3a5017fff irq 218 compat apple,t8142-i2c (no driver attached)
+simplebus0: <i2c@3a501c000> mem 0x3a501c000-0x3a501ffff irq 219 compat apple,t8142-i2c (no driver attached)
+simplebus0: <aop@390c00000> mem 0x390c00000-0x390ddffff,0x390600000-0x390603fff compat apple,t8142-aop (no driver attached)
+simplebus0: <sep@30a600000> mem 0x30a600000-0x30a687fff disabled compat apple,sep (no driver attached)
+simplebus0: <mbox@30a608000> mem 0x30a608000-0x30a60bfff irq 220,221,222,223 compat apple,t8142-asc-mailbox (no driver attached)
+simplebus0: <spi@3a5108000> mem 0x3a5108000-0x3a510bfff irq 224 compat apple,t8142-spi (no driver attached)
+ofwbus0: <display-subsystem> compat apple,t8142-display-subsystem (no driver attached)
+ofwbus0: <opp-table-gpu> compat operating-points-v2 (no driver attached)
+ofwbus0: <led-controller> compat pwm-leds (no driver attached)
+ofwbus0: <opp-table-0> compat operating-points-v2 (no driver attached)
+ofwbus0: <opp-table-1> compat operating-points-v2 (no driver attached)
+pcib0: <Generic PCI host controller> mem 0x1cb0000000-0x1cb01fffff on ofwbus0
+pcib0: parsing FDT for ECAM0:
+pcib0: Bus is cache-coherent
+pcib0: PCI addr: 0xbc0000000, CPU addr: 0xbc0000000, Size: 0x20000000, Type: memory
+pcib0: PCI addr: 0x80000000, CPU addr: 0xb80000000, Size: 0x40000000, Type: memory
+pcib0: ERROR: Unknown index 256.
+pci0: <OFW PCI bus> on pcib0
+pci0: domain=0, physical bus=0
+ofwbus0: <sound> disabled compat apple,j813-macaudio (no driver attached)
+crypto: assign cryptosoft0 driver id 0, flags 0x6000000
+armv8crypto0: <AES-CBC,AES-XTS,AES-GCM>
+crypto: assign armv8crypto0 driver id 1, flags 0xe000000
+Enabling LSE atomics in the kernel
+Device configuration finished.
+procfs registered
+panic: No usable event timer found!
+cpuid = 0
+time = 1
+KDB: stack backtrace:
+#0 0xffff00000058321c at kdb_backtrace+0x60
+#1 0xffff00000052c32c at vpanic+0x1b0
+#2 0xffff00000052c178 at panic+0x48
+#3 0xffff0000004970ec at cpu_initclocks_bsp+0x6b0
+#4 0xffff000000495dc0 at initclocks+0x28
+#5 0xffff000000491124 at mi_startup+0xe0
+#6 0xffff0000000008a0 at virtdone+0x74
+Uptime: 1s
+Automatic reboot in 15 seconds - press a key on the console to abort
+Rebooting...
+cpu_reset failed
+=====MSGBUF-END=====
