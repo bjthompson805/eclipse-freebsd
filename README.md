@@ -120,6 +120,12 @@ git sparse-checkout set boot freebsd/src tools docs system
 - [docs/roadmap.md](docs/roadmap.md): what is still open
 - [docs/provenance.md](docs/provenance.md): where each source tree came from, and its licence
 
+## Licence
+
+Eclipse FreeBSD's own files are under the BSD 2-Clause licence
+([LICENSE](LICENSE)). Each imported source tree keeps its own licence; see
+[docs/provenance.md](docs/provenance.md).
+
 ## Thanks
 
 This system stands on the work of the Asahi Linux project (m1n1, U-Boot,

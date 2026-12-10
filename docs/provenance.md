@@ -50,4 +50,6 @@ stays in their own repositories and is not needed to build anything here.
 
 The scripts, documentation and tools outside the imported trees were
 written for this system (some started in the private `m1n1-env` repository
-the bring-up used).
+the bring-up used). They are under the BSD 2-Clause licence
+([LICENSE](../LICENSE)), except `research/ref-aurora` (Aurora Silicon's
+files, GPL-2.0 as their headers say).
