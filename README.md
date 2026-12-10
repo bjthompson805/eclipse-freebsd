@@ -7,7 +7,7 @@ install it, in one repository.
 ```
 power on → iBoot → m1n1 → U-Boot → FreeBSD loader → FreeBSD 15.1 (M5 kernel)
                                                      ├─ drivers for the M5's hardware
-                                                     ├─ Hyprland desktop (Wayland, GPU-accelerated)
+                                                     ├─ your desktop (Wayland, GPU-accelerated)
                                                      └─ mach.ko + darwin.ko → Darling userland → macOS programs
 ```
 
@@ -19,6 +19,10 @@ FreeBSD's packages and release files, the source releases of the
 open-source libraries the Darwin GUI links, and Rust crates. Apple's
 firmware stays on your Mac, where the scripts here extract it
 ([details](docs/provenance.md)).
+
+Eclipse FreeBSD is the core system: the boot chain, the kernel and its
+drivers, the graphics stack and the Darwin layer. It doesn't come with or
+depend on a particular desktop ([details](#the-desktop)).
 
 The reference machine is a MacBook Air with the M5 (Mac17,4, board J815,
 SoC T8142), 16 GB, macOS 26.4 as the main system.
@@ -37,7 +41,7 @@ SoC T8142), 16 GB, macOS 26.4 as the main system.
 | Camera | FaceTime camera through the ISP, as V4L2 `/dev/video0` |
 | Power | Battery and AC status, charge limit, thermal sensors, reboot and power-off |
 | USB | USB-C host (xHCI behind the USB DART) |
-| Desktop | Hyprland on Wayland |
+| Desktop | Your choice of Wayland compositor; Hyprland is the tested one ([details](#the-desktop)) |
 | macOS programs | Native arm64 Mach-O programs, including AppKit windows, Metal, CoreAudio, networking and TLS |
 
 Not working: the ambient light sensor. Not covered so far: suspend and
@@ -62,6 +66,25 @@ no virtual machine:
 World of Warcraft's macOS client was the test case that drove this: it
 starts, opens its window, and plays its intro cinematic with sound. See
 [docs/darwin.md](docs/darwin.md).
+
+## The desktop
+
+Which desktop runs on top is up to you. What the system asks of one:
+
+- **macOS programs open their windows through Wayland**, so they need a
+  Wayland compositor. They use extras such as wlr-layer-shell (for the menu
+  bar) and wlr-output-management only where the compositor offers them.
+  Programs without windows need no desktop.
+- **The M5's display needs two workarounds in the compositor**: the panel
+  has no XRGB8888 scanout format (start it in ARGB8888), and importing a
+  GPU buffer into the display driver (PRIME) can fail, so the compositor
+  copies the frame into a dumb buffer instead. `freebsd/ports` carries both
+  for Hyprland, in aquamarine and Hyprland.
+
+Hyprland is the compositor the reference Mac runs and the only one tested so
+far. Others should work once they handle the two points above; none has been
+tried yet. The libdrm and libinput patches in `freebsd/ports` are needed
+whichever compositor you use.
 
 ## Repository layout
 
@@ -118,12 +141,12 @@ git sparse-checkout set boot freebsd/src tools docs system
 - [docs/darwin.md](docs/darwin.md): the Darwin layer
 - [docs/porting.md](docs/porting.md): how the M5 was brought up, for the next Mac
 - [docs/roadmap.md](docs/roadmap.md): what is still open
-- [docs/provenance.md](docs/provenance.md): where each source tree came from, and its licence
+- [docs/provenance.md](docs/provenance.md): where each source tree came from, and its license
 
-## Licence
+## License
 
-Eclipse FreeBSD's own files are under the BSD 2-Clause licence
-([LICENSE](LICENSE)). Each imported source tree keeps its own licence; see
+Eclipse FreeBSD's own files are under the BSD 2-Clause license
+([LICENSE](LICENSE)). Each imported source tree keeps its own license; see
 [docs/provenance.md](docs/provenance.md).
 
 ## Thanks

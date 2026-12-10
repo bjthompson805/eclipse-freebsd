@@ -2,9 +2,9 @@ BSD 2-Clause License
 
 Copyright (c) 2026, Brandon Thompson
 
-This licence covers the files written for Eclipse FreeBSD: everything
+This license covers the files written for Eclipse FreeBSD: everything
 outside the imported source trees listed in docs/provenance.md, each of
-which keeps its own licence.
+which keeps its own license.
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are met:

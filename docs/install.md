@@ -202,18 +202,22 @@ password with `passwd`, and continue on the Mac itself, which from now on
 builds everything natively:
 
 1. Clone this repository on the Mac.
-2. The desktop: `sudo pkg install hyprland` (and whatever else you use),
-   then `sh freebsd/ports/build.sh` for the patched libdrm, libinput,
-   aquamarine and Hyprland.
-3. Mesa with the M5's GPU drivers:
+2. The patched libdrm and libinput, which any desktop needs:
+   `sh freebsd/ports/build.sh graphics/libdrm x11/libinput`.
+3. A desktop of your choice. It needs to be a Wayland compositor for macOS
+   programs' windows, and it needs the M5 display workarounds described in
+   the [README](../README.md#the-desktop). Hyprland, the tested one, has
+   them in this repository: `sudo pkg install hyprland`, then
+   `sh freebsd/ports/build.sh x11-toolkits/aquamarine x11-wm/hyprland`.
+4. Mesa with the M5's GPU drivers:
    `sh graphics/build-mesa.sh host && sh graphics/build-mesa.sh system &&
    sudo sh graphics/install-mesa.sh`.
-4. The M5 settings in `rc.conf`: see `system/rc.conf.sample` (the display
+5. The M5 settings in `rc.conf`: see `system/rc.conf.sample` (the display
    and GPU modules, audio, `powerd`).
-5. Speaker protection: in `audio/speakersafetyd`, `make install-freebsd`,
+6. Speaker protection: in `audio/speakersafetyd`, `make install-freebsd`,
    then `sysrc speakersafetyd_enable=YES`. The speakers stay quiet until it
    runs.
-6. The Darwin layer: [darwin.md](darwin.md).
+7. The Darwin layer: [darwin.md](darwin.md).
 
 ## Updating
 

@@ -27,7 +27,8 @@ speakersafetyd_enable="YES"
 powerd_enable="YES"
 powerd_flags="-a adaptive -b adaptive"
 
-# Desktop session (Hyprland).
+# Desktop session: D-Bus and seatd, which Wayland compositors such as
+# Hyprland use.
 dbus_enable="YES"
 seatd_enable="YES"
 
