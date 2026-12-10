@@ -74,6 +74,13 @@ dumps the structures they produce, which generated the FreeBSD GPU driver's
 queue and render-install tables; `agx_fw_test` checks the C driver against
 them (it needs Aurora's Linux tree at a fixed commit; see its README).
 
+## `drm-stage/`: display and GPU from user space
+
+Small programs from bringing up the desktop on the display and GPU drivers:
+list the KMS planes (`planes.c`) and scan out a buffer (`scanout.c`), share
+a GPU buffer with the display through PRIME (`prime.c`), and list EGL
+devices (`probe.c`).
+
 ## `early/`, `dtb/`
 
 The first days: the hands-off test loop (`mtest.sh`), U-Boot "breadcrumbs"
