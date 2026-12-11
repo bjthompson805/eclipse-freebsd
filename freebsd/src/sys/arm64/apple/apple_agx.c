@@ -1823,16 +1823,38 @@ apple_agx_vm_create(device_t dev, u_int *context)
 	return (error);
 }
 
+/*
+ * The DRM side calls this after the VM's work has finished and its bindings
+ * are unmapped. The root stays for the next VM in this slot, but the leaf
+ * tables under its user windows go back to the pool: they are never freed
+ * otherwise, and the pool (AGX_UAT_MAX_TABLES) would drain over a session.
+ * The compact window keeps its tables: it holds the render pair's objects
+ * and the mesh storage, mapped once per root (agx_render_map_client).
+ */
 void
 apple_agx_vm_destroy(device_t dev, u_int context)
 {
 	struct apple_agx_softc *sc = device_get_softc(dev);
 	struct agx_client_root *root;
+	u_int freed;
 
 	mtx_lock(&sc->mtx);
 	root = agx_client_root(sc, context);
-	if (root != NULL)
+	if (root != NULL) {
 		root->live = false;
+		if (root->pa != 0) {
+			freed = agx_uat_free_tables(&sc->uat, root->pa,
+			    AGX_CLIENT_START, AGX_COMPACT_BASE);
+			freed += agx_uat_free_tables(&sc->uat, root->pa,
+			    AGX_COMPACT_BASE + 0x100000000ul, AGX_CLIENT_LOW_END);
+			freed += agx_uat_free_tables(&sc->uat, root->pa,
+			    AGX_CLIENT_SHADER, AGX_CLIENT_SHADER_END);
+			if (bootverbose)
+				device_printf(dev, "client context %u: freed %u "
+				    "UAT tables, %d in use\n", context, freed,
+				    sc->uat.ntables);
+		}
+	}
 	mtx_unlock(&sc->mtx);
 }
 
@@ -4266,6 +4288,9 @@ agx_sysctls(struct apple_agx_softc *sc)
 	    &sc->compute_peak_in_flight, 0, "Peak compute kicks awaiting retirement");
 	SYSCTL_ADD_UINT(ctx, t, OID_AUTO, "recoveries", CTLFLAG_RD,
 	    &sc->recoveries, 0, "Firmware restarts serviced");
+	SYSCTL_ADD_INT(ctx, t, OID_AUTO, "uat_tables", CTLFLAG_RD,
+	    &sc->uat.ntables, 0, "UAT page tables in use (of "
+	    __XSTRING(AGX_UAT_MAX_TABLES) ")");
 	for (i = 0; i < AGX_RENDER_PAIRS; i++) {
 		struct agx_render *rp = &sc->renders[i];
 		struct sysctl_oid *node;

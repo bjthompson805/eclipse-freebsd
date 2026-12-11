@@ -147,6 +147,7 @@ agx_new_table(struct agx_uat *uat, vm_paddr_t *pa)
 		return (ENOMEM);
 	*pa = pmap_kextract((vm_offset_t)p);
 	uat->tables[uat->ntables].pa = *pa;
+	uat->tables[uat->ntables].unlinked = false;
 	uat->tables[uat->ntables++].va = p;
 	return (0);
 }
@@ -376,6 +377,73 @@ agx_uat_unmap(struct agx_uat *uat, vm_paddr_t root, uint64_t iova,
 	dsb(sy);
 	agx_uat_tlbi_all();
 	return (0);
+}
+
+/*
+ * Free the leaf tables below root whose whole span (32 MB) lies in
+ * [start, end) and which map nothing, and clear the entries that name them.
+ * Tables are otherwise never freed (unmap keeps them), so without this the
+ * pool of AGX_UAT_MAX_TABLES drains as client VMs come and go, and every
+ * new mapping fails with ENOSPC until reboot.
+ *
+ * For a destroyed client VM's user windows: no mappings, no work in flight.
+ * Only leaf tables go; the root and its top-level entries stay, so the
+ * pointers the firmware sampled when it adopted the context stay valid.
+ * Every table is unlinked first and freed only after the TLB invalidation,
+ * so the GPU never walks a page that has been reused. Returns the count.
+ */
+u_int
+agx_uat_free_tables(struct agx_uat *uat, vm_paddr_t root, uint64_t start,
+    uint64_t end)
+{
+	const uint64_t span = 1ull << (AGX_UAT_PGBIT + UAT_LVBIT);
+	volatile uint64_t *top, *mid, *leaf;
+	uint64_t iova, v;
+	vm_paddr_t pa;
+	u_int freed = 0, j;
+	int i;
+
+	if ((top = agx_table(uat, root)) == NULL)
+		return (0);
+	for (iova = roundup2(start, span); iova + span <= end; iova += span) {
+		v = top[(iova >> (AGX_UAT_PGBIT + 2 * UAT_LVBIT)) & UAT_LVMSK];
+		if ((v & PTE_TYPE_BITS) != PTE_TYPE_LEAF_TABLE ||
+		    (mid = agx_table(uat, v & uat->oas_mask &
+		    ~(uint64_t)AGX_UAT_PGMSK)) == NULL)
+			continue;
+		v = mid[(iova >> (AGX_UAT_PGBIT + UAT_LVBIT)) & UAT_LVMSK];
+		if ((v & PTE_TYPE_BITS) != PTE_TYPE_LEAF_TABLE)
+			continue;
+		pa = v & uat->oas_mask & ~(uint64_t)AGX_UAT_PGMSK;
+		/* Only tables this driver allocated (not the bootloader's). */
+		for (i = 1; i < uat->ntables; i++)	/* 0 is the lower root */
+			if (uat->tables[i].pa == pa)
+				break;
+		if (i == uat->ntables || uat->tables[i].unlinked)
+			continue;
+		/* A table that still maps something stays. */
+		leaf = uat->tables[i].va;
+		for (j = 0; j < UAT_NPTE; j++)
+			if (leaf[j] != 0)
+				break;
+		if (j < UAT_NPTE)
+			continue;
+		mid[(iova >> (AGX_UAT_PGBIT + UAT_LVBIT)) & UAT_LVMSK] = 0;
+		uat->tables[i].unlinked = true;
+		freed++;
+	}
+	if (freed == 0)
+		return (0);
+	dsb(sy);
+	agx_uat_tlbi_all();
+	/* Downwards, so the entry moved into a freed slot was already seen. */
+	for (i = uat->ntables - 1; i >= 1; i--) {
+		if (!uat->tables[i].unlinked)
+			continue;
+		contigfree(uat->tables[i].va, AGX_UAT_PGSZ, M_AGX);
+		uat->tables[i] = uat->tables[--uat->ntables];
+	}
+	return (freed);
 }
 
 int

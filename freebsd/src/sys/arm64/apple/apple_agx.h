@@ -41,10 +41,15 @@ struct agx_uat {
 		uint8_t		*va;
 	} regions[AGX_UAT_MAX_REGIONS];
 	int		nregions;
-	/* Tables this driver allocated and their original allocation addresses. */
+	/*
+	 * Tables this driver allocated and their original allocation addresses.
+	 * unlinked: no longer named by any entry, to be freed after the TLB
+	 * invalidation (agx_uat_free_tables).
+	 */
 	struct {
 		vm_paddr_t	pa;
 		void		*va;
+		bool		unlinked;
 	} tables[AGX_UAT_MAX_TABLES];
 	int		ntables;
 };
@@ -65,6 +70,8 @@ int	agx_uat_map_list(struct agx_uat *uat, vm_paddr_t root, uint64_t iova,
 	    vm_page_t *pages, u_int npages, int prot);
 int	agx_uat_unmap(struct agx_uat *uat, vm_paddr_t root, uint64_t iova,
 	    vm_size_t size);
+u_int	agx_uat_free_tables(struct agx_uat *uat, vm_paddr_t root,
+	    uint64_t start, uint64_t end);
 int	agx_uat_lookup(struct agx_uat *uat, vm_paddr_t root, uint64_t iova,
 	    uint64_t *pte);
 int	agx_uat_adopt_roots(struct agx_uat *uat, uint64_t snapshot[3]);
