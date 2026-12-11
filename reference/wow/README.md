@@ -12,7 +12,7 @@ WoW: Forever 1.60.1 (the universal x86_64 and arm64 client) starts, compiles
 its pipelines (about 600 on five threads; Indium caches them on disk, so
 later starts take seconds), opens its window, and plays the intro cinematic
 with sound and subtitles. Next is the login screen; the open Metal items are
-in [docs/roadmap.md](../../docs/roadmap.md#darwin-layer).
+in [docs/future.md](../../docs/future.md#darwin-layer).
 
 ## Files
 

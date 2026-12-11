@@ -107,5 +107,5 @@ World of Warcraft's macOS client (WoW: Forever, universal x86_64 and arm64)
 was the program that drove the work, and it now starts, compiles its
 roughly 600 pipelines (cached on disk after the first start), opens its
 window and plays its intro cinematic with sound and subtitles. What it
-still needs is in [roadmap.md](roadmap.md#darwin-layer); the notes on it
+still needs is in [future.md](future.md#darwin-layer); the notes on it
 are in [reference/wow](../reference/wow/README.md).

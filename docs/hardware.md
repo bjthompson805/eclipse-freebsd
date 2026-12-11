@@ -69,7 +69,7 @@ under m1n1's hypervisor.
 - **The GPU** passes, with no failures, these Vulkan CTS groups on the
   reference Mac: clipping, fragment operations, dynamic state, conditional
   rendering, depth, rasterization, draw, multiview, GLSL, mesh shaders, UBO,
-  SSBO and texture. The open items are in [roadmap.md](roadmap.md).
+  SSBO and texture. The open items are in [future.md](future.md).
 - **The display** uses the whole panel including the strip beside the camera
   notch when `compat.linuxkpi.appledrm_show_notch=1`; the desktop keeps that
   strip empty. Panics are drawn below the notch.

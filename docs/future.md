@@ -1,4 +1,4 @@
-# Roadmap
+# Future
 
 What is still open, gathered from the bring-up notes. Nothing here blocks
 daily use of the reference Mac.

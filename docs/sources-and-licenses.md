@@ -1,4 +1,4 @@
-# Provenance and licenses
+# Sources and licenses
 
 Eclipse FreeBSD holds its sources directly: nothing is fetched from another
 repository at build time. Each imported tree was copied, without its

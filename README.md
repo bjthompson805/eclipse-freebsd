@@ -1,5 +1,18 @@
 # Eclipse FreeBSD
 
+## Documentation
+
+- [docs/install.md](docs/install.md): installing, from an empty Mac to a running system
+- [docs/building.md](docs/building.md): building each part
+- [docs/hardware.md](docs/hardware.md): every device, its driver and status
+- [docs/boot.md](docs/boot.md): the boot chain in detail
+- [docs/darwin.md](docs/darwin.md): the Darwin layer
+- [docs/porting.md](docs/porting.md): how the M5 was brought up, for the next Mac
+- [docs/future.md](docs/future.md): what is still open
+- [docs/sources-and-licenses.md](docs/sources-and-licenses.md): where each source tree came from, and its license
+
+## Introduction
+
 FreeBSD on the Apple M5 MacBook Air, with the hardware working and a native
 Darwin layer that runs macOS programs — everything needed to build and
 install it, in one repository.
@@ -13,12 +26,12 @@ power on → iBoot → m1n1 → U-Boot → FreeBSD loader → FreeBSD 15.1 (M5 k
 
 Every piece is here as source: the bootloaders, the FreeBSD kernel and
 userland, the display and GPU drivers, Mesa, the Darwin userland, the
-patched desktop ports, the tools, and the notes on how it was all made to
-work. What the builds still fetch is ordinary distribution material:
-FreeBSD's packages and release files, the source releases of the
+patched graphics and input ports, the tools, and the notes on how it was
+all made to work. What the builds still fetch is ordinary distribution
+material: FreeBSD's packages and release files, the source releases of the
 open-source libraries the Darwin GUI links, and Rust crates. Apple's
 firmware stays on your Mac, where the scripts here extract it
-([details](docs/provenance.md)).
+([details](docs/sources-and-licenses.md)).
 
 Eclipse FreeBSD is the core system: the boot chain, the kernel and its
 drivers, the graphics stack and the Darwin layer. It doesn't come with or
@@ -106,7 +119,7 @@ whichever compositor you use.
 | `reference/` | World of Warcraft notes, for reference |
 | `docs/` | How it works and how to install it |
 
-## Getting started
+## How to install
 
 Installing needs the Mac, a second computer running FreeBSD, and a USB-C
 cable between them. The second computer builds everything and drives the
@@ -121,33 +134,22 @@ Mac through m1n1's USB proxy until FreeBSD runs on the SSD.
 On the M5 itself, the kernel and its modules build in about six minutes,
 Darling in about twenty, and Mesa in a few.
 
-## Getting the repository
-
-The repository is a few gigabytes, almost all of it the imported source
-trees. To fetch only part of it:
+## Cloning the repository
 
 ```sh
-git clone --filter=blob:none --sparse <url> eclipse-freebsd
-cd eclipse-freebsd
-git sparse-checkout set boot freebsd/src tools docs system
+git clone https://github.com/bjthompson805/eclipse-freebsd.git
 ```
 
-## Documentation
-
-- [docs/install.md](docs/install.md): installing, from an empty Mac to the desktop
-- [docs/building.md](docs/building.md): building each part
-- [docs/hardware.md](docs/hardware.md): every device, its driver and status
-- [docs/boot.md](docs/boot.md): the boot chain in detail
-- [docs/darwin.md](docs/darwin.md): the Darwin layer
-- [docs/porting.md](docs/porting.md): how the M5 was brought up, for the next Mac
-- [docs/roadmap.md](docs/roadmap.md): what is still open
-- [docs/provenance.md](docs/provenance.md): where each source tree came from, and its license
+The repository is a few gigabytes, almost all of it the imported source
+trees, so the first clone takes a while. A plain clone is what the guides
+assume. Git can also fetch only part of a repository (a sparse checkout)
+if you really want that, but nothing here needs it.
 
 ## License
 
 Eclipse FreeBSD's own files are under the BSD 2-Clause license
 ([LICENSE](LICENSE)). Each imported source tree keeps its own license; see
-[docs/provenance.md](docs/provenance.md).
+[docs/sources-and-licenses.md](docs/sources-and-licenses.md).
 
 ## Thanks
 
