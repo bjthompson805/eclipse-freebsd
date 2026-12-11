@@ -94,7 +94,9 @@
 #define	PKT_TYPE_RX		0x12
 #define	PKT_MAX			0x800
 
+/* Bits 7-6 are the HID report type (input 0, output 1, feature 2), 5-0 the request. */
 #define	MSG_FLAGS_REPORT	0x00
+#define	MSG_FLAGS_OUTPUT	0x40	/* output report: set (keyboard LEDs) */
 #define	MSG_FLAGS_CONTROL	0x80	/* feature report: set */
 #define	MSG_FLAGS_GET_FEATURE	0x81	/* feature report: get */
 #define	MSG_FLAGS_GROUP		0xffc0	/* report type, and the unk byte */
@@ -204,12 +206,21 @@ struct apple_mtp_softc {
 	size_t			gpio_req_len;
 	struct task		gpio_task;	/* carries out gpio_req */
 	struct task		tp_task;	/* trackpad bring-up */
+	/* The latest keyboard output report (LEDs), sent by led_task. */
+	uint8_t			led_rep[8];
+	size_t			led_rep_len;
+	uint8_t			led_iface;
+	struct task		led_task;
+	u_int			led_reports;	/* sent and acked */
+	u_int			led_errors;
 	eventhandler_tag	mountroot_tag;
 	u_long			reports;	/* input reports delivered */
 	struct mtp_iface	ifaces[MTP_MAX_IFACES];
 	uint8_t			pkt[PKT_HDR_LEN + PKT_MAX + 4];
 	struct mtp_report	rep;		/* handed to hidbus unlocked */
 };
+
+static void	mtp_led_task(void *arg, int pending);
 
 #define	DC_RD4(sc, o)		(*(volatile uint32_t *)((sc)->dc + (o)))
 #define	DC_WR4(sc, o, v)	(*(volatile uint32_t *)((sc)->dc + (o)) = (v))
@@ -596,8 +607,12 @@ mtp_packet(struct apple_mtp_softc *sc, uint8_t iface, uint8_t *p, size_t len)
 	p += 8;
 	ifc = &sc->ifaces[iface];
 
-	if ((flags & MSG_FLAGS_GROUP) == MSG_FLAGS_CONTROL) {
-		/* The ack of our command; a get-report reply follows its id. */
+	if ((flags & MSG_FLAGS_GROUP) == MSG_FLAGS_CONTROL ||
+	    (flags & MSG_FLAGS_GROUP) == MSG_FLAGS_OUTPUT) {
+		/*
+		 * The ack of our command, with the flags it was sent with; a
+		 * get-report reply follows its id.
+		 */
 		if (!sc->ctl_pending || iface != sc->ctl_iface)
 			return;
 		sc->ctl_retcode = le32dec(p - 4);
@@ -1121,7 +1136,7 @@ apple_mtp_add_hid(struct apple_mtp_softc *sc, struct mtp_iface *ifc)
 	ifc->hw.idVendor = 0x05ac;
 	ifc->hw.idProduct = ifc->id;
 	ifc->hw.rdescsize = ifc->rdesc_len;
-	/* Writes (keyboard LEDs) become set_report, which we ignore. */
+	/* Writes (keyboard LEDs) become set_report: apple_mtp_set_report. */
 	hid_add_dynamic_quirk(&ifc->hw, HQ_NOWRITE);
 	/*
 	 * m1n1 sets hid-country-code from the ADT keyboard layout. Only an
@@ -1290,6 +1305,16 @@ apple_mtp_attach(device_t dev)
 	SYSCTL_ADD_ULONG(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO, "reports",
 	    CTLFLAG_RD, &sc->reports, "Input reports delivered");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "led_reports", CTLFLAG_RD, &sc->led_reports, 0,
+	    "Keyboard LED reports the firmware acked");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "led_errors", CTLFLAG_RD, &sc->led_errors, 0,
+	    "Keyboard LED reports that failed");
+	/* Before the children attach: hkbd sets the LEDs as it does. */
+	TASK_INIT(&sc->led_task, 0, mtp_led_task, sc);
 	callout_reset(&sc->poll, MTP_POLL, mtp_poll, sc);
 	error = mtp_irq_setup(sc);
 	if (error != 0)
@@ -1400,11 +1425,66 @@ apple_mtp_get_rdesc(device_t dev, device_t child, void *buf, hid_size_t len)
 	return (0);
 }
 
+/*
+ * Send the latest keyboard output report. A sleepable task, because mtp_cmd
+ * waits for the ack and hkbd sets the LEDs from contexts that must not
+ * sleep (the console's key handling runs in a software interrupt). Only the
+ * newest report matters, so one that arrives meanwhile replaces it.
+ */
+static void
+mtp_led_task(void *arg, int pending)
+{
+	struct apple_mtp_softc *sc = arg;
+	uint8_t rep[sizeof(sc->led_rep)], iface;
+	size_t len;
+	int error;
+
+	mtx_lock(&sc->mtx);
+	len = sc->led_rep_len;
+	iface = sc->led_iface;
+	memcpy(rep, sc->led_rep, len);
+	sc->led_rep_len = 0;
+	mtx_unlock(&sc->mtx);
+	if (len == 0)
+		return;
+	error = mtp_cmd(sc, iface, MSG_FLAGS_OUTPUT, rep, len, NULL, NULL);
+	if (error == 0)
+		sc->led_reports++;
+	else {
+		sc->led_errors++;
+		device_printf(sc->dev, "keyboard LED report %#x: %d\n",
+		    rep[0], error);
+	}
+}
+
+/*
+ * HQ_NOWRITE routes hidbus writes here as output reports: the keyboard's
+ * LEDs (caps lock), set_report with the report ID first, as Linux's
+ * dockchannel-hid does (report type output, request set).
+ */
 static int
 apple_mtp_set_report(device_t dev, device_t child, const void *buf,
     hid_size_t len, uint8_t type, uint8_t id)
 {
-	return (0);	/* XXX keyboard LEDs/backlight: not wired up yet */
+	struct apple_mtp_softc *sc = device_get_softc(dev);
+	struct mtp_iface *ifc = mtp_iface_by_hidbus(dev, child);
+
+	size_t off;
+
+	if (type != HID_OUTPUT_REPORT || strcmp(ifc->name, "keyboard") != 0)
+		return (0);
+	/* The firmware takes the report number first, 0 for none. */
+	off = id == 0 ? 1 : 0;
+	if (len == 0 || off + len > sizeof(sc->led_rep))
+		return (EINVAL);
+	mtx_lock(&sc->mtx);
+	sc->led_rep[0] = 0;
+	memcpy(sc->led_rep + off, buf, len);
+	sc->led_rep_len = off + len;
+	sc->led_iface = ifc->id;
+	mtx_unlock(&sc->mtx);
+	taskqueue_enqueue(taskqueue_thread, &sc->led_task);
+	return (0);
 }
 
 static int

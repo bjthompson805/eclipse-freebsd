@@ -18,7 +18,7 @@ under m1n1's hypervisor.
 | Internal SSD | `apple_ans` (ANS2 NVMe) | Works; reads about 3.5 GB/s; ZFS root |
 | Display | `appledrm` (DCP) | Built-in panel, with backlight; `drm_panic` draws panics over the desktop |
 | GPU | `apple_agx` (firmware interface), `agxdrm` (drm/asahi UAPI) | Vulkan (Honeykrisp) and OpenGL (asahi) |
-| Keyboard | `apple_mtp` | Works, also in U-Boot and at the loader prompt |
+| Keyboard | `apple_mtp` | Works, with the caps lock LED; also in U-Boot and at the loader prompt |
 | Trackpad | `apple_mtp`, `hmt` | Multitouch through libinput; haptic click |
 | Keyboard backlight | `apple_fpwm`, `pwm_leds` | Works, through `backlight(8)` |
 | Wi-Fi | `apple_n1` (N1 "Centauri") | WPA2-PSK, scans and joins, as `n1w0` |
