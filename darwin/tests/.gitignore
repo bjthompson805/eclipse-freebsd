@@ -43,6 +43,8 @@ throwlog.dylib
 cstest
 cstest-unsigned
 attrtest
+galtest
+kqwltest
 httpstest
 pathtest
 drmtest

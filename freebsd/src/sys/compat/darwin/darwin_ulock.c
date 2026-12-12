@@ -329,8 +329,9 @@ out_locked:
 	sx_xunlock(&b->lock);
 	ulk_release(&key);
 munge:
+	/* -errno as the result: in Darwin's numbering (EOWNERDEAD is 105) */
 	if ((flags & ULF_NO_ERRNO) && ret != 0) {
-		retval = -ret;
+		retval = -darwin_errno(ret);
 		ret = 0;
 	}
 	td->td_retval[0] = retval;
@@ -456,8 +457,9 @@ out_locked:
 	ulk_release(&key);
 munge:
 	td->td_retval[0] = 0;
+	/* -errno as the result: in Darwin's numbering */
 	if ((flags & ULF_NO_ERRNO) && ret != 0) {
-		td->td_retval[0] = -ret;
+		td->td_retval[0] = -darwin_errno(ret);
 		ret = 0;
 	}
 	return (ret);

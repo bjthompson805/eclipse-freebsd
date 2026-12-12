@@ -80,8 +80,23 @@ Kernel and system-call work, as programs need it:
 - `mach.ko` leaks about two pages and two kalloc blocks per unload.
 - Real ICU data (Apple's, or built from ICU's source) instead of the ICU
   78.1 stand-in.
-- arm64e programs would need pointer-authentication keys per process; not
-  planned.
+- Apple's own userland (arm64e): `darwin.ko` runs arm64e programs (FreeBSD's
+  per-process PAC keys, Top Byte Ignore for Darwin processes), and Apple's
+  real dyld with the macOS 27.2.1 recovery image's shared cache, mapped
+  privately (`DYLD_SHARED_REGION=private`), runs Apple's `/bin/echo`,
+  `uname` and `date` in a chroot at `/compat/macos` (Mach vouchers are in
+  `mach.ko`'s `mach_voucher.c`). `ls` works but reports `getattrlistbulk`'s
+  ENOTSUP. CoreFoundation programs (`sw_vers`, `plutil`) stop in
+  libdispatch's start: it needs the kevent workqueue (`WORKQ_FEATURE_KEVENT`)
+  or workloops (`WORKQ_FEATURE_WORKLOOP`, `kevent_id`), which `darwin.ko`
+  doesn't have. Toward Safari after that: the shared region calls (294, 536)
+  and `map_with_linking_np` (550), `getattrlistbulk`,
+  Sandbox's `__mac_syscall`s, the newer `mach_vm` routines (4820 and up),
+  memory-entry objects in `mach_vm_map`, then Apple's launchd and XPC.
+- The generated `mach_vm` MIG stubs (protect, inherit, remap,
+  make_memory_entry) declare `vm_prot_t`/`vm_inherit_t` fields with FreeBSD's
+  one-byte types, where Darwin's are `int`: those requests from Darwin don't
+  match their size checks.
 
 ## The system
 

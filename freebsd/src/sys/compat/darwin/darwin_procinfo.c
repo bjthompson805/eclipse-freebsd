@@ -18,7 +18,8 @@
  * or else SRUN (what xnu's p_stat holds for a live process); the unique id
  * is the start time in microseconds since boot times 100000 plus the pid
  * (stable for a process, different for a reused pid), p_idversion its low
- * 32 bits; p_uuid (the executable's LC_UUID) is zero; e_tdev is FreeBSD's
+ * 32 bits, never 0 (mach.ko's mach_proc_uniqueid/idversion, which audit
+ * tokens carry too); p_uuid (the executable's LC_UUID) is zero; e_tdev is FreeBSD's
  * tty dev_t, NODEV without a tty; pbi_name is p_comm; pbi_pjobc is 0.
  */
 
@@ -181,16 +182,12 @@ struct darwin_pinfo {
 	struct darwin_proc_uniqidentifierinfo	uniq;
 };
 
+/* mach.ko's, which audit tokens carry too (val[7]) */
 static uint64_t
 darwin_uniqueid(struct proc *p)
 {
-	struct timeval tv;
 
-	if (p == NULL)
-		return (0);
-	tv = p->p_stats->p_start;
-	return (((uint64_t)tv.tv_sec * 1000000 + tv.tv_usec) * 100000 +
-	    (uint64_t)p->p_pid);
+	return (mach_proc_uniqueid(p));
 }
 
 /* proctree_lock held shared, p locked */
@@ -274,7 +271,7 @@ darwin_pinfo_fill(struct proc *p, struct darwin_pinfo *pi)
 
 	pi->uniq.p_uniqueid = darwin_uniqueid(p);
 	pi->uniq.p_puniqueid = darwin_uniqueid(p->p_pptr);
-	pi->uniq.p_idversion = (int32_t)pi->uniq.p_uniqueid;
+	pi->uniq.p_idversion = mach_proc_idversion(p);
 }
 
 /* xnu: another user's process only for root (PRIV_GLOBAL_PROC_INFO) */

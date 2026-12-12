@@ -24,6 +24,8 @@
 
 /* _COMM_PAGE64_BASE_ADDRESS on arm64 */
 #define	DARWIN_COMMPAGE		0x0000000FFFFFC000UL
+/* _COMM_PAGE64_RO_ADDRESS: the read-only commpage (layout version 1) */
+#define	DARWIN_COMMPAGE_RO	0x0000000FFFFF4000UL
 
 struct image_params;
 struct proc;
@@ -76,6 +78,7 @@ int	darwin_csops(struct thread *, void *);
 int	darwin_chmod_extended(struct thread *, void *);
 int	darwin_fchmod_extended(struct thread *, void *);
 int	darwin_csops_audittoken(struct thread *, void *);
+int	darwin_mac_syscall(struct thread *, void *);
 int	darwin_csrctl(struct thread *, void *);
 int	darwin_gethostuuid(struct thread *, void *);
 int	darwin_shm_open(struct thread *, void *);
@@ -89,7 +92,13 @@ int	darwin_sem_trywait(struct thread *, void *);
 int	darwin_sem_post(struct thread *, void *);
 bool	darwin_psem_busy(void);
 int	darwin_fsgetpath(struct thread *, void *);
+int	darwin_getattrlistbulk(struct thread *, void *);
+int	darwin_atfd(int fd);
+uint32_t darwin_mntflags(uint64_t f);
+/* darwin_getattr.c: getattrlist */
 int	darwin_getattrlist(struct thread *, void *);
+int	darwin_fgetattrlist(struct thread *, void *);
+int	darwin_getattrlistat(struct thread *, void *);
 /* darwin_setattr.c: file flags and setattrlist */
 uint32_t darwin_flags_out(u_long flags);
 int	darwin_chflags(struct thread *, void *);
@@ -315,6 +324,12 @@ int	mach_spawn_port_actions(struct proc *p, const void *acts, int count,
 	    int proctype);
 /* mach_traps.c (mach.ko): target names the caller's own task */
 int	mach_darwin_task_is_self(mach_port_name_t target);
+/* proc_info.c (mach.ko): xnu's p_uniqueid and p_idversion */
+uint64_t mach_proc_uniqueid(struct proc *p);
+int32_t	mach_proc_idversion(struct proc *p);
+/* mach_voucher.c (mach.ko): the voucher traps */
+int	mach_darwin_host_create_mach_voucher(struct thread *, void *);
+int	mach_darwin_voucher_extract_attr_recipe(struct thread *, void *);
 /* mach_task_ident.c (mach.ko): pid_for_task */
 int	mach_darwin_pid_for_task(struct thread *, void *);
 /* mach_syscall_wire.c (mach.ko): mach_msg_overwrite_trap */

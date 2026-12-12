@@ -10,7 +10,7 @@ user-space kernel server and no virtual machine.
 | Layer | Where | What it does |
 |---|---|---|
 | `mach.ko` | `freebsd/src/sys/compat/mach`, `sys/sys/mach`, `sys/modules/mach` | Mach IPC: ports, rights, messages, port sets, tasks and threads, the clock service and semaphores. From NextBSD (CMU/OSF Mach by way of NextBSD and ravynOS), made unloadable and extended for Darwin processes |
-| `darwin.ko` | `freebsd/src/sys/compat/darwin`, `sys/modules/darwin` | The Mach-O image activator (thin and universal arm64), Darwin's arm64 syscall ABI (`svc #0x80`, the number in x16, BSD calls ≥ 0, Mach traps < 0), Darwin errno, the commpage, `/compat/darwin` as the root Darwin programs see, the kernel side of libpthread (`bsdthread_*`, `ulock`, psynch, workqueues, `kevent_qos`), signals and Mach exceptions, and translations where structures differ (termios, statfs, sockets, sysctl) |
+| `darwin.ko` | `freebsd/src/sys/compat/darwin`, `sys/modules/darwin` | The Mach-O image activator (thin and universal, arm64 and arm64e), Darwin's arm64 syscall ABI (`svc #0x80`, the number in x16, BSD calls ≥ 0, Mach traps < 0), Darwin errno, the commpage, `/compat/darwin` as the root Darwin programs see, the kernel side of libpthread (`bsdthread_*`, `ulock`, psynch, workqueues, `kevent_qos`), signals and Mach exceptions, and translations where structures differ (termios, statfs, sockets, sysctl) |
 | Kernel hooks | `sys/arm64/arm64/trap.c`, `sys/kern/kern_event.c`, `sys/arm64/conf/GENERIC-MACH` | The `svc` immediate check, `EVFILT_MACHPORT`, `SV_ABI_DARWIN` |
 | Apple's userland | `darwin/darling` | dyld, libSystem, Libc, libmalloc, libdispatch, objc4, CoreFoundation, launchd, built by Darling's build system with `DARLING_NATIVE_KERNEL` |
 | Frameworks | `darwin/darling` | Foundation, AppKit (Cocotron, with windows and input through any Wayland compositor; tested on Hyprland), CoreAudio (through PulseAudio), IOKit, Security (keychain, TLS), CFNetwork, ImageIO |
@@ -88,7 +88,7 @@ a pass count. On the reference Mac every test passes:
 |---|---|
 | Mach IPC, threads, signals | `semtest` 41, `thrtest` 13, `sigtest` 10, `psynchtest` 7, `porttest` 44, `thractest` 25, `exctest` 10, `timertest` 18, `psemtest` 19 |
 | libdispatch, kqueue | `disptest` 7, `kqdeftest` 14, `kqporttest` 21, `kqusertest` 13 |
-| System calls | `sysctltest` 35, `ioctltest` 33, `fstest` 20, `proctest` 49, `socktest` 42, `spawntest` 15, `procinfotest` 25, `attrtest` 28, `audittest` 9 (14 as root), `shmtest` 10, `sptest` 10 |
+| System calls | `sysctltest` 35, `ioctltest` 33, `fstest` 20, `proctest` 49, `socktest` 42, `spawntest` 15, `procinfotest` 25, `attrtest` 28, `galtest` 49, `audittest` 9 (14 as root), `shmtest` 10, `sptest` 10 |
 | Foundation, networking | `foundtest` 10, `wltest` 13, `tlstest` 33, `httpstest` 3, `cstest` 20 |
 | GUI, input, audio, images | `guitest` 4, `inputtest` 7, `audiotest` 6, `imgtest` 7 |
 | Metal | `mtltest` 136 (compute, render, textures and views, indirect draws, indirect command buffers, scratch) |

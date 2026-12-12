@@ -1,7 +1,7 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Mach-O image activator: runs arm64 macOS executables (thin or universal)
+ * Mach-O image activator: runs arm64 and arm64e macOS executables (thin or universal)
  * under darwin_sysvec. Modelled on imgact_aout.c / imgact_elf.c.
  *
  * The executable's segments are mapped at their addresses, then the dynamic
@@ -82,14 +82,19 @@ macho_read(struct macho_image *mi, void *buf, size_t len, off_t off)
 }
 
 /*
- * A universal file: pick the plain arm64 slice. arm64e (pointer
- * authentication ABI) is not supported.
+ * A universal file: pick the plain arm64 slice, or else the arm64e one.
+ * Darling's userland is arm64; Apple's own binaries (dyld, the shared cache's
+ * clients) ship arm64e only, next to x86_64. arm64e code needs nothing from
+ * the loader: its pointer-authentication keys are FreeBSD's per-process user
+ * keys (arm64/ptrauth.c), the same for every thread and new at each exec,
+ * which is what xnu's arm64e ABI expects of a process.
  */
 static int
 macho_pick_slice(struct macho_image *mi)
 {
 	const struct macho_fat_header *fh;
 	uint32_t magic, n, i, cputype, sub;
+	uint64_t e_off = 0, e_size = 0;
 	bool fat64, saw_arm64e = false;
 	size_t esz;
 
@@ -125,19 +130,27 @@ macho_pick_slice(struct macho_image *mi)
 		}
 		if (cputype != MACHO_CPU_TYPE_ARM64)
 			continue;
-		if ((sub & MACHO_CPU_SUBTYPE_MASK) == MACHO_CPU_SUBTYPE_ARM64E) {
-			saw_arm64e = true;
-			continue;
-		}
 		if (off + size > (uint64_t)mi->imgp->attr->va_size ||
 		    (off & PAGE_MASK) != 0)
 			return (ENOEXEC);
+		if ((sub & MACHO_CPU_SUBTYPE_MASK) == MACHO_CPU_SUBTYPE_ARM64E) {
+			if (!saw_arm64e) {
+				saw_arm64e = true;
+				e_off = off;
+				e_size = size;
+			}
+			continue;
+		}
 		mi->slice_off = off;
 		mi->slice_size = size;
 		return (0);
 	}
-	uprintf("Mach-O: no arm64 slice%s\n",
-	    saw_arm64e ? " (only arm64e, which is not supported)" : "");
+	if (saw_arm64e) {
+		mi->slice_off = e_off;
+		mi->slice_size = e_size;
+		return (0);
+	}
+	uprintf("Mach-O: no arm64 or arm64e slice\n");
 	return (ENOEXEC);
 }
 
@@ -170,9 +183,7 @@ macho_load_headers(struct macho_image *mi, uint32_t filetype)
 	} else
 		return (-1);
 
-	if (mi->mh.cputype != MACHO_CPU_TYPE_ARM64 ||
-	    (mi->mh.cpusubtype & MACHO_CPU_SUBTYPE_MASK) ==
-	    MACHO_CPU_SUBTYPE_ARM64E) {
+	if (mi->mh.cputype != MACHO_CPU_TYPE_ARM64) {
 		uprintf("Mach-O: not an arm64 image\n");
 		return (ENOEXEC);
 	}

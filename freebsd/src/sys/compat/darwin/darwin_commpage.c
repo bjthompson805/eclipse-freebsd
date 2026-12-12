@@ -42,14 +42,20 @@
 #define	CP_USER_PAGE_SHIFT_32	0x024	/* uint8_t */
 #define	CP_USER_PAGE_SHIFT_64	0x025	/* uint8_t */
 #define	CP_CACHE_LINESIZE	0x026	/* uint16_t */
+#define	CP_CPU_CLUSTERS		0x02F	/* uint8_t */
 #define	CP_ACTIVE_CPUS		0x034	/* uint8_t */
 #define	CP_PHYSICAL_CPUS	0x035	/* uint8_t */
 #define	CP_LOGICAL_CPUS		0x036	/* uint8_t */
 #define	CP_KERNEL_PAGE_SHIFT	0x037	/* uint8_t */
 #define	CP_MEMORY_SIZE		0x038	/* uint64_t */
+#define	CP_CPUFAMILY		0x080	/* uint32_t */
 #define	CP_TIMEBASE_OFFSET	0x088	/* uint64_t */
 #define	CP_USER_TIMEBASE	0x090	/* uint8_t */
 #define	CP_CONT_HWCLOCK		0x091	/* uint8_t */
+#define	CP_CPU_TO_CLUSTER	0x200	/* uint8_t[256]: CPU number -> cluster */
+
+/* hw.cpufamily as darwin_sysctl.c reports it (measured on macOS) */
+#define	DARWIN_CPUFAMILY	492472296
 
 #define	CP_VERSION_3		3
 #define	USER_TIMEBASE_SPEC	1
@@ -115,6 +121,34 @@ darwin_cpu_capabilities(void)
 #define	CP32(off, v)	(*(uint32_t *)(darwin_commpage_kva + (off)) = (v))
 #define	CP64(off, v)	(*(uint64_t *)(darwin_commpage_kva + (off)) = (v))
 
+/*
+ * CPU clusters: the cluster count and each CPU's cluster, as xnu publishes
+ * them (commpage_populate: _COMM_PAGE_CPU_CLUSTERS, _COMM_PAGE_CPU_TO_CLUSTER).
+ * Apple's CPUs carry the cluster in MPIDR_EL1's Aff1 and Aff2 (Aff0 is the
+ * core within it); clusters are numbered in order of first appearance.
+ * libmalloc sizes its per-cluster magazines and xzone slots by the count:
+ * with 0 they are empty arrays that its first allocation indexes past.
+ */
+static int
+darwin_commpage_clusters(void)
+{
+	uint32_t ids[32], c;
+	int i, j, n = 0;
+
+	CPU_FOREACH(i) {
+		c = (PCPU_GET_MPIDR(pcpu_find(i)) >> 8) & 0xffff;
+		for (j = 0; j < n && ids[j] != c; j++)
+			;
+		if (j == n && n < nitems(ids))
+			ids[n++] = c;
+		else if (j == n)
+			j = n - 1;	/* more clusters than tracked: share the last */
+		if (i < 256)
+			CP8(CP_CPU_TO_CLUSTER + i, j);
+	}
+	return (n);
+}
+
 static void
 darwin_commpage_fill(void)
 {
@@ -135,6 +169,8 @@ darwin_commpage_fill(void)
 	CP8(CP_PHYSICAL_CPUS, cpus);
 	CP8(CP_LOGICAL_CPUS, cpus);
 	CP8(CP_KERNEL_PAGE_SHIFT, PAGE_SHIFT);
+	CP8(CP_CPU_CLUSTERS, MIN(darwin_commpage_clusters(), 255));
+	CP32(CP_CPUFAMILY, DARWIN_CPUFAMILY);
 	CP64(CP_MEMORY_SIZE, ptoa((uint64_t)physmem));
 	/* mach_absolute_time() = CNTVCT_EL0 + 0, read in userland. */
 	CP64(CP_TIMEBASE_OFFSET, 0);
@@ -177,19 +213,31 @@ darwin_commpage_fini(void)
 	}
 }
 
-/* Maps the commpage read-only into a new Darwin address space. */
+/*
+ * Maps the commpage read-only into a new Darwin address space, at
+ * _COMM_PAGE64_BASE_ADDRESS and again at _COMM_PAGE64_RO_ADDRESS. Since
+ * layout version 1 (cpu_capabilities.h), xnu moves a few fields to a second,
+ * read-only page (the page shifts at 0x24, 0x25 and 0x37, _COMM_PAGE_DEV_FIRM
+ * at 0x84); their offsets are the legacy ones of the main page, and where
+ * xnu has no separate page, _get_commpage_ro_address() is the main page
+ * itself. Current libsyscall reads them there (mach_init's kernel page
+ * shift), so the same page serves both addresses.
+ */
 int
 darwin_commpage_map(vm_map_t map)
 {
-	int rv;
+	static const vm_offset_t addrs[] = { DARWIN_COMMPAGE, DARWIN_COMMPAGE_RO };
+	int i, rv;
 
-	vm_object_reference(darwin_commpage_obj);
-	rv = vm_map_fixed(map, darwin_commpage_obj, 0, DARWIN_COMMPAGE,
-	    PAGE_SIZE, VM_PROT_READ, VM_PROT_READ,
-	    MAP_INHERIT_SHARE | MAP_ACC_NO_CHARGE);
-	if (rv != KERN_SUCCESS) {
-		vm_object_deallocate(darwin_commpage_obj);
-		return (vm_mmap_to_errno(rv));
+	for (i = 0; i < nitems(addrs); i++) {
+		vm_object_reference(darwin_commpage_obj);
+		rv = vm_map_fixed(map, darwin_commpage_obj, 0, addrs[i],
+		    PAGE_SIZE, VM_PROT_READ, VM_PROT_READ,
+		    MAP_INHERIT_SHARE | MAP_ACC_NO_CHARGE);
+		if (rv != KERN_SUCCESS) {
+			vm_object_deallocate(darwin_commpage_obj);
+			return (vm_mmap_to_errno(rv));
+		}
 	}
 	return (0);
 }

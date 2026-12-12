@@ -4,6 +4,7 @@ KMOD=	darwin
 SRCS=	darwin_commpage.c \
 	darwin_cs.c \
 	darwin_file.c \
+	darwin_getattr.c \
 	darwin_ioctl.c \
 	darwin_kevent.c \
 	darwin_proc.c \

@@ -26,7 +26,8 @@
  *  - The signature is copied per exec, not cached on the vnode; at most
  *    16 MiB.
  *  - CS_OPS_CLEAR_LV is EPERM: entitlements aren't parsed.
- *  - The pid version in audit tokens is 0 (FreeBSD has no p_idversion).
+ *  - The pid version in audit tokens is mach.ko's stand-in for xnu's
+ *    p_idversion (mach_proc_idversion: FreeBSD has none).
  */
 
 #include <sys/param.h>
@@ -556,7 +557,7 @@ darwin_cs_exec_flags(uint32_t oldflags, const struct darwin_csblob *cs)
  * csops_internal. pid 0 is the caller; ops other than the read-only ones
  * need the caller itself or root (EPERM); a pid that doesn't exist is
  * ESRCH. csops_audittoken also checks the token against the process:
- * val[5] the pid, val[7] the pid version (0 here).
+ * val[5] the pid, val[7] the pid version (mach.ko's mach_proc_idversion).
  */
 #define	D_CS_OPS_STATUS			0
 #define	D_CS_OPS_MARKINVALID		1
@@ -641,7 +642,8 @@ darwin_csops_internal(struct thread *td, pid_t pid, int ops, void *uaddr,
 	if (utoken != NULL) {
 		if ((error = copyin(utoken, token, sizeof(token))) != 0)
 			goto out;
-		if (token[5] != (uint32_t)pid || token[7] != 0) {
+		if (token[5] != (uint32_t)pid ||
+		    token[7] != (uint32_t)mach_proc_idversion(p)) {
 			error = ESRCH;
 			goto out;
 		}
@@ -787,4 +789,48 @@ darwin_csops_audittoken(struct thread *td, void *argp)
 		return (EINVAL);
 	return (darwin_csops_internal(td, (pid_t)a[0], (int)a[1],
 	    (void *)a[2], (size_t)a[3], (void *)a[4]));
+}
+
+/*
+ * __mac_syscall(policy, call, arg): a call into a MAC policy by name. AMFI
+ * and Sandbox are closed source; what is answered here is read from their
+ * callers (dyld-1378, and its own copy of the libsystem_kernel wrapper).
+ *
+ * AMFI's call 90 is amfi_check_dyld_policy_self(input, &output): arg points
+ * at { uint64_t input_flags; uint64_t *output_flags; } and AMFI stores the
+ * output flags through the second member. The answer here is what AMFI gives
+ * when it is permissive (development Macs): dyld may honor DYLD_* paths and
+ * printing, @-paths, fallback paths, interposing, insertion failures, and a
+ * custom or private shared cache (DYLD_SHARED_REGION=private, which is how
+ * Apple's own shared cache runs here). Not granted: libSystem override.
+ *
+ * Any other policy or call: ENOPOLICY, xnu's answer when no policy of that
+ * name is registered (mac_base.c); logged with compat.darwin.debug.
+ */
+#define	D_ENOPOLICY			DARWIN_ERRNO(103)
+#define	AMFI_CHECK_DYLD_POLICY_SELF	90
+#define	AMFI_DYLD_OUTPUT_PERMISSIVE	0x1ff	/* bits 0-8, dyld's enum */
+
+int
+darwin_mac_syscall(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	char policy[32];
+	int call = (int)a[1], error;
+
+	error = copyinstr((void *)a[0], policy, sizeof(policy), NULL);
+	if (error != 0)
+		return (error == ENAMETOOLONG ? D_ENOPOLICY : error);
+	if (strcmp(policy, "AMFI") == 0 &&
+	    call == AMFI_CHECK_DYLD_POLICY_SELF) {
+		uint64_t args[2], out = AMFI_DYLD_OUTPUT_PERMISSIVE;
+
+		error = copyin((void *)a[2], args, sizeof(args));
+		if (error != 0)
+			return (error);
+		return (copyout(&out, (void *)(uintptr_t)args[1], sizeof(out)));
+	}
+	DARWIN_DPRINTF("pid %d: __mac_syscall(\"%s\", %d) not supported\n",
+	    td->td_proc->p_pid, policy, call);
+	return (D_ENOPOLICY);
 }

@@ -105,7 +105,7 @@ darwin_oflags_out(int r)
 	return (f);
 }
 
-static int
+int
 darwin_atfd(int fd)
 {
 
@@ -594,12 +594,24 @@ darwin_fcntl(struct thread *td, void *argp)
 	case D_F_GETNOSIGPIPE:
 		td->td_retval[0] = 0;
 		return (0);
-	case D_F_ADDFILESIGS_RETURN:
+	case D_F_ADDFILESIGS_RETURN: {
 		/*
-		 * The argument is a fsignatures_t whose fs_file_start becomes
-		 * the end of the signed range: say everything is covered.
+		 * The argument is a fsignatures_t whose first member,
+		 * fs_file_start (an off_t), xnu overwrites with the end of the
+		 * signed range (the blob's csb_end_offset, a file offset).
+		 * Signatures are not checked here: say the whole file is
+		 * covered. Current dyld refuses a shared cache, or a dylib,
+		 * whose signed range stops short of its code signature.
 		 */
-		return (0);
+		struct stat sb;
+		off_t end;
+
+		error = kern_fstat(td, fd, &sb);
+		if (error != 0)
+			return (error);
+		end = sb.st_size;
+		return (copyout(&end, (void *)arg, sizeof(end)));
+	}
 	default:
 		DARWIN_DPRINTF("pid %d: fcntl cmd %d not supported\n",
 		    td->td_proc->p_pid, cmd);
@@ -881,15 +893,14 @@ darwin_csrctl(struct thread *td __unused, void *args __unused)
 }
 
 /*
- * getattrlist(path, alist, buf, size, options), and for now fgetattrlist,
- * getattrlistat and getattrlistbulk: not supported yet. ENOTSUP is what
- * Libc's callers handle: realpath() falls back to lstat(), fts (ls, rm,
- * find) to readdir() when the first getattrlistbulk fails, df only warns.
- * (xnu itself answers getattrlistbulk on every file system; implementing
- * the attribute lists is pending.)
+ * getattrlistbulk(dirfd, alist, buf, size, options): not supported yet
+ * (getattrlist, fgetattrlist and getattrlistat are in darwin_getattr.c).
+ * ENOTSUP is what Libc's callers handle: fts (ls, rm, find) falls back to
+ * readdir() when the first getattrlistbulk fails. (xnu itself answers it
+ * on every file system.)
  */
 int
-darwin_getattrlist(struct thread *td __unused, void *args __unused)
+darwin_getattrlistbulk(struct thread *td __unused, void *args __unused)
 {
 
 	return (ENOTSUP);
@@ -1319,7 +1330,7 @@ CTASSERT(offsetof(struct darwin_statfs64, f_mntfromname) == 1112);
  * its DONTBROWSE, ...) and is dropped. FreeBSD has no MNT_NODEV, so it is
  * never set (my choice, not inferred).
  */
-static uint32_t
+uint32_t
 darwin_mntflags(uint64_t f)
 {
 	uint32_t r;

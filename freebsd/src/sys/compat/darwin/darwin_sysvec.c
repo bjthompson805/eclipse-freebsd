@@ -316,6 +316,41 @@ darwin_fixup(uintptr_t *stack_base __unused, struct image_params *imgp __unused)
 	return (0);
 }
 
+/*
+ * Top Byte Ignore for user data addresses, as xnu sets it for every process
+ * (TCR_EL1_BASE in osfmk/arm64/proc_reg.h: TCR_TBI0_TOPBYTE_IGNORED, with
+ * TCR_TBID0_TBI_DATA_ONLY on PAC hardware). exec_setregs() turns it on only
+ * for FreeBSD binaries new enough by p_osrel, which a Mach-O image doesn't
+ * have. arm64e code needs it: with TBI the data keys' PAC leaves the top
+ * byte alone, and libobjc keeps a flag there in signed pointers
+ * (class_data_bits_t's FAST_IS_RW_POINTER, bit 63).
+ *
+ * TBID0 (TBI for data only) is not set: FreeBSD switches only the fields in
+ * MD_TCR_FIELDS (TBI0) per process. Without it, code pointers' PAC also
+ * leaves the top byte alone; signing and authenticating agree within the
+ * process, so only the PAC's width differs from macOS.
+ */
+static void
+darwin_exec_tbi(struct thread *td)
+{
+	uint64_t tcr, asid;
+
+	td->td_proc->p_md.md_tcr = TCR_TBI0;
+	tcr = READ_SPECIALREG(tcr_el1);
+	if ((tcr & MD_TCR_FIELDS) == TCR_TBI0)
+		return;
+	tcr = (tcr & ~MD_TCR_FIELDS) | TCR_TBI0;
+	WRITE_SPECIALREG(tcr_el1, tcr);
+	isb();
+	/* TCR_EL1.TBI0 may be cached in the TLB (as exec_setregs()) */
+	asid = READ_SPECIALREG(ttbr0_el1) & TTBR_ASID_MASK;
+	__asm __volatile(
+	    "tlbi aside1is, %0		\n"
+	    "dsb ish			\n"
+	    "isb			\n"
+	    : : "r" (asid));
+}
+
 static void
 darwin_exec_setregs(struct thread *td, struct image_params *imgp,
     uintptr_t stack)
@@ -323,6 +358,7 @@ darwin_exec_setregs(struct thread *td, struct image_params *imgp,
 	struct trapframe *tf = td->td_frame;
 
 	exec_setregs(td, imgp, stack);
+	darwin_exec_tbi(td);
 	tf->tf_x[0] = 0;
 	tf->tf_lr = 0;
 	if (imgp->reloc_base == 0) {
@@ -408,6 +444,167 @@ darwin_thread_selfid(struct thread *td, void *args __unused)
 
 	td->td_retval[0] = td->td_tid;
 	return (0);
+}
+
+/*
+ * mach_msg2_trap (-47): the mach_msg of current libsyscall (macOS 13 on),
+ * served by mach.ko's mach_msg_overwrite_trap. xnu's osfmk/ipc/mach_msg.c
+ * mach_msg2_trap takes eight registers:
+ *	data, options64, bits|send_size<<32, remote|local<<32,
+ *	voucher|id<<32, desc_count|rcv_name<<32, rcv_size|priority<<32, timeout
+ * Without MACH64_MSG_VECTOR, data is the message buffer for both the send
+ * and the receive. With it, data is an array of mach_msg_vector_t: [0] the
+ * message (msgv_data, msgv_rcv_addr, msgv_send_size, msgv_rcv_size), [1]
+ * optional auxiliary data; the send count is in send_size's place, the
+ * receive count in rcv_size's.
+ *
+ * xnu builds the sent header from the registers and never reads the
+ * buffer's header slot (ipc_kmsg_get_and_inflate_from_user), nor, for a
+ * complex message, its descriptor count. mach.ko's trap reads both from the
+ * buffer, so they are written there first when they differ (my choice: the
+ * user's header slot changes, which xnu leaves alone; libsyscall's
+ * mach_msg() passes the header it read from that buffer, so they agree).
+ *
+ * Auxiliary data is not carried (mach.ko's messages have none): sent aux
+ * data is dropped (logged with compat.darwin.debug); a receiver that gives
+ * an aux buffer gets xnu's empty aux header, msgdh_size 0, as its EOF
+ * (ipc_kmsg_put_to_user). MACH64_RCV_LINEAR_VECTOR (kevent) is not handled.
+ * The 64-bit options' high bits (call-type hints, IPC policy) are dropped;
+ * the low 32 are the classic mach_msg options.
+ */
+#define	D_MACH64_MSG_VECTOR		0x0000000100000000ULL
+#define	D_MACH64_RCV_LINEAR_VECTOR	0x1000000000000000ULL
+#define	D_MACH_SEND_MSG			0x00000001
+#define	D_MACH_RCV_MSG			0x00000002
+#define	D_MACH_MSGH_BITS_COMPLEX	0x80000000U
+#define	D_MACH_SEND_INVALID_DATA	0x10000002
+#define	D_MACH_SEND_MSG_TOO_SMALL	0x10000008
+#define	D_MACH_SEND_INVALID_OPTIONS	0x10000013
+#define	D_MACH_RCV_INVALID_DATA		0x10004008
+
+struct darwin_msg_vector {
+	uint64_t	msgv_data;
+	uint64_t	msgv_rcv_addr;
+	uint32_t	msgv_send_size;
+	uint32_t	msgv_rcv_size;
+};
+
+struct darwin_msg_header {
+	uint32_t	msgh_bits;
+	uint32_t	msgh_size;
+	uint32_t	msgh_remote_port;
+	uint32_t	msgh_local_port;
+	uint32_t	msgh_voucher_port;
+	int32_t		msgh_id;
+	uint32_t	msgh_descriptor_count;	/* complex messages only */
+};
+
+static int
+darwin_mach_msg2(struct thread *td, void *argp)
+{
+	register_t *a = argp, ow[8];
+	uint64_t opt = a[1], mb_ss = a[2], mr_lp = a[3], mv_id = a[4];
+	uint64_t dc_rn = a[5], rs_pr = a[6];
+	struct darwin_msg_vector vec[2];
+	struct darwin_msg_header want, have;
+	uint64_t msg, rcv_msg, aux_rcv = 0;
+	uint32_t send_size, rcv_size, nvec = 0, aux_rcv_size = 0;
+	size_t hsize;
+	int error;
+
+	if (opt & D_MACH64_RCV_LINEAR_VECTOR) {
+		DARWIN_DPRINTF("pid %d: mach_msg2 linear vector receive not "
+		    "supported\n", td->td_proc->p_pid);
+		td->td_retval[0] = D_MACH_SEND_INVALID_OPTIONS;
+		return (0);
+	}
+	if (opt & D_MACH64_MSG_VECTOR) {
+		nvec = MAX((uint32_t)(mb_ss >> 32), (uint32_t)rs_pr);
+		if (nvec == 0 || nvec > 2) {
+			td->td_retval[0] = D_MACH_SEND_INVALID_OPTIONS;
+			return (0);
+		}
+		memset(vec, 0, sizeof(vec));
+		if (copyin((void *)a[0], vec, nvec * sizeof(vec[0])) != 0) {
+			td->td_retval[0] = D_MACH_RCV_INVALID_DATA;
+			return (0);
+		}
+		msg = vec[0].msgv_data;
+		rcv_msg = vec[0].msgv_rcv_addr != 0 ? vec[0].msgv_rcv_addr : msg;
+		send_size = vec[0].msgv_send_size;
+		rcv_size = vec[0].msgv_rcv_size;
+		if (nvec == 2) {
+			if (vec[1].msgv_send_size != 0 && (opt & D_MACH_SEND_MSG))
+				DARWIN_DPRINTF("pid %d: mach_msg2 aux data "
+				    "(%u bytes) dropped\n", td->td_proc->p_pid,
+				    vec[1].msgv_send_size);
+			aux_rcv = vec[1].msgv_rcv_addr != 0 ?
+			    vec[1].msgv_rcv_addr : vec[1].msgv_data;
+			aux_rcv_size = vec[1].msgv_rcv_size;
+		}
+	} else {
+		msg = rcv_msg = a[0];
+		send_size = (uint32_t)(mb_ss >> 32);
+		rcv_size = (uint32_t)rs_pr;
+	}
+
+	if (opt & D_MACH_SEND_MSG) {
+		want.msgh_bits = (uint32_t)mb_ss;
+		want.msgh_size = send_size;
+		want.msgh_remote_port = (uint32_t)mr_lp;
+		want.msgh_local_port = (uint32_t)(mr_lp >> 32);
+		want.msgh_voucher_port = (uint32_t)mv_id;
+		want.msgh_id = (int32_t)(mv_id >> 32);
+		want.msgh_descriptor_count = (uint32_t)dc_rn;
+		hsize = (want.msgh_bits & D_MACH_MSGH_BITS_COMPLEX) ?
+		    sizeof(want) : offsetof(struct darwin_msg_header,
+		    msgh_descriptor_count);
+		if (send_size < hsize) {
+			td->td_retval[0] = D_MACH_SEND_MSG_TOO_SMALL;
+			return (0);
+		}
+		error = copyin((void *)msg, &have, hsize);
+		if (error == 0 && memcmp(&have, &want, hsize) != 0)
+			error = copyout(&want, (void *)msg, hsize);
+		if (error != 0) {
+			td->td_retval[0] = D_MACH_SEND_INVALID_DATA;
+			return (0);
+		}
+	}
+
+	ow[0] = msg;
+	ow[1] = (uint32_t)opt;
+	ow[2] = send_size;
+	ow[3] = rcv_size;
+	ow[4] = (uint32_t)(dc_rn >> 32);	/* rcv_name */
+	ow[5] = (uint32_t)a[7];			/* timeout */
+	ow[6] = (uint32_t)(rs_pr >> 32);	/* priority */
+	ow[7] = rcv_msg == msg ? 0 : rcv_msg;
+	error = mach_darwin_msg_overwrite(td, ow);
+	if (error == 0 && td->td_retval[0] == 0 && (opt & D_MACH_RCV_MSG) &&
+	    aux_rcv != 0 && aux_rcv_size >= 8) {
+		static const uint64_t eof_aux = 0;	/* msgdh_size 0 */
+
+		(void)copyout(&eof_aux, (void *)aux_rcv, sizeof(eof_aux));
+	}
+	return (error);
+}
+
+/*
+ * crossarch_trap(name): Rosetta's namespace call. A native process gets
+ * xnu's answer (kern_crossarch.c): EINVAL for an unknown namespace, else
+ * ENOTSUP (Darwin's 45, FreeBSD's EOPNOTSUPP).
+ */
+#define	D_CROSSARCH_MAX_VALID_NAMESPACE	1	/* CROSSARCH_ROSETTA */
+
+static int
+darwin_crossarch_trap(struct thread *td __unused, void *argp)
+{
+	register_t *args = argp;
+
+	if ((uint32_t)args[0] > D_CROSSARCH_MAX_VALID_NAMESPACE)
+		return (EINVAL);
+	return (EOPNOTSUPP);
 }
 
 /* Mach fast traps -3 and -4: the timebase is CNTVCT_EL0 with offset 0 (see the commpage). */
@@ -667,7 +864,16 @@ darwin_sysvec_init(void)
 	    "mach_msg_overwrite_trap");
 	darwin_sysent_set(DARWIN_MACH_BASE + 46, mach_darwin_pid_for_task, 2,
 	    "pid_for_task");
+	darwin_sysent_set(DARWIN_MACH_BASE + 47, darwin_mach_msg2, 8,
+	    "mach_msg2_trap");
+	darwin_sysent_set(DARWIN_MACH_BASE + 70,
+	    mach_darwin_host_create_mach_voucher, 4,
+	    "host_create_mach_voucher_trap");
+	darwin_sysent_set(DARWIN_MACH_BASE + 72,
+	    mach_darwin_voucher_extract_attr_recipe, 4,
+	    "mach_voucher_extract_attr_recipe_trap");
 	darwin_sysent_set(372, darwin_thread_selfid, 0, "thread_selfid");
+	darwin_sysent_set(38, darwin_crossarch_trap, 1, "crossarch_trap");
 
 	/* darwin_file.c: different flags, structures or semantics */
 	darwin_sysent_set(5, darwin_open, 3, "open");
@@ -689,6 +895,7 @@ darwin_sysvec_init(void)
 	darwin_sysent_set(42, darwin_pipe, 0, "pipe");
 	darwin_sysent_set(169, darwin_csops, 4, "csops");
 	darwin_sysent_set(170, darwin_csops_audittoken, 5, "csops_audittoken");
+	darwin_sysent_set(381, darwin_mac_syscall, 3, "__mac_syscall");
 	darwin_sysent_set(282, darwin_chmod_extended, 5, "chmod_extended");
 	darwin_sysent_set(283, darwin_fchmod_extended, 5, "fchmod_extended");
 
@@ -717,9 +924,9 @@ darwin_sysvec_init(void)
 	darwin_sysent_set(420, darwin_sem_wait, 1, "sem_wait_nocancel");
 	darwin_sysent_set(427, darwin_fsgetpath, 4, "fsgetpath");
 	darwin_sysent_set(220, darwin_getattrlist, 5, "getattrlist");
-	darwin_sysent_set(228, darwin_getattrlist, 5, "fgetattrlist");
-	darwin_sysent_set(476, darwin_getattrlist, 6, "getattrlistat");
-	darwin_sysent_set(461, darwin_getattrlist, 5, "getattrlistbulk");
+	darwin_sysent_set(228, darwin_fgetattrlist, 5, "fgetattrlist");
+	darwin_sysent_set(476, darwin_getattrlistat, 6, "getattrlistat");
+	darwin_sysent_set(461, darwin_getattrlistbulk, 5, "getattrlistbulk");
 	darwin_sysent_set(34, darwin_chflags, 2, "chflags");
 	darwin_sysent_set(35, darwin_fchflags, 2, "fchflags");
 	darwin_sysent_set(221, darwin_setattrlist, 5, "setattrlist");

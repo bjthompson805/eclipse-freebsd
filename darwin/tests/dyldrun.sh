@@ -33,7 +33,7 @@ kldstat -q -m pty || sudo kldload pty
 sudo sysctl -q compat.darwin.nodyld=0 compat.darwin.debug=1 >/dev/null
 kldstat -q -m dtraceall || kldstat -q -n fbt.ko || sudo kldload fbt
 sudo dmesg -c >/dev/null
-sudo dtrace -qs ../darwin-fault.d -o /tmp/darwin-fault.$$ >/dev/null 2>&1 &
+sudo dtrace -qs "$ROOT/tools/dtrace/darwin-fault.d" -o /tmp/darwin-fault.$$ >/dev/null 2>&1 &
 DT=$!
 sleep 2
 [ $# -eq 0 ] && set -- ./hello
