@@ -2711,6 +2711,97 @@ mig_routine_t mach_vm_server_routine(
 		mach_msg_header_t *InHeadP);
 
 
+/*
+ * Routine mach_vm_map (4811), written by hand in the generated stubs' form
+ * (Apple's mach_vm.defs; the request and reply are xnu MIG's). Until now
+ * a tombstone: libsyscall's mach_vm_map() takes _kernelrpc_mach_vm_map_trap
+ * only with no memory object, max_protection VM_PROT_ALL and the default
+ * inheritance, and sends this message otherwise; current libmalloc
+ * reserves its guarded ranges that way.
+ *
+ * mach.ko's mach_vm_map() maps anonymous memory only: a request with a
+ * memory entry object is refused with KERN_INVALID_ARGUMENT for now.
+ * Its errno answers become kern_return_t: ENOMEM is KERN_NO_SPACE (xnu's
+ * answer when the range does not fit), anything else KERN_INVALID_ARGUMENT.
+ */
+#ifdef  __MigPackStructs
+#pragma pack(push, 4)
+#endif
+typedef struct {
+	mach_msg_header_t Head;
+	/* start of the kernel processed data */
+	mach_msg_body_t msgh_body;
+	mach_msg_port_descriptor_t object;
+	/* end of the kernel processed data */
+	NDR_record_t NDR;
+	mach_vm_address_t address;
+	mach_vm_size_t size;
+	mach_vm_offset_t mask;
+	int flags;
+	memory_object_offset_t offset;
+	boolean_t copy;
+	/* Darwin's vm_prot_t and vm_inherit_t are ints; FreeBSD's are bytes */
+	int32_t cur_protection;
+	int32_t max_protection;
+	int32_t inheritance;
+} __Request__mach_vm_map_t __attribute__((unused));
+
+typedef struct {
+	mach_msg_header_t Head;
+	NDR_record_t NDR;
+	kern_return_t RetCode;
+	mach_vm_address_t address;
+} __Reply__mach_vm_map_t __attribute__((unused));
+#ifdef  __MigPackStructs
+#pragma pack(pop)
+#endif
+
+mig_internal novalue _Xmach_vm_map
+	(mach_msg_header_t *InHeadP, mach_msg_header_t *OutHeadP)
+{
+	typedef __Request__mach_vm_map_t Request __attribute__((unused));
+	typedef __Reply__mach_vm_map_t Reply __attribute__((unused));
+	Request *In0P = (Request *) InHeadP;
+	Reply *OutP = (Reply *) OutHeadP;
+	vm_map_t target_task;
+	ipc_port_t object;
+	int error;
+
+	__DeclareRcvRpc(4811, "mach_vm_map")
+	__BeforeRcvRpc(4811, "mach_vm_map")
+
+	if (!(In0P->Head.msgh_bits & MACH_MSGH_BITS_COMPLEX) ||
+	    In0P->msgh_body.msgh_descriptor_count != 1 ||
+	    In0P->Head.msgh_size != (mach_msg_size_t)sizeof(Request))
+		{ MIG_RETURN_ERROR(OutP, MIG_BAD_ARGUMENTS); }
+	if (In0P->object.type != MACH_MSG_PORT_DESCRIPTOR ||
+	    In0P->object.disposition != 17)
+		{ MIG_RETURN_ERROR(OutP, MIG_TYPE_ERROR); }
+
+	object = (ipc_port_t)In0P->object.name;
+	if (IP_VALID(object))
+		{ MIG_RETURN_ERROR(OutP, KERN_INVALID_ARGUMENT); }
+
+	target_task = convert_port_to_map(In0P->Head.msgh_request_port);
+	if (target_task == VM_MAP_NULL)
+		{ MIG_RETURN_ERROR(OutP, KERN_INVALID_ARGUMENT); }
+	error = mach_vm_map(target_task, &In0P->address, In0P->size,
+	    In0P->mask, In0P->flags, NULL, In0P->offset, In0P->copy,
+	    (vm_prot_t)In0P->cur_protection, (vm_prot_t)In0P->max_protection,
+	    (vm_inherit_t)In0P->inheritance);
+	vm_map_deallocate(target_task);
+	OutP->RetCode = error == 0 ? KERN_SUCCESS :
+	    error == ENOMEM ? KERN_NO_SPACE : KERN_INVALID_ARGUMENT;
+	if (OutP->RetCode != KERN_SUCCESS) {
+		MIG_RETURN_ERROR(OutP, OutP->RetCode);
+	}
+
+	OutP->NDR = NDR_record;
+	OutP->address = In0P->address;
+	OutP->Head.msgh_size = (mach_msg_size_t)(sizeof(Reply));
+	__AfterRcvRpc(4811, "mach_vm_map")
+}
+
 /* Description of this subsystem, for use in direct RPC */
 const struct mach_vm_subsystem {
 	mig_server_routine_t 	server;	/* Server routine */
@@ -2747,7 +2838,8 @@ const struct mach_vm_subsystem {
           (mig_stub_routine_t) _Xmach_vm_msync, 6, 0, (routine_arg_descriptor_t)0, (mach_msg_size_t)sizeof(__Reply__mach_vm_msync_t)},
           { (mig_impl_routine_t) 0,
           (mig_stub_routine_t) _Xmach_vm_behavior_set, 6, 0, (routine_arg_descriptor_t)0, (mach_msg_size_t)sizeof(__Reply__mach_vm_behavior_set_t)},
-		{0, 0, 0, 0, 0, 0},
+          { (mig_impl_routine_t) 0,
+          (mig_stub_routine_t) _Xmach_vm_map, 15, 0, (routine_arg_descriptor_t)0, (mach_msg_size_t)sizeof(__Reply__mach_vm_map_t)},
           { (mig_impl_routine_t) 0,
           (mig_stub_routine_t) _Xmach_vm_machine_attribute, 7, 0, (routine_arg_descriptor_t)0, (mach_msg_size_t)sizeof(__Reply__mach_vm_machine_attribute_t)},
           { (mig_impl_routine_t) 0,

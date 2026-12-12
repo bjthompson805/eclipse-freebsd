@@ -189,6 +189,8 @@ mach_msg_size_t mig_reply_size;
 #include <sys/mach/vm_map_server.h>
 /* thread_act_server.c (generated from thread_act.defs) */
 extern const struct thread_act_subsystem thread_act_subsystem;
+/* mach_voucher.c (written by hand from xnu's mach_voucher.defs) */
+extern const struct mach_voucher_subsystem mach_voucher_subsystem;
 #include <sys/mach/mk_timer.h>
 
 #if 0
@@ -217,6 +219,7 @@ rpc_subsystem_t mig_e[] = {
 	(rpc_subsystem_t)&task_subsystem,
 	(rpc_subsystem_t)&vm_map_subsystem,
 	(rpc_subsystem_t)&thread_act_subsystem,
+	(rpc_subsystem_t)&mach_voucher_subsystem,
 #if 0
 	(rpc_subsystem_t)&clock_subsystem,
 	(rpc_subsystem_t)&do_bootstrap_subsystem,
@@ -409,6 +412,7 @@ ipc_kobject_server(ipc_kmsg_t	request)
 		 * from the rt_zone.
 		 */
 
+		ipc_kmsg_clean_voucher(request);
 		ikm_free(request);
 	} else {
 		/*
@@ -520,6 +524,7 @@ ipc_kobject_destroy(
 
 boolean_t	audit_session_notify(mach_msg_header_t *);	/* mach_audit.c */
 boolean_t	task_id_token_notify(mach_msg_header_t *);	/* mach_task_ident.c */
+boolean_t	ipc_voucher_notify_kobject(mach_msg_header_t *);	/* mach_voucher.c */
 
 boolean_t
 ipc_kobject_notify(
@@ -555,6 +560,9 @@ ipc_kobject_notify(
 
 		case IKOT_TASK_ID_TOKEN:	/* mach_task_ident.c */
 		return task_id_token_notify(request_header);
+
+		case IKOT_VOUCHER:		/* mach_voucher.c */
+		return ipc_voucher_notify_kobject(request_header);
 
 		default:
                 return FALSE;

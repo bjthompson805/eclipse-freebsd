@@ -349,7 +349,7 @@ mach_task_get_usage(task_t task, struct mach_task_usage *tu)
 	tu->suspend_count =
 	    (p->p_flag & (P_STOPPED_SIG | P_STOPPED_TRACE)) != 0 ? 1 : 0;
 
-	mach_audit_token_from_cred(p->p_ucred, p->p_pid, &tu->audit_token);
+	mach_audit_token_from_cred(p->p_ucred, p, &tu->audit_token);
 	PROC_UNLOCK(p);
 
 	return (KERN_SUCCESS);

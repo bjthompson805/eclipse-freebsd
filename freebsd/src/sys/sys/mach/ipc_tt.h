@@ -181,10 +181,14 @@ extern mach_port_name_t mach_reply_port(void);
 
 extern void set_security_token(task_t);
 
-/* Build an audit token from a credential and pid (nextbsd#268). */
+/* Build an audit token from a credential and process (nextbsd#268). */
 struct ucred;
-extern void mach_audit_token_from_cred(struct ucred *, pid_t,
+struct proc;
+extern void mach_audit_token_from_cred(struct ucred *, struct proc *,
 	audit_token_t *);
+/* xnu's p_uniqueid and p_idversion for a process (proc_info.c) */
+extern uint64_t mach_proc_uniqueid(struct proc *);
+extern int32_t mach_proc_idversion(struct proc *);
 
 /*
  * What task_info() reports about a task's process (nextbsd-kernel#303),

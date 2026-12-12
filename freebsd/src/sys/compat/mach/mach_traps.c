@@ -1083,8 +1083,14 @@ sys__kernelrpc_mach_vm_map_trap(struct thread *td, struct _kernelrpc_mach_vm_map
 
 	if ((error = copyin(uap->address, &addr, sizeof(addr))) != 0)
 		return (error);
+	/*
+	 * libsyscall takes this trap only for max_protection VM_PROT_ALL and
+	 * the default inheritance (copy), and sends mach_vm_map's MIG message
+	 * otherwise; VM_INHERIT_NONE here dropped these ranges from a forked
+	 * child.
+	 */
 	error = mach_vm_map(&curthread->td_proc->p_vmspace->vm_map, &addr, uap->size, uap->mask, uap->flags, NULL, 0, 0, uap->cur_protection,
-						VM_PROT_ALL, VM_INHERIT_NONE);
+						VM_PROT_ALL, VM_INHERIT_DEFAULT);
 	if (error)
 		return (error);
 	return (copyout(&addr, uap->address, sizeof(addr)));

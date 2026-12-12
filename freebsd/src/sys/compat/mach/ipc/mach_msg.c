@@ -560,7 +560,7 @@ mach_msg_receive(
 		trailer->msgh_trailer_size = REQUESTED_TRAILER_SIZE(option);
 	}
 
-	mr = ipc_kmsg_copyout(kmsg, space, map, slist, 0);
+	mr = ipc_kmsg_copyout(kmsg, space, map, slist, option);
 	if (mr != MACH_MSG_SUCCESS) {
 		/* XXX do we know that the message always gets freed */
 		if ((mr &~ MACH_MSG_MASK) == MACH_RCV_BODY_ERROR

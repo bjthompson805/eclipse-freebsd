@@ -1937,11 +1937,7 @@ ipc_port_dealloc_special(
 
 
 
-void
-ipc_voucher_release(ipc_voucher_t voucher)
-{
-	;
-}
+/* ipc_voucher_release is in mach_voucher.c. */
 
 #if	MACH_ASSERT
 /*

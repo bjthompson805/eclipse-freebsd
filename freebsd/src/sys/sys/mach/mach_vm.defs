@@ -8,23 +8,24 @@
  *
  * ROUTINE ORDER IS LOAD-BEARING. msgh_id is subsystem base + index, so the
  * order below reproduces the frozen dispatch table exactly -- INCLUDING the
- * three `skip;` tombstones at 4800, 4801 and 4811. The subsystem is 20 slots
- * wide (4800..4819) but only 17 of them dispatch.
+ * two `skip;` tombstones at 4800 and 4801. The subsystem is 20 slots wide
+ * (4800..4819) and 18 of them dispatch.
  *
- * THE THREE TOMBSTONES
+ * THE TOMBSTONES
  *
- * 4800 mach_vm_allocate, 4801 mach_vm_deallocate and 4811 mach_vm_map are
- * reached in this kernel through syscall traps, not through this server:
- * sys/mach/mach_traps.h declares _kernelrpc_mach_vm_allocate_trap,
- * _kernelrpc_mach_vm_deallocate_trap and _kernelrpc_mach_vm_map_trap, and the
- * C entry points mach_vm_allocate()/mach_vm_deallocate()/mach_vm_map() exist
- * in sys/mach/mach_vm.h with no MIG stub in front of them.
+ * 4800 mach_vm_allocate and 4801 mach_vm_deallocate are reached in this
+ * kernel through syscall traps, not through this server:
+ * sys/mach/mach_traps.h declares _kernelrpc_mach_vm_allocate_trap and
+ * _kernelrpc_mach_vm_deallocate_trap, and the C entry points
+ * mach_vm_allocate()/mach_vm_deallocate() exist in sys/mach/mach_vm.h with no
+ * MIG stub in front of them. 4811 mach_vm_map was a third tombstone until
+ * Apple's own libmalloc needed its RPC form; see it below.
  *
  * Note this is NOT simply "everything with a trap is skipped". mach_vm_protect
  * also has a trap (_kernelrpc_mach_vm_protect_trap) and still keeps its RPC
- * slot at 4802. So the three tombstones are a specific historical choice, not
- * a rule that could be re-derived -- which is exactly why they have to be
- * written down rather than inferred. Removing any one of them would renumber
+ * slot at 4802. So the tombstones are a specific historical choice, not a
+ * rule that could be re-derived -- which is exactly why they have to be
+ * written down rather than inferred. Removing either of them would renumber
  * every routine after it and the kernel would silently execute the wrong
  * function for every subsequent msgh_id.
  *
@@ -255,9 +256,23 @@ routine mach_vm_behavior_set(
 		new_behavior	: vm_behavior_t);
 
 /*
- * 4811 -- mach_vm_map. Trap-only in this kernel; see the header.
+ * 4811 -- mach_vm_map. Was a tombstone (trap-only); it dispatches now, through
+ * _Xmach_vm_map, written by hand in mach_vm_server.c because the MIG that
+ * generated the rest is gone. Anonymous memory only: a memory entry object is
+ * refused. Apple's declaration:
  */
-skip;
+routine mach_vm_map(
+		target_task	: vm_task_entry_t;
+	inout	address		: mach_vm_address_t;
+		size		: mach_vm_size_t;
+		mask		: mach_vm_offset_t;
+		flags		: int;
+		object		: mem_entry_name_port_t;
+		offset		: memory_object_offset_t;
+		copy		: boolean_t;
+		cur_protection	: vm_prot_t;
+		max_protection	: vm_prot_t;
+		inheritance	: vm_inherit_t);
 
 /*
  * 4812

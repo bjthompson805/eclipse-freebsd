@@ -38,6 +38,7 @@ __FBSDID("$FreeBSD$");
 #include <sys/proc.h>
 #include <sys/procctl.h>
 #include <sys/ptrace.h>
+#include <sys/resourcevar.h>
 #include <sys/rwlock.h>
 #include <sys/syscallsubr.h>
 #include <sys/sysent.h>
@@ -65,7 +66,9 @@ __FBSDID("$FreeBSD$");
 
 
 int set_security_token(task_t);
-void mach_audit_token_from_cred(struct ucred *, pid_t, audit_token_t *);
+void mach_audit_token_from_cred(struct ucred *, struct proc *, audit_token_t *);
+uint64_t mach_proc_uniqueid(struct proc *);
+int32_t mach_proc_idversion(struct proc *);
 
 
 static int
@@ -481,11 +484,13 @@ proc_info(int op, pid_t pid, uint32_t flavor, uint64_t arg, void *addr,
  * job_mig_intran resolves callers by val[5], and launchd/notifyd authorise
  * on val[1] (euid), so the trailer and the stored task copy must agree.
  * val[0] and val[6] are the audit user and session, as xnu, from the
- * credential's cr_audit (mach_audit.c keeps them); val[7], xnu's pid
- * version, is 0 (FreeBSD has none).
+ * credential's cr_audit (mach_audit.c keeps them); val[7] is xnu's pid
+ * version, mach_proc_idversion() below. libxpc refuses its own token when
+ * that is 0 (it checks pid and version against getpid() at start).
  */
 void
-mach_audit_token_from_cred(struct ucred *cred, pid_t pid, audit_token_t *tok)
+mach_audit_token_from_cred(struct ucred *cred, struct proc *p,
+    audit_token_t *tok)
 {
 
 	tok->val[0] = cred->cr_audit.ai_auid;
@@ -493,9 +498,36 @@ mach_audit_token_from_cred(struct ucred *cred, pid_t pid, audit_token_t *tok)
 	tok->val[2] = cred->cr_gid;
 	tok->val[3] = cred->cr_ruid;
 	tok->val[4] = cred->cr_rgid;
-	tok->val[5] = pid;
+	tok->val[5] = p->p_pid;
 	tok->val[6] = cred->cr_audit.ai_asid;
-	tok->val[7] = 0;
+	tok->val[7] = mach_proc_idversion(p);
+}
+
+/*
+ * xnu's p_uniqueid and p_idversion, which FreeBSD has no counterpart for
+ * (my choice): the unique id is the start time in microseconds since boot
+ * times 100000 plus the pid -- stable for a process, different for a
+ * reused pid -- and the pid version its low 32 bits, never 0 (xnu's are
+ * counters from 1). proc_info (darwin_procinfo.c) reports the same values.
+ */
+uint64_t
+mach_proc_uniqueid(struct proc *p)
+{
+	struct timeval tv;
+
+	if (p == NULL)
+		return (0);
+	tv = p->p_stats->p_start;
+	return (((uint64_t)tv.tv_sec * 1000000 + tv.tv_usec) * 100000 +
+	    (uint64_t)p->p_pid);
+}
+
+int32_t
+mach_proc_idversion(struct proc *p)
+{
+	int32_t v = (int32_t)mach_proc_uniqueid(p);
+
+	return (v != 0 ? v : 1);
 }
 
 /*
@@ -519,7 +551,7 @@ set_security_token(task_t task)
 	/* xnu's set_security_token: the effective uid and gid */
 	sec_token.val[0] = p->p_ucred->cr_uid;
 	sec_token.val[1] = p->p_ucred->cr_gid;
-	mach_audit_token_from_cred(p->p_ucred, p->p_pid, &audit_token);
+	mach_audit_token_from_cred(p->p_ucred, p, &audit_token);
 
 	task->audit_token = audit_token;
 	task->sec_token = sec_token;

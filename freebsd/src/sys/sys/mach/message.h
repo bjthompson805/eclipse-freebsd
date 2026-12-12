@@ -224,6 +224,8 @@ typedef char *mach_msg_trailer_info_t;
 		((bits) & MACH_MSGH_BITS_REMOTE_MASK)
 #define	MACH_MSGH_BITS_LOCAL(bits)				\
 		(((bits) & MACH_MSGH_BITS_LOCAL_MASK) >> 8)
+#define	MACH_MSGH_BITS_VOUCHER(bits)				\
+		(((bits) & MACH_MSGH_BITS_VOUCHER_MASK) >> 16)
 #define	MACH_MSGH_BITS_PORTS(bits)				\
 		((bits) & MACH_MSGH_BITS_PORTS_MASK)
 #define	MACH_MSGH_BITS_OTHER(bits)				\

@@ -561,6 +561,20 @@ ipc_kmsg_reap_delayed(void)
 /* On-demand per-thread Mach init (mach_thread.c); see #252. */
 extern int mach_thread_init_lazy(struct thread *td);
 
+/* mach_voucher.c: the bank's send and receive processing */
+void	mach_voucher_kmsg_send(ipc_kmsg_t kmsg);
+void	mach_voucher_kmsg_receive(ipc_kmsg_t kmsg, mach_msg_option_t option);
+
+/* The voucher send right a message holds, if any, goes. */
+void
+ipc_kmsg_clean_voucher(ipc_kmsg_t kmsg)
+{
+
+	if (IP_VALID(kmsg->ikm_voucher))
+		ipc_port_release_send(kmsg->ikm_voucher);
+	kmsg->ikm_voucher = IP_NULL;
+}
+
 void
 ipc_kmsg_destroy(ipc_kmsg_t	kmsg)
 {
@@ -727,6 +741,8 @@ ipc_kmsg_clean_partial(
 	if (IO_VALID(object))
 		ipc_object_destroy(object, MACH_MSGH_BITS_LOCAL(mbits));
 
+	ipc_kmsg_clean_voucher(kmsg);
+
 	if (paddr) {
 		free((void *)paddr, M_MACH_TMP);
 	}
@@ -759,6 +775,8 @@ ipc_kmsg_clean(
 	object = (ipc_object_t) kmsg->ikm_header->msgh_local_port;
 	if (IO_VALID(object))
 		ipc_object_destroy(object, MACH_MSGH_BITS_LOCAL(mbits));
+
+	ipc_kmsg_clean_voucher(kmsg);
 
 	if (mbits & MACH_MSGH_BITS_COMPLEX) {
 		mach_msg_body_t *body;
@@ -881,7 +899,7 @@ ipc_kmsg_get(
 	 * credential FreeBSD itself checks in this syscall.
 	 */
 	mach_audit_token_from_cred(curthread->td_ucred,
-	    curthread->td_proc->p_pid, &audit_token);
+	    curthread->td_proc, &audit_token);
 	trailer->msgh_audit = audit_token;
 	*kmsgp = kmsg;
 	return MACH_MSG_SUCCESS;
@@ -1076,6 +1094,11 @@ ipc_kmsg_copyin_header(
 	ipc_object_t dest_port, reply_port;
 	ipc_port_t dest_soright, reply_soright;
 	ipc_port_t notify_port;
+	mach_msg_type_name_t voucher_type;
+	mach_port_name_t voucher_name;
+	ipc_object_t voucher_port = IO_NULL;
+	ipc_port_t voucher_soright = IP_NULL;
+	boolean_t voucher_close = FALSE;
 	kern_return_t kr;
 
 	dest_port = reply_port = NULL;
@@ -1094,10 +1117,46 @@ ipc_kmsg_copyin_header(
 	    !MACH_MSG_TYPE_PORT_ANY_SEND(reply_type))
 		return MACH_SEND_INVALID_HEADER;
 
+	/*
+	 * The voucher (xnu's ipc_kmsg_copyin_header): a copy- or move-send
+	 * right to a voucher, or no voucher. With no voucher disposition the
+	 * msgh_voucher_port field round-trips unmodified, as xnu keeps it for
+	 * clients from when it was msgh_reserved. My choice: a voucher name
+	 * equal to the destination or reply name is refused (xnu makes the
+	 * copyins share the entry).
+	 */
+	voucher_type = MACH_MSGH_BITS_VOUCHER(mbits);
+	voucher_name = MACH_PORT_NAME_NULL;
+	switch (voucher_type) {
+	case 0:
+		break;
+	case MACH_MSG_TYPE_MOVE_SEND:
+	case MACH_MSG_TYPE_COPY_SEND:
+		voucher_name = msg->msgh_voucher_port;
+		if (voucher_name != MACH_PORT_NAME_DEAD &&
+		    (voucher_name == MACH_PORT_NAME_NULL ||
+		    (voucher_name != dest_name && voucher_name != reply_name)))
+			break;
+		/* FALLTHROUGH */
+	default:
+		return MACH_SEND_INVALID_VOUCHER;
+	}
+
 	is_write_lock(space);
 	if (!space->is_active) {
 		printf("space not active");
 		goto invalid_dest;
+	}
+	if (voucher_name != MACH_PORT_NAME_NULL) {
+		ipc_entry_t entry = ipc_entry_lookup(space, voucher_name);
+
+		/* checked before anything is copied in, as xnu */
+		if (entry == IE_NULL ||
+		    (entry->ie_bits & MACH_PORT_TYPE_SEND) == 0 ||
+		    ip_kotype((ipc_port_t)entry->ie_object) != IKOT_VOUCHER) {
+			is_write_unlock(space);
+			return MACH_SEND_INVALID_VOUCHER;
+		}
 	}
 	if (notify_name != MACH_PORT_NAME_NULL) {
 		ipc_entry_t entry;
@@ -1476,7 +1535,32 @@ ipc_kmsg_copyin_header(
 		ipc_port_release_sonce(dest_soright);
 		dest_soright = IP_NULL;
 	}
+
+	/*
+	 * The voucher's copyin can't fail now: its entry was checked above.
+	 * The space was unlocked on the way when an entry was closed; a
+	 * voucher right gone since then sends no voucher (my choice: past
+	 * the destination's copyin there is no going back).
+	 */
+	if (voucher_name != MACH_PORT_NAME_NULL) {
+		ipc_entry_t entry = ipc_entry_lookup(space, voucher_name);
+
+		if (entry != IE_NULL &&
+		    (entry->ie_bits & MACH_PORT_TYPE_SEND) != 0 &&
+		    ip_kotype((ipc_port_t)entry->ie_object) == IKOT_VOUCHER &&
+		    ipc_right_copyin(space, voucher_name, entry, voucher_type,
+		    FALSE, &voucher_port, &voucher_soright) == KERN_SUCCESS) {
+			voucher_close = IE_BITS_TYPE(entry->ie_bits) ==
+			    MACH_PORT_TYPE_NONE;
+		} else
+			voucher_port = IO_NULL;
+	}
 	is_write_unlock(space);
+
+	if (voucher_close)
+		ipc_entry_close(space, voucher_name);
+	if (voucher_soright != IP_NULL)
+		ipc_notify_port_deleted(voucher_soright, voucher_name);
 
 	if (dest_soright != IP_NULL)
 		ipc_notify_port_deleted(dest_soright, dest_name);
@@ -1491,6 +1575,13 @@ ipc_kmsg_copyin_header(
 			  MACH_MSGH_BITS(dest_type, reply_type));
 	msg->msgh_remote_port = (mach_port_t) dest_port;
 	msg->msgh_local_port = (mach_port_t) reply_port;
+	if (voucher_type != 0) {
+		/* the right travels in ikm_voucher; the header's name is 0 */
+		msg->msgh_voucher_port = MACH_PORT_NAME_NULL;
+		kmsg->ikm_voucher = IO_VALID(voucher_port) ?
+		    (ipc_port_t)voucher_port : IP_NULL;
+		mach_voucher_kmsg_send(kmsg);
+	}
 	return MACH_MSG_SUCCESS;
 
     invalid_dest:
@@ -2816,13 +2907,39 @@ ipc_kmsg_copyout(
 	ipc_space_t		space,
 	vm_map_t		map,
 	mach_msg_body_t		*slist,
-	mach_msg_option_t option __unused)
+	mach_msg_option_t option)
 {
 	mach_msg_return_t mr;
+	mach_port_name_t vname;
 
-	mr = ipc_kmsg_copyout_header(kmsg->ikm_header, space, 0);
+	mr = ipc_kmsg_copyout_header(kmsg->ikm_header, space, option);
 	if (mr != MACH_MSG_SUCCESS)
 		return mr;
+
+	/*
+	 * The voucher (xnu's ipc_kmsg_copyout_header): to a receiver that
+	 * asked for it with MACH_RCV_VOUCHER, after the bank's receive
+	 * processing, as a moved send right; otherwise it goes, and the
+	 * header says no voucher.
+	 */
+	if (IP_VALID(kmsg->ikm_voucher)) {
+		if (option & MACH_RCV_VOUCHER) {
+			mach_voucher_kmsg_receive(kmsg, option);
+			vname = IP_VALID(kmsg->ikm_voucher) ?
+			    ipc_port_copyout_send(kmsg->ikm_voucher, space) :
+			    MACH_PORT_NAME_NULL;
+			kmsg->ikm_voucher = IP_NULL;
+			kmsg->ikm_header->msgh_voucher_port = vname;
+			kmsg->ikm_header->msgh_bits |=
+			    MACH_MSGH_BITS_SET_PORTS(0, 0,
+			    vname != MACH_PORT_NAME_NULL ?
+			    MACH_MSG_TYPE_MOVE_SEND : 0);
+		} else {
+			ipc_kmsg_clean_voucher(kmsg);
+			kmsg->ikm_header->msgh_voucher_port =
+			    MACH_PORT_NAME_NULL;
+		}
+	}
 
 	if (kmsg->ikm_header->msgh_bits & MACH_MSGH_BITS_COMPLEX) {
 		mr = ipc_kmsg_copyout_body(kmsg, space, map, slist);
@@ -2878,6 +2995,12 @@ ipc_kmsg_copyout_pseudo(
 	kmsg->ikm_header->msgh_remote_port = CAST_MACH_NAME_TO_PORT(dest_name);
 	kmsg->ikm_header->msgh_local_port = CAST_MACH_NAME_TO_PORT(reply_name);
 
+	/* My choice: a message given back unsent loses its voucher. */
+	if (IP_VALID(kmsg->ikm_voucher)) {
+		ipc_kmsg_clean_voucher(kmsg);
+		kmsg->ikm_header->msgh_voucher_port = MACH_PORT_NAME_NULL;
+	}
+
 	if (mbits & MACH_MSGH_BITS_COMPLEX) {
 		mr |= ipc_kmsg_copyout_body(kmsg, space, map, slist);
 	}
@@ -2913,6 +3036,12 @@ ipc_kmsg_copyout_dest(
 	reply_type = MACH_MSGH_BITS_LOCAL(mbits);
 
 	assert(IO_VALID(dest));
+
+	/* the voucher goes with the message's rights */
+	if (IP_VALID(kmsg->ikm_voucher)) {
+		ipc_kmsg_clean_voucher(kmsg);
+		kmsg->ikm_header->msgh_voucher_port = MACH_PORT_NAME_NULL;
+	}
 
 	io_lock(dest);
 	if (io_active(dest)) {

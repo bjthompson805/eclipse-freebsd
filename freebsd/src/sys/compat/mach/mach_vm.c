@@ -75,94 +75,71 @@ int mach_vm_wire_32(
 	);
 
 
-#define EXPERIMENTAL_MACH_ENFORCE_PROT 1
+/*
+ * mach_vm_map() of anonymous memory, with xnu's placement rules
+ * (osfmk/vm/vm_map.c vm_map_enter):
+ *  - VM_FLAGS_ANYWHERE: any free range, aligned to mask + 1 when the mask is
+ *    a power of two less one.
+ *  - fixed (no ANYWHERE): exactly at *address; an occupied range fails
+ *    (ENOMEM: KERN_NO_SPACE), unless VM_FLAGS_OVERWRITE, which replaces what
+ *    is there. libmalloc maps over its own reservations that way and uses the
+ *    address it asked for, so landing anywhere else is not an option.
+ * The new range gets cur/max protection and the inheritance asked for
+ * (Mach's VM_INHERIT_* match FreeBSD's but for 3, Mach's DONATE_COPY,
+ * FreeBSD's ZERO: it is treated as COPY). Returns an errno: ENOMEM when the
+ * range does not fit or is taken, EINVAL for a bad size or range.
+ *
+ * NextBSD's version searched for space even for fixed requests (so they
+ * could land elsewhere), ignored VM_FLAGS_OVERWRITE, aligned one bit too
+ * coarsely (ffs() of mask + 1), and stored mmap flags in map->flags, which
+ * are the vm_map's own (MAP_ASLR, MAP_WXORX, MAP_WIREFUTURE, ...).
+ */
 int
 mach_vm_map(vm_map_t map, mach_vm_address_t *address, mach_vm_size_t _size,
 			mach_vm_offset_t _mask, int _flags, mem_entry_name_port_t object __unused,
 			memory_object_offset_t offset __unused, boolean_t copy __unused,
 			vm_prot_t cur_protection, vm_prot_t max_protection, vm_inherit_t inh)
 {
-	vm_offset_t addr = 0;
-	size_t size;
-	int docow, error, find_space;
-
-	/* XXX Darwin fails on mapping a page at address 0 */
-	if ((_flags & VM_FLAGS_ANYWHERE) == 0 && *address == 0)
-		return (ENOMEM);
+	vm_offset_t addr;
+	vm_size_t size;
+	int find_space, rv;
 
 	size = round_page(_size);
-	docow = error = 0;
+	if (size == 0 || size < _size)
+		return (EINVAL);
+	if (inh == VM_INHERIT_DONATE_COPY)
+		inh = VM_INHERIT_COPY;
+	else if (inh > VM_INHERIT_DONATE_COPY)
+		return (EINVAL);
 
-	if (!(_mask & (_mask + 1)) && _mask != 0)
-		_mask++;
-
-	find_space = _mask ? VMFS_ALIGNED_SPACE(ffs(_mask)) : VMFS_ANY_SPACE;
-#if EXPERIMENTAL_MACH_ENFORCE_PROT
-	int flags = MAP_ANON;
-#endif
 	if ((_flags & VM_FLAGS_ANYWHERE) == 0) {
-#if EXPERIMENTAL_MACH_ENFORCE_PROT
-		flags |= MAP_FIXED;
-#endif
 		addr = trunc_page(*address);
-	} else
+		/* Darwin never maps page 0 */
+		if (addr == 0)
+			return (ENOMEM);
+		if (addr < vm_map_min(map) || addr + size > vm_map_max(map) ||
+		    addr + size < addr)
+			return (EINVAL);
+		rv = vm_map_fixed(map, NULL, 0, addr, size, cur_protection,
+		    max_protection,
+		    (_flags & VM_FLAGS_OVERWRITE) ? 0 : MAP_CHECK_EXCL);
+	} else {
 		addr = 0;
-
-	switch(inh) {
-	case VM_INHERIT_SHARE:
-#if EXPERIMENTAL_MACH_ENFORCE_PROT
-		flags |= MAP_INHERIT_SHARE;
-#endif
-		break;
-	case VM_INHERIT_COPY:
-#if EXPERIMENTAL_MACH_ENFORCE_PROT
-		flags |= MAP_COPY_ON_WRITE;
-#endif
-		docow = MAP_COPY_ON_WRITE;
-		break;
-	case VM_INHERIT_NONE:
-		break;
-	case VM_INHERIT_DONATE_COPY:
-	default:
-		uprintf("mach_vm_map: unsupported inheritance flag %d\n", inh);
-		break;
+		if (_mask != 0 && (_mask & (_mask + 1)) == 0 &&
+		    _mask + 1 > PAGE_SIZE)
+			find_space = VMFS_ALIGNED_SPACE(flsll(_mask));
+		else
+			find_space = VMFS_ANY_SPACE;
+		rv = vm_map_find(map, NULL, 0, &addr, size, 0, find_space,
+		    cur_protection, max_protection, 0);
 	}
+	if (rv != KERN_SUCCESS)
+		return (rv == KERN_INVALID_ADDRESS ? EINVAL : ENOMEM);
 
-#if EXPERIMENTAL_MACH_ENFORCE_PROT
-        vm_map_lock(map);
-        map->flags = flags;
-        vm_map_unlock(map);
-#endif
-
-	if (vm_map_find(map, NULL, 0, &addr, size, 0, find_space,
-	    cur_protection, max_protection, docow) != KERN_SUCCESS) {
-		error = ENOMEM;
-		goto done;
-	}
-
+	if (inh != VM_INHERIT_DEFAULT)
+		(void)vm_map_inherit(map, addr, addr + size, inh);
 	*address = addr;
-
-#if EXPERIMENTAL_MACH_ENFORCE_PROT
-#if 0
-        /* The caller may optionally free the allocated range if either of
-         * these errors occurs. The memory is valid but may not behave as
-         * desired. Caveat emptor.
-         */
-        if(vm_map_protect(map, addr, addr + size, cur_protection, max_protection,
-            VM_MAP_PROTECT_SET_PROT|VM_MAP_PROTECT_SET_MAXPROT) != KERN_SUCCESS) {
-                /* Memory was alloc'd but not protected properly */
-		error = EACCES;
-        }
-#endif // 0
-
-        if(vm_map_inherit(map, addr, addr + size, inh) != KERN_SUCCESS) {
-            /* Memory was alloc'd but set inheritance failed */
-            error = EACCES;
-        }
-#endif
-
-done:
-	return (error);
+	return (0);
 }
 
 int

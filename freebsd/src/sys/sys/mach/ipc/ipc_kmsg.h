@@ -144,6 +144,11 @@ typedef struct ipc_kmsg {
 	struct ipc_kmsg *ikm_next, *ikm_prev;
 	mach_msg_header_t		*ikm_header;
 	ipc_port_t			ikm_prealloc;
+	/*
+	 * The voucher the message carries: a send right, held apart from the
+	 * header as xnu's ikm_voucher_port (mach_voucher.c, ipc_kmsg.c).
+	 */
+	ipc_port_t			ikm_voucher;
 } *ipc_kmsg_t;
 
 #define	IKM_NULL		((ipc_kmsg_t) 0)
@@ -178,6 +183,7 @@ MACRO_BEGIN								\
 	(kmsg)->ikm_size = (size);					\
 	(kmsg)->ikm_prev = NULL;						\
 	(kmsg)->ikm_next = NULL;						\
+	(kmsg)->ikm_voucher = NULL;					\
 MACRO_END
 
 #define	ikm_check_initialized(kmsg, size)				\
@@ -185,10 +191,22 @@ MACRO_BEGIN								\
 	assert((kmsg)->ikm_size == (size));				\
 MACRO_END
 
+/*
+ * The header goes at the end of the buffer, mtsize (message and trailer)
+ * before it, as xnu places it: the bytes between the kmsg and the header
+ * are the room ipc_kmsg_alloc() adds for the descriptors' growth, and
+ * ipc_kmsg_copyin_body() moves the header back into them when it widens
+ * user descriptors to the kernel's 16 bytes. With the header right after
+ * the kmsg (as here before), that move overwrote the kmsg's own last
+ * fields (ikm_prealloc, ikm_voucher; ikm_next and ikm_prev with more port
+ * descriptors).
+ */
 #define ikm_set_header(kmsg, mtsize)					\
 MACRO_BEGIN												\
-(kmsg)->ikm_header = (mach_msg_header_t *)(kmsg + 1);	\
-MPASS(kmsg->ikm_size >= mtsize + sizeof(*kmsg));		\
+MPASS(ikm_less_overhead((kmsg)->ikm_size) >= (mtsize));		\
+(kmsg)->ikm_header = (mach_msg_header_t *)			\
+    ((vm_offset_t)((kmsg) + 1) +					\
+    ikm_less_overhead((kmsg)->ikm_size) - (mtsize));		\
 MACRO_END
 
 /*
@@ -315,6 +333,10 @@ extern void ipc_kmsg_destroy(
 
 /* Release a kernel message's rights and memory, without freeing it */
 extern void ipc_kmsg_clean(
+	ipc_kmsg_t	kmsg);
+
+/* Release the voucher send right a kernel message holds */
+extern void ipc_kmsg_clean_voucher(
 	ipc_kmsg_t	kmsg);
 
 /* Allocate a kernel message */

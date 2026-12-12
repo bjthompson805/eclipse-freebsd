@@ -6,15 +6,21 @@
 # so this file exists to make that impossible to do quietly.
 #
 # That risk is unusually concrete here: this subsystem is 20 slots wide but
-# only 17 of them dispatch. Three tombstones -- 4800 mach_vm_allocate, 4801
-# mach_vm_deallocate, 4811 mach_vm_map -- hold slots for calls this kernel
-# services through syscall traps instead (see sys/mach/mach_traps.h). Drop the
-# two leading ones and every VM operation shifts down by two: a client asking
-# to read memory would protect it instead.
+# only 18 of them dispatch. Two tombstones -- 4800 mach_vm_allocate, 4801
+# mach_vm_deallocate -- hold slots for calls this kernel services through
+# syscall traps instead (see sys/mach/mach_traps.h). Drop them and every VM
+# operation shifts down by two: a client asking to read memory would protect
+# it instead.
 #
 # Note the tombstones are NOT "every call that has a trap". mach_vm_protect
-# has a trap too and still dispatches at 4802. The three are a historical
+# has a trap too and still dispatches at 4802. The tombstones are a historical
 # choice that cannot be re-derived, which is why they are written down.
+#
+# 4811 mach_vm_map was a third tombstone. It dispatches now (a hand-written
+# stub in mach_vm_server.c): libsyscall sends it whenever its trap's
+# conditions don't hold (a memory object, max_protection other than
+# VM_PROT_ALL, or a non-default inheritance), as current libmalloc does.
+# Filling a slot renumbers nothing.
 #
 # Captured from the 2015-generated mach_vm_server.c (nextbsd-kernel#127, under
 # #125). ci/verify-mig-abi.sh checks the generated server against it.
@@ -40,7 +46,7 @@ subsystem mach_vm 4800 4820
 4808 mach_vm_read_overwrite 8
 4809 mach_vm_msync 6
 4810 mach_vm_behavior_set 6
-4811 skip -
+4811 mach_vm_map 15
 4812 mach_vm_machine_attribute 7
 4813 mach_vm_remap 14
 4814 mach_vm_page_query 5

@@ -157,7 +157,8 @@ typedef natural_t ipc_kobject_type_t;
 #define IKOT_TASK_ID_TOKEN	30	/* task identity token (mach_task_ident.c); xnu-7195's is 50 */
 					/* << new entries here	*/
 #define	IKOT_UNKNOWN		31	/* magic catchall	*/
-#define	IKOT_MAX_TYPE		32	/* # of IKOT_ types	*/
+#define IKOT_VOUCHER		32	/* Mach voucher (mach_voucher.c); xnu-7195's is 37 */
+#define	IKOT_MAX_TYPE		33	/* # of IKOT_ types	*/
  /* Please keep ipc/ipc_object.c:ikot_print_array up to date	*/
 
 #define is_ipc_kobject(ikot)	(ikot != IKOT_NONE)

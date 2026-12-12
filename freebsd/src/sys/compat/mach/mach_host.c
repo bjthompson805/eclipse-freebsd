@@ -35,14 +35,7 @@ __FBSDID("$FreeBSD$");
 
 host_data_t	realhost;
 
-int
-host_create_mach_voucher(
-	host_t host,
-	mach_voucher_attr_raw_recipe_array_t recipes,
-	mach_msg_type_number_t recipesCnt,
-	ipc_voucher_t *voucher
-)
-UNSUPPORTED;
+/* host_create_mach_voucher is in mach_voucher.c. */
 
 /* host_get_clock_service is in mach_clock.c. */
 
