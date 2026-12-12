@@ -23,7 +23,7 @@
 #define FUSE_USE_VERSION 30
 #endif
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__FreeBSD__)
 #ifdef USE_FUSE2
 #include <fuse/fuse.h>
 #include <fuse/fuse_lowlevel.h>

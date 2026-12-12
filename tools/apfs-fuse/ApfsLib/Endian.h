@@ -58,6 +58,14 @@ Also helps making the driver run on big-endian architectures.
 #include <byteswap.h>
 #include <endian.h>
 #endif
+#ifdef __FreeBSD__
+// Definitions for FreeBSD: <sys/endian.h> has the conversions, and the
+// swaps without the underscore
+#include <sys/endian.h>
+#define bswap_16(x) bswap16(x)
+#define bswap_32(x) bswap32(x)
+#define bswap_64(x) bswap64(x)
+#endif
 #ifdef __APPLE__
 // Definitions for macOS
 #include <libkern/OSByteOrder.h>
