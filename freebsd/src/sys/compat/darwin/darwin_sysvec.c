@@ -1048,6 +1048,7 @@ darwin_sysvec_init(void)
 	darwin_sysent_set(363, darwin_kevent, 6, "kevent");
 	darwin_sysent_set(369, darwin_kevent64, 7, "kevent64");
 	darwin_sysent_set(374, darwin_kevent_qos, 8, "kevent_qos");
+	darwin_sysent_set(375, darwin_kevent_id, 8, "kevent_id");
 	darwin_sysent_set(DARWIN_MACH_BASE + 61, darwin_thread_switch, 3,
 	    "thread_switch");
 	/* swtch_pri(pri) and swtch(): the same, swtch without the priority */

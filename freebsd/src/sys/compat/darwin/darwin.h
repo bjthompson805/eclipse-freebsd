@@ -213,10 +213,25 @@ void	*darwin_proc_get_wq(struct proc *p);
 bool	darwin_proc_set_wq(struct proc *p, void *wq);
 
 /* darwin_kevent.c */
+struct darwin_kevent_qos {		/* xnu bsd/sys/event.h kevent_qos_s */
+	uint64_t	ident;
+	int16_t		filter;
+	uint16_t	flags;
+	int32_t		qos;
+	uint64_t	udata;
+	uint32_t	fflags;
+	uint32_t	xflags;
+	int64_t		data;
+	uint64_t	ext[4];
+};
+struct file;
 int	darwin_kqueue(struct thread *, void *);
 int	darwin_kevent(struct thread *, void *);
 int	darwin_kevent64(struct thread *, void *);
 int	darwin_kevent_qos(struct thread *, void *);
+int	darwin_kevent_file(struct thread *td, struct file *fp,
+	    const struct darwin_kevent_qos *changes, int nchanges,
+	    uint64_t events, int nevents, u_int flags, int *copied);
 uint64_t darwin_mach_time_now(void);		/* darwin_psynch_glue.c */
 int	darwin_thread_switch(struct thread *, void *);	/* darwin_pthread.c */
 int	darwin_swtch_pri(struct thread *, void *);	/* darwin_pthread.c */
@@ -229,6 +244,13 @@ int	darwin_workq_allow_kill(struct thread *td, int enable);
 bool	darwin_workq_kill_denied(struct proc *p, lwpid_t tid);
 int	darwin_workq_open(struct thread *, void *);
 int	darwin_workq_kernreturn(struct thread *, void *);
+
+/* darwin_kqwl.c */
+extern bool darwin_kqwl_ready;	/* kevent workqueue and workloops work */
+void	darwin_kqwl_init(void);
+int	darwin_kqwl_fini(void);
+int	darwin_kqwl_workq_fp(struct thread *td, struct file **fpp);
+int	darwin_kevent_id(struct thread *, void *);
 
 /* darwin_psynch_glue.c, darwin_psynch.c */
 void	darwin_psynch_init(void);

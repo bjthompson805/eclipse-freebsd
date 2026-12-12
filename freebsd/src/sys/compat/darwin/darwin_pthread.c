@@ -421,16 +421,20 @@ struct darwin_pthread_registration_data {
 #define	PTHREAD_FEATURE_BSDTHREADCTL	0x04
 #define	PTHREAD_FEATURE_SETSELF		0x08
 #define	PTHREAD_FEATURE_QOS_MAINTENANCE	0x10
+#define	PTHREAD_FEATURE_KEVENT		0x40
+#define	PTHREAD_FEATURE_WORKLOOP	0x80
 #define	PTHREAD_FEATURE_QOS_DEFAULT	0x40000000
 /*
- * xnu reports PTHREAD_FEATURE_SUPPORTED, which also has KEVENT and
- * WORKLOOP: kevent and workloop workqueue threads aren't given out here
- * (darwin_workq.c).
+ * xnu's PTHREAD_FEATURE_SUPPORTED; KEVENT and WORKLOOP (darwin_kqwl.c)
+ * only if the kernel had a slot for darwin.ko's EVFILT_DARWINKQ filter.
+ * Darling builds libdispatch without them, so it doesn't use them either way.
  */
 #define	DARWIN_PTHREAD_FEATURES	(PTHREAD_FEATURE_DISPATCHFUNC |		\
 	PTHREAD_FEATURE_FINEPRIO |					\
 	PTHREAD_FEATURE_BSDTHREADCTL | PTHREAD_FEATURE_SETSELF |	\
-	PTHREAD_FEATURE_QOS_MAINTENANCE | PTHREAD_FEATURE_QOS_DEFAULT)
+	PTHREAD_FEATURE_QOS_MAINTENANCE | PTHREAD_FEATURE_QOS_DEFAULT |	\
+	(darwin_kqwl_ready ? PTHREAD_FEATURE_KEVENT |			\
+	PTHREAD_FEATURE_WORKLOOP : 0))
 
 /*
  * bsdthread_register(threadstart, wqthread, pthsize, data, datasize,

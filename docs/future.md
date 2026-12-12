@@ -72,8 +72,8 @@ screen and see what it needs. Known gaps on the way:
 Kernel and system-call work, as programs need it:
 
 - `posix_spawn`, more of `getattrlist` and `proc_info`.
-- `EVFILT_VM`, `EVFILT_SOCK`, `EVFILT_MEMORYSTATUS`, `EVFILT_EXCEPT` and
-  workloops (`kevent_id`; Darling's libdispatch is built without them).
+- `EVFILT_VM`, `EVFILT_SOCK`, `EVFILT_MEMORYSTATUS` and `EVFILT_EXCEPT`;
+  for workloops, QoS overrides, turnstiles and `NOTE_WL_SYNC_IPC`.
 - Turnstile priority inheritance for psynch and ulock.
 - `task_suspend` and `task_resume`; debug registers; `EXC_CRASH` and
   corpse notifications; `clock_sleep_trap` and clock alarms.
@@ -86,10 +86,12 @@ Kernel and system-call work, as programs need it:
   privately (`DYLD_SHARED_REGION=private`), runs Apple's `/bin/echo`,
   `uname` and `date` in a chroot at `/compat/macos` (Mach vouchers are in
   `mach.ko`'s `mach_voucher.c`). `ls` works but reports `getattrlistbulk`'s
-  ENOTSUP. CoreFoundation programs (`sw_vers`, `plutil`) stop in
-  libdispatch's start: it needs the kevent workqueue (`WORKQ_FEATURE_KEVENT`)
-  or workloops (`WORKQ_FEATURE_WORKLOOP`, `kevent_id`), which `darwin.ko`
-  doesn't have. Toward Safari after that: the shared region calls (294, 536)
+  ENOTSUP. CoreFoundation programs (`sw_vers`, `plutil`) stopped in
+  libdispatch's start for want of the kevent workqueue and workloops;
+  `darwin.ko` now has both (`darwin_kqwl.c`, `kevent_id`, `kqwltest`), on a
+  kernel with the `EVFILT_DARWINKQ` filter slot (`sys/event.h`). That
+  kernel and `kqwltest` have not run on the Mac yet. Toward Safari after
+  that: the shared region calls (294, 536)
   and `map_with_linking_np` (550), `getattrlistbulk`,
   Sandbox's `__mac_syscall`s, the newer `mach_vm` routines (4820 and up),
   memory-entry objects in `mach_vm_map`, then Apple's launchd and XPC.

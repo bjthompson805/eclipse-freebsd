@@ -13,10 +13,14 @@
  *    constrained threads are out);
  *  - a worker enters user space at the wqthread function given to
  *    bsdthread_register: x0 its pthread_t, x1 its thread port, x2 its stack
- *    bottom, x3 the kevent list (none here), x4 the upcall flags (QoS,
- *    overcommit, NEWSPI, REUSE or TSD_BASE_SET), x5 the event count, sp the
- *    stack top; its stack is the kernel's: guard page, 512 KiB stack, then
- *    the pthread_t PTHREAD_T_OFFSET in;
+ *    bottom, x3 the kevent list, x4 the upcall flags (QoS, overcommit,
+ *    NEWSPI, REUSE or TSD_BASE_SET, KEVENT, WORKLOOP, EVENT_MANAGER), x5
+ *    the event count, sp the stack top; its stack is the kernel's: guard
+ *    page, 512 KiB stack, then the pthread_t PTHREAD_T_OFFSET in;
+ *  - a kevent workqueue or workloop kqueue with events (darwin_kqwl.c)
+ *    asks for a servicer here; that worker comes out with the events, and
+ *    WQOPS_THREAD_KEVENT_RETURN or _WORKLOOP_RETURN brings its changes
+ *    back and hands it more events, or lets it go as THREAD_RETURN;
  *  - WQOPS_THREAD_RETURN hands the next request straight to the returning
  *    thread, or parks it; an idle thread is reused, or after the pool
  *    window (5 s) is sent back with nkevents WORKQ_EXIT_THREAD_NKEVENT to
@@ -27,12 +31,12 @@
  * in the kernel (the fork callout); a constrained request held back while
  * all CPUs' worth of workers run is looked at again by a timer (200 us,
  * backing off to 50 ms), which wakes an idle worker, and one idle worker
- * is kept while requests wait so that there is always one to wake.
+ * is kept while requests wait (always, once kevent or workloop kqueues
+ * exist) so that there is always one to wake.
  *
  * Differences that are this port's: no QoS buckets (running workers of
  * any QoS count against every request; requests are served by QoS, then
- * overcommit first), no kevent or workloop threads (PTHREAD_FEATURE_KEVENT
- * and _WORKLOOP are not reported; Darling builds libdispatch without them),
+ * overcommit first; kevent and workloop servicers are never held back),
  * no scheduler callbacks (a worker counts as running unless it is asleep
  * when admission is decided), idle threads past one all retire after the
  * window rather than on xnu's decaying schedule, and an idle thread's
@@ -51,6 +55,7 @@
 #include <sys/sched.h>
 #include <sys/signalvar.h>
 #include <sys/smp.h>
+#include <sys/sx.h>
 #include <sys/syscallsubr.h>
 
 #include <vm/vm.h>
@@ -62,8 +67,9 @@
 #include <machine/pcb.h>
 
 #include <compat/darwin/darwin.h>
+#include <compat/darwin/darwin_workq.h>
 
-static MALLOC_DEFINE(M_DARWIN_WQ, "darwin_workq", "Darwin workqueues");
+MALLOC_DEFINE(M_DARWIN_WQ, "darwin_workq", "Darwin workqueues");
 
 /* bsd/pthread/workqueue_syscalls.h */
 #define	WQOPS_THREAD_RETURN		0x004
@@ -75,12 +81,6 @@ static MALLOC_DEFINE(M_DARWIN_WQ, "darwin_workq", "Darwin workqueues");
 #define	WQOPS_THREAD_WORKLOOP_RETURN	0x100
 #define	WQOPS_SHOULD_NARROW		0x200
 #define	WQOPS_SETUP_DISPATCH		0x400
-#define	WQ_FLAG_THREAD_PRIO_QOS		0x00004000
-#define	WQ_FLAG_THREAD_OVERCOMMIT	0x00010000
-#define	WQ_FLAG_THREAD_EVENT_MANAGER	0x00100000
-#define	WQ_FLAG_THREAD_REUSE		0x00020000
-#define	WQ_FLAG_THREAD_NEWSPI		0x00040000
-#define	WQ_FLAG_THREAD_TSD_BASE_SET	0x00200000
 #define	WORKQ_DISPATCH_MIN_SUPPORTED_VERSION 1
 #define	WORKQ_DISPATCH_SUPPORTED_FLAGS	0
 struct workq_dispatch_config {
@@ -97,8 +97,6 @@ struct workq_dispatch_config {
 #define	WQ_REDUCE_POOL_WINDOW_USECS	5000000
 #define	WQ_MAX_TIMER_INTERVAL_USECS	50000
 #define	WORKQ_EXIT_THREAD_NKEVENT	(-1)
-#define	PTH_DEFAULT_STACKSIZE		(512 * 1024)
-#define	PTHREAD_T_OFFSET		(12 * 1024)	/* arm64 */
 #define	C_WORKQ_STK_ALIGN		16
 
 /* bsd/pthread/priority_private.h, osfmk/mach/thread_policy.h */
@@ -111,15 +109,15 @@ struct workq_dispatch_config {
 #define	_PTHREAD_PRIORITY_VALID_QOS_CLASS_MASK	0x00003f00u
 #define	_PTHREAD_PRIORITY_QOS_CLASS_SHIFT	8
 #define	_PTHREAD_PRIORITY_PRIORITY_MASK		0x000000ffu
-#define	THREAD_QOS_UNSPECIFIED			0
 #define	THREAD_QOS_MIN_TIER_IMPORTANCE		(-15)
 
 /* bsd/sys/signal.h: workq_threadmask, the signals a worker takes */
 #define	WQ_THREAD_SIGNALS	{ SIGILL, SIGTRAP, SIGEMT, SIGFPE, SIGBUS, \
 	SIGSEGV, SIGSYS, SIGPIPE, SIGKILL, SIGSTOP, SIGPROF }
 
-static int
-pp_thread_qos(uint32_t pp)
+/* A pthread priority's QoS class, or THREAD_QOS_UNSPECIFIED. */
+int
+wq_pp_qos(uint32_t pp)
 {
 
 	if ((pp & (_PTHREAD_PRIORITY_SCHED_PRI_FLAG |
@@ -139,55 +137,6 @@ pp_relpri(uint32_t pp)
 	/* stored as relpri - 1 in a byte; 0 means 0 */
 	return ((int)(int8_t)(pp & _PTHREAD_PRIORITY_PRIORITY_MASK) + 1);
 }
-
-enum wqt_state { WQT_IDLE, WQT_RUN, WQT_DIE };
-
-struct darwin_wq;
-
-struct darwin_wqthread {
-	LIST_ENTRY(darwin_wqthread) all;
-	TAILQ_ENTRY(darwin_wqthread) idle;
-	struct darwin_wq *wq;
-	struct thread	*td;
-	lwpid_t		tid;
-	uint64_t	stackaddr;	/* base of guard + stack + pthread_t */
-	mach_port_name_t kport;
-	enum wqt_state	state;
-	bool		first_use;
-	bool		constrained;	/* runs a constrained request */
-	bool		manager;	/* runs the event manager request */
-	bool		allow_kill;	/* BSDTHREAD_CTL_WORKQ_ALLOW_KILL */
-	bool		restarting;	/* THREAD_RETURN left with ERESTART */
-	int		qos;
-	uint32_t	upcall_flags;	/* of the request it runs */
-};
-
-struct darwin_wqreq {
-	TAILQ_ENTRY(darwin_wqreq) link;
-	int		qos;
-	bool		overcommit;
-	bool		manager;	/* the event manager (first, alone) */
-	uint32_t	count;
-};
-
-struct darwin_wq {
-	struct mtx	mtx;
-	struct proc	*p;
-	LIST_HEAD(, darwin_wqthread) threads;
-	TAILQ_HEAD(, darwin_wqthread) idlelist;
-	TAILQ_HEAD(, darwin_wqreq) reqs;	/* QoS high first */
-	int		nthreads;
-	int		nidle;
-	int		nconstrained;		/* running constrained requests */
-	int		nmanager;		/* running the event manager */
-	int		ncreating;
-	uint64_t	serialno_offs;
-	uint64_t	label_offs;
-	uint32_t	mgr_priority;
-	struct callout	timer;
-	int		timer_usecs;
-	bool		exiting;
-};
 
 static u_int wq_max_threads;
 static u_int wq_max_constrained;
@@ -251,7 +200,7 @@ wq_select_request(struct darwin_wq *wq, struct darwin_wqthread *self)
 	TAILQ_FOREACH(req, &wq->reqs, link) {
 		if (req->manager) {
 			/* one event manager at a time, as xnu's bucket */
-			if (wq->nmanager == 0)
+			if (wq->nmanager == 0 || (self != NULL && self->manager))
 				return (req);
 			continue;
 		}
@@ -265,38 +214,73 @@ wq_select_request(struct darwin_wq *wq, struct darwin_wqthread *self)
 	return (NULL);
 }
 
-/* Take one of req's count for wt, which is about to run it. */
+/*
+ * Take one of req's count for wt, which is about to run it.  A kevent or
+ * workloop request makes wt its kqueue's servicer.
+ */
 static void
 wq_bind(struct darwin_wq *wq, struct darwin_wqthread *wt,
     struct darwin_wqreq *req)
 {
 
+	KASSERT(wt->kqwl == NULL, ("wq_bind: still servicing"));
 	if (wt->constrained)
 		wq->nconstrained--;
 	if (wt->manager)
 		wq->nmanager--;
 	wt->manager = req->manager;
-	wt->constrained = !req->overcommit && !req->manager;
+	wt->constrained = req->kind == WQR_THREADS && !req->overcommit &&
+	    !req->manager;
 	if (wt->constrained)
 		wq->nconstrained++;
 	if (wt->manager)
 		wq->nmanager++;
 	wt->qos = req->qos;
+	wt->state = WQT_RUN;
+	if (req->kind != WQR_THREADS) {
+		wt->upcall_flags = WQ_FLAG_THREAD_NEWSPI |
+		    WQ_FLAG_THREAD_KEVENT | req->upcall |
+		    (req->manager ? WQ_FLAG_THREAD_EVENT_MANAGER : 0) |
+		    (req->kind == WQR_WORKLOOP ? WQ_FLAG_THREAD_WORKLOOP : 0);
+		TAILQ_REMOVE(&wq->reqs, req, link);
+		req->queued = false;
+		wt->kqwl = req->kqwl;
+		wt->nevents = 0;
+		req->kqwl->servicer = wt;
+		return;
+	}
 	wt->upcall_flags = WQ_FLAG_THREAD_NEWSPI |
 	    (req->overcommit ? WQ_FLAG_THREAD_OVERCOMMIT : 0) |
 	    (req->manager ? WQ_FLAG_THREAD_EVENT_MANAGER : 0);
-	wt->state = WQT_RUN;
 	if (--req->count == 0) {
 		TAILQ_REMOVE(&wq->reqs, req, link);
 		free(req, M_DARWIN_WQ);
 	}
 }
 
+/* Queue req: the manager first, then by QoS, overcommit first at equal QoS. */
+static void
+wq_req_insert(struct darwin_wq *wq, struct darwin_wqreq *req)
+{
+	struct darwin_wqreq *r;
+
+	TAILQ_FOREACH(r, &wq->reqs, link)
+		if (req->manager || (!r->manager && (r->qos < req->qos ||
+		    (r->qos == req->qos && req->overcommit))))
+			break;
+	if (r != NULL)
+		TAILQ_INSERT_BEFORE(r, req, link);
+	else
+		TAILQ_INSERT_TAIL(&wq->reqs, req, link);
+}
+
 static void wq_timer_arm(struct darwin_wq *wq);
 
 /*
  * Give requests to idle workers while they may run.  Whether a worker
- * should be made (no idle one, something waits) is returned.
+ * should be made (no idle one, something waits) is returned.  Once a
+ * process has kevent or workloop kqueues, one idle worker is kept ready:
+ * their events come in from kqueue_task, which can't make threads.
  */
 static bool
 wq_dispatch(struct darwin_wq *wq)
@@ -313,7 +297,9 @@ wq_dispatch(struct darwin_wq *wq)
 		wakeup(wt);
 	}
 	if (TAILQ_EMPTY(&wq->reqs))
-		return (false);
+		return (wq->kevent_mode && wq->nidle == 0 &&
+		    wq->ncreating == 0 && !wq->exiting &&
+		    wq->nthreads < (int)wq_max_threads);
 	/* something waits: keep one idle worker, and look again soon */
 	if (wq_select_request(wq, NULL) == NULL)
 		wq_timer_arm(wq);
@@ -346,10 +332,24 @@ wq_timer_arm(struct darwin_wq *wq)
 
 /* ---- the worker's user-space entry ---- */
 
+/*
+ * Where a kevent or workloop servicer's events go (xnu workq_kevent):
+ * WQ_KEVENT_LIST_LEN kevent_qos_s right below the pthread_t, the data area
+ * (WQ_KEVENT_DATA_SIZE) below them, its top 8 bytes the workloop's id.
+ */
+uint64_t
+wq_kevent_list(struct darwin_wqthread *wt)
+{
+
+	return (wt->stackaddr + PAGE_SIZE + PTH_DEFAULT_STACKSIZE +
+	    PTHREAD_T_OFFSET -
+	    WQ_KEVENT_LIST_LEN * sizeof(struct darwin_kevent_qos));
+}
+
 static void
 wq_set_frame(struct darwin_wqthread *wt, struct trapframe *tf, bool die)
 {
-	uint64_t wqthread, self, top;
+	uint64_t wqthread, self, top, list = 0;
 	uint32_t flags;
 	int pthsize;
 
@@ -357,6 +357,12 @@ wq_set_frame(struct darwin_wqthread *wt, struct trapframe *tf, bool die)
 	self = wt->stackaddr + PAGE_SIZE + PTH_DEFAULT_STACKSIZE +
 	    PTHREAD_T_OFFSET;
 	top = self & ~(uint64_t)(C_WORKQ_STK_ALIGN - 1);
+	if (!die && wt->kqwl != NULL) {
+		/* the stack starts below the events and their data */
+		list = wq_kevent_list(wt);
+		top = (list - WQ_KEVENT_DATA_SIZE) &
+		    ~(uint64_t)(C_WORKQ_STK_ALIGN - 1);
+	}
 	/*
 	 * xnu workq_setup_and_run: qos | PRIO_QOS always (no worker here is
 	 * outside QoS), even for QOS_UNSPECIFIED, as for a new worker that dies
@@ -379,9 +385,10 @@ wq_set_frame(struct darwin_wqthread *wt, struct trapframe *tf, bool die)
 	tf->tf_x[0] = self;
 	tf->tf_x[1] = wt->kport;
 	tf->tf_x[2] = wt->stackaddr + PAGE_SIZE;	/* stack bottom */
-	tf->tf_x[3] = 0;				/* no kevent list */
+	tf->tf_x[3] = list;				/* kevent list */
 	tf->tf_x[4] = flags;
-	tf->tf_x[5] = (uint64_t)(int64_t)(die ? WORKQ_EXIT_THREAD_NKEVENT : 0);
+	tf->tf_x[5] = (uint64_t)(int64_t)(die ? WORKQ_EXIT_THREAD_NKEVENT :
+	    list != 0 ? wt->nevents : 0);
 	tf->tf_spsr &= PSR_DAIF;
 }
 
@@ -436,8 +443,12 @@ wq_park(struct darwin_wq *wq, struct darwin_wqthread *wt, bool in_syscall)
 		if (wt->state != WQT_IDLE)
 			break;
 		if (error == EWOULDBLOCK) {
-			/* idle for the window: go, but keep one */
-			if (wq->nidle > 1 || TAILQ_EMPTY(&wq->reqs)) {
+			/*
+			 * idle for the window: go, but keep one (always, for
+			 * kevent and workloop events: see wq_dispatch)
+			 */
+			if (wq->nidle > 1 || (TAILQ_EMPTY(&wq->reqs) &&
+			    !wq->kevent_mode)) {
 				TAILQ_REMOVE(&wq->idlelist, wt, idle);
 				wq->nidle--;
 				wt->state = WQT_DIE;
@@ -474,7 +485,108 @@ wq_park_idle(struct darwin_wq *wq, struct darwin_wqthread *wt)
 	wq->nidle++;
 }
 
-static int wq_create_thread(struct darwin_wq *wq);
+/*
+ * A kevent or workloop request's kqueue wants a servicer: queue its
+ * request (wq->mtx held).  Whether a worker should be made is returned.
+ */
+bool
+wq_kqwl_redrive(struct darwin_wq *wq, struct darwin_kqwl *kqwl)
+{
+	struct darwin_wqreq *req = &kqwl->req;
+	uint32_t pp;
+
+	mtx_assert(&wq->mtx, MA_OWNED);
+	if (!wq->exiting && kqwl_wants_thread(kqwl)) {
+		req->kqwl = kqwl;
+		req->count = 1;
+		req->upcall = 0;
+		if (kqwl->id == 0) {
+			/* the workqueue kqueue: its events go to the manager */
+			req->kind = WQR_KEVENT;
+			req->manager = true;
+			req->overcommit = false;
+			req->qos = THREAD_QOS_UNSPECIFIED;
+		} else {
+			/* a workloop: at its thread request's QoS */
+			pp = kqwl->treq != NULL ? (uint32_t)kqwl->treq->qos : 0;
+			req->kind = WQR_WORKLOOP;
+			req->manager = false;
+			req->overcommit = true;	/* never held back */
+			req->qos = wq_pp_qos(pp);
+			if (req->qos == THREAD_QOS_UNSPECIFIED)
+				req->qos = THREAD_QOS_LEGACY;
+			if (pp & _PTHREAD_PRIORITY_OVERCOMMIT_FLAG)
+				req->upcall = WQ_FLAG_THREAD_OVERCOMMIT;
+		}
+		wq_req_insert(wq, req);
+		req->queued = true;
+	}
+	return (wq_dispatch(wq));
+}
+
+/* Hand out what may run now, making a worker if one is wanted. */
+void
+wq_kick(struct darwin_wq *wq)
+{
+	bool create;
+
+	mtx_lock(&wq->mtx);
+	create = wq_dispatch(wq);
+	mtx_unlock(&wq->mtx);
+	if (create)
+		(void)wq_create_thread(wq);
+}
+
+/*
+ * wt (curthread) stops servicing its kqueue (wq->mtx held, dropped
+ * meanwhile): another servicer is asked for if events are left, and a
+ * workloop with nothing left goes away.
+ */
+static void
+wq_unbind(struct darwin_wq *wq, struct darwin_wqthread *wt)
+{
+	struct darwin_kqwl *kqwl = wt->kqwl;
+	bool create;
+
+	mtx_assert(&wq->mtx, MA_OWNED);
+	wt->kqwl = NULL;
+	wt->nevents = 0;
+	kqwl->servicer = NULL;
+	kqwl->refs++;
+	create = wq_kqwl_redrive(wq, kqwl);
+	mtx_unlock(&wq->mtx);
+	kqwl_rele(curthread, kqwl);
+	if (create)
+		(void)wq_create_thread(wq);
+	mtx_lock(&wq->mtx);
+}
+
+/*
+ * wt (curthread), just given a kevent or workloop request, fetches the
+ * kqueue's events for its upcall (wq->mtx held, dropped meanwhile).  With
+ * none, it lets the kqueue go and takes the next request, or goes idle:
+ * false then, to look again.
+ */
+static bool
+wq_kevent_fetch(struct darwin_wq *wq, struct darwin_wqthread *wt)
+{
+	struct darwin_wqreq *req;
+	int n;
+
+	mtx_unlock(&wq->mtx);
+	n = kqwl_upcall_events(curthread, wt, wt->kqwl);
+	mtx_lock(&wq->mtx);
+	if (n > 0) {
+		wt->nevents = n;
+		return (true);
+	}
+	wq_unbind(wq, wt);
+	if ((req = wq_select_request(wq, wt)) != NULL)
+		wq_bind(wq, wt, req);
+	else
+		wq_park_idle(wq, wt);
+	return (false);
+}
 
 /*
  * The new worker's first code (fork callout, instead of fork_return):
@@ -489,7 +601,12 @@ wq_thread_start(void *arg, struct trapframe *frame)
 	bool create;
 
 	mtx_lock(&wq->mtx);
-	(void)wq_park(wq, wt, false);
+	for (;;) {
+		(void)wq_park(wq, wt, false);
+		if (wt->state != WQT_RUN || wt->kqwl == NULL ||
+		    wq_kevent_fetch(wq, wt))
+			break;
+	}
 	create = wt->state == WQT_RUN && wq_dispatch(wq);
 	wq_set_frame(wt, frame, wt->state == WQT_DIE);
 	mtx_unlock(&wq->mtx);
@@ -540,7 +657,7 @@ wq_thread_init(struct thread *newtd, void *arg)
  * locks held.  Its stack, as xnu's workq_create_threadstack: guard page,
  * stack, pthread_t, below the process's thread stack hint.
  */
-static int
+int
 wq_create_thread(struct darwin_wq *wq)
 {
 	struct proc *p = wq->p;
@@ -619,8 +736,10 @@ darwin_workq_open(struct thread *td, void *argp __unused)
 	TAILQ_INIT(&wq->idlelist);
 	TAILQ_INIT(&wq->reqs);
 	callout_init_mtx(&wq->timer, &wq->mtx, 0);
+	sx_init(&wq->kq_sx, "darwin workq kqueues");
 	if (!darwin_proc_set_wq(p, wq)) {
 		callout_drain(&wq->timer);
+		sx_destroy(&wq->kq_sx);
 		mtx_destroy(&wq->mtx);
 		free(wq, M_DARWIN_WQ);	/* another thread's came first */
 	}
@@ -632,8 +751,8 @@ static int
 wq_reqthreads(struct thread *td, struct darwin_wq *wq, int reqcount,
     uint32_t pp)
 {
-	struct darwin_wqreq *req, *nreq, *r;
-	int qos = pp_thread_qos(pp);
+	struct darwin_wqreq *req, *nreq;
+	int qos = wq_pp_qos(pp);
 	bool overcommit = (pp & _PTHREAD_PRIORITY_OVERCOMMIT_FLAG) != 0;
 	/*
 	 * The event manager, as libpthread's kernel side served it before
@@ -656,27 +775,20 @@ wq_reqthreads(struct thread *td, struct darwin_wq *wq, int reqcount,
 	nreq = malloc(sizeof(*nreq), M_DARWIN_WQ, M_WAITOK | M_ZERO);
 	mtx_lock(&wq->mtx);
 	TAILQ_FOREACH(req, &wq->reqs, link)
-		if (req->qos == qos && req->overcommit == overcommit &&
-		    req->manager == manager)
+		if (req->kind == WQR_THREADS && req->qos == qos &&
+		    req->overcommit == overcommit && req->manager == manager)
 			break;
 	if (req != NULL)
 		req->count += reqcount;
 	else {
 		req = nreq;
 		nreq = NULL;
+		req->kind = WQR_THREADS;
 		req->qos = qos;
 		req->overcommit = overcommit;
 		req->manager = manager;
 		req->count = reqcount;
-		/* manager first, then by QoS; overcommit first at equal QoS */
-		TAILQ_FOREACH(r, &wq->reqs, link)
-			if (manager || (!r->manager && (r->qos < qos ||
-			    (r->qos == qos && overcommit))))
-				break;
-		if (r != NULL)
-			TAILQ_INSERT_BEFORE(r, req, link);
-		else
-			TAILQ_INSERT_TAIL(&wq->reqs, req, link);
+		wq_req_insert(wq, req);
 	}
 	create = wq_dispatch(wq);
 	mtx_unlock(&wq->mtx);
@@ -696,8 +808,9 @@ wq_reqthreads(struct thread *td, struct darwin_wq *wq, int reqcount,
 }
 
 /*
- * WQOPS_THREAD_RETURN: the next request now, or park; either way back to
- * user space at wqthread (EJUSTRETURN: the frame is set).
+ * WQOPS_THREAD_RETURN (and a kevent or workloop servicer with nothing more
+ * to do): the next request now, or park; either way back to user space at
+ * wqthread (EJUSTRETURN: the frame is set).
  */
 static int
 wq_thread_return(struct thread *td, struct darwin_wq *wq)
@@ -718,18 +831,24 @@ wq_thread_return(struct thread *td, struct darwin_wq *wq)
 	if (wt->restarting) {
 		/* back after a stop (ERESTART): still parked, or given work */
 		wt->restarting = false;
-		error = wt->state == WQT_IDLE ? wq_park(wq, wt, true) : 0;
-	} else if ((req = wq_select_request(wq, wt)) != NULL) {
-		wq_bind(wq, wt, req);
-		error = 0;
 	} else {
-		wq_park_idle(wq, wt);
-		error = wq_park(wq, wt, true);
+		if (wt->kqwl != NULL)
+			wq_unbind(wq, wt);
+		if ((req = wq_select_request(wq, wt)) != NULL)
+			wq_bind(wq, wt, req);
+		else
+			wq_park_idle(wq, wt);
 	}
-	if (error != 0) {
-		wt->restarting = true;
-		mtx_unlock(&wq->mtx);
-		return (error);			/* ERESTART */
+	for (;;) {
+		if (wt->state == WQT_IDLE &&
+		    (error = wq_park(wq, wt, true)) != 0) {
+			wt->restarting = true;
+			mtx_unlock(&wq->mtx);
+			return (error);		/* ERESTART */
+		}
+		if (wt->state != WQT_RUN || wt->kqwl == NULL ||
+		    wq_kevent_fetch(wq, wt))
+			break;
 	}
 	if (wt->state == WQT_RUN)
 		create = wq_dispatch(wq);
@@ -738,6 +857,52 @@ wq_thread_return(struct thread *td, struct darwin_wq *wq)
 	wq_thread_sigmask(false);		/* as xnu: reset it */
 	if (create)
 		(void)wq_create_thread(wq);
+	return (EJUSTRETURN);
+}
+
+/*
+ * WQOPS_THREAD_KEVENT_RETURN, WQOPS_THREAD_WORKLOOP_RETURN(changes,
+ * nchanges): a servicer is done with its events.  Its changes are made, and
+ * if events are pending it is handed them at once (xnu
+ * workq_handle_stack_events); otherwise it returns as THREAD_RETURN.
+ */
+static int
+wq_kevent_return(struct thread *td, struct darwin_wq *wq, int op,
+    uint64_t changes, int nchanges)
+{
+	struct darwin_wqthread *wt;
+	struct darwin_kqwl *kqwl;
+	int error, n;
+
+	if (wq == NULL)
+		return (EINVAL);
+	mtx_lock(&wq->mtx);
+	if ((wt = wq_find_thread(wq, td)) == NULL) {
+		mtx_unlock(&wq->mtx);
+		return (EINVAL);
+	}
+	if (wt->restarting) {
+		/* its changes were made before it parked */
+		mtx_unlock(&wq->mtx);
+		return (wq_thread_return(td, wq));
+	}
+	kqwl = wt->kqwl;
+	if (wt->state != WQT_RUN || kqwl == NULL ||
+	    (op == WQOPS_THREAD_WORKLOOP_RETURN) != (kqwl->id != 0)) {
+		mtx_unlock(&wq->mtx);
+		return (EINVAL);
+	}
+	mtx_unlock(&wq->mtx);
+	error = kqwl_thread_return(td, kqwl, changes, nchanges, wt, &n);
+	if (error != 0)
+		return (error);
+	if (n == 0)
+		return (wq_thread_return(td, wq));
+	mtx_lock(&wq->mtx);
+	wt->nevents = n;
+	wq_set_frame(wt, td->td_frame, false);
+	mtx_unlock(&wq->mtx);
+	wq_thread_sigmask(false);
 	return (EJUSTRETURN);
 }
 
@@ -776,7 +941,7 @@ darwin_workq_kernreturn(struct thread *td, void *argp)
 			pri &= _PTHREAD_PRIORITY_SCHED_PRI_MASK |
 			    _PTHREAD_PRIORITY_SCHED_PRI_FLAG;
 		else {
-			qos = pp_thread_qos(pri);
+			qos = wq_pp_qos(pri);
 			relpri = pp_relpri(pri);
 			if (relpri > 0 || relpri < THREAD_QOS_MIN_TIER_IMPORTANCE ||
 			    qos == THREAD_QOS_UNSPECIFIED)
@@ -793,8 +958,7 @@ darwin_workq_kernreturn(struct thread *td, void *argp)
 		break;
 	case WQOPS_THREAD_KEVENT_RETURN:
 	case WQOPS_THREAD_WORKLOOP_RETURN:
-		/* no kevent or workloop threads are given out */
-		error = EINVAL;
+		error = wq_kevent_return(td, wq, options, (uint64_t)a[1], arg2);
 		break;
 	case WQOPS_SHOULD_NARROW:
 		if (wq == NULL)
@@ -802,7 +966,7 @@ darwin_workq_kernreturn(struct thread *td, void *argp)
 		mtx_lock(&wq->mtx);
 		wt = wq_find_thread(wq, td);
 		if (wt == NULL || wt->state != WQT_RUN || !wt->constrained ||
-		    pp_thread_qos((uint32_t)arg2) == THREAD_QOS_UNSPECIFIED)
+		    wq_pp_qos((uint32_t)arg2) == THREAD_QOS_UNSPECIFIED)
 			error = EINVAL;
 		else
 			td->td_retval[0] =
@@ -850,6 +1014,8 @@ darwin_workq_thread_exit(struct thread *td)
 		return;
 	mtx_lock(&wq->mtx);
 	if ((wt = wq_find_thread(wq, td)) != NULL) {
+		if (wt->kqwl != NULL)
+			wq_unbind(wq, wt);	/* its kqueue wants another */
 		LIST_REMOVE(wt, all);
 		if (wt->state == WQT_IDLE) {
 			TAILQ_REMOVE(&wq->idlelist, wt, idle);
@@ -921,14 +1087,18 @@ darwin_workq_free(void *arg)
 	wq->exiting = true;
 	mtx_unlock(&wq->mtx);
 	callout_drain(&wq->timer);
+	/* its kqueues first: before exit frees the descriptor table */
+	kqwl_free_all(curthread, wq);
 	while ((wt = LIST_FIRST(&wq->threads)) != NULL) {
 		LIST_REMOVE(wt, all);
 		free(wt, M_DARWIN_WQ);
 	}
 	while ((req = TAILQ_FIRST(&wq->reqs)) != NULL) {
 		TAILQ_REMOVE(&wq->reqs, req, link);
-		free(req, M_DARWIN_WQ);
+		if (req->kind == WQR_THREADS)
+			free(req, M_DARWIN_WQ);
 	}
+	sx_destroy(&wq->kq_sx);
 	mtx_destroy(&wq->mtx);
 	free(wq, M_DARWIN_WQ);
 }

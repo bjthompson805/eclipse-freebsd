@@ -48,7 +48,10 @@
 #define EVFILT_JAIL		(-14)	/* attached to struct prison */
 #define EVFILT_JAILDESC		(-15)	/* attached to jail descriptors */
 #define EVFILT_MACHPORT		(-16)	/* Mach IPC port; registered by mach.ko */
-#define EVFILT_SYSCOUNT		16
+#define EVFILT_DARWINKQ		(-17)	/* kernel-only: a Darwin workqueue or
+					   workloop kqueue's pending events;
+					   registered by darwin.ko */
+#define EVFILT_SYSCOUNT		17
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L
 #define	EV_SET(kevp_, a, b, c, d, e, f) do {	\

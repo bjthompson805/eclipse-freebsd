@@ -613,6 +613,7 @@ darwin_modevent(module_t mod __unused, int type, void *data __unused)
 			darwin_ulock_init();
 			darwin_psynch_init();
 			darwin_workq_init();
+			darwin_kqwl_init();
 		}
 		if (error == 0)
 			error = exec_register(&macho_execsw);
@@ -625,6 +626,7 @@ darwin_modevent(module_t mod __unused, int type, void *data __unused)
 			return (EBUSY);
 		error = exec_unregister(&macho_execsw);
 		if (error == 0) {
+			(void)darwin_kqwl_fini();
 			darwin_psynch_fini();
 			darwin_ulock_fini();
 			darwin_pthread_fini();

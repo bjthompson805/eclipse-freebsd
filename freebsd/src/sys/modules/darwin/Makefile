@@ -7,6 +7,7 @@ SRCS=	darwin_commpage.c \
 	darwin_getattr.c \
 	darwin_ioctl.c \
 	darwin_kevent.c \
+	darwin_kqwl.c \
 	darwin_proc.c \
 	darwin_procinfo.c \
 	darwin_psem.c \

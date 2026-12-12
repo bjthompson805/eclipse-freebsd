@@ -23,10 +23,11 @@
  *    successful receipts are dropped.
  *
  * kevent_qos's data buffer takes EVFILT_MACHPORT's direct receives
- * (darwin_kevent_qos()). Not here: kevent_id and workloops, workqueue
- * kevent flags (no kevent workqueue threads are given out), qos and
- * xflags, guarded descriptors' guards (guarded_kqueue_np makes a plain
- * kqueue), and EV_VANISHED's report when a source goes away.
+ * (darwin_kevent_qos()). KEVENT_FLAG_WORKQ calls go to the process's
+ * workqueue kqueue, and kevent_id and workloops are darwin_kqwl.c's, which
+ * uses darwin_kevent_file() for their kqueues. Not here: qos and xflags,
+ * guarded descriptors' guards (guarded_kqueue_np makes a plain kqueue),
+ * and EV_VANISHED's report when a source goes away.
  */
 
 #include <sys/param.h>
@@ -36,6 +37,7 @@
 #include <sys/mutex.h>
 #include <sys/selinfo.h>
 #include <sys/eventvar.h>
+#include <sys/file.h>
 #include <sys/proc.h>
 #include <sys/stdint.h>
 #include <sys/syscallsubr.h>
@@ -60,6 +62,7 @@
 #define	KEVENT_FLAG_IMMEDIATE	0x000001
 #define	KEVENT_FLAG_ERROR_EVENTS 0x000002
 #define	KEVENT_FLAG_STACK_DATA	0x000008
+#define	KEVENT_FLAG_WORKQ	0x000020
 #define	KEVENT_FLAG_USER_OK	(KEVENT_FLAG_IMMEDIATE | \
 	KEVENT_FLAG_ERROR_EVENTS)
 
@@ -84,18 +87,6 @@ struct darwin_kevent64 {
 	uint64_t	ext[2];
 };
 
-struct darwin_kevent_qos {
-	uint64_t	ident;
-	int16_t		filter;
-	uint16_t	flags;
-	int32_t		qos;
-	uint64_t	udata;
-	uint32_t	fflags;
-	uint32_t	xflags;
-	int64_t		data;
-	uint64_t	ext[4];
-};
-
 CTASSERT(sizeof(struct darwin_kevent) == 32);
 CTASSERT(sizeof(struct darwin_kevent64) == 48);
 CTASSERT(sizeof(struct darwin_kevent_qos) == 72);
@@ -105,6 +96,7 @@ enum dk_kind { DK_KEVENT, DK_KEVENT64, DK_KEVENT_QOS };
 struct dk_args {
 	enum dk_kind	kind;
 	char		*changes;	/* user */
+	const struct darwin_kevent_qos *kchanges; /* or kernel (QOS only) */
 	char		*events;	/* user */
 	bool		receipts;	/* ERROR_EVENTS: drop good receipts */
 	int		limit;		/* the caller's nevents */
@@ -244,15 +236,20 @@ dk_copyin(void *arg, struct kevent *kevp, int count)
 	int error, i;
 
 	KASSERT(count <= KQ_NEVENTS, ("dk_copyin: count %d", count));
+	error = 0;
 	switch (da->kind) {
+	case DK_KEVENT_QOS:
+		if (da->kchanges != NULL) {
+			memcpy(dkq, da->kchanges, count * sz);
+			da->kchanges += count;
+		} else
+			error = copyin(da->changes, dkq, count * sz);
+		break;
 	case DK_KEVENT:
 		error = copyin(da->changes, dk, count * sz);
 		break;
 	case DK_KEVENT64:
 		error = copyin(da->changes, dk64, count * sz);
-		break;
-	default:
-		error = copyin(da->changes, dkq, count * sz);
 		break;
 	}
 	if (error != 0)
@@ -382,14 +379,16 @@ dk_copyout(void *arg, struct kevent *kevp, int count)
 	return (error);
 }
 
+/* On the kqueue fd, or fp if not NULL; kchanges, if not NULL, for changes. */
 static int
-dk_kevent(struct thread *td, int fd, enum dk_kind kind, void *changes,
-    int nchanges, void *events, int nevents, unsigned int flags,
-    struct timespec *ts)
+dk_kevent(struct thread *td, int fd, struct file *fp, enum dk_kind kind,
+    void *changes, const struct darwin_kevent_qos *kchanges, int nchanges,
+    void *events, int nevents, unsigned int flags, struct timespec *ts)
 {
 	struct dk_args da = {
 		.kind = kind,
 		.changes = changes,
+		.kchanges = kchanges,
 		.events = events,
 	};
 	struct kevent_copyops ops = {
@@ -423,11 +422,39 @@ dk_kevent(struct thread *td, int fd, enum dk_kind kind, void *changes,
 	    kind == DK_KEVENT64 ? "64" : "", fd, nchanges, nevents, flags,
 	    ts == NULL ? "none" : (ts->tv_sec == 0 && ts->tv_nsec == 0) ?
 	    "0" : "set");
-	error = kern_kevent(td, fd, nchanges, nevents, &ops, ts);
+	if (fp != NULL)
+		error = kern_kevent_fp(td, fp, nchanges, nevents, &ops, ts);
+	else
+		error = kern_kevent(td, fd, nchanges, nevents, &ops, ts);
 	if (error == 0)
 		td->td_retval[0] = da.copied;
 	DARWIN_DPRINTF("tid %d kevent -> %d, %d events\n", td->td_tid, error,
 	    da.copied);
+	return (error);
+}
+
+/*
+ * kevent_qos on a kqueue darwin.ko holds (darwin_kqwl.c): changes in
+ * kernel memory, events out to the user's array; flags IMMEDIATE and
+ * ERROR_EVENTS only.  The count of events written is put in *copied.
+ */
+int
+darwin_kevent_file(struct thread *td, struct file *fp,
+    const struct darwin_kevent_qos *changes, int nchanges, uint64_t events,
+    int nevents, u_int flags, int *copied)
+{
+	register_t oretval = td->td_retval[0];
+	int error;
+
+	*copied = 0;
+	if (nchanges == 0 && (nevents == 0 ||
+	    (flags & KEVENT_FLAG_ERROR_EVENTS) != 0))
+		return (0);
+	error = dk_kevent(td, -1, fp, DK_KEVENT_QOS, NULL, changes, nchanges,
+	    (void *)(uintptr_t)events, nevents, flags, NULL);
+	if (error == 0)
+		*copied = (int)td->td_retval[0];
+	td->td_retval[0] = oretval;
 	return (error);
 }
 
@@ -463,8 +490,8 @@ darwin_kevent(struct thread *td, void *argp)
 
 	if ((error = dk_timeout((void *)a[5], &ts, &tsp)) != 0)
 		return (error);
-	return (dk_kevent(td, (int)a[0], DK_KEVENT, (void *)a[1], (int)a[2],
-	    (void *)a[3], (int)a[4], 0, tsp));
+	return (dk_kevent(td, (int)a[0], NULL, DK_KEVENT, (void *)a[1], NULL,
+	    (int)a[2], (void *)a[3], (int)a[4], 0, tsp));
 }
 
 /* kevent64(fd, changes, nchanges, events, nevents, flags, timeout) (369) */
@@ -477,7 +504,7 @@ darwin_kevent64(struct thread *td, void *argp)
 
 	if ((error = dk_timeout((void *)a[6], &ts, &tsp)) != 0)
 		return (error);
-	return (dk_kevent(td, (int)a[0], DK_KEVENT64, (void *)a[1],
+	return (dk_kevent(td, (int)a[0], NULL, DK_KEVENT64, (void *)a[1], NULL,
 	    (int)a[2], (void *)a[3], (int)a[4], (u_int)a[5], tsp));
 }
 
@@ -488,10 +515,11 @@ darwin_kevent64(struct thread *td, void *argp)
  * receive directly but name no buffer of their own put their messages,
  * one after the other (mach.ko); what is left goes back in
  * *data_available if any was used, as xnu's kevent_put_data_size. With
- * KEVENT_FLAG_STACK_DATA (xnu fills it from the end; workqueue threads,
- * which aren't given out) no buffer is offered (my choice): those knotes
+ * KEVENT_FLAG_STACK_DATA (xnu fills it from the end; the kernel's own use,
+ * for workqueue threads) no buffer is offered (my choice): those knotes
  * then report MACH_RCV_TOO_LARGE with the port's name, and the caller
- * receives the message itself.
+ * receives the message itself.  KEVENT_FLAG_WORKQ: the process's workqueue
+ * kqueue (fd is ignored).
  */
 int
 darwin_kevent_qos(struct thread *td, void *argp)
@@ -500,21 +528,32 @@ darwin_kevent_qos(struct thread *td, void *argp)
 	void *data_out = (void *)a[5];
 	uint64_t *data_avail = (void *)a[6];
 	u_int flags = (u_int)a[7];
+	struct file *fp = NULL;
 	uint64_t size = 0, resid;
 	int error, buf;
 
+	if (flags & KEVENT_FLAG_WORKQ) {
+		if ((error = darwin_kqwl_workq_fp(td, &fp)) != 0)
+			return (error);
+		flags &= ~KEVENT_FLAG_WORKQ;
+	}
 	if (data_out != NULL && data_avail != NULL &&
 	    (flags & KEVENT_FLAG_STACK_DATA) == 0) {
-		if ((error = copyin(data_avail, &size, sizeof(size))) != 0)
+		if ((error = copyin(data_avail, &size, sizeof(size))) != 0) {
+			if (fp != NULL)
+				fdrop(fp, td);
 			return (error);
+		}
 	}
 	buf = mach_kevent_data_begin((uint64_t)(uintptr_t)data_out, size) == 0;
-	error = dk_kevent(td, (int)a[0], DK_KEVENT_QOS, (void *)a[1],
+	error = dk_kevent(td, (int)a[0], fp, DK_KEVENT_QOS, (void *)a[1], NULL,
 	    (int)a[2], (void *)a[3], (int)a[4], flags, NULL);
 	if (buf) {
 		resid = mach_kevent_data_end();
 		if (size != 0 && resid != size)
 			(void)copyout(&resid, data_avail, sizeof(resid));
 	}
+	if (fp != NULL)
+		fdrop(fp, td);
 	return (error);
 }
