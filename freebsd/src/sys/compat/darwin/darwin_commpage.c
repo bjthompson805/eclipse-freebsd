@@ -52,12 +52,18 @@
 #define	CP_TIMEBASE_OFFSET	0x088	/* uint64_t */
 #define	CP_USER_TIMEBASE	0x090	/* uint8_t */
 #define	CP_CONT_HWCLOCK		0x091	/* uint8_t */
+#define	CP_ATM_DIAGNOSTIC_CONFIG 0x104	/* uint32_t: libtrace's flags */
 #define	CP_CPU_TO_CLUSTER	0x200	/* uint8_t[256]: CPU number -> cluster */
 
 /* hw.cpufamily as darwin_sysctl.c reports it (measured on macOS) */
 #define	DARWIN_CPUFAMILY	492472296
 
 #define	CP_VERSION_3		3
+
+/* mach.ko's mach_host.c: host_set_atm_diagnostic_flag's value and hook */
+extern uint32_t	mach_atm_diagnostic_config;
+extern void	(*mach_darwin_atm_hook)(uint32_t config);
+static void	darwin_commpage_set_atm(uint32_t config);
 #define	USER_TIMEBASE_SPEC	1
 
 /* xnu's cpu_capabilities.h bits */
@@ -195,13 +201,27 @@ darwin_commpage_init(void)
 	pmap_qenter(addr, &m, 1);
 	darwin_commpage_kva = (char *)addr;
 	darwin_commpage_fill();
+	/* host_set_atm_diagnostic_flag's value (mach.ko), then its updates */
+	CP32(CP_ATM_DIAGNOSTIC_CONFIG,
+	    atomic_load_32(&mach_atm_diagnostic_config));
+	mach_darwin_atm_hook = darwin_commpage_set_atm;
 	return (0);
+}
+
+/* mach.ko's host_set_atm_diagnostic_flag. */
+static void
+darwin_commpage_set_atm(uint32_t config)
+{
+
+	atomic_store_32((uint32_t *)(darwin_commpage_kva +
+	    CP_ATM_DIAGNOSTIC_CONFIG), config);
 }
 
 void
 darwin_commpage_fini(void)
 {
 
+	mach_darwin_atm_hook = NULL;
 	if (darwin_commpage_kva != NULL) {
 		pmap_qremove((vm_offset_t)darwin_commpage_kva, 1);
 		kva_free((vm_offset_t)darwin_commpage_kva, PAGE_SIZE);

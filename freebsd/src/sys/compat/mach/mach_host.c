@@ -35,6 +35,47 @@ __FBSDID("$FreeBSD$");
 
 host_data_t	realhost;
 
+/*
+ * host_set/get_atm_diagnostic_flag (mach_host 225, 226), xnu host.c and
+ * atm.c: the machine-wide diagnostic flags libtrace reads from the
+ * commpage (atm_diagnostic_config), which diagnosticd sets when it starts
+ * and exits without ("Unable to set global diagnostic flag").  The value
+ * is kept here; darwin.ko, which owns the commpage, writes it there
+ * through mach_darwin_atm_hook and refills it from here when it loads.
+ * xnu wants an entitlement to set it, which nothing parses here: root
+ * stands in (in a jail too: the commpage is the machine's, as on a Mac).
+ */
+uint32_t	mach_atm_diagnostic_config;
+void		(*mach_darwin_atm_hook)(uint32_t config);
+
+kern_return_t	host_set_atm_diagnostic_flag(host_t host, uint32_t flag);
+kern_return_t	host_get_atm_diagnostic_flag(host_t host, uint32_t *flagp);
+
+kern_return_t
+host_set_atm_diagnostic_flag(host_t host, uint32_t flag)
+{
+	void (*hook)(uint32_t) = mach_darwin_atm_hook;
+
+	if (host == HOST_NULL)
+		return (KERN_INVALID_ARGUMENT);
+	if (curthread->td_ucred->cr_uid != 0)
+		return (KERN_NO_ACCESS);
+	atomic_store_32(&mach_atm_diagnostic_config, flag);
+	if (hook != NULL)
+		hook(flag);
+	return (KERN_SUCCESS);
+}
+
+kern_return_t
+host_get_atm_diagnostic_flag(host_t host, uint32_t *flagp)
+{
+
+	if (host == HOST_NULL)
+		return (KERN_INVALID_ARGUMENT);
+	*flagp = atomic_load_32(&mach_atm_diagnostic_config);
+	return (KERN_SUCCESS);
+}
+
 /* host_create_mach_voucher is in mach_voucher.c. */
 
 /* host_get_clock_service is in mach_clock.c. */

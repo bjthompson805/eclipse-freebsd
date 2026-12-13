@@ -109,6 +109,55 @@ assert_attributes(mach_port_t task, mach_port_name_t name, int flavor,
 }
 
 /*
+ * host_set_atm_diagnostic_flag (225, flag in) and
+ * host_get_atm_diagnostic_flag (226, *flagp out), by hand on the host
+ * port: the routines' return code, or mach_msg's.
+ */
+static kern_return_t
+atm_flag(int id, uint32_t flag, uint32_t *flagp)
+{
+#pragma pack(push, 4)
+	union {
+		struct {
+			mach_msg_header_t	head;
+			NDR_record_t		ndr;
+			uint32_t		flag;
+		} req;
+		struct {
+			mach_msg_header_t	head;
+			NDR_record_t		ndr;
+			kern_return_t		ret;
+			uint32_t		flag;
+			mach_msg_trailer_t	trailer;
+		} rep;
+	} m;
+#pragma pack(pop)
+	mach_port_t reply = mig_get_reply_port();
+	kern_return_t kr;
+
+	memset(&m, 0, sizeof(m));
+	m.req.head.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND,
+	    MACH_MSG_TYPE_MAKE_SEND_ONCE);
+	m.req.head.msgh_size = id == 225 ? sizeof(m.req) :
+	    sizeof(mach_msg_header_t);
+	m.req.head.msgh_remote_port = mach_host_self();
+	m.req.head.msgh_local_port = reply;
+	m.req.head.msgh_id = id;
+	m.req.ndr = NDR_record;
+	m.req.flag = flag;
+	kr = mach_msg(&m.req.head, MACH_SEND_MSG | MACH_RCV_MSG,
+	    m.req.head.msgh_size, sizeof(m), reply, MACH_MSG_TIMEOUT_NONE,
+	    MACH_PORT_NULL);
+	if (kr != KERN_SUCCESS)
+		return (kr);
+	if (m.rep.head.msgh_id != id + 100)
+		return (MIG_REPLY_MISMATCH);
+	if (m.rep.ret == KERN_SUCCESS && flagp != NULL)
+		*flagp = m.rep.flag;
+	return (m.rep.ret);
+}
+
+/*
  * mach_port_is_connection_for_service (MIG 3240 in macOS 27), by hand:
  * two names in, a 64-bit filter policy id out.  libxpc asks it for each
  * message a service's listener receives.
@@ -577,6 +626,22 @@ main(void)
 				mach_port_mod_refs(self, big[i],
 				    MACH_PORT_RIGHT_RECEIVE, -1);
 		mach_port_mod_refs(self, setA, MACH_PORT_RIGHT_PORT_SET, -1);
+	}
+
+	/*
+	 * host_get/set_atm_diagnostic_flag (mach_host 226, 225), by hand:
+	 * reading works for anyone; setting needs root.
+	 */
+	{
+		uint32_t flag = 0xdead;
+
+		kr = atm_flag(226, 0, &flag);
+		expect(kr == KERN_SUCCESS && flag != 0xdead,
+		    "host_get_atm_diagnostic_flag");
+		kr = atm_flag(225, flag, NULL);
+		expect(geteuid() == 0 ? kr == KERN_SUCCESS :
+		    kr == KERN_NO_ACCESS,
+		    "host_set_atm_diagnostic_flag: root only");
 	}
 
 	/* gethostuuid */

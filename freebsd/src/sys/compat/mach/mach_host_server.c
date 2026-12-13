@@ -3005,6 +3005,91 @@ mig_internal novalue _Xhost_register_well_known_mach_voucher_attr_manager
 	__AfterRcvRpc(224, "host_register_well_known_mach_voucher_attr_manager")
 }
 
+/*
+ * Routines host_set_atm_diagnostic_flag (225) and
+ * host_get_atm_diagnostic_flag (226), written by hand (Apple's
+ * mach_host.defs runs on past this file's 224): a uint32_t in, or out.
+ */
+#ifdef  __MigPackStructs
+#pragma pack(push, 4)
+#endif
+	typedef struct {
+		mach_msg_header_t Head;
+		NDR_record_t NDR;
+		uint32_t diagnostic_flag;
+	} __Request__host_set_atm_diagnostic_flag_t __attribute__((unused));
+	typedef struct {
+		mach_msg_header_t Head;
+		NDR_record_t NDR;
+		kern_return_t RetCode;
+	} __Reply__host_set_atm_diagnostic_flag_t __attribute__((unused));
+	typedef struct {
+		mach_msg_header_t Head;
+	} __Request__host_get_atm_diagnostic_flag_t __attribute__((unused));
+	typedef struct {
+		mach_msg_header_t Head;
+		NDR_record_t NDR;
+		kern_return_t RetCode;
+		uint32_t diagnostic_flag;
+	} __Reply__host_get_atm_diagnostic_flag_t __attribute__((unused));
+#ifdef  __MigPackStructs
+#pragma pack(pop)
+#endif
+
+kern_return_t host_set_atm_diagnostic_flag(host_t host, uint32_t flag);
+kern_return_t host_get_atm_diagnostic_flag(host_t host, uint32_t *flagp);
+
+mig_internal novalue _Xhost_set_atm_diagnostic_flag
+	(mach_msg_header_t *InHeadP, mach_msg_header_t *OutHeadP)
+{
+	typedef __Request__host_set_atm_diagnostic_flag_t Request;
+	typedef __Reply__host_set_atm_diagnostic_flag_t Reply;
+	Request *In0P = (Request *) InHeadP;
+	Reply *OutP = (Reply *) OutHeadP;
+
+	__DeclareRcvRpc(225, "host_set_atm_diagnostic_flag")
+	__BeforeRcvRpc(225, "host_set_atm_diagnostic_flag")
+
+	if ((In0P->Head.msgh_bits & MACH_MSGH_BITS_COMPLEX) ||
+	    In0P->Head.msgh_size != (mach_msg_size_t)sizeof(Request))
+		{ MIG_RETURN_ERROR(OutP, MIG_BAD_ARGUMENTS); }
+
+	OutP->RetCode = host_set_atm_diagnostic_flag(
+	    convert_port_to_host(In0P->Head.msgh_request_port),
+	    In0P->diagnostic_flag);
+	OutP->NDR = NDR_record;
+
+	__AfterRcvRpc(225, "host_set_atm_diagnostic_flag")
+}
+
+mig_internal novalue _Xhost_get_atm_diagnostic_flag
+	(mach_msg_header_t *InHeadP, mach_msg_header_t *OutHeadP)
+{
+	typedef __Request__host_get_atm_diagnostic_flag_t Request;
+	typedef __Reply__host_get_atm_diagnostic_flag_t Reply;
+	Request *In0P = (Request *) InHeadP;
+	Reply *OutP = (Reply *) OutHeadP;
+	uint32_t flag = 0;
+
+	__DeclareRcvRpc(226, "host_get_atm_diagnostic_flag")
+	__BeforeRcvRpc(226, "host_get_atm_diagnostic_flag")
+
+	if ((In0P->Head.msgh_bits & MACH_MSGH_BITS_COMPLEX) ||
+	    In0P->Head.msgh_size != (mach_msg_size_t)sizeof(Request))
+		{ MIG_RETURN_ERROR(OutP, MIG_BAD_ARGUMENTS); }
+
+	OutP->RetCode = host_get_atm_diagnostic_flag(
+	    convert_port_to_host(In0P->Head.msgh_request_port), &flag);
+	if (OutP->RetCode != KERN_SUCCESS) {
+		MIG_RETURN_ERROR(OutP, OutP->RetCode);
+	}
+	OutP->diagnostic_flag = flag;
+	OutP->NDR = NDR_record;
+	OutP->Head.msgh_size = (mach_msg_size_t)(sizeof(Reply));
+
+	__AfterRcvRpc(226, "host_get_atm_diagnostic_flag")
+}
+
 
 #ifdef	mig_external
 mig_external
@@ -3032,11 +3117,11 @@ const struct mach_host_subsystem {
 	unsigned int	maxsize;	/* Max msg size */
 	vm_address_t	reserved;	/* Reserved */
 	struct routine_descriptor	/* Array of routine descriptors */
-		routine[25];
+		routine[27];
 } mach_host_subsystem = {
 	mach_host_server_routine,
 	200,
-	225,
+	227,
 	(mach_msg_size_t)sizeof(union __ReplyUnion__mach_host_subsystem),
 	(vm_address_t)0,
 	{
@@ -3082,6 +3167,10 @@ const struct mach_host_subsystem {
           (mig_stub_routine_t) _Xhost_register_mach_voucher_attr_manager, 6, 0, (routine_arg_descriptor_t)0, (mach_msg_size_t)sizeof(__Reply__host_register_mach_voucher_attr_manager_t)},
           { (mig_impl_routine_t) 0,
           (mig_stub_routine_t) _Xhost_register_well_known_mach_voucher_attr_manager, 6, 0, (routine_arg_descriptor_t)0, (mach_msg_size_t)sizeof(__Reply__host_register_well_known_mach_voucher_attr_manager_t)},
+          { (mig_impl_routine_t) 0,
+          (mig_stub_routine_t) _Xhost_set_atm_diagnostic_flag, 2, 0, (routine_arg_descriptor_t)0, (mach_msg_size_t)sizeof(__Reply__host_set_atm_diagnostic_flag_t)},
+          { (mig_impl_routine_t) 0,
+          (mig_stub_routine_t) _Xhost_get_atm_diagnostic_flag, 2, 0, (routine_arg_descriptor_t)0, (mach_msg_size_t)sizeof(__Reply__host_get_atm_diagnostic_flag_t)},
 	}
 };
 
@@ -3106,7 +3195,7 @@ mig_external boolean_t mach_host_server
 	OutHeadP->msgh_id = InHeadP->msgh_id + 100;
 	OutHeadP->msgh_reserved = 0;
 
-	if ((InHeadP->msgh_id > 224) || (InHeadP->msgh_id < 200) ||
+	if ((InHeadP->msgh_id > 226) || (InHeadP->msgh_id < 200) ||
 	    ((routine = mach_host_subsystem.routine[InHeadP->msgh_id - 200].stub_routine) == 0)) {
 		((mig_reply_error_t *)OutHeadP)->NDR = NDR_record;
 		((mig_reply_error_t *)OutHeadP)->RetCode = MIG_BAD_ID;
@@ -3123,7 +3212,7 @@ mig_external mig_routine_t mach_host_server_routine
 
 	msgh_id = InHeadP->msgh_id - 200;
 
-	if ((msgh_id > 24) || (msgh_id < 0))
+	if ((msgh_id > 26) || (msgh_id < 0))
 		return 0;
 
 	return mach_host_subsystem.routine[msgh_id].stub_routine;
