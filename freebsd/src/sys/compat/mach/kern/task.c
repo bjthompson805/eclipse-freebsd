@@ -1614,9 +1614,10 @@ uma_task_fini(void *_thread, int a)
  * parent" inheritance won't work — the snapshot must happen at fork.
  *
  * This handler does the bare minimum: at fork, if the parent has a
- * non-NULL itk_bootstrap, give the child a fresh task with that
- * bootstrap port pre-set. Does NOT call task_init_internal (which is
- * what panicked in 2026-05-11). Threads are still lazy.
+ * non-NULL itk_bootstrap or registered ports (mach_ports_register),
+ * give the child a fresh task with those pre-set. Does NOT call
+ * task_init_internal (which is what panicked in 2026-05-11). Threads are
+ * still lazy.
  *
  * It also resets any task the child's proc struct still carries from a
  * previous owner, whatever the parent has (nextbsd-kernel#266).
@@ -1629,6 +1630,7 @@ mach_task_fork_bsport(void *arg __unused, struct proc *p1, struct proc *p2,
 {
 	task_t parent_task;
 	task_t child_task;
+	int i;
 
 	/*
 	 * nextbsd-kernel#266: p2 is PRS_NEW, so anything already in its
@@ -1703,8 +1705,18 @@ mach_task_fork_bsport(void *arg __unused, struct proc *p1, struct proc *p2,
 	/* nextbsd#539 part F: a demoted parent's child gets its nice back. */
 	task_importance_sched_fork(p1, parent_task, p2);
 
-	if (parent_task->itk_bootstrap == IP_NULL) {
-		/* No bootstrap port to inherit; importance flags still are. */
+	/*
+	 * The registered ports are inherited too, as xnu's ipc_task_init():
+	 * Apple's launchd (process 1, no bootstrap port of its own)
+	 * registers the one its xpcproxy children look up with
+	 * mach_ports_lookup ("Invalid bootstrap port" without it).  An
+	 * unlocked look: the copy below is made under the lock.
+	 */
+	if (parent_task->itk_bootstrap == IP_NULL &&
+	    parent_task->itk_registered[0] == IP_NULL &&
+	    parent_task->itk_registered[1] == IP_NULL &&
+	    parent_task->itk_registered[2] == IP_NULL) {
+		/* Nothing to inherit; importance flags still are. */
 		task_importance_inherit(parent_task, mach_proc_task(p2));
 		return;
 	}
@@ -1745,6 +1757,12 @@ mach_task_fork_bsport(void *arg __unused, struct proc *p1, struct proc *p2,
 	if (IP_VALID(child_task->itk_bootstrap))
 		ipc_port_release_send(child_task->itk_bootstrap);
 	child_task->itk_bootstrap = ipc_port_copy_send(parent_task->itk_bootstrap);
+	for (i = 0; i < TASK_PORT_REGISTER_MAX; i++) {
+		if (IP_VALID(child_task->itk_registered[i]))
+			ipc_port_release_send(child_task->itk_registered[i]);
+		child_task->itk_registered[i] =
+		    ipc_port_copy_send(parent_task->itk_registered[i]);
+	}
 
 	if (mach_debug_enable)
 		printf("[T39-fork] %s(%d) inherited bsport %p -> child_task=%p\n",
