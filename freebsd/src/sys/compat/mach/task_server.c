@@ -1233,6 +1233,101 @@ mig_internal novalue _Xmach_ports_register
 mig_internal novalue _Xmach_ports_lookup
 	(mach_msg_header_t *InHeadP, mach_msg_header_t *OutHeadP);
 
+/*
+ * Not generated: Apple's current libsyscall sends mach_ports_register and
+ * mach_ports_lookup (3403, 3404) as xnu's _kernelrpc_mach_ports_register3
+ * and _lookup3 (task.defs without LIBSYSCALL_INTERFACE): three port
+ * descriptors where the stubs above have one out-of-line array, which
+ * Darling's libsyscall still sends.  A register request says which it is.
+ * Lookup requests are the same either way, so the reply follows the
+ * caller: the Apple root (darwin.ko's mach_darwin_apple_hook) gets three
+ * port descriptors, everyone else the array.
+ */
+#ifdef  __MigPackStructs
+#pragma pack(push, 4)
+#endif
+typedef struct {
+	mach_msg_header_t Head;
+	mach_msg_body_t msgh_body;
+	mach_msg_port_descriptor_t port[TASK_PORT_REGISTER_MAX];
+} mach_ports_register3_request_t;
+
+typedef struct {
+	mach_msg_header_t Head;
+	mach_msg_body_t msgh_body;
+	mach_msg_port_descriptor_t port[TASK_PORT_REGISTER_MAX];
+} mach_ports_lookup3_reply_t;
+#ifdef  __MigPackStructs
+#pragma pack(pop)
+#endif
+
+/* proc_info.c: whether a process runs in the Apple root (darwin.ko) */
+extern bool (*mach_darwin_apple_hook)(struct proc *p);
+
+static bool
+mach_ports_register_is3(mach_msg_header_t *InHeadP)
+{
+	mach_ports_register3_request_t *In0P =
+	    (mach_ports_register3_request_t *)InHeadP;
+
+	return ((In0P->Head.msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0 &&
+	    In0P->msgh_body.msgh_descriptor_count == TASK_PORT_REGISTER_MAX);
+}
+
+mig_internal novalue
+mach_ports_register3_server(mach_msg_header_t *InHeadP,
+    mach_msg_header_t *OutHeadP)
+{
+	mach_ports_register3_request_t *In0P =
+	    (mach_ports_register3_request_t *)InHeadP;
+	__Reply__mach_ports_register_t *OutP =
+	    (__Reply__mach_ports_register_t *)OutHeadP;
+	task_t target_task;
+	int i;
+
+	if (In0P->Head.msgh_size != (mach_msg_size_t)sizeof(*In0P))
+		{ MIG_RETURN_ERROR(OutP, MIG_BAD_ARGUMENTS); }
+	for (i = 0; i < TASK_PORT_REGISTER_MAX; i++)
+		if (In0P->port[i].type != MACH_MSG_PORT_DESCRIPTOR ||
+		    In0P->port[i].disposition != 17)
+			{ MIG_RETURN_ERROR(OutP, MIG_TYPE_ERROR); }
+	target_task = convert_port_to_task(In0P->Head.msgh_request_port);
+	OutP->RetCode = mach_ports_register3(target_task, In0P->port[0].name,
+	    In0P->port[1].name, In0P->port[2].name);
+	task_deallocate(target_task);
+	OutP->NDR = NDR_record;
+}
+
+mig_internal novalue
+mach_ports_lookup3_server(mach_msg_header_t *InHeadP,
+    mach_msg_header_t *OutHeadP)
+{
+	mach_ports_lookup3_reply_t *OutP = (mach_ports_lookup3_reply_t *)OutHeadP;
+	ipc_port_t ports[TASK_PORT_REGISTER_MAX];
+	kern_return_t RetCode;
+	task_t target_task;
+	int i;
+
+	if ((InHeadP->msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0 ||
+	    InHeadP->msgh_size != (mach_msg_size_t)sizeof(mach_msg_header_t))
+		{ MIG_RETURN_ERROR(OutP, MIG_BAD_ARGUMENTS); }
+	target_task = convert_port_to_task(InHeadP->msgh_request_port);
+	RetCode = mach_ports_lookup3(target_task, &ports[0], &ports[1],
+	    &ports[2]);
+	task_deallocate(target_task);
+	if (RetCode != KERN_SUCCESS)
+		{ MIG_RETURN_ERROR(OutP, RetCode); }
+	for (i = 0; i < TASK_PORT_REGISTER_MAX; i++) {
+		memset(&OutP->port[i], 0, sizeof(OutP->port[i]));
+		OutP->port[i].name = ports[i];
+		OutP->port[i].disposition = 17;
+		OutP->port[i].type = MACH_MSG_PORT_DESCRIPTOR;
+	}
+	OutP->Head.msgh_bits |= MACH_MSGH_BITS_COMPLEX;
+	OutP->Head.msgh_size = (mach_msg_size_t)sizeof(*OutP);
+	OutP->msgh_body.msgh_descriptor_count = TASK_PORT_REGISTER_MAX;
+}
+
 mig_internal novalue _Xtask_info
 	(mach_msg_header_t *InHeadP, mach_msg_header_t *OutHeadP);
 
@@ -1825,6 +1920,12 @@ mig_internal novalue _Xmach_ports_register
 	__DeclareRcvRpc(3403, "mach_ports_register")
 	__BeforeRcvRpc(3403, "mach_ports_register")
 
+	/* not generated: xnu's register3 layout (see above) */
+	if (mach_ports_register_is3(InHeadP)) {
+		mach_ports_register3_server(InHeadP, OutHeadP);
+		return;
+	}
+
 #if	defined(__MIG_check__Request__mach_ports_register_t__defined)
 	check_result = __MIG_check__Request__mach_ports_register_t((__Request *)In0P);
 	if (check_result != MACH_MSG_SUCCESS)
@@ -1945,6 +2046,12 @@ mig_internal novalue _Xmach_ports_lookup
 
 	__DeclareRcvRpc(3404, "mach_ports_lookup")
 	__BeforeRcvRpc(3404, "mach_ports_lookup")
+
+	/* not generated: the Apple root gets xnu's lookup3 reply (see above) */
+	if (mach_darwin_apple_hook != NULL && mach_darwin_apple_hook(curproc)) {
+		mach_ports_lookup3_server(InHeadP, OutHeadP);
+		return;
+	}
 
 #if	defined(__MIG_check__Request__mach_ports_lookup_t__defined)
 	check_result = __MIG_check__Request__mach_ports_lookup_t((__Request *)In0P);
@@ -6276,7 +6383,8 @@ const struct task_subsystem {
           { (mig_impl_routine_t) 0,
           (mig_stub_routine_t) _Xmach_ports_register, 3, 0, (routine_arg_descriptor_t)0, (mach_msg_size_t)sizeof(__Reply__mach_ports_register_t)},
           { (mig_impl_routine_t) 0,
-          (mig_stub_routine_t) _Xmach_ports_lookup, 3, 0, (routine_arg_descriptor_t)0, (mach_msg_size_t)sizeof(__Reply__mach_ports_lookup_t)},
+          /* not generated: room for the lookup3 reply too */
+          (mig_stub_routine_t) _Xmach_ports_lookup, 3, 0, (routine_arg_descriptor_t)0, (mach_msg_size_t)MAX(sizeof(__Reply__mach_ports_lookup_t), sizeof(mach_ports_lookup3_reply_t))},
           { (mig_impl_routine_t) 0,
           (mig_stub_routine_t) _Xtask_info, 4, 0, (routine_arg_descriptor_t)0, (mach_msg_size_t)sizeof(__Reply__task_info_t)},
           { (mig_impl_routine_t) 0,

@@ -359,16 +359,43 @@ darwin_sysctl_value(struct thread *td, const struct darwin_sysctl_ent *e)
 	}
 }
 
+/*
+ * kern.hostname, set (launchd sets it at start): FreeBSD's own kern.hostname
+ * with the caller's credentials, so FreeBSD's rules apply -- root sets the
+ * host's name, root in a jail with allow.set_hostname only that jail's (the
+ * Apple root runs as one), everyone else EPERM.
+ */
+static int
+darwin_sysctl_sethostname(struct thread *td, void *newp, size_t newlen)
+{
+	char *host;
+	int error;
+
+	if (newlen >= MAXHOSTNAMELEN)
+		return (EINVAL);
+	host = malloc(MAXHOSTNAMELEN, M_TEMP, M_WAITOK | M_ZERO);
+	error = copyin(newp, host, newlen);
+	if (error == 0)
+		error = kernel_sysctlbyname(td, "kern.hostname", NULL, NULL,
+		    host, strnlen(host, newlen) + 1, NULL, 0);
+	free(host, M_TEMP);
+	return (error);
+}
+
 static int
 darwin_sysctl_answer(struct thread *td, const struct darwin_sysctl_ent *e,
-    void *oldp, void *oldlenp, void *newp)
+    void *oldp, void *oldlenp, void *newp, size_t newlen)
 {
 	char *host;
 	int error, i;
 
-	/* Every entry is read-only (CTLFLAG_RD in xnu, or set once by launchd). */
+	/*
+	 * Every entry is read-only (CTLFLAG_RD in xnu, or set once by launchd)
+	 * but the hostname.
+	 */
 	if (newp != NULL)
-		return (EPERM);
+		return (e->src == DV_HOSTNAME ?
+		    darwin_sysctl_sethostname(td, newp, newlen) : EPERM);
 	switch (e->type) {
 	case DS_INT:
 		return (darwin_sysctl_number(oldp, oldlenp,
@@ -879,7 +906,7 @@ darwin_sysctl(struct thread *td, void *argp)
 		    (void *)a[4], (size_t)a[5]));
 	if ((e = darwin_sysctl_bymib(name, n)) != NULL)
 		return (darwin_sysctl_answer(td, e, (void *)a[2],
-		    (void *)a[3], (void *)a[4]));
+		    (void *)a[3], (void *)a[4], (size_t)a[5]));
 	if (n == 3 && name[0] == D_CTL_KERN && (name[1] == D_KERN_PROCARGS ||
 	    name[1] == D_KERN_PROCARGS2))
 		return (darwin_sysctl_procargs(td, name[2],
@@ -920,7 +947,7 @@ darwin_sysctlbyname(struct thread *td, void *argp)
 	if (error == 0) {
 		if ((e = darwin_sysctl_byname(name, &idx)) != NULL)
 			error = darwin_sysctl_answer(td, e, (void *)a[2],
-			    (void *)a[3], (void *)a[4]);
+			    (void *)a[3], (void *)a[4], (size_t)a[5]);
 		else if (strncmp(name, "mach.", 5) == 0 ||
 		    strncmp(name, "compat.darwin.", 14) == 0)
 			/* This port's own (mach.ko, darwin.ko); no Darwin names. */

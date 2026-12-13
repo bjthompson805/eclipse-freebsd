@@ -331,6 +331,8 @@ extern uint64_t	(*mach_thread_dispatch_qaddr_hook)(struct proc *p,
 		    uint64_t thread_handle);
 /* proc_info.c: the pid in audit tokens (darwin_apple.c) */
 extern pid_t	(*mach_darwin_pid_hook)(struct proc *p);
+/* proc_info.c: whether p runs in the Apple root, for task_server.c */
+extern bool	(*mach_darwin_apple_hook)(struct proc *p);
 int	sys_semaphore_signal_trap(struct thread *, void *);
 int	sys_semaphore_signal_all_trap(struct thread *, void *);
 int	sys_semaphore_signal_thread_trap(struct thread *, void *);

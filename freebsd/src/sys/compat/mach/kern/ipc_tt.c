@@ -1130,6 +1130,63 @@ mach_ports_lookup(
 }
 
 /*
+ *	Routines:	mach_ports_register3, mach_ports_lookup3
+ *	Purpose:
+ *		xnu's _kernelrpc_mach_ports_register3 and _lookup3 (the
+ *		same routine numbers, 3403 and 3404): the three rights as
+ *		arguments rather than an array, as Apple's current
+ *		libsyscall sends them (task_server.c tells the two apart).
+ *		register3 replaces all three (null ones included) and
+ *		consumes the rights it is given on success.
+ */
+kern_return_t
+mach_ports_register3(task_t task, ipc_port_t port1, ipc_port_t port2,
+    ipc_port_t port3)
+{
+	ipc_port_t ports[TASK_PORT_REGISTER_MAX] = { port1, port2, port3 };
+	int i;
+
+	if (task == TASK_NULL)
+		return KERN_INVALID_ARGUMENT;
+	itk_lock(task);
+	if (task->itk_self == IP_NULL) {
+		itk_unlock(task);
+		return KERN_INVALID_ARGUMENT;
+	}
+	for (i = 0; i < TASK_PORT_REGISTER_MAX; i++) {
+		ipc_port_t old;
+
+		old = task->itk_registered[i];
+		task->itk_registered[i] = ports[i];
+		ports[i] = old;
+	}
+	itk_unlock(task);
+	for (i = 0; i < TASK_PORT_REGISTER_MAX; i++)
+		if (IP_VALID(ports[i]))
+			ipc_port_release_send(ports[i]);
+	return KERN_SUCCESS;
+}
+
+kern_return_t
+mach_ports_lookup3(task_t task, ipc_port_t *port1, ipc_port_t *port2,
+    ipc_port_t *port3)
+{
+
+	if (task == TASK_NULL)
+		return KERN_INVALID_ARGUMENT;
+	itk_lock(task);
+	if (task->itk_self == IP_NULL) {
+		itk_unlock(task);
+		return KERN_INVALID_ARGUMENT;
+	}
+	*port1 = ipc_port_copy_send(task->itk_registered[0]);
+	*port2 = ipc_port_copy_send(task->itk_registered[1]);
+	*port3 = ipc_port_copy_send(task->itk_registered[2]);
+	itk_unlock(task);
+	return KERN_SUCCESS;
+}
+
+/*
  *	Routine:	convert_port_to_task
  *	Purpose:
  *		Convert from a port to a task.

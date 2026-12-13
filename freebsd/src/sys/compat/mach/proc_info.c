@@ -492,6 +492,8 @@ proc_info(int op, pid_t pid, uint32_t flavor, uint64_t arg, void *addr,
  * Apple root's launchd is process 1 there, and its getpid() says so).
  */
 pid_t (*mach_darwin_pid_hook)(struct proc *p);
+/* Whether p runs in the Apple root (darwin.ko; task_server.c asks). */
+bool (*mach_darwin_apple_hook)(struct proc *p);
 
 void
 mach_audit_token_from_cred(struct ucred *cred, struct proc *p,

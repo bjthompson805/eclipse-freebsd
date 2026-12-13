@@ -413,6 +413,7 @@ darwin_pthread_init(void)
 	    darwin_pdata_fork, NULL, EVENTHANDLER_PRI_ANY);
 	mach_thread_dispatch_qaddr_hook = darwin_dispatch_qaddr;
 	mach_darwin_pid_hook = darwin_apple_pid;
+	mach_darwin_apple_hook = darwin_proc_apple;
 }
 
 void
@@ -423,6 +424,7 @@ darwin_pthread_fini(void)
 
 	mach_thread_dispatch_qaddr_hook = NULL;
 	mach_darwin_pid_hook = NULL;
+	mach_darwin_apple_hook = NULL;
 	EVENTHANDLER_DEREGISTER(process_exit, darwin_exit_tag);
 	EVENTHANDLER_DEREGISTER(process_fork, darwin_fork_tag);
 	for (i = 0; i < DARWIN_PHASH; i++)

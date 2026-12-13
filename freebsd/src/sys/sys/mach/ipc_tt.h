@@ -137,6 +137,12 @@ extern void task_name_deallocate(
 extern task_t convert_port_to_task(
 	ipc_port_t	port);
 
+/* xnu's _kernelrpc_mach_ports_register3 and _lookup3 (task_server.c) */
+extern kern_return_t mach_ports_register3(task_t task, ipc_port_t port1,
+	ipc_port_t port2, ipc_port_t port3);
+extern kern_return_t mach_ports_lookup3(task_t task, ipc_port_t *port1,
+	ipc_port_t *port2, ipc_port_t *port3);
+
 extern task_t port_name_to_task(
 	mach_port_name_t name);
 
