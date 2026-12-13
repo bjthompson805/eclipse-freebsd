@@ -353,8 +353,9 @@ main(void)
 	    .flags = D_EV_ADD | D_EV_CLEAR, .udata = 0x77 };
 	check(wl_change(0x6000, &k, 1, 0) == 0, "EVFILT_USER on a workloop");
 	c = wl_calls;
+	/* a touch sets udata (xnu and FreeBSD): pass it, as libdispatch does */
 	k = (struct kevq){ .ident = 7, .filter = EVFILT_USER_D,
-	    .fflags = D_NOTE_TRIGGER };
+	    .fflags = D_NOTE_TRIGGER, .udata = 0x77 };
 	r = wl_change(0x6000, &k, 1, 0);
 	check(r == 0 && wait_for(&wl_calls, c + 1) && last_wl_id == 0x6000 &&
 	    last_wl.filter == EVFILT_USER_D && last_wl.ident == 7 &&

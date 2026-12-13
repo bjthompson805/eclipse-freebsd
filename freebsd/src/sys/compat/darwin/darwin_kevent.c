@@ -325,8 +325,14 @@ dk_copyout(void *arg, struct kevent *kevp, int count)
 		flags = k->flags & D_EV_PASSED;
 		if (k->flags & EV_UDATA_SPECIFIC)
 			flags |= D_EV_UDATA_SPECIFIC;
-		if (da->receipts)
+		/*
+		 * The EV_RECEIPT ERROR_EVENTS added stays in the knote's
+		 * flags (FreeBSD keeps it): not on its later events.
+		 */
+		if (da->receipts || (k->flags & EV_ERROR) == 0)
 			flags &= ~EV_RECEIPT;
+		if (k->flags & EV_ERROR)
+			k->data = darwin_errno((int)k->data);	/* an errno */
 		fflags = k->filter == EVFILT_TIMER ? 0 : k->fflags;
 		switch (da->kind) {
 		case DK_KEVENT:

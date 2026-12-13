@@ -437,6 +437,21 @@ struct darwin_pthread_registration_data {
 	PTHREAD_FEATURE_WORKLOOP : 0))
 
 /*
+ * A user function pointer the kernel will enter (a thread's start, the
+ * signal trampoline), without its pointer authentication code: arm64e code
+ * passes them signed (IA key, no discriminator), and xnu authenticates
+ * them (machine_thread_function_pointers_convert_from_user) before they
+ * become a pc.  Here the PAC is stripped, not checked (darwin.ko doesn't
+ * hold the user's keys); an arm64 pointer has none and is unchanged.
+ */
+static uint64_t
+darwin_user_fptr(uint64_t fptr)
+{
+
+	return (fptr & ~PAC_ADDR_MASK);
+}
+
+/*
  * bsdthread_register(threadstart, wqthread, pthsize, data, datasize,
  * dispatchqueue_offset): as _bsdthread_register in kern_support.c.
  */
@@ -471,8 +486,8 @@ darwin_bsdthread_register(struct thread *td, void *argp)
 		mtx_unlock(&darwin_pmtx);
 		return (EINVAL);
 	}
-	pd->threadstart = (uint64_t)a[0];
-	pd->wqthread = (uint64_t)a[1];
+	pd->threadstart = darwin_user_fptr((uint64_t)a[0]);
+	pd->wqthread = darwin_user_fptr((uint64_t)a[1]);
 	pd->pthsize = pthsize;
 	pd->registered = true;
 	pd->main_tid = td->td_tid;	/* xnu: THREAD_TAG_MAINTHREAD */
@@ -605,7 +620,7 @@ darwin_sigaction(struct thread *td, void *argp)
 		return (error);
 	if (a[1] != 0 && dnsa.sa_tramp != 0) {
 		pd = darwin_pdata_get(td->td_proc);
-		pd->sigtramp = dnsa.sa_tramp;
+		pd->sigtramp = darwin_user_fptr(dnsa.sa_tramp);
 		mtx_unlock(&darwin_pmtx);
 	}
 	if (a[2] != 0) {

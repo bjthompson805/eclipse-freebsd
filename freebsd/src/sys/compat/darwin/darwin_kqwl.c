@@ -629,9 +629,14 @@ wl_update(struct darwin_kqwl *kqwl, struct darwin_wlknote *kn,
 		if (((uint64_t)udata & mask) != (kdata & mask))
 			error = ESTALE;
 		else if (kev->fflags & NOTE_WL_DISCOVER_OWNER) {
-			/* the drain lock's owner: a thread port name */
+			/*
+			 * the drain lock's owner: a thread port name, its low
+			 * two bits borrowed for flags; they are put back as
+			 * xnu's ipc_entry_name_mask (names end in 0b11)
+			 */
 			name = (mach_port_name_t)udata & ~0x3u;
 			if (name != 0) {
+				name |= 0x3;
 				if (mach_darwin_port_to_thread(name, &pid,
 				    &tid) != 0 || pid != curproc->p_pid)
 					return (EOWNERDEAD);
@@ -898,7 +903,7 @@ kqwl_kevent(struct thread *td, struct darwin_kqwl *kqwl,
 			continue;
 		}
 		ch[i].flags |= D_EV_ERROR;
-		ch[i].data = kerr;
+		ch[i].data = darwin_errno(kerr);
 		error = copyout(&ch[i], (void *)(uintptr_t)(events +
 		    n * KEV_SIZE), KEV_SIZE);
 		if (error == 0)
