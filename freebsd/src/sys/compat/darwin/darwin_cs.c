@@ -43,6 +43,8 @@
 #include <sys/ucred.h>
 #include <sys/vnode.h>
 
+#include <machine/atomic.h>
+
 #include <crypto/sha1.h>
 #include <crypto/sha2/sha256.h>
 #include <crypto/sha2/sha384.h>
@@ -520,6 +522,47 @@ darwin_cs_rele(struct darwin_csblob *cs)
 		free(cs->mem, M_DARWIN_CS);
 		free(cs, M_DARWIN_CS);
 	}
+}
+
+/*
+ * The exec strings xnu gives signed code (kern_exec.c
+ * exec_add_apple_strings): "executable_cdhash=" with the cdhash in hex, and
+ * "executable_boothash=" with the first 20 bytes of SHA-256(salt, boot
+ * session UUID, cdhash) in hex -- per executable, the same all boot.
+ * libmalloc's xzone malloc takes its bucketing keys from it, and aborts
+ * launchd and the other security-critical processes without it.  Here one
+ * salt, drawn when first needed, stands for xnu's salt and boot session.
+ * Unsigned code gets neither (false), as in xnu.  Each buffer holds
+ * D_CS_APPLE_STRLEN bytes.
+ */
+bool
+darwin_cs_apple_strings(const struct darwin_csblob *cs, char *cdhash,
+    char *boothash)
+{
+	static volatile u_long salt;
+	uint8_t digest[SHA256_DIGEST_LENGTH];
+	SHA256_CTX ctx;
+	u_long s;
+	int i;
+
+	if (cs == NULL)
+		return (false);
+	while ((s = salt) == 0) {
+		arc4random_buf(&s, sizeof(s));
+		if (s != 0)
+			(void)atomic_cmpset_long(&salt, 0, s);
+	}
+	SHA256_Init(&ctx);
+	SHA256_Update(&ctx, &s, sizeof(s));
+	SHA256_Update(&ctx, cs->cdhash, sizeof(cs->cdhash));
+	SHA256_Final(digest, &ctx);
+	strlcpy(cdhash, "executable_cdhash=", D_CS_APPLE_STRLEN);
+	strlcpy(boothash, "executable_boothash=", D_CS_APPLE_STRLEN);
+	for (i = 0; i < D_CS_CDHASH_LEN; i++) {
+		snprintf(cdhash + strlen(cdhash), 3, "%02x", cs->cdhash[i]);
+		snprintf(boothash + strlen(boothash), 3, "%02x", digest[i]);
+	}
+	return (true);
 }
 
 /*

@@ -186,6 +186,9 @@ struct vnode;
 int	darwin_cs_load(struct vnode *vp, struct ucred *cred, uint64_t off,
 	    uint32_t size, struct darwin_csblob **csp);
 uint32_t darwin_cs_flags(const struct darwin_csblob *cs);
+#define	D_CS_APPLE_STRLEN	64	/* "executable_boothash=" + 40 + NUL */
+bool	darwin_cs_apple_strings(const struct darwin_csblob *cs, char *cdhash,
+	    char *boothash);
 uint32_t darwin_cs_exec_flags(uint32_t oldflags,
 	    const struct darwin_csblob *cs);
 void	darwin_cs_hold(struct darwin_csblob *cs);

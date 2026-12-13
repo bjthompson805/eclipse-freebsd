@@ -210,8 +210,11 @@ darwin_set_syscall_retval(struct thread *td, int error)
  *	argv[0..argc-1], NULL
  *	envp[0..envc-1], NULL
  *	apple[0..], NULL	"executable_path=...", "stack_guard=...", ...
+ *
+ * Signed images also get "executable_cdhash=" and "executable_boothash="
+ * (darwin_cs_apple_strings()).
  */
-#define	DARWIN_NAPPLE	4
+#define	DARWIN_NAPPLE	6	/* at most */
 /* "executable_path=" and a whole path (xnu passes it up to MAXPATHLEN) */
 #define	DARWIN_EXECPATH_SIZE	(sizeof("executable_path=") + MAXPATHLEN)
 
@@ -220,12 +223,14 @@ darwin_copyout_strings(struct image_params *imgp, uintptr_t *stack_base)
 {
 	char small[DARWIN_NAPPLE - 1][96], *apple[DARWIN_NAPPLE];
 	uintptr_t applep[DARWIN_NAPPLE];
-	uint64_t rnd[4];
+	struct darwin_csblob *cs;
+	uint64_t rnd[4], textoff;
 	uintptr_t destp, ustringp, *vectp;
 	char *stringp;
 	size_t len;
-	int argc, envc, i, nvec, error = 0;
+	int argc, envc, i, napple, nvec, error = 0;
 
+	CTASSERT(sizeof(small[0]) >= D_CS_APPLE_STRLEN);
 	destp = PROC_PS_STRINGS(imgp->proc);
 	imgp->ps_strings = (void *)destp;
 
@@ -241,7 +246,12 @@ darwin_copyout_strings(struct image_params *imgp, uintptr_t *stack_base)
 	    (uintmax_t)rnd[1], (uintmax_t)rnd[2]);
 	snprintf(apple[3], sizeof(small[0]), "ptr_munge=0x%jx",
 	    (uintmax_t)rnd[3]);
-	for (i = 0; i < DARWIN_NAPPLE; i++) {
+	napple = 4;
+	(void)darwin_pdata_cs(imgp->proc, &cs, &textoff);
+	if (darwin_cs_apple_strings(cs, apple[4], apple[5]))
+		napple = 6;
+	darwin_cs_rele(cs);
+	for (i = 0; i < napple; i++) {
 		len = strlen(apple[i]) + 1;
 		destp -= len;
 		if (copyout(apple[i], (void *)destp, len) != 0) {
@@ -268,7 +278,7 @@ darwin_copyout_strings(struct image_params *imgp, uintptr_t *stack_base)
 	argc = imgp->args->argc;
 	envc = imgp->args->envc;
 	nvec = (imgp->reloc_base != 0) + 1 + argc + 1 + envc + 1 +
-	    DARWIN_NAPPLE + 1;
+	    napple + 1;
 	vectp = (uintptr_t *)rounddown2(destp - nvec * sizeof(uintptr_t), 16);
 	*stack_base = (uintptr_t)vectp;
 
@@ -300,7 +310,7 @@ darwin_copyout_strings(struct image_params *imgp, uintptr_t *stack_base)
 	if (suword(vectp++, 0) != 0)
 		return (EFAULT);
 
-	for (i = 0; i < DARWIN_NAPPLE; i++)
+	for (i = 0; i < napple; i++)
 		if (suword(vectp++, applep[i]) != 0)
 			return (EFAULT);
 	if (suword(vectp, 0) != 0)
