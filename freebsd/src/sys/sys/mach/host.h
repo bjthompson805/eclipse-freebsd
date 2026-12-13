@@ -124,4 +124,8 @@ extern host_t		mach_host_for_cred(struct ucred *cred);
 /* Userland-settable host special-port slots (mach_host_priv.c, nextbsd-userland#84). */
 extern boolean_t	host_special_port_settable(int which);
 
+/* A coalition_notification to cred's host's HOST_COALITION_PORT. */
+extern void		mach_coalition_notify(struct ucred *cred, uint64_t id,
+			    uint32_t flags);
+
 #endif	/* _KERN_HOST_H_ */

@@ -233,7 +233,17 @@ dp_macx_triggers(struct thread *td, int hi_water, int low_water, int flags,
 {
 	int error, lowat, hiwat;
 
-	error = priv_check(td, PRIV_SWAPON);
+	/*
+	 * The watermarks and their alerts are the host's swap: PRIV_SWAPON,
+	 * which a jail never has.  The compaction and encryption switches
+	 * change nothing here, and xnu asks only for root for them (suser in
+	 * macx_backing_store_compaction): so does this, jailed root included
+	 * (Apple's launchd enables compaction at boot, in its jail).
+	 */
+	if (flags & (HI_WAT_ALERT | LO_WAT_ALERT))
+		error = priv_check(td, PRIV_SWAPON);
+	else
+		error = td->td_ucred->cr_uid == 0 ? 0 : EPERM;
 	if (error != 0)
 		return (error);
 

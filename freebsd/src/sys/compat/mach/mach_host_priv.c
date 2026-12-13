@@ -14,6 +14,9 @@ __FBSDID("$FreeBSD$");
 #include <sys/mach/host_priv_server.h>
 #include <sys/mach/host.h>		/* realhost, host_lock */
 #include <sys/mach/host_special_ports.h>
+#include <sys/mach/ndr.h>
+#include <sys/mach/ipc/ipc_kmsg.h>
+#include <sys/mach/ipc/ipc_mqueue.h>
 #include <sys/mach/ipc/ipc_port.h>
 
 
@@ -69,9 +72,9 @@ UNSUPPORTED;
  *		HOST_PORT		the unprivileged host port
  *		HOST_PRIV_PORT		the host_priv port (the caller
  *					already holds it)
- *		HOST_BOOTSTRAP_PORT,	whatever userland registered
- *		HOST_KEXTD_PORT		with host_set_special_port();
- *					MACH_PORT_NULL if unset
+ *		the settable slots	whatever userland registered
+ *		(host_special_port_	with host_set_special_port();
+ *		settable below)		MACH_PORT_NULL if unset
  *
  *		Any other slot is KERN_INVALID_ARGUMENT. `node` is
  *		ignored, as in XNU: there is only the local node.
@@ -167,17 +170,90 @@ UNSUPPORTED;
 
 /*
  * host_special_port_settable — the host special-port slots userland may
- * set (nextbsd-userland#84). HOST_BOOTSTRAP_PORT is the bootstrap server
- * and HOST_KEXTD_PORT is kextd's load-request receive right (K3b #216).
- * The kernel-provided slots (HOST_PORT, HOST_PRIV_PORT, ...) and the
- * other Apple-defined slots are refused. Shared by host_get_special_port
- * above and the host_set_special_port MIG handler below.
+ * set (nextbsd-userland#84): xnu's, every slot above the kernel-provided
+ * ones (HOST_PORT, HOST_PRIV_PORT, ...) up to HOST_MAX_SPECIAL_PORT, but
+ * HOST_NODE_PORT (KERN_NOT_SUPPORTED there; refused here). Among them
+ * HOST_BOOTSTRAP_PORT is the bootstrap server, HOST_KEXTD_PORT kextd's
+ * load-request receive right (K3b #216) and HOST_COALITION_PORT the
+ * receiver of darwin.ko's coalition notifications (mach_coalition_notify);
+ * Apple's launchd sets several more.  xnu lets only process 1 set them;
+ * here it is root with host_priv, and a jail's root sets its jail's.
+ * Shared by host_get_special_port above and the host_set_special_port MIG
+ * handler below.
  */
 boolean_t
 host_special_port_settable(int which)
 {
 
-	return (which == HOST_BOOTSTRAP_PORT || which == HOST_KEXTD_PORT);
+	return (which > HOST_MAX_SPECIAL_KERNEL_PORT &&
+	    which <= HOST_MAX_SPECIAL_PORT && which != HOST_NODE_PORT);
+}
+
+/*
+ * xnu osfmk/mach/coalition_notification.defs: subsystem 5300, one
+ * simpleroutine, coalition_notification(port, id, flags).  The request as
+ * MIG lays it out (msgh_size 44), plus the trailer the receiver gets.
+ */
+#define	COALITION_NOTIFICATION_MSGID	5300
+
+typedef struct {
+	mach_msg_header_t		Head;
+	NDR_record_t			NDR;
+	uint64_t			id;
+	uint32_t			flags;
+	mach_msg_format_0_trailer_t	trailer;
+} __packed __aligned(4) coalition_notification_msg_t;
+
+/*
+ *	Routine:	mach_coalition_notify
+ *	Purpose:
+ *		xnu's coalition_notify_user(): send a
+ *		coalition_notification to the HOST_COALITION_PORT of
+ *		cred's host (realhost, or its jail's), if one is
+ *		registered.  Apple's launchd registers it, and reaps a
+ *		coalition it terminated when told it has emptied.
+ *		darwin.ko (darwin_coalition.c) calls it.  The same
+ *		kernel-originated send as mach_swap_triggers.c's.
+ *	Conditions:
+ *		Nothing locked; may sleep.
+ */
+void
+mach_coalition_notify(struct ucred *cred, uint64_t id, uint32_t flags)
+{
+	coalition_notification_msg_t *m;
+	ipc_kmsg_t kmsg;
+	ipc_port_t port;
+	host_t host;
+
+	if ((host = mach_host_for_cred(cred)) == HOST_NULL)
+		return;
+	host_lock(host);
+	port = ipc_port_copy_send(host->special[HOST_COALITION_PORT]);
+	host_unlock(host);
+	if (!IP_VALID(port))
+		return;
+	kmsg = ikm_alloc(sizeof(*m));
+	if (kmsg == IKM_NULL) {
+		ipc_port_release_send(port);
+		return;
+	}
+	ikm_init(kmsg, sizeof(*m));
+	m = (coalition_notification_msg_t *)kmsg->ikm_header;
+	m->Head.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_PORT_SEND, 0);
+	m->Head.msgh_local_port = MACH_PORT_NULL;
+	m->Head.msgh_remote_port = (mach_port_t)port;	/* consumed by send */
+	m->Head.msgh_voucher_port = 0;
+	m->Head.msgh_id = COALITION_NOTIFICATION_MSGID;
+	m->Head.msgh_size = (mach_msg_size_t)
+	    __offsetof(coalition_notification_msg_t, trailer);
+	m->NDR = NDR_record;
+	m->id = id;
+	m->flags = flags;
+	m->trailer.msgh_seqno = 0;
+	m->trailer.msgh_sender = KERNEL_SECURITY_TOKEN;
+	m->trailer.msgh_trailer_type = MACH_MSG_TRAILER_FORMAT_0;
+	m->trailer.msgh_trailer_size = MACH_MSG_TRAILER_MINIMUM_SIZE;
+	ipc_mqueue_send_always(kmsg);
 }
 
 /*
