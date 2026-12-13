@@ -60,7 +60,7 @@ build instead.
 | Script | Builds |
 |---|---|
 | `darwin/build.sh [cli\|native\|mesa\|gui]` | Darling, the Mach-O host libraries, Mesa for Darwin, then Darling with its GUI frameworks; see [darwin.md](darwin.md) |
-| `darwin/install.sh USER` | Installs into `/compat/darwin` and sets up the `darwin` service (as root) |
+| `darwin/install.sh USER` | Installs the Darling root into `/compat/darling` and sets up the `darwin` service (as root) |
 | `darwin/metal/mesa-darwin.sh` | Mesa's Metal backend (Indium on AGX) as Mach-O |
 | `darwin/metal/mesa-darwin-gl.sh` | Mesa's OpenGL and EGL as Mach-O |
 

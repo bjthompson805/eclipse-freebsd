@@ -31,13 +31,13 @@ DL=${DL:-$ROOT/dl}
 MESA_HOST=$OBJ/mesa-host
 MESA_VENV=$OBJ/mesa-venv
 
-# Darwin: Darling's build, the Mach-O host libraries (build-native-libs.sh)
-# and the Darwin root programs run from.
+# Darwin: Darling's build, the Mach-O host libraries (build-native-libs.sh),
+# the Darling root programs run from, and Darling's SDK.
 DARLING_BUILD=$OBJ/darling
 NATIVE_MACHO=$OBJ/native-macho
 NATIVE_STAGE=$NATIVE_MACHO/stage
-DARWIN_ROOT=${DARWIN_ROOT:-/compat/darwin}
-DARWIN_SDK=$DARLING/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk
+DARLING_ROOT=${DARLING_ROOT:-/compat/darling}
+DARLING_SDK=$DARLING/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk
 
 # The kernel: GENERIC-MACH is GENERIC (4 KiB pages) plus the hooks the
 # Darwin layer needs. buildkernel puts it in $KOBJ.

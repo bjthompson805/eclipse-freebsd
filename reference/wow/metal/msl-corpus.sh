@@ -6,11 +6,11 @@
 #
 # usage: msl-corpus.sh [OUTDIR]     (default: ~/m1n1-env/obj/msl-corpus)
 # Needs: darwin.ko loaded, Apple's Metal.xctoolchain in
-# /compat/darwin/Library/Developer/Toolchains (fetch-metal-toolchain.sh),
+# /compat/darling/Library/Developer/Toolchains (fetch-metal-toolchain.sh),
 # air2nir in ~/m1n1-env/obj/mesa-m5-native, and the sources in
 # ~/Games/wow/msl-corpus/{src,embedded}/*.metal (kept outside git).
 set -e
-T=/compat/darwin/Library/Developer/Toolchains/Metal.xctoolchain/usr/bin
+T=/compat/darling/Library/Developer/Toolchains/Metal.xctoolchain/usr/bin
 A=${AIR2NIR:-$HOME/m1n1-env/obj/mesa-m5-native/src/compiler/air/air2nir}
 C=${MSL_CORPUS:-$HOME/Games/wow/msl-corpus}
 O=${1:-$HOME/m1n1-env/obj/msl-corpus}

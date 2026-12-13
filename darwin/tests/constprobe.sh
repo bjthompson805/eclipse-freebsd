@@ -10,7 +10,7 @@ set -e
 cd "$(dirname "$0")"
 ROOT=$(cd ../.. && pwd)
 . "$ROOT/tools/env.sh"
-SDK=$DARWIN_SDK
+SDK=$DARLING_SDK
 SET=$1
 O=${2:-${TMPDIR:-/tmp}/constprobe}/$SET
 mkdir -p "$O"

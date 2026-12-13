@@ -38,6 +38,6 @@ installs WoW clients from Blizzard's CDN without the Battle.net launcher.
 - Its logs are in the install's `Logs/` directory (`gx.log` for graphics)
   and crash reports in `Errors/`.
 - `INDIUM_AGX_TRACE=1` makes Indium log passes, draws, bindings and each
-  pipeline's AIR under `/compat/darwin/private/tmp/indium-trace`.
+  pipeline's AIR under `/compat/darling/private/tmp/indium-trace`.
 - The client's `__TEXT` is encrypted on disk; symbolizing a crash needs the
   decrypted text from memory.

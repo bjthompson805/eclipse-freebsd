@@ -3,7 +3,7 @@
  * (darwin_ioctl.c): opening the render node, the core DRM ioctls, the asahi
  * ones our Metal driver uses, and mapping a buffer object.
  *
- * Also libdrm's own wrappers (the Mach-O libdrm in /compat/darwin/usr/lib/
+ * Also libdrm's own wrappers (the Mach-O libdrm in /compat/darling/usr/lib/
  * native, Darling's build-native-libs.sh), as the asahi driver calls them.
  *
  * Build: sh drmtest.sh

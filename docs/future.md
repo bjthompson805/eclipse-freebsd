@@ -80,11 +80,11 @@ Kernel and system-call work, as programs need it:
 - `mach.ko` leaks about two pages and two kalloc blocks per unload.
 - Real ICU data (Apple's, or built from ICU's source) instead of the ICU
   78.1 stand-in.
-- Apple's own userland (arm64e): `darwin.ko` runs arm64e programs (FreeBSD's
+- The Apple root (arm64e): `darwin.ko` runs arm64e programs (FreeBSD's
   per-process PAC keys, Top Byte Ignore for Darwin processes), and Apple's
   real dyld with the macOS 27.2.1 recovery image's shared cache, mapped
   privately (`DYLD_SHARED_REGION=private`), runs Apple's `/bin/echo`,
-  `uname`, `date`, `ls` and `find` in a chroot at `/compat/macos` (Mach
+  `uname`, `date`, `ls` and `find` in a chroot at `/compat/apple` (Mach
   vouchers are in `mach.ko`'s `mach_voucher.c`; `getattrlistbulk`, which
   Libc's fts uses, is `bulktest`'s). CoreFoundation programs (`sw_vers`,
   `plutil`) run too: libdispatch has the kevent workqueue and workloops

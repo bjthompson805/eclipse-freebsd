@@ -1,9 +1,9 @@
 # Mesa (m5-metal) as Mach-O arm64 for Darwin processes on FreeBSD (darwin.ko).
 # A template: mesa-darwin.sh and mesa-darwin-gl.sh fill in @STAGE@ (the
 # Mach-O host libraries' stage), @SDK@ (Darling's SDK), @MESA@
-# (graphics/mesa), @LIBCXX@ (Darling's libc++ headers) and @DARWIN_ROOT@,
+# (graphics/mesa), @LIBCXX@ (Darling's libc++ headers) and @DARLING_ROOT@,
 # and pass the result to meson. Based on build-native-libs.sh's
-# darwin-arm64.cross: the same compilers, SDK, linker and Darwin root.
+# darwin-arm64.cross: the same compilers, SDK, linker and Darling root.
 # Differences: no blanket -I for the stage's include dir (libdrm's headers
 # come from its .pc, so no other stage header can shadow a system one), and
 # -include build-compat/darwin_ioc.h for the Linux _IOC_* decoders that
@@ -11,7 +11,7 @@
 # with freebsd_ioc.h). -Wno-error=format as in the native build
 # (agx_nir_lower_uvs.c's AGX_CF_DEBUG fprintf has 10 conversions, 9 args).
 # C++ uses Darling's libc++ headers (LLVM 19.1.7, Darling's __config_site:
-# ABI v1, namespace __1), the headers of the libc++.1.dylib in /compat/darwin;
+# ABI v1, namespace __1), the headers of the libc++.1.dylib in /compat/darling;
 # the SDK has none.
 
 [binaries]
@@ -28,9 +28,9 @@ sys_root = '@STAGE@'
 
 [built-in options]
 c_args = ['-isysroot', '@SDK@', '-include', '@MESA@/build-compat/darwin_ioc.h', '-Wno-error=format']
-c_link_args = ['-fuse-ld=lld', '--ld-path=/usr/local/bin/ld64.lld19', '-Wl,-syslibroot,@DARWIN_ROOT@']
+c_link_args = ['-fuse-ld=lld', '--ld-path=/usr/local/bin/ld64.lld19', '-Wl,-syslibroot,@DARLING_ROOT@']
 cpp_args = ['-isysroot', '@SDK@', '-nostdinc++', '-isystem', '@LIBCXX@']
-cpp_link_args = ['-fuse-ld=lld', '--ld-path=/usr/local/bin/ld64.lld19', '-Wl,-syslibroot,@DARWIN_ROOT@']
+cpp_link_args = ['-fuse-ld=lld', '--ld-path=/usr/local/bin/ld64.lld19', '-Wl,-syslibroot,@DARLING_ROOT@']
 
 [host_machine]
 system = 'darwin'

@@ -3,7 +3,7 @@
  *
  * Darwin process and signal calls: sigprocmask with Darwin's 32-bit sigset_t,
  * abort/terminate_with_payload, proc_info (the flavors in use), and paths as a
- * Darwin process sees them (inside the Darwin root). Behavior follows xnu's
+ * Darwin process sees them (inside the Darling root). Behavior follows xnu's
  * bsd/kern/{kern_sig,kern_exit,proc_info}.c.
  */
 
@@ -32,15 +32,16 @@
 #include <compat/darwin/darwin.h>
 
 /*
- * A path as a Darwin process sees it: files inside the Darwin root lose the
- * root's prefix (/compat/darwin/usr/lib/dyld -> /usr/lib/dyld).
+ * A path as a Darwin process sees it: files inside the Darling root lose the
+ * root's prefix (/compat/darling/usr/lib/dyld -> /usr/lib/dyld).
  */
 const char *
 darwin_path_view(const char *path)
 {
-	size_t n = strlen(darwin_emul_path);
+	size_t n = strlen(darwin_darling_root);
 
-	if (n > 1 && strncmp(path, darwin_emul_path, n) == 0 && path[n] == '/')
+	if (n > 1 && strncmp(path, darwin_darling_root, n) == 0 &&
+	    path[n] == '/')
 		return (path + n);
 	return (path);
 }

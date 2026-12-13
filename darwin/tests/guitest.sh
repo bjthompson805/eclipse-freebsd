@@ -1,12 +1,12 @@
 #!/bin/sh
 # Builds guitest (Objective-C, AppKit) against Darling's SDK, linked against
-# the frameworks installed in /compat/darwin.
+# the frameworks installed in /compat/darling.
 set -e
 cd "$(dirname "$0")"
 ROOT=$(cd ../.. && pwd)
 . "$ROOT/tools/env.sh"
-SDK=$DARWIN_SDK
-R=/compat/darwin
+SDK=$DARLING_SDK
+R=$DARLING_ROOT
 clang19 -target arm64-apple-macos11 -isysroot $SDK -fobjc-arc -O1 \
     -F$SDK/System/Library/Frameworks/CoreServices.framework/Frameworks \
     -F$SDK/System/Library/Frameworks/ApplicationServices.framework/Frameworks \

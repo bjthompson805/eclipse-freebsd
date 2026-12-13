@@ -2,9 +2,10 @@
 """Symbolize addresses from a Darwin process (DTrace ustack() output) with the
 image map DYLD_PRINT_SEGMENTS=1 printed for the same run.
 
-usage: symbolize.py <segments-output> <stack-file> [darwin-root]
+usage: symbolize.py <segments-output> <stack-file> [root]
 
-Images are looked up under the Darwin root (default /compat/darwin) first;
+Images are looked up under the root (default the Darling root,
+/compat/darling) first;
 each address becomes "image function file:line" through llvm-symbolizer19,
 using the offset from the image's __TEXT start (dylib __TEXT vmaddr is 0).
 """
@@ -42,7 +43,7 @@ def symbolize(obj, offset):
 def main():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
-    root = sys.argv[3] if len(sys.argv) > 3 else "/compat/darwin"
+    root = sys.argv[3] if len(sys.argv) > 3 else "/compat/darling"
     images = load_map(sys.argv[1])
     with open(sys.argv[2], errors="replace") as f:
         for line in f:

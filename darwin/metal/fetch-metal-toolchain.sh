@@ -9,7 +9,7 @@
 # under VOLUME/metal-toolchain. Writes a tarball (keeps symlinks and
 # permissions, which FAT32 can't) and a few text files saying what was
 # found. On FreeBSD, unpack it into
-# /compat/darwin/Library/Developer/Toolchains/Metal.xctoolchain.
+# /compat/darling/Library/Developer/Toolchains/Metal.xctoolchain.
 set -u
 D=${1:-/Volumes/WOWXFER}/metal-toolchain
 mkdir -p "$D" || exit 1

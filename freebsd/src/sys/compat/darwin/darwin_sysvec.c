@@ -53,12 +53,14 @@ SYSCTL_INT(_compat_darwin, OID_AUTO, nodyld, CTLFLAG_RWTUN, &darwin_nodyld, 0,
     "Testing: ignore LC_LOAD_DYLINKER and enter LC_MAIN directly");
 
 /*
- * The Darwin root: absolute paths of Darwin processes are looked up here
+ * The Darling root: absolute paths of Darwin processes are looked up here
  * first and then in /, as /compat/linux is for Linux ones (pwd_altroot).
+ * (The Apple root is entered with a chroot instead: docs/darwin.md.)
  */
-char darwin_emul_path[MAXPATHLEN] = "/compat/darwin";
-SYSCTL_STRING(_compat_darwin, OID_AUTO, emul_path, CTLFLAG_RWTUN,
-    darwin_emul_path, MAXPATHLEN, "Darwin root (dyld, /usr/lib, /System)");
+char darwin_darling_root[MAXPATHLEN] = "/compat/darling";
+SYSCTL_STRING(_compat_darwin, OID_AUTO, darling_root, CTLFLAG_RWTUN,
+    darwin_darling_root, MAXPATHLEN,
+    "The Darling root (dyld, /usr/lib, /System), searched before /");
 
 static struct sysent darwin_sysent[DARWIN_SYS_SIZE];
 static const char *darwin_syscallnames[DARWIN_SYS_SIZE];
@@ -387,16 +389,19 @@ darwin_exec_setregs(struct thread *td, struct image_params *imgp,
 	(void)mach_audit_session_join_login(td->td_proc);
 }
 
-/* Entering a Darwin image: absolute paths look in the Darwin root first. */
+/*
+ * Entering a Darwin image: absolute paths look in the Darling root first.
+ * (A process chrooted to the Apple root finds no Darling root there.)
+ */
 static int
 darwin_onexec(struct proc *p __unused, struct image_params *imgp __unused)
 {
 	struct nameidata nd;
 	struct thread *td = curthread;
 
-	NDINIT(&nd, LOOKUP, FOLLOW, UIO_SYSSPACE, darwin_emul_path);
+	NDINIT(&nd, LOOKUP, FOLLOW, UIO_SYSSPACE, darwin_darling_root);
 	if (namei(&nd) != 0) {
-		/* No Darwin root: everything resolves in / */
+		/* No Darling root: everything resolves in / */
 		pwd_altroot(td, NULL);
 		return (0);
 	}

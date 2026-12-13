@@ -14,8 +14,8 @@
 #   gui      Darling again with the GUI frameworks, against the native stage
 #   (default: all four, in that order)
 #
-# The stages link against an installed Darwin root ($DARWIN_ROOT,
-# /compat/darwin): install cli (darwin/install.sh) before native, and
+# The stages link against an installed Darling root ($DARLING_ROOT,
+# /compat/darling): install cli (darwin/install.sh) before native, and
 # install again after gui. Needs mach.ko and darwin.ko loaded for anything
 # that runs a Darwin program during the build.
 set -eu
@@ -49,7 +49,9 @@ for stage; do
 		build
 		;;
 	native)
-		sh "$DARLING/src/native/macho/build-native-libs.sh" "$NATIVE_MACHO" \
+		# Darling's script calls the Darling root DARWIN_ROOT
+		DARWIN_ROOT="$DARLING_ROOT" \
+		    sh "$DARLING/src/native/macho/build-native-libs.sh" "$NATIVE_MACHO" \
 		    > "$LOGS/native-libs.txt" 2>&1 || { tail -30 "$LOGS/native-libs.txt"; exit 1; }
 		;;
 	mesa)

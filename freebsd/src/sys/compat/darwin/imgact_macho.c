@@ -5,7 +5,7 @@
  * under darwin_sysvec. Modelled on imgact_aout.c / imgact_elf.c.
  *
  * The executable's segments are mapped at their addresses, then the dynamic
- * linker it names (LC_LOAD_DYLINKER, /usr/lib/dyld, found in the Darwin root)
+ * linker it names (LC_LOAD_DYLINKER, /usr/lib/dyld, found in the Darling root)
  * is mapped after it with a slide and entered at its LC_UNIXTHREAD pc, with
  * the executable's mach_header on top of the stack, as xnu does. Every Darwin
  * process also gets the commpage.
@@ -401,7 +401,7 @@ macho_map_image(struct macho_image *mi, vm_map_t map, vm_offset_t *hip)
 /*
  * Loads the dynamic linker (an MH_DYLINKER, position independent, which
  * rebases itself) with its lowest segment at `base'. Path lookups go through
- * the Darwin root (set up by exec_new_vmspace -> darwin_onexec).
+ * the Darling root (set up by exec_new_vmspace -> darwin_onexec).
  */
 static int
 macho_load_dylinker(struct proc *p, const char *path, vm_map_t map,

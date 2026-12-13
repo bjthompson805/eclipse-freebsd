@@ -35,7 +35,7 @@ struct vm_map;
 extern struct sysentvec darwin_sysvec;
 extern int darwin_debug;
 extern int darwin_nodyld;
-extern char darwin_emul_path[];
+extern char darwin_darling_root[];
 
 int	darwin_sysvec_init(void);
 void	darwin_sysvec_fini(void);

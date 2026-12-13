@@ -5,7 +5,7 @@
  * (count given by the caller from FreeBSD's ls), with names, d_type,
  * rewinddir and telldir/seekdir.
  * Build: semtest.sh fstest.  Run: fstest [dir count], dir as the Darwin
- * process sees it (inside /compat/darwin), count = entries incl. . and ..
+ * process sees it (inside /compat/darling), count = entries incl. . and ..
  */
 #include <dirent.h>
 #include <errno.h>

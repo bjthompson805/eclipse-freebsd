@@ -36,6 +36,6 @@ done
 kldload darwin            # loads mach.ko first
 ```
 
-Put Darling's staged root at `/compat/darwin`, then run any arm64 Mach-O
+Put Darling's staged root at `/compat/darling`, then run any arm64 Mach-O
 program. `sysctl compat.darwin.debug=1` logs every call that isn't
 implemented yet.

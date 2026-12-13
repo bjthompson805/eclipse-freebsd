@@ -1,6 +1,6 @@
 #!/bin/sh
-# Starts or stops Darling's launchd as the system launchd of Darwin programs
-# on this FreeBSD (mach.ko + darwin.ko). It starts as root only to publish
+# Starts or stops Darling's launchd as the system launchd of the Darling
+# root's programs (mach.ko + darwin.ko). It starts as root only to publish
 # its bootstrap port as mach.ko's host-wide one (HOST_BOOTSTRAP_PORT), then
 # runs as the invoking user, and so does every job it starts.
 #
@@ -14,21 +14,21 @@ if [ -x /usr/local/etc/rc.d/darwin ]; then
 	status) exec service darwin status ;;
 	esac
 fi
-L=/compat/darwin/sbin/launchd
+L=/compat/darling/sbin/launchd
 U=${SUDO_USER:-$(id -un)}
-LOG=/tmp/darwin-launchd.$U.log
+LOG=/tmp/darling-launchd.$U.log
 
 case "$1" in
 start)
 	if pgrep -f "^$L" > /dev/null; then
-		echo "launchd is running"
+		echo "Darling launchd is running"
 		exit 0
 	fi
 	# The system MDS databases (CSSM's module directory), which a root
 	# securityd installs at boot on macOS. securityd runs as the user here,
 	# and a user's MDS only copies the system ones, so install them once.
-	if [ ! -f /compat/darwin/private/var/db/mds/system/mdsDirectory.db ]; then
-		sudo /compat/darwin/usr/bin/security install-mds
+	if [ ! -f /compat/darling/private/var/db/mds/system/mdsDirectory.db ]; then
+		sudo /compat/darling/usr/bin/security install-mds
 	fi
 	sudo daemon -o "$LOG" env DARLING_NONROOT=1 DARLING_HOST_BOOTSTRAP=1 \
 	    DARLING_LAUNCHD_USER="$U" "$L"
@@ -49,7 +49,7 @@ stop)
 	[ -z "$KIDS" ] || kill -KILL $KIDS 2>/dev/null || true
 	;;
 status)
-	pgrep -lf "^$L" || echo "launchd is not running"
+	pgrep -lf "^$L" || echo "Darling launchd is not running"
 	;;
 *)
 	echo "usage: $0 start | stop | status" >&2

@@ -397,8 +397,8 @@ extended_tests(const char *dir)
 	fl = strlen(full);
 	rl = strlen(rel);
 	/*
-	 * Within the volume, not as the process sees it: the Darwin root
-	 * (/compat/darwin, where /tmp is) may lie between the two.
+	 * Within the volume, not as the process sees it: the Darling root
+	 * (/compat/darling, where /tmp is) may lie between the two.
 	 */
 	expect(r == 0 && rel[0] == '/' && rl >= fl &&
 	    strcmp(rel + rl - fl, full) == 0,

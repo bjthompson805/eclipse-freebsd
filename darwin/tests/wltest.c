@@ -1,6 +1,6 @@
 /*
  * wltest: the Mach-O wayland-client, wayland-cursor and xkbcommon from
- * build-native-libs.sh (in /compat/darwin/usr/lib/native), run against the
+ * build-native-libs.sh (in /compat/darling/usr/lib/native), run against the
  * host's compositor through darwin.ko.
  *
  *   1. wl_display_connect ($WAYLAND_DISPLAY in $XDG_RUNTIME_DIR, AF_UNIX).

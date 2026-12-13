@@ -21,8 +21,8 @@ B=$OBJ/mesa-darwin-gl
 STAGE=$NATIVE_STAGE
 NATIVE=/usr/lib/native
 export PATH=$MESA_VENV/bin:$N/src/compiler/clc:$N/src/compiler/spirv:$N/src/asahi/clc:$PATH
-sed -e "s|@STAGE@|$NATIVE_STAGE|g" -e "s|@SDK@|$DARWIN_SDK|g" -e "s|@MESA@|$MESA|g" \
-    -e "s|@LIBCXX@|$DARLING/src/external/libcxx/include|g" -e "s|@DARWIN_ROOT@|$DARWIN_ROOT|g" \
+sed -e "s|@STAGE@|$NATIVE_STAGE|g" -e "s|@SDK@|$DARLING_SDK|g" -e "s|@MESA@|$MESA|g" \
+    -e "s|@LIBCXX@|$DARLING/src/external/libcxx/include|g" -e "s|@DARLING_ROOT@|$DARLING_ROOT|g" \
     "$ROOT/darwin/metal/mesa-darwin.cross" > "$OBJ/mesa-darwin.cross"
 if [ ! -f "$B/build.ninja" ]; then
 	env -u PKG_CONFIG_LIBDIR -u PKG_CONFIG_SYSROOT_DIR -u PKG_CONFIG_PATH \
