@@ -61,5 +61,6 @@ fsidtest
 kauthtest
 fileporttest
 fseventstest
+madvtest
 *.core
 *.o

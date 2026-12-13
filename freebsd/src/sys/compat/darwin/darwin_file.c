@@ -26,6 +26,7 @@
 #include <sys/jail.h>
 #include <sys/random.h>
 #include <sys/resourcevar.h>
+#include <sys/rwlock.h>
 #include <sys/stat.h>
 #include <sys/syscallsubr.h>
 #include <sys/sysent.h>
@@ -39,6 +40,7 @@
 #include <vm/pmap.h>
 #include <vm/vm_extern.h>
 #include <vm/vm_map.h>
+#include <vm/vm_object.h>
 
 #include <compat/darwin/darwin.h>
 
@@ -505,6 +507,80 @@ darwin_mmap(struct thread *td, void *argp)
 #define	D_MADV_FREE_REUSE	8
 #define	D_MADV_CAN_REUSE	9
 #define	D_MADV_PAGEOUT		10
+#define	D_MADV_ZERO		11
+
+/*
+ * MADV_ZERO (xnu vm_map_zero): the range reads as zeros afterwards, without
+ * faulting pages in.  libmalloc's xzm clears every chunk it reuses this way
+ * and bzeroes it itself only when the call fails, so a success that zeroes
+ * nothing hands out stale memory as zeroed (lsd's CFRelease of a freed
+ * chunk's free-list word).
+ *
+ * Done here for writable, non-executable, unwired mappings of anonymous
+ * memory with no shadow chain: the range's pages, resident or swapped, are
+ * dropped from the object and fault back zero-filled.  xnu refuses copy-on-
+ * write entries too (KERN_NO_ACCESS, ENOTSUP); this also refuses an object
+ * that shadows another or is shadowed, whose dropped pages would show the
+ * other's.  ENOTSUP is what xnu documents for "zero it yourself".  Errors as
+ * xnu's madvise: a hole EINVAL, no write or execute EPERM.
+ */
+static int
+darwin_madvise_zero(struct thread *td, uintptr_t addr, size_t len)
+{
+	vm_map_t map = &td->td_proc->p_vmspace->vm_map;
+	vm_map_entry_t entry, first;
+	vm_object_t obj;
+	vm_offset_t start, end, s, e;
+	int error;
+
+	start = trunc_page(addr);
+	end = round_page(addr + len);
+	if (addr + len < addr || end < start)
+		return (EINVAL);
+	if (start == end)
+		return (0);
+	if (start < vm_map_min(map) || end > vm_map_max(map))
+		return (EINVAL);
+
+	vm_map_lock_read(map);
+	/* The whole range first, so nothing is dropped on an error. */
+	if (!vm_map_lookup_entry(map, start, &first)) {
+		vm_map_unlock_read(map);
+		return (EINVAL);
+	}
+	error = 0;
+	for (entry = first, s = start; s < end && error == 0;
+	    entry = vm_map_entry_succ(entry)) {
+		if (entry == &map->header || entry->start > s)
+			error = EINVAL;			/* a hole */
+		else if ((entry->protection & VM_PROT_WRITE) == 0 ||
+		    (entry->protection & VM_PROT_EXECUTE) != 0)
+			error = EPERM;
+		else if ((entry->eflags & (MAP_ENTRY_IS_SUB_MAP |
+		    MAP_ENTRY_NEEDS_COPY)) != 0 || entry->wired_count != 0)
+			error = ENOTSUP;
+		else
+			s = entry->end;
+	}
+	for (entry = first, s = start; s < end && error == 0;
+	    entry = vm_map_entry_succ(entry), s = e) {
+		e = MIN(end, entry->end);
+		if ((obj = entry->object.vm_object) == NULL)
+			continue;		/* nothing faulted in yet */
+		VM_OBJECT_WLOCK(obj);
+		if ((obj->flags & (OBJ_ANON | OBJ_SWAP)) !=
+		    (OBJ_ANON | OBJ_SWAP) || obj->backing_object != NULL ||
+		    obj->shadow_count != 0)
+			error = ENOTSUP;
+		else
+			vm_object_page_remove(obj,
+			    OFF_TO_IDX(entry->offset + (s - entry->start)),
+			    OFF_TO_IDX(entry->offset + (e - entry->start)), 0);
+		VM_OBJECT_WUNLOCK(obj);
+	}
+	vm_map_unlock_read(map);
+	return (error);
+}
 
 /* madvise(addr, len, behav) */
 int
@@ -524,12 +600,16 @@ darwin_madvise(struct thread *td, void *argp)
 	case D_MADV_FREE_REUSABLE:
 		behav = MADV_FREE;
 		break;
+	case D_MADV_ZERO:
+		return (darwin_madvise_zero(td, (uintptr_t)a[0],
+		    (size_t)a[1]));
 	case D_MADV_ZERO_WIRED_PAGES:
 	case D_MADV_FREE_REUSE:
 	case D_MADV_CAN_REUSE:
 	case D_MADV_PAGEOUT:
-	default:
 		return (0);
+	default:
+		return (EINVAL);	/* as xnu */
 	}
 	return (kern_madvise(td, (uintptr_t)a[0], (size_t)a[1], behav));
 }
