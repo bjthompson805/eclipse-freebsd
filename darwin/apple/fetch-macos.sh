@@ -45,14 +45,15 @@ echo "-- this takes a while."
 
 # Left out: the other volumes, /usr/local, and every firmlink macOS lists
 # in /usr/share/firmlinks (Data-volume directories spliced into the system
-# tree, /System/Library/Caches and the downloaded assets among them).  The
-# cryptexes under /System/Cryptexes are other file systems too, and are
-# wanted.
+# tree, /System/Library/Caches and the downloaded assets among them).
+# Every pattern is anchored (a leading ^): tar matches an exclusion
+# anywhere in a path otherwise, and the firmlink "Library" took all of
+# System/Library with it.
 X=$D/exclude.txt
 {
-	echo 'System/Volumes'
-	echo 'usr/local'
-	[ -f /usr/share/firmlinks ] && cut -f1 /usr/share/firmlinks | sed 's|^/||'
+	echo '^System/Volumes'
+	echo '^usr/local'
+	[ -f /usr/share/firmlinks ] && cut -f1 /usr/share/firmlinks | sed 's|^/|^|'
 } > "$X"
 tar -C / -X "$X" -czf - $P 2> tar-errors.txt |
     split -b 3500m - macos.tar.gz.part-
