@@ -60,6 +60,9 @@ struct darwin_pdata {
 	/* proc_info: memorystatus dirty bits (xnu's P_DIRTY_*), pcontrol */
 	uint32_t	dirty;
 	int		pcontrol;
+	/* memorystatus_control's state (darwin_memstat.c), kept across exec */
+	bool		memstat_set;	/* else the defaults */
+	struct darwin_memstat memstat;
 	/* code signing (darwin_cs.c): xnu's p_csflags, signature, p_textoff */
 	uint32_t	csflags;
 	struct darwin_csblob *cs;
@@ -315,12 +318,53 @@ darwin_pdata_csflags_valid(struct proc *p, uint32_t set)
 	return (error);
 }
 
-/* exec: a new image registers again (sv_onexec_old calls this). */
+/*
+ * exec: a new image registers again (sv_onexec_old calls this).  Its
+ * memorystatus state stays, as xnu's p_memstat_* (xpcproxy execs the
+ * daemon launchd spawned it for, with the jetsam attributes of its spawn).
+ */
 void
 darwin_pdata_exec(struct proc *p)
 {
+	struct darwin_pdata *pd;
+	struct darwin_memstat ms;
+	bool set = false;
 
+	mtx_lock(&darwin_pmtx);
+	if ((pd = darwin_pdata_find(p)) != NULL && pd->memstat_set) {
+		ms = pd->memstat;
+		set = true;
+	}
+	mtx_unlock(&darwin_pmtx);
 	darwin_pdata_drop(p);
+	if (set) {
+		pd = darwin_pdata_get(p);
+		pd->memstat = ms;
+		pd->memstat_set = true;
+		mtx_unlock(&darwin_pmtx);
+	}
+}
+
+/*
+ * p's memorystatus state, through fn with the table's lock held (fn may
+ * change it, and must not sleep), with p's dirty bits.  A process without
+ * it starts from the defaults.  p must be a Darwin process the caller holds
+ * (_PHOLD) and that isn't exiting, or its entry would outlive it.
+ */
+int
+darwin_pdata_memstat(struct proc *p, darwin_memstat_fn *fn, void *arg)
+{
+	struct darwin_pdata *pd;
+	int error;
+
+	pd = darwin_pdata_get(p);
+	if (!pd->memstat_set) {
+		darwin_memstat_default(p, &pd->memstat);
+		pd->memstat_set = true;
+	}
+	error = fn(&pd->memstat, pd->dirty, arg);
+	mtx_unlock(&darwin_pmtx);
+	return (error);
 }
 
 static void
@@ -424,6 +468,7 @@ darwin_pdata_fork(void *arg __unused, struct proc *p1, struct proc *p2,
 		LIST_INIT(&npd->tdata);
 		npd->pthhash = NULL;	/* a fresh psynch hash, as xnu */
 		npd->wq = NULL;		/* and no workqueue until workq_open */
+		npd->memstat_set = false;	/* xnu's forkproc: defaults */
 		npd->main_tid = FIRST_THREAD_IN_PROC(p2) != NULL ?
 		    FIRST_THREAD_IN_PROC(p2)->td_tid : 0;
 		darwin_cs_hold(npd->cs);	/* same image, same csflags */

@@ -203,6 +203,28 @@ bool	darwin_proc_apple(struct proc *p);
 #define	D_IOPOL_SLOT_BG		15
 int	darwin_pdata_iopol(struct proc *p, lwpid_t tid, int slot, int set);
 
+/*
+ * memorystatus (darwin_memstat.c): what xnu keeps of a process's jetsam
+ * state, in its darwin_pdata (darwin_pthread.c).
+ */
+struct darwin_memstat {
+	int32_t		priority;	/* effective, JETSAM_PRIORITY_* */
+	int32_t		requested;	/* as set without an assertion */
+	int32_t		assertion;	/* as set with one */
+	int32_t		limit_active;	/* MB; <= 0: none */
+	int32_t		limit_inactive;
+	uint32_t	state;		/* xnu's P_MEMSTAT_* kept here */
+	uint32_t	relaunch;	/* P_MEMSTAT_RELAUNCH_* */
+	uint64_t	user_data;
+};
+typedef int darwin_memstat_fn(struct darwin_memstat *ms, uint32_t dirty,
+    void *arg);
+int	darwin_pdata_memstat(struct proc *p, darwin_memstat_fn *fn, void *arg);
+void	darwin_memstat_default(struct proc *p, struct darwin_memstat *ms);
+void	darwin_memstat_spawn(struct thread *td, uint16_t jetsam_flags,
+	    int32_t priority, int32_t limit_active, int32_t limit_inactive);
+int	darwin_memorystatus_control(struct thread *, void *);
+
 /* darwin_apple.c: the Apple root, and its launchd as process 1 */
 bool	darwin_apple_root_is(struct thread *td);
 int	darwin_apple_exec(struct image_params *imgp, bool apple);

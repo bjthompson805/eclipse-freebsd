@@ -24,9 +24,11 @@
  *   root (not implemented).
  * - Coalitions are darwin_coalition.c's: the named ones are checked and
  *   held before the fork, and the child joins them before it runs.
+ * - The jetsam attributes (priority, memory limits, relaunch behavior) are
+ *   kept for memorystatus_control (darwin_memstat.c), not acted on.
  * - Ignored: MAC policy extensions, the subsystem root path
  *   (xnu also ignores it without an entitlement), binary preferences (the
- *   arm64 slice is always taken), ASLR, jetsam, CPU monitor, QoS clamp,
+ *   arm64 slice is always taken), ASLR, CPU monitor, QoS clamp,
  *   role, thread limit, max address, SMT and TECS.
  */
 
@@ -335,9 +337,11 @@ darwin_spawn_prepare(struct thread *td, struct darwin_spawn *sp)
 	return (0);
 }
 
+/* The exec; then, as xnu for the new image, the jetsam attributes. */
 static int
 darwin_spawn_exec(struct thread *td, struct darwin_spawn *sp)
 {
+	struct darwin_spawnattr *sa = &sp->sa;
 	struct execve_args ea;
 	int error;
 
@@ -345,7 +349,13 @@ darwin_spawn_exec(struct thread *td, struct darwin_spawn *sp)
 	ea.argv = sp->argv;
 	ea.envv = sp->envp;
 	error = sys_execve(td, &ea);
-	return (error == EJUSTRETURN ? 0 : error);
+	if (error == EJUSTRETURN)
+		error = 0;
+	if (error == 0 && sp->have_sa && sa->psa_jetsam_flags != 0)
+		darwin_memstat_spawn(td, (uint16_t)sa->psa_jetsam_flags,
+		    sa->psa_priority, sa->psa_memlimit_active,
+		    sa->psa_memlimit_inactive);
+	return (error);
 }
 
 /*

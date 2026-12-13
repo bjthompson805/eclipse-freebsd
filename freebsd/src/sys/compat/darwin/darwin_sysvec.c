@@ -989,6 +989,8 @@ darwin_sysvec_init(void)
 	darwin_sysent_set(446, darwin_proc_rlimit_control, 3,
 	    "proc_rlimit_control");
 	darwin_sysent_set(322, darwin_iopolicysys, 2, "iopolicysys");
+	darwin_sysent_set(440, darwin_memorystatus_control, 5,
+	    "memorystatus_control");
 	darwin_sysent_set(293, darwin_identitysvc, 2, "identitysvc");
 	darwin_sysent_set(494, darwin_persona, 6, "persona");
 	darwin_sysent_set(245, darwin_ffsctl, 4, "ffsctl");
