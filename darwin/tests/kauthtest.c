@@ -56,6 +56,30 @@ main(void)
 	uint32_t sz[2] = { 0, 0 }, nsz[2] = { 300, 400 };
 	pthread_t t;
 
+	/* persona (494): none exists, as on a Mac that made none */
+	{
+		uint32_t info[87];	/* struct kpersona_info, 348 bytes */
+		uint64_t idlen = 4;
+		uid_t ids[4];
+		pid_t self = getpid();
+
+		info[0] = 2;		/* PERSONA_INFO_V2 */
+		errno = 0;
+		expect(syscall(494, 4, 0, NULL, ids, NULL, NULL) == -1 &&
+		    errno == ESRCH, "persona GET: none (ESRCH)");
+		errno = 0;
+		expect(syscall(494, 6, 0, info, &self, NULL, NULL) == -1 &&
+		    errno == ESRCH, "persona PIDINFO of itself: ESRCH");
+		expect(syscall(494, 7, 0, info, ids, &idlen, NULL) == 0 &&
+		    idlen == 0, "persona FIND: 0 found");
+		info[0] = 9;
+		errno = 0;
+		expect(syscall(494, 7, 0, info, ids, &idlen, NULL) == -1 &&
+		    errno == EINVAL, "persona FIND, info version 9: EINVAL");
+		errno = 0;
+		expect(syscall(494, 1, 0, info, ids, NULL, NULL) == -1 &&
+		    errno == EPERM, "persona ALLOC: EPERM");
+	}
 	if (geteuid() != 0) {
 		expect(svc(REGISTER, NULL) == EPERM, "a user can't register");
 		expect(svc(GET_SIZES, sz) == EPERM, "nor ask the resolver's "

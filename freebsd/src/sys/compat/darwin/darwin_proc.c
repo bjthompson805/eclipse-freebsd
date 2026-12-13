@@ -558,6 +558,71 @@ darwin_identitysvc(struct thread *td, void *argp)
 	return (error != 0 ? error : EIO);
 }
 
+/* xnu bsd/sys/persona.h */
+#define	D_PERSONA_OP_ALLOC	1
+#define	D_PERSONA_OP_PALLOC	2
+#define	D_PERSONA_OP_DEALLOC	3
+#define	D_PERSONA_OP_GET	4
+#define	D_PERSONA_OP_INFO	5
+#define	D_PERSONA_OP_PIDINFO	6
+#define	D_PERSONA_OP_FIND	7
+#define	D_PERSONA_OP_GETPATH	8
+#define	D_PERSONA_OP_FIND_BY_TYPE 9
+#define	D_PERSONA_INFO_V1	1
+#define	D_PERSONA_INFO_V2	2
+
+/*
+ * persona(op, flags, info, id, idlen, path) (494), xnu sys_persona.c, as
+ * on a Mac where no persona was made: the caller has none and no process
+ * has one (ESRCH), a search finds none (0 found), and making one needs an
+ * entitlement darwin.ko doesn't grant (EPERM).  Unimplemented it was
+ * ENOSYS, and logd took each of its clients for an error ("Failed to get
+ * persona ... Function not implemented") and asked logd_helper.
+ */
+int
+darwin_persona(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	uint32_t op = (uint32_t)a[0], ver;
+	void *info = (void *)a[2], *idp = (void *)a[3], *idlenp = (void *)a[4];
+	uint64_t idlen = 0;
+	pid_t pid;
+	int error;
+
+	switch (op) {
+	case D_PERSONA_OP_ALLOC:
+	case D_PERSONA_OP_PALLOC:
+	case D_PERSONA_OP_DEALLOC:
+		return (EPERM);
+	case D_PERSONA_OP_GET:
+	case D_PERSONA_OP_GETPATH:
+		return (ESRCH);
+	case D_PERSONA_OP_INFO:
+		if ((error = copyin(idp, &pid, sizeof(pid))) != 0)
+			return (error);
+		return (ESRCH);
+	case D_PERSONA_OP_PIDINFO:
+		if ((error = copyin(idp, &pid, sizeof(pid))) != 0)
+			return (error);
+		if (td->td_ucred->cr_uid != 0 &&
+		    pid != darwin_apple_pid(td->td_proc))
+			return (EPERM);
+		return (ESRCH);		/* there or not, no persona */
+	case D_PERSONA_OP_FIND:
+	case D_PERSONA_OP_FIND_BY_TYPE:
+		if ((error = copyin(idlenp, &idlen, sizeof(idlen))) != 0)
+			return (error);
+		if ((error = copyin(info, &ver, sizeof(ver))) == 0 &&
+		    ver != D_PERSONA_INFO_V1 && ver != D_PERSONA_INFO_V2)
+			error = EINVAL;
+		idlen = 0;
+		(void)copyout(&idlen, idlenp, sizeof(idlen));
+		return (error);
+	default:
+		return (ENOSYS);
+	}
+}
+
 /* xnu bsd/sys/resource.h, resource_private.h */
 #define	D_IOPOL_CMD_GET		1
 #define	D_IOPOL_CMD_SET		2
