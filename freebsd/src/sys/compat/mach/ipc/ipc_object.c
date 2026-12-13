@@ -979,6 +979,7 @@ char *ikot_print_array[IKOT_MAX_TYPE] = {
 	"(UNKNOWN)     ",	/* magic catchall	*/
 	"(VOUCHER)          ",	/* 32 */
 	"(NAMED_ENTRY)      ",	/* 33 */
+	"(FILEPORT)         ",	/* 34 */
 };	/* Please keep in sync with kern/ipc_kobject.h	*/
 
 void

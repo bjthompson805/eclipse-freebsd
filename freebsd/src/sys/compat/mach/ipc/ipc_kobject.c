@@ -526,6 +526,7 @@ boolean_t	audit_session_notify(mach_msg_header_t *);	/* mach_audit.c */
 boolean_t	task_id_token_notify(mach_msg_header_t *);	/* mach_task_ident.c */
 boolean_t	ipc_voucher_notify_kobject(mach_msg_header_t *);	/* mach_voucher.c */
 boolean_t	mach_memory_entry_notify(mach_msg_header_t *);	/* mach_memory_entry.c */
+boolean_t	mach_fileport_notify(mach_msg_header_t *);	/* mach_fileport.c */
 
 boolean_t
 ipc_kobject_notify(
@@ -567,6 +568,9 @@ ipc_kobject_notify(
 
 		case IKOT_NAMED_ENTRY:		/* mach_memory_entry.c */
 		return mach_memory_entry_notify(request_header);
+
+		case IKOT_FILEPORT:		/* mach_fileport.c */
+		return mach_fileport_notify(request_header);
 
 		default:
                 return FALSE;

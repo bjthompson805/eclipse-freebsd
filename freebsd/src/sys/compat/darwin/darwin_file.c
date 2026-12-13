@@ -1633,6 +1633,36 @@ darwin_getfsstat64(struct thread *td, void *argp)
 	return (error);
 }
 
+/* ---- fileport_makeport, fileport_makefd (430, 431) ---- */
+
+/* fileport_makeport(fd, &portname): mach.ko's mach_fileport.c. */
+int
+darwin_fileport_makeport(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	mach_port_name_t name;
+	int error;
+
+	error = mach_fileport_makeport(td, (int)a[0], &name);
+	if (error == 0 && (error = copyout(&name, (void *)a[1],
+	    sizeof(name))) != 0)
+		(void)mach_darwin_port_deallocate(name);
+	return (error);
+}
+
+/* fileport_makefd(port): the new descriptor. */
+int
+darwin_fileport_makefd(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	int error, fd;
+
+	error = mach_fileport_makefd(td, (mach_port_name_t)a[0], &fd);
+	if (error == 0)
+		td->td_retval[0] = fd;
+	return (error);
+}
+
 /* ---- getdirentries64 (344) ---- */
 
 /* xnu bsd/sys/dirent.h (PRIVATE) */

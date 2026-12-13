@@ -59,5 +59,6 @@ memtest
 iopoltest
 fsidtest
 kauthtest
+fileporttest
 *.core
 *.o

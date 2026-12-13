@@ -115,6 +115,8 @@ int	darwin_statfs64(struct thread *, void *);
 int	darwin_fstatfs64(struct thread *, void *);
 int	darwin_getfsstat64(struct thread *, void *);
 int	darwin_getdirentries64(struct thread *, void *);
+int	darwin_fileport_makeport(struct thread *, void *);
+int	darwin_fileport_makefd(struct thread *, void *);
 int	darwin_faccessat(struct thread *, void *);
 int	darwin_fchmodat(struct thread *, void *);
 int	darwin_fchownat(struct thread *, void *);
@@ -375,6 +377,11 @@ int	mach_darwin_thread_port(struct thread *td, mach_port_name_t *namep);
 int	mach_darwin_port_to_thread(mach_port_name_t name, pid_t *pidp,
 	    lwpid_t *tidp);
 int	mach_darwin_port_deallocate(mach_port_name_t name);
+/* mach_fileport.c: fileports (darwin_file.c's syscalls 430, 431) */
+int	mach_fileport_makeport(struct thread *td, int fd,
+	    mach_port_name_t *namep);
+int	mach_fileport_makefd(struct thread *td, mach_port_name_t name,
+	    int *fdp);
 /* mach_thread_act.c: thread_info's dispatch queue address (darwin_pthread.c) */
 extern uint64_t	(*mach_thread_dispatch_qaddr_hook)(struct proc *p,
 		    uint64_t thread_handle);
