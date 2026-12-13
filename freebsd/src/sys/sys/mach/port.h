@@ -411,6 +411,9 @@ typedef struct mach_port_qos {
 #define MPO_IMMOVABLE_RECEIVE	0x80	/* Mark the port as immovable; protected by the guard context */
 #define MPO_FILTER_MSG		0x100	/* Allow message filtering */
 #define MPO_TG_BLOCK_TRACKING	0x200	/* Track blocking relationship for thread group during sync IPC */
+/* xnu-12377: the port type, MPO_MAKE_PORT_TYPE(a, b) */
+#define	MPO_PORT_TYPE_MASK	0x1dc00
+#define	MPO_SERVICE_PORT	0x400	/* launchd's, for a named service */
 /*
  * Structure to define optional attributes for a newly
  * constructed port.

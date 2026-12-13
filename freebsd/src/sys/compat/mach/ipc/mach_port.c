@@ -1764,6 +1764,12 @@ mach_port_construct(
 	if (options->flags & MPO_CONTEXT_AS_GUARD) {
 		port->ip_guarded = 1;
 		port->ip_strict_guard = (options->flags & MPO_STRICT) != 0;
+		/* xnu: guarded again when it comes back to launchd */
+		if ((options->flags & MPO_PORT_TYPE_MASK) == MPO_SERVICE_PORT) {
+			port->ip_sp_guarded = 1;
+			port->ip_sp_name = *name;
+			port->ip_sp_guard = context;
+		}
 	}
 	ip_unlock(port);
 

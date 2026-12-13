@@ -255,8 +255,20 @@ struct ipc_port {
 		ip_guarded:1,
 		ip_strict_guard:1,
 		ip_taskptr:1,		/* ip_imp_task is valid */
-		ip_pad:25;
+		ip_sp_guarded:1,	/* a guarded service port: ip_sp_* */
+		ip_pd_transit:1,	/* in a port-destroyed notification */
+		ip_pad:23;
 	mach_vm_address_t ip_context;
+	/*
+	 * A guarded service port (MPO_SERVICE_PORT with MPO_CONTEXT_AS_GUARD)
+	 * remembers the name and guard it was made with, as xnu's
+	 * ispl_launchd_name and ispl_launchd_context.  launchd unguards it
+	 * to hand the receive right to its service; when the right comes
+	 * back in a port-destroyed notification under that name, it is
+	 * strictly guarded again (ipc_right_copyout()).
+	 */
+	mach_port_name_t ip_sp_name;
+	uint64_t ip_sp_guard;
 
 	/*
 	 * Importance accounting (xnu-2422 IMPORTANCE_INHERITANCE, OS X 10.9),

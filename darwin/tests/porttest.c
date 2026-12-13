@@ -170,6 +170,91 @@ blocked_receiver(void *arg)
 	return (NULL);
 }
 
+/*
+ * What launchd does with a service's port (xnu-12377): construct it
+ * strictly guarded (type in flags), ask for its port-destroyed
+ * notification, unguard it and pass the receive right on.  Here it goes to
+ * a port that is then destroyed, which destroys the right and sends the
+ * notification.  The right comes back under its name; with want
+ * KERN_SUCCESS the guard must be back (asserting it succeeds and the
+ * strict guard reads as context 0), with KERN_INVALID_ARGUMENT not.
+ */
+#define	MPO_SERVICE_PORT	0x400
+
+static void
+pd_round_trip(uint32_t type, kern_return_t want, const char *what)
+{
+	mach_port_t self = mach_task_self(), sp, pd, q, prev;
+	const uint64_t g = 0x2b;
+	mach_port_options_t opts;
+	mach_port_context_t ctx = 1;
+	struct {
+		mach_msg_header_t h;
+		mach_msg_body_t b;
+		mach_msg_port_descriptor_t p;
+	} sm;
+	struct {
+		mach_port_destroyed_notification_t n;
+		char slack[64];
+	} rm;
+	kern_return_t kr;
+	char buf[160];
+
+	memset(&opts, 0, sizeof(opts));
+	opts.flags = MPO_CONTEXT_AS_GUARD | MPO_STRICT | MPO_INSERT_SEND_RIGHT |
+	    type;
+	kr = mach_port_construct(self, &opts, g, &sp);
+	if (kr == KERN_SUCCESS)
+		kr = mach_port_allocate(self, MACH_PORT_RIGHT_RECEIVE, &pd);
+	if (kr == KERN_SUCCESS)
+		kr = mach_port_request_notification(self, sp,
+		    MACH_NOTIFY_PORT_DESTROYED, 0, pd,
+		    MACH_MSG_TYPE_MAKE_SEND_ONCE, &prev);
+	if (kr == KERN_SUCCESS)
+		kr = mach_port_unguard(self, sp, g);
+	if (kr == KERN_SUCCESS)
+		kr = mach_port_allocate(self, MACH_PORT_RIGHT_RECEIVE, &q);
+	if (kr != KERN_SUCCESS) {
+		snprintf(buf, sizeof(buf), "%s: setup (0x%x)", what, kr);
+		expect(0, buf);
+		return;
+	}
+	memset(&sm, 0, sizeof(sm));
+	sm.h.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MAKE_SEND, 0) |
+	    MACH_MSGH_BITS_COMPLEX;
+	sm.h.msgh_size = sizeof(sm);
+	sm.h.msgh_remote_port = q;
+	sm.b.msgh_descriptor_count = 1;
+	sm.p.name = sp;
+	sm.p.disposition = MACH_MSG_TYPE_MOVE_RECEIVE;
+	sm.p.type = MACH_MSG_PORT_DESCRIPTOR;
+	kr = mach_msg(&sm.h, MACH_SEND_MSG, sizeof(sm), 0, MACH_PORT_NULL,
+	    MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+	if (kr == KERN_SUCCESS)
+		kr = mach_port_mod_refs(self, q, MACH_PORT_RIGHT_RECEIVE, -1);
+	memset(&rm, 0, sizeof(rm));
+	if (kr == KERN_SUCCESS)
+		kr = mach_msg(&rm.n.not_header, MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+		    0, sizeof(rm), pd, 1000, MACH_PORT_NULL);
+	if (kr != KERN_SUCCESS ||
+	    rm.n.not_header.msgh_id != MACH_NOTIFY_PORT_DESTROYED ||
+	    rm.n.not_port.name != sp) {
+		snprintf(buf, sizeof(buf), "%s: the notification (0x%x, id %d, "
+		    "name 0x%x for 0x%x)", what, kr, rm.n.not_header.msgh_id,
+		    rm.n.not_port.name, sp);
+		expect(0, buf);
+		return;
+	}
+	kr = assert_attributes(self, sp, MACH_PORT_GUARD_INFO_FLAVOR, g, 2);
+	if (kr == KERN_SUCCESS)
+		(void)mach_port_get_context(self, sp, &ctx);
+	snprintf(buf, sizeof(buf), "%s (0x%x, context 0x%llx)", what, kr,
+	    (unsigned long long)ctx);
+	expect(kr == want && (want != KERN_SUCCESS || ctx == 0), buf);
+	(void)mach_port_destruct(self, sp, -1, want == KERN_SUCCESS ? g : 0);
+	(void)mach_port_mod_refs(self, pd, MACH_PORT_RIGHT_RECEIVE, -1);
+}
+
 int
 main(void)
 {
@@ -372,6 +457,12 @@ main(void)
 	expect_kr(kr, KERN_INVALID_ARGUMENT, "assert a non-strict guard");
 	kr = mach_port_destruct(self, p2, 0, guard);
 	expect_kr(kr, KERN_SUCCESS, "destruct the guarded port");
+
+	/* launchd's service ports come back guarded; others don't */
+	pd_round_trip(MPO_SERVICE_PORT, KERN_SUCCESS,
+	    "a service port is guarded again when it comes back");
+	pd_round_trip(0, KERN_INVALID_ARGUMENT,
+	    "a plain port stays unguarded when it comes back");
 
 	/*
 	 * A set too big for get_set_status's first buffer (one 16 KiB page =

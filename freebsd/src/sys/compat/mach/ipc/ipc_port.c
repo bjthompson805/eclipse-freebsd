@@ -1306,6 +1306,7 @@ ipc_port_destroy(
 		/* make port be in limbo */
 		port->ip_receiver_name = MACH_PORT_NAME_NULL;
 		port->ip_destination = IP_NULL;
+		port->ip_pd_transit = 1;	/* see ipc_right_copyout() */
 		ip_unlock(port);
 
 		if (!ipc_port_check_circularity(port, pdrequest)) {

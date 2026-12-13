@@ -2080,6 +2080,23 @@ ipc_right_copyout(
 		port->ip_receiver_name = name;
 		port->ip_receiver = space;
 
+		/*
+		 * xnu (ipc_right_copyout_recv_and_unlock_space()): a guarded
+		 * service port coming back in a port-destroyed notification
+		 * under the name it was made with is strictly guarded again
+		 * with its first guard.  launchd unguards it to pass it to
+		 * the service, and asserts the guard once it is back ("Bug in
+		 * libxpc: mach_port_assert_attributes() failed" otherwise).
+		 */
+		if (port->ip_pd_transit) {
+			port->ip_pd_transit = 0;
+			if (port->ip_sp_guarded && name == port->ip_sp_name) {
+				port->ip_guarded = 1;
+				port->ip_strict_guard = 1;
+				port->ip_context = port->ip_sp_guard;
+			}
+		}
+
 		assert((bits & MACH_PORT_TYPE_RECEIVE) == 0);
 
 		if (bits & MACH_PORT_TYPE_SEND) {
