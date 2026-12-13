@@ -890,6 +890,15 @@ ipc_mqueue_post_on_thread(
 	port->ip_msgcount--;
 	if (!TAILQ_EMPTY(&port->ip_psets))
 		mach_psetport_drained++;
+	/*
+	 * The message taken makes room: a blocked sender may go on (xnu's
+	 * ipc_mqueue_release_msgcount()).  Here, for every receive that
+	 * takes a queued message: mach_msg's, and EVFILT_MACHPORT's on a
+	 * port or a port set, whose senders otherwise slept on the full
+	 * queue for good (every Apple-root process, registering with logd's
+	 * firehose or checking in with launchd).
+	 */
+	ipc_mqueue_wake_sender(port);
 
 	thread->ith_object = (ipc_object_t)port;
 	thread->ith_seqno = port->ip_seqno++;
@@ -917,15 +926,6 @@ ipc_mqueue_port_receive_now(
 	if (ipc_kmsg_queue_first(&port->ip_messages.imq_messages) == IKM_NULL)
 		return (FALSE);
 	ipc_mqueue_post_on_thread(port, option, max_size, thread);
-	/*
-	 * A message taken makes room: let a blocked sender in, as
-	 * ipc_mqueue_finish_receive() does for mach_msg's receives (xnu's
-	 * ipc_mqueue_release_msgcount()).  Without it a port served through
-	 * kevent drained while its senders slept on a full queue for good:
-	 * every Apple-root process blocked registering with logd's firehose.
-	 */
-	if (thread->ith_kmsg != IKM_NULL)
-		ipc_mqueue_wake_sender(port);
 	return (TRUE);
 }
 
@@ -1252,7 +1252,6 @@ ipc_mqueue_finish_receive(
 									== 0);
 	}
 
-	ipc_mqueue_wake_sender(port);
 	*kmsgp = kmsg;
 	return mr;
 }

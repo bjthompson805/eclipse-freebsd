@@ -215,6 +215,27 @@ ipc_pset_member_of(ipc_pset_t pset, ipc_port_t port)
 }
 
 /*
+ * Whether a member of pset (unlocked, referenced) has a message queued:
+ * ip_msgcount read without the port lock, as ipc_mqueue_pset_receive()'s
+ * scan reads it.
+ */
+static int
+ipc_pset_has_message(ipc_pset_t pset)
+{
+	struct ipc_pset_member *m;
+	int pending = 0;
+
+	ips_lock(pset);
+	TAILQ_FOREACH(m, &pset->ips_ports, ipm_pset_link)
+		if (m->ipm_port->ip_msgcount != 0) {
+			pending = 1;
+			break;
+		}
+	ips_unlock(pset);
+	return (pending);
+}
+
+/*
  *	Routine:	ipc_pset_alloc
  *	Purpose:
  *		Allocate a port set.
@@ -1512,6 +1533,20 @@ filt_machport(struct knote *kn, long hint)
 	} else
 		panic("invalid hint %ld\n", hint);
 
+	/*
+	 * Receive only for the scan that delivers the event.  kqueue_register()
+	 * calls f_event too, on every EV_ADD (libdispatch's re-arms included):
+	 * a receive there went into the user's buffer, the scan then received
+	 * the next message over it or, finding none, dropped the event, and
+	 * either way a message was lost.  Outside a scan, only say whether a
+	 * member has one, as filt_machport_port_event() does for a port.
+	 */
+	if ((kn->kn_status & KN_SCAN) == 0) {
+		int pending = ipc_pset_has_message(pset);
+
+		ips_release(pset);
+		return (pending);
+	}
 
 	option = kn->kn_sfflags & (MACH_RCV_MSG|MACH_RCV_LARGE|MACH_RCV_LARGE_IDENTITY|
 				   MACH_RCV_TRAILER_MASK|MACH_RCV_VOUCHER);

@@ -317,6 +317,50 @@ main(void)
 		mach_port_deallocate(mach_task_self(), f);
 	}
 
+	/* the same through a port set's knote (launchd watches sets) */
+	{
+		mach_port_t f = new_port(), set = MACH_PORT_NULL;
+		mach_port_limits_t lim = { 1 };
+		static char sbuf[512];
+		__block kern_return_t skr = -1;
+		dispatch_semaphore_t done = dispatch_semaphore_create(0);
+
+		mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_PORT_SET,
+		    &set);
+		mach_port_insert_member(mach_task_self(), f, set);
+		mach_port_set_attributes(mach_task_self(), f,
+		    MACH_PORT_LIMITS_INFO, (mach_port_info_t)&lim,
+		    MACH_PORT_LIMITS_INFO_COUNT);
+		send_id(f, 301, 8);
+		dispatch_async(dispatch_get_global_queue(0, 0), ^{
+			skr = send_id(f, 302, 8);
+			dispatch_semaphore_signal(done);
+		});
+		usleep(200000);
+		change(kq, set, EV_ADD, RCV_OPTS, sbuf, sizeof(sbuf));
+		while ((n = take(kq, 1000, &ev)) == 1 && ev.ident != set)
+			continue;
+		r = (int)dispatch_semaphore_wait(done,
+		    dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+		if (n != 1 || r != 0 || skr != KERN_SUCCESS ||
+		    ((mach_msg_header_t *)sbuf)->msgh_id != 301)
+			printf("  %d event(s): ident 0x%llx (set 0x%x), flags "
+			    "0x%x, fflags 0x%x, id %d; sender %s (0x%x)\n", n,
+			    (unsigned long long)ev.ident, set, ev.flags,
+			    ev.fflags, ((mach_msg_header_t *)sbuf)->msgh_id,
+			    r == 0 ? "done" : "still waiting", skr);
+		expect(n == 1 && ((mach_msg_header_t *)sbuf)->msgh_id == 301 &&
+		    r == 0 && skr == KERN_SUCCESS,
+		    "a port set's knote receives the first: the sender goes on");
+		change(kq, set, EV_DELETE, 0, NULL, 0);
+		expect(drain_one(f) == 302, "and its message is queued");
+		mach_port_mod_refs(mach_task_self(), set,
+		    MACH_PORT_RIGHT_PORT_SET, -1);
+		mach_port_mod_refs(mach_task_self(), f, MACH_PORT_RIGHT_RECEIVE,
+		    -1);
+		mach_port_deallocate(mach_task_self(), f);
+	}
+
 	printf("kqporttest: %d/%d passed\n", passed, passed + failed);
 	return (failed != 0);
 }
