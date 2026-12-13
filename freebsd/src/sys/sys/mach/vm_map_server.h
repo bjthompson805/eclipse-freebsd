@@ -437,7 +437,7 @@ kern_return_t mach_make_memory_entry
 	vm_map_t target_task;
 	vm_size_t *size;
 	vm_offset_t offset;
-	vm_prot_t permission;
+	int32_t permission;
 	mem_entry_name_port_t *object_handle;
 	mem_entry_name_port_t parent_entry;
 { return mach_make_memory_entry(target_task, size, offset, permission, object_handle, parent_entry); }
@@ -446,7 +446,7 @@ kern_return_t mach_make_memory_entry
 	vm_map_t target_task,
 	vm_size_t *size,
 	vm_offset_t offset,
-	vm_prot_t permission,
+	int32_t permission,
 	mem_entry_name_port_t *object_handle,
 	mem_entry_name_port_t parent_entry
 );
@@ -641,7 +641,7 @@ kern_return_t mach_make_memory_entry_64
 	vm_map_t target_task;
 	memory_object_size_t *size;
 	memory_object_offset_t offset;
-	vm_prot_t permission;
+	int32_t permission;
 	mach_port_t *object_handle;
 	mem_entry_name_port_t parent_entry;
 { return mach_make_memory_entry_64(target_task, size, offset, permission, object_handle, parent_entry); }
@@ -650,7 +650,7 @@ kern_return_t mach_make_memory_entry_64
 	vm_map_t target_task,
 	memory_object_size_t *size,
 	memory_object_offset_t offset,
-	vm_prot_t permission,
+	int32_t permission,
 	mach_port_t *object_handle,
 	mem_entry_name_port_t parent_entry
 );
@@ -1056,7 +1056,7 @@ kern_return_t mach_make_memory_entry
 	vm_map_t target_task;
 	vm_size_t *size;
 	vm_offset_t offset;
-	vm_prot_t permission;
+	int32_t permission;
 	mem_entry_name_port_t *object_handle;
 	mem_entry_name_port_t parent_entry;
 { return mach_make_memory_entry(target_task, size, offset, permission, object_handle, parent_entry); }
@@ -1065,7 +1065,7 @@ kern_return_t mach_make_memory_entry
 	vm_map_t target_task,
 	vm_size_t *size,
 	vm_offset_t offset,
-	vm_prot_t permission,
+	int32_t permission,
 	mem_entry_name_port_t *object_handle,
 	mem_entry_name_port_t parent_entry
 );
@@ -1260,7 +1260,7 @@ kern_return_t mach_make_memory_entry_64
 	vm_map_t target_task;
 	memory_object_size_t *size;
 	memory_object_offset_t offset;
-	vm_prot_t permission;
+	int32_t permission;
 	mach_port_t *object_handle;
 	mem_entry_name_port_t parent_entry;
 { return mach_make_memory_entry_64(target_task, size, offset, permission, object_handle, parent_entry); }
@@ -1269,7 +1269,7 @@ kern_return_t mach_make_memory_entry_64
 	vm_map_t target_task,
 	memory_object_size_t *size,
 	memory_object_offset_t offset,
-	vm_prot_t permission,
+	int32_t permission,
 	mach_port_t *object_handle,
 	mem_entry_name_port_t parent_entry
 );
@@ -1601,7 +1601,7 @@ extern const struct vm_map_subsystem {
 		NDR_record_t NDR;
 		vm_size_t size;
 		vm_offset_t offset;
-		vm_prot_t permission;
+		int32_t permission;
 	} __Request__mach_make_memory_entry_t;
 #ifdef  __MigPackStructs
 #pragma pack()
@@ -1728,7 +1728,7 @@ extern const struct vm_map_subsystem {
 		NDR_record_t NDR;
 		memory_object_size_t size;
 		memory_object_offset_t offset;
-		vm_prot_t permission;
+		int32_t permission;
 	} __Request__mach_make_memory_entry_64_t;
 #ifdef  __MigPackStructs
 #pragma pack()

@@ -93,12 +93,27 @@ int mach_vm_wire_32(
  * could land elsewhere), ignored VM_FLAGS_OVERWRITE, aligned one bit too
  * coarsely (ffs() of mask + 1), and stored mmap flags in map->flags, which
  * are the vm_map's own (MAP_ASLR, MAP_WXORX, MAP_WIREFUTURE, ...).
+ *
+ * A named memory entry is mapped through mach_vm_map_object()
+ * (mach_memory_entry.c): obj at objoff, with the cow flags given; the
+ * caller's reference on obj becomes the mapping's when it succeeds.
  */
 int
 mach_vm_map(vm_map_t map, mach_vm_address_t *address, mach_vm_size_t _size,
 			mach_vm_offset_t _mask, int _flags, mem_entry_name_port_t object __unused,
 			memory_object_offset_t offset __unused, boolean_t copy __unused,
 			vm_prot_t cur_protection, vm_prot_t max_protection, vm_inherit_t inh)
+{
+
+	return (mach_vm_map_object(map, address, _size, _mask, _flags, NULL,
+	    0, 0, cur_protection, max_protection, inh));
+}
+
+int
+mach_vm_map_object(vm_map_t map, mach_vm_address_t *address,
+    mach_vm_size_t _size, mach_vm_offset_t _mask, int _flags, vm_object_t obj,
+    vm_ooffset_t objoff, int cow, vm_prot_t cur_protection,
+    vm_prot_t max_protection, vm_inherit_t inh)
 {
 	vm_offset_t addr;
 	vm_size_t size;
@@ -120,9 +135,9 @@ mach_vm_map(vm_map_t map, mach_vm_address_t *address, mach_vm_size_t _size,
 		if (addr < vm_map_min(map) || addr + size > vm_map_max(map) ||
 		    addr + size < addr)
 			return (EINVAL);
-		rv = vm_map_fixed(map, NULL, 0, addr, size, cur_protection,
+		rv = vm_map_fixed(map, obj, objoff, addr, size, cur_protection,
 		    max_protection,
-		    (_flags & VM_FLAGS_OVERWRITE) ? 0 : MAP_CHECK_EXCL);
+		    cow | ((_flags & VM_FLAGS_OVERWRITE) ? 0 : MAP_CHECK_EXCL));
 	} else {
 		addr = 0;
 		if (_mask != 0 && (_mask & (_mask + 1)) == 0 &&
@@ -130,8 +145,8 @@ mach_vm_map(vm_map_t map, mach_vm_address_t *address, mach_vm_size_t _size,
 			find_space = VMFS_ALIGNED_SPACE(flsll(_mask));
 		else
 			find_space = VMFS_ANY_SPACE;
-		rv = vm_map_find(map, NULL, 0, &addr, size, 0, find_space,
-		    cur_protection, max_protection, 0);
+		rv = vm_map_find(map, obj, objoff, &addr, size, 0, find_space,
+		    cur_protection, max_protection, cow);
 	}
 	if (rv != KERN_SUCCESS)
 		return (rv == KERN_INVALID_ADDRESS ? EINVAL : ENOMEM);
@@ -257,34 +272,43 @@ _mach_make_memory_entry(
 	vm_map_t target_task,
 	memory_object_size_t *size,
 	memory_object_offset_t offset,
-	vm_prot_t permission,
+	int32_t permission,	/* FreeBSD's vm_prot_t is a byte: MAP_MEM_ flags */
 	mem_entry_name_port_t *object_handle,
 	mem_entry_name_port_t parent_handle
 )
-{	
+{
 
-	return (KERN_NOT_SUPPORTED);
+	/* mach_memory_entry.c */
+	return (mach_memory_entry_make(target_task, size, offset, permission,
+	    object_handle, parent_handle));
 }
 
 int
 mach_make_memory_entry(vm_map_t target_task, vm_size_t *size,
-					   vm_offset_t offset, vm_prot_t permission,
+					   vm_offset_t offset, int32_t permission,
 					   mem_entry_name_port_t *object_handle,
 					   mem_entry_name_port_t parent_handle)
-{	
+{
+	memory_object_size_t size64 = *size;
+	int kr;
 
-	return (KERN_NOT_SUPPORTED);
+	kr = mach_memory_entry_make(target_task, &size64, offset, permission,
+	    object_handle, parent_handle);
+	if (kr == KERN_SUCCESS)
+		*size = (vm_size_t)size64;
+	return (kr);
 }
 
 
 int
 mach_make_memory_entry_64(vm_map_t target_task, memory_object_size_t *size,
-						  memory_object_offset_t offset, vm_prot_t permission,
+						  memory_object_offset_t offset, int32_t permission,
 						  mach_port_t *object_handle,
 						  mem_entry_name_port_t parent_handle)
-{	
+{
 
-	return (KERN_NOT_SUPPORTED);
+	return (mach_memory_entry_make(target_task, size, offset, permission,
+	    object_handle, parent_handle));
 }
 
 

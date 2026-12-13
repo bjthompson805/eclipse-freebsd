@@ -382,7 +382,7 @@ extern "C" {
 		NDR_record_t NDR;
 		vm_size_t size;
 		vm_offset_t offset;
-		vm_prot_t permission;
+		int32_t permission;	/* Darwin's vm_prot_t + MAP_MEM_ flags */
 	} __Request__mach_make_memory_entry_t __attribute__((unused));
 #ifdef  __MigPackStructs
 #pragma pack(pop)
@@ -488,7 +488,7 @@ extern "C" {
 		NDR_record_t NDR;
 		memory_object_size_t size;
 		memory_object_offset_t offset;
-		vm_prot_t permission;
+		int32_t permission;	/* Darwin's vm_prot_t + MAP_MEM_ flags */
 	} __Request__mach_make_memory_entry_64_t __attribute__((unused));
 #ifdef  __MigPackStructs
 #pragma pack(pop)
@@ -2700,7 +2700,7 @@ kern_return_t mach_make_memory_entry
 	vm_map_t target_task,
 	vm_size_t *size,
 	vm_offset_t offset,
-	vm_prot_t permission,
+	int32_t permission,
 	mem_entry_name_port_t *object_handle,
 	mem_entry_name_port_t parent_entry
 );
@@ -2722,7 +2722,7 @@ mig_internal novalue _Xmach_make_memory_entry
 		NDR_record_t NDR;
 		vm_size_t size;
 		vm_offset_t offset;
-		vm_prot_t permission;
+		int32_t permission;	/* Darwin's vm_prot_t + MAP_MEM_ flags */
 		mach_msg_trailer_t trailer;
 	} Request __attribute__((unused));
 #ifdef  __MigPackStructs
@@ -3784,7 +3784,7 @@ kern_return_t mach_make_memory_entry_64
 	vm_map_t target_task,
 	memory_object_size_t *size,
 	memory_object_offset_t offset,
-	vm_prot_t permission,
+	int32_t permission,
 	mach_port_t *object_handle,
 	mem_entry_name_port_t parent_entry
 );
@@ -3806,7 +3806,7 @@ mig_internal novalue _Xmach_make_memory_entry_64
 		NDR_record_t NDR;
 		memory_object_size_t size;
 		memory_object_offset_t offset;
-		vm_prot_t permission;
+		int32_t permission;	/* Darwin's vm_prot_t + MAP_MEM_ flags */
 		mach_msg_trailer_t trailer;
 	} Request __attribute__((unused));
 #ifdef  __MigPackStructs

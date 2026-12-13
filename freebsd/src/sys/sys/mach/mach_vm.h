@@ -113,4 +113,20 @@ mach_vm_map(vm_map_t map, mach_vm_address_t *address, mach_vm_size_t _size,
 			memory_object_offset_t offset __unused, boolean_t copy __unused,
 			vm_prot_t cur_protection, vm_prot_t max_protection, vm_inherit_t inh);
 
+struct vm_object;
+int	mach_vm_map_object(vm_map_t map, mach_vm_address_t *address,
+	    mach_vm_size_t size, mach_vm_offset_t mask, int flags,
+	    struct vm_object *obj, vm_ooffset_t objoff, int cow,
+	    vm_prot_t cur_protection, vm_prot_t max_protection,
+	    vm_inherit_t inh);
+
+/* mach_memory_entry.c: named memory entries */
+kern_return_t mach_memory_entry_make(vm_map_t map,
+	    memory_object_size_t *sizep, memory_object_offset_t offset,
+	    int32_t permission, ipc_port_t *handlep, ipc_port_t parent_handle);
+kern_return_t mach_memory_entry_map(vm_map_t map, mach_vm_address_t *address,
+	    mach_vm_size_t size, mach_vm_offset_t mask, int flags,
+	    ipc_port_t port, memory_object_offset_t offset, boolean_t copy,
+	    vm_prot_t cur, vm_prot_t max, vm_inherit_t inh);
+
 #endif /* MACH_VM_H_ */

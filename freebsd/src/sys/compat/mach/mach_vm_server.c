@@ -368,7 +368,7 @@ extern "C" {
 		NDR_record_t NDR;
 		memory_object_size_t size;
 		memory_object_offset_t offset;
-		vm_prot_t permission;
+		int32_t permission;	/* Darwin's vm_prot_t + MAP_MEM_ flags */
 	} __Request___mach_make_memory_entry_t __attribute__((unused));
 #ifdef  __MigPackStructs
 #pragma pack(pop)
@@ -2353,7 +2353,7 @@ kern_return_t _mach_make_memory_entry
 	vm_map_t target_task,
 	memory_object_size_t *size,
 	memory_object_offset_t offset,
-	vm_prot_t permission,
+	int32_t permission,
 	mem_entry_name_port_t *object_handle,
 	mem_entry_name_port_t parent_handle
 );
@@ -2375,7 +2375,7 @@ mig_internal novalue _X_mach_make_memory_entry
 		NDR_record_t NDR;
 		memory_object_size_t size;
 		memory_object_offset_t offset;
-		vm_prot_t permission;
+		int32_t permission;	/* Darwin's vm_prot_t + MAP_MEM_ flags */
 		mach_msg_trailer_t trailer;
 	} Request __attribute__((unused));
 #ifdef  __MigPackStructs
@@ -2719,10 +2719,12 @@ mig_routine_t mach_vm_server_routine(
  * inheritance, and sends this message otherwise; current libmalloc
  * reserves its guarded ranges that way.
  *
- * mach.ko's mach_vm_map() maps anonymous memory only: a request with a
- * memory entry object is refused with KERN_INVALID_ARGUMENT for now.
- * Its errno answers become kern_return_t: ENOMEM is KERN_NO_SPACE (xnu's
- * answer when the range does not fit), anything else KERN_INVALID_ARGUMENT.
+ * Anonymous memory goes to mach_vm_map(), a named memory entry (the
+ * object, a send right) to mach_memory_entry_map() (mach_memory_entry.c).
+ * mach_vm_map()'s errno answers become kern_return_t: ENOMEM is
+ * KERN_NO_SPACE (xnu's answer when the range does not fit), anything else
+ * KERN_INVALID_ARGUMENT.  The object's send right is released on success
+ * (a failed request is destroyed whole).
  */
 #ifdef  __MigPackStructs
 #pragma pack(push, 4)
@@ -2779,22 +2781,32 @@ mig_internal novalue _Xmach_vm_map
 		{ MIG_RETURN_ERROR(OutP, MIG_TYPE_ERROR); }
 
 	object = (ipc_port_t)In0P->object.name;
-	if (IP_VALID(object))
-		{ MIG_RETURN_ERROR(OutP, KERN_INVALID_ARGUMENT); }
 
 	target_task = convert_port_to_map(In0P->Head.msgh_request_port);
 	if (target_task == VM_MAP_NULL)
 		{ MIG_RETURN_ERROR(OutP, KERN_INVALID_ARGUMENT); }
-	error = mach_vm_map(target_task, &In0P->address, In0P->size,
-	    In0P->mask, In0P->flags, NULL, In0P->offset, In0P->copy,
-	    (vm_prot_t)In0P->cur_protection, (vm_prot_t)In0P->max_protection,
-	    (vm_inherit_t)In0P->inheritance);
+	if (IP_VALID(object)) {
+		OutP->RetCode = mach_memory_entry_map(target_task,
+		    &In0P->address, In0P->size, In0P->mask, In0P->flags,
+		    object, In0P->offset, In0P->copy,
+		    (vm_prot_t)In0P->cur_protection,
+		    (vm_prot_t)In0P->max_protection,
+		    (vm_inherit_t)In0P->inheritance);
+	} else {
+		error = mach_vm_map(target_task, &In0P->address, In0P->size,
+		    In0P->mask, In0P->flags, NULL, In0P->offset, In0P->copy,
+		    (vm_prot_t)In0P->cur_protection,
+		    (vm_prot_t)In0P->max_protection,
+		    (vm_inherit_t)In0P->inheritance);
+		OutP->RetCode = error == 0 ? KERN_SUCCESS :
+		    error == ENOMEM ? KERN_NO_SPACE : KERN_INVALID_ARGUMENT;
+	}
 	vm_map_deallocate(target_task);
-	OutP->RetCode = error == 0 ? KERN_SUCCESS :
-	    error == ENOMEM ? KERN_NO_SPACE : KERN_INVALID_ARGUMENT;
 	if (OutP->RetCode != KERN_SUCCESS) {
 		MIG_RETURN_ERROR(OutP, OutP->RetCode);
 	}
+	if (IP_VALID(object))
+		ipc_port_release_send(object);
 
 	OutP->NDR = NDR_record;
 	OutP->address = In0P->address;

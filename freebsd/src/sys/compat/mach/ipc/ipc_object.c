@@ -976,7 +976,9 @@ char *ikot_print_array[IKOT_MAX_TYPE] = {
 	"(AU_SESSIONPORT)   ",	/* 29 */
 	"(TASK_ID_TOKEN)    ",	/* 30 */
 				/* << new entries here	*/
-	"(UNKNOWN)     "	/* magic catchall	*/
+	"(UNKNOWN)     ",	/* magic catchall	*/
+	"(VOUCHER)          ",	/* 32 */
+	"(NAMED_ENTRY)      ",	/* 33 */
 };	/* Please keep in sync with kern/ipc_kobject.h	*/
 
 void
