@@ -105,9 +105,37 @@ main(void)
 		expect(__mac_syscall("Sandbox", 0, ap) == -1 && errno == EINVAL,
 		    "Sandbox 0 without a profile: EINVAL");
 	}
-	errno = 0;
-	expect(__mac_syscall("Sandbox", 22, (void *)&amfi) == -1 &&
-	    errno == 103, "Sandbox 22 (builtin query): ENOPOLICY");
+	/* Quarantine 87, _qtn_proc_apply_to_pid()'s: accepted */
+	{
+		uint64_t q[9];
+
+		memset(q, 0, sizeof(q));
+		expect(__mac_syscall("Quarantine", 87, q) == 0,
+		    "Quarantine 87: the caller's quarantine info accepted");
+		q[0] = getpid();
+		expect(__mac_syscall("Quarantine", 87, q) == 0,
+		    "Quarantine 87 by its own pid");
+		q[0] = 99999999;
+		errno = 0;
+		expect(__mac_syscall("Quarantine", 87, q) == -1 &&
+		    errno == ESRCH, "Quarantine 87, no such process: ESRCH");
+		errno = 0;
+		expect(__mac_syscall("Quarantine", 80, q) == -1 &&
+		    errno == 103, "Quarantine 80: ENOPOLICY");
+	}
+	/* built-in profiles: every name is one, applying it is accepted */
+	{
+		uint64_t b[3] = { (uintptr_t)"com.apple.opendirectoryd", 0, 0 };
+
+		expect(__mac_syscall("Sandbox", 22, b) == 0,
+		    "Sandbox 22: com.apple.opendirectoryd is built in");
+		expect(__mac_syscall("Sandbox", 1, b) == 0,
+		    "Sandbox 1: applying it is accepted");
+		b[0] = 0;
+		errno = 0;
+		expect(__mac_syscall("Sandbox", 1, b) == -1 && errno == EINVAL,
+		    "Sandbox 1 without a name: EINVAL");
+	}
 	errno = 0;
 	expect(__mac_syscall("Sandbox", 99, amfi) == -1 && errno == 103,
 	    "another Sandbox call: ENOPOLICY");

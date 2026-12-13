@@ -875,8 +875,24 @@ darwin_csops_audittoken(struct thread *td, void *argp)
  * stays unsandboxed, and call 2 answers for it as for any other; the jail
  * around the Apple root is what confines it.
  *
- * Call 22 is sandbox_builtin_query(name): ENOPOLICY says no built-in
- * profile of that name, and libsandbox compiles the .sb file instead.
+ * Call 1 applies a built-in profile (Sandbox.kext's own, compiled in) by
+ * name: arg points at { name; 0; 0 }.  Call 22 is sandbox_builtin_query(
+ * { name }), 0 if Sandbox.kext has one of that name.  libsandbox asks it
+ * before looking for a .sb file, and some daemons' profiles exist only
+ * built in (opendirectoryd: "profile not found", then a trap).  darwin.ko
+ * can't know the list, so every name is built in, and applying one is
+ * accepted and not enforced, as call 0 is.
+ *
+ * Quarantine's call 87 is _qtn_proc_apply_to_pid(): arg points at { pid
+ * (0: the caller); the qtn_proc; its identifier, metadata, metadata size,
+ * path exclusion pattern and flags; tracking data and its size }, read
+ * from macOS 27's libquarantine.  Files a quarantined process creates get
+ * a com.apple.quarantine attribute on a Mac.  Here the request is checked
+ * (the process exists; another's needs root) and accepted with nothing
+ * tagged (my choice, as for Sandbox profiles: cfprefsd exits -2 when
+ * the call fails, libquarantine's answer to ENOPOLICY).  The other calls
+ * (80-83 files, 180-187 responsibility) stay ENOPOLICY, which their
+ * callers so far have taken.
  *
  * Any other policy or call: ENOPOLICY, xnu's answer when no policy of that
  * name is registered (mac_base.c); logged with compat.darwin.debug.
@@ -885,9 +901,12 @@ darwin_csops_audittoken(struct thread *td, void *argp)
 #define	AMFI_CHECK_DYLD_POLICY_SELF	90
 #define	AMFI_DYLD_OUTPUT_PERMISSIVE	0x1ff	/* bits 0-8, dyld's enum */
 #define	SANDBOX_APPLY			0
+#define	SANDBOX_APPLY_BUILTIN		1
 #define	SANDBOX_CHECK			2
+#define	SANDBOX_BUILTIN_QUERY		22
 #define	SANDBOX_FILTER_VNODE		0xf0	/* a descriptor or a path */
 #define	SANDBOX_PROFILE_MAX		(64 * 1024 * 1024)
+#define	QTN_PROC_APPLY			87
 
 /*
  * Whether path (as the process sees it) is protected by SIP, after
@@ -982,6 +1001,53 @@ darwin_sandbox_apply(struct thread *td, void *uarg)
 	return (0);
 }
 
+/*
+ * __mac_syscall("Sandbox", 1 or 22, arg): apply, or ask for, a built-in
+ * profile; arg starts with its name.  See above.
+ */
+static int
+darwin_sandbox_builtin(struct thread *td, int call, void *uarg)
+{
+	uint64_t name;
+	char buf[128];
+	int error;
+
+	if ((error = copyin(uarg, &name, sizeof(name))) != 0)
+		return (error);
+	if (name == 0)
+		return (EINVAL);
+	error = copyinstr((void *)(uintptr_t)name, buf, sizeof(buf), NULL);
+	if (error != 0)
+		return (error == ENAMETOOLONG ? EINVAL : error);
+	if (call == SANDBOX_APPLY_BUILTIN)
+		DARWIN_DPRINTF("pid %d: built-in sandbox profile \"%s\" not "
+		    "enforced\n", td->td_proc->p_pid, buf);
+	return (0);
+}
+
+/* __mac_syscall("Quarantine", 87, arg): see above. */
+static int
+darwin_qtn_proc_apply(struct thread *td, void *uarg)
+{
+	uint64_t a[9];
+	struct proc *p;
+	pid_t pid;
+	int error;
+
+	if ((error = copyin(uarg, a, sizeof(a))) != 0)
+		return (error);
+	pid = (pid_t)a[0];
+	if (pid != 0 && pid != darwin_apple_pid(td->td_proc)) {
+		/* one it can see: not outside its jail */
+		if (pget(darwin_apple_pid_in(td, pid), PGET_CANSEE, &p) != 0)
+			return (ESRCH);
+		PROC_UNLOCK(p);
+		if (td->td_ucred->cr_uid != 0)
+			return (EPERM);
+	}
+	return (0);
+}
+
 int
 darwin_mac_syscall(struct thread *td, void *argp)
 {
@@ -1005,6 +1071,11 @@ darwin_mac_syscall(struct thread *td, void *argp)
 		return (darwin_sandbox_check(td, (void *)a[2]));
 	if (strcmp(policy, "Sandbox") == 0 && call == SANDBOX_APPLY)
 		return (darwin_sandbox_apply(td, (void *)a[2]));
+	if (strcmp(policy, "Sandbox") == 0 && (call == SANDBOX_APPLY_BUILTIN ||
+	    call == SANDBOX_BUILTIN_QUERY))
+		return (darwin_sandbox_builtin(td, call, (void *)a[2]));
+	if (strcmp(policy, "Quarantine") == 0 && call == QTN_PROC_APPLY)
+		return (darwin_qtn_proc_apply(td, (void *)a[2]));
 	DARWIN_DPRINTF("pid %d: __mac_syscall(\"%s\", %d) not supported\n",
 	    td->td_proc->p_pid, policy, call);
 	return (D_ENOPOLICY);
