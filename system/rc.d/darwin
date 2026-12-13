@@ -209,8 +209,16 @@ apple_free_mb()
 # hundreds of MB a second), the jail removed, its firmlinks unmounted.
 apple_kill()
 {
+	local i
+
 	pkill -KILL -j apple 2> /dev/null
 	jail -r apple 2> /dev/null
+	# jail -r's devfs unmount can lose the race with processes still
+	# exiting: a few more tries
+	for i in 1 2 3 4 5; do
+		mount -t devfs | grep -q " on $darwin_apple_root/dev " || break
+		umount "$darwin_apple_root/dev" 2> /dev/null || sleep 1
+	done
 	if [ -f "$apple_pidfile" ]; then
 		pkill -KILL -F "$apple_pidfile" 2> /dev/null
 		rm -f "$apple_pidfile"
