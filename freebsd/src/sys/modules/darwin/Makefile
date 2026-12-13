@@ -6,6 +6,7 @@ SRCS=	darwin_apple.c \
 	darwin_commpage.c \
 	darwin_cs.c \
 	darwin_file.c \
+	darwin_fsevents.c \
 	darwin_getattr.c \
 	darwin_ioctl.c \
 	darwin_kevent.c \

@@ -60,5 +60,6 @@ iopoltest
 fsidtest
 kauthtest
 fileporttest
+fseventstest
 *.core
 *.o

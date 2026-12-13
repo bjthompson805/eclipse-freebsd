@@ -312,6 +312,17 @@ darwin_ioctl(struct thread *td, void *argp)
 	    (error = darwin_kev_ioctl(td, fd, com, uaddr)) != ENOIOCTL)
 		return (error);
 
+	/*
+	 * /dev/fsevents and its watchers (darwin_fsevents.c): their own
+	 * commands, group 's', encoded alike and handled there.
+	 */
+	if (IOCGROUP(com) == 's' && darwin_is_fsevents_fd(td, fd)) {
+		ia.fd = fd;
+		ia.com = com;
+		ia.data = uaddr;
+		return (sys_ioctl(td, &ia));
+	}
+
 	if (IOCGROUP(com) == 'd' && darwin_is_drm_fd(td, fd)) {
 		if (com == D_DRM_IOCTL_PRIME_HANDLE_TO_FD)
 			return (darwin_drm_prime_handle_to_fd(td, fd, uaddr));

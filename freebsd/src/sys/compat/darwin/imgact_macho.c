@@ -655,6 +655,8 @@ darwin_modevent(module_t mod __unused, int type, void *data __unused)
 		error = darwin_sysvec_init();
 		if (error == 0)
 			error = darwin_commpage_init();
+		if (error == 0)
+			error = darwin_fsevents_init();
 		if (error == 0) {
 			darwin_pthread_init();
 			darwin_coalition_init();
@@ -670,8 +672,12 @@ darwin_modevent(module_t mod __unused, int type, void *data __unused)
 			printf("darwin: Mach-O (arm64) binaries enabled\n");
 		return (error);
 	case MOD_UNLOAD:
-		/* a semaphore file (inherited, or passed) needs our fileops */
-		if (darwin_procs_running() || darwin_psem_busy())
+		/*
+		 * a semaphore file or fsevents watcher (inherited, or passed)
+		 * needs our fileops
+		 */
+		if (darwin_procs_running() || darwin_psem_busy() ||
+		    darwin_fsevents_busy())
 			return (EBUSY);
 		error = exec_unregister(&macho_execsw);
 		if (error == 0) {
@@ -682,6 +688,7 @@ darwin_modevent(module_t mod __unused, int type, void *data __unused)
 			darwin_coalition_fini();
 			darwin_pthread_fini();
 			darwin_sr_fini();
+			darwin_fsevents_fini();
 			darwin_commpage_fini();
 			darwin_sysvec_fini();
 		}
