@@ -257,7 +257,8 @@ struct ipc_port {
 		ip_taskptr:1,		/* ip_imp_task is valid */
 		ip_sp_guarded:1,	/* a guarded service port: ip_sp_* */
 		ip_pd_transit:1,	/* in a port-destroyed notification */
-		ip_pad:23;
+		ip_service:1,		/* made as a service port (launchd's) */
+		ip_pad:22;
 	mach_vm_address_t ip_context;
 	/*
 	 * A guarded service port (MPO_SERVICE_PORT with MPO_CONTEXT_AS_GUARD)

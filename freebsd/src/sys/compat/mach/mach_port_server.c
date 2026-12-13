@@ -3481,6 +3481,71 @@ mig_internal novalue _Xmach_port_assert_attributes
 	__AfterRcvRpc(3242, "mach_port_assert_attributes")
 }
 
+/*
+ * Routine mach_port_is_connection_for_service (3240 in macOS 27's
+ * libsystem_kernel), written by hand: the request names two ports, the
+ * reply carries a 64-bit filter policy id.
+ */
+#ifdef  __MigPackStructs
+#pragma pack(push, 4)
+#endif
+	typedef struct {
+		mach_msg_header_t Head;
+		NDR_record_t NDR;
+		mach_port_name_t connection_port;
+		mach_port_name_t service_port;
+	} __Request__mach_port_is_connection_for_service_t __attribute__((unused));
+	typedef struct {
+		mach_msg_header_t Head;
+		NDR_record_t NDR;
+		kern_return_t RetCode;
+		uint64_t filter_policy_id;
+	} __Reply__mach_port_is_connection_for_service_t __attribute__((unused));
+#ifdef  __MigPackStructs
+#pragma pack(pop)
+#endif
+
+kern_return_t mach_port_is_connection_for_service
+(
+	ipc_space_t task,
+	mach_port_name_t connection_port,
+	mach_port_name_t service_port,
+	uint64_t *filter_policy_id
+);
+
+mig_internal novalue _Xmach_port_is_connection_for_service
+	(mach_msg_header_t *InHeadP, mach_msg_header_t *OutHeadP)
+{
+	typedef __Request__mach_port_is_connection_for_service_t Request;
+	typedef __Reply__mach_port_is_connection_for_service_t Reply;
+	Request *In0P = (Request *) InHeadP;
+	Reply *OutP = (Reply *) OutHeadP;
+	ipc_space_t task;
+	uint64_t policy = 0;
+
+	__DeclareRcvRpc(3240, "mach_port_is_connection_for_service")
+	__BeforeRcvRpc(3240, "mach_port_is_connection_for_service")
+
+	if ((In0P->Head.msgh_bits & MACH_MSGH_BITS_COMPLEX) ||
+	    In0P->Head.msgh_size != (mach_msg_size_t)sizeof(Request))
+		{ MIG_RETURN_ERROR(OutP, MIG_BAD_ARGUMENTS); }
+
+	task = convert_port_to_space(In0P->Head.msgh_request_port);
+
+	OutP->RetCode = mach_port_is_connection_for_service(task,
+	    In0P->connection_port, In0P->service_port, &policy);
+	space_deallocate(task);
+	if (OutP->RetCode != KERN_SUCCESS) {
+		MIG_RETURN_ERROR(OutP, OutP->RetCode);
+	}
+	OutP->filter_policy_id = policy;
+
+	OutP->NDR = NDR_record;
+
+	OutP->Head.msgh_size = (mach_msg_size_t)(sizeof(Reply));
+	__AfterRcvRpc(3240, "mach_port_is_connection_for_service")
+}
+
 #if ( __MigTypeCheck )
 #if __MIG_check__Request__mach_port_subsystem__
 #if !defined(__MIG_check__Request__mach_port_allocate_qos_t__defined)
@@ -5304,12 +5369,14 @@ const struct mach_port_subsystem {
           (mig_stub_routine_t) _Xmach_port_unguard, 4, 0, (routine_arg_descriptor_t)0, (mach_msg_size_t)sizeof(__Reply__mach_port_unguard_t)},
           { (mig_impl_routine_t) 0,
           (mig_stub_routine_t) _Xmach_port_space_basic_info, 2, 0, (routine_arg_descriptor_t)0, (mach_msg_size_t)sizeof(__Reply__mach_port_space_basic_info_t)},
-		/* 3236-3241: not served (MIG_BAD_ID) */
+		/* 3236-3239: not served (MIG_BAD_ID) */
 		{0, 0, 0, 0, 0, 0},
 		{0, 0, 0, 0, 0, 0},
 		{0, 0, 0, 0, 0, 0},
 		{0, 0, 0, 0, 0, 0},
-		{0, 0, 0, 0, 0, 0},
+          { (mig_impl_routine_t) 0,
+          (mig_stub_routine_t) _Xmach_port_is_connection_for_service, 4, 0, (routine_arg_descriptor_t)0, (mach_msg_size_t)sizeof(__Reply__mach_port_is_connection_for_service_t)},
+		/* 3241: not served */
 		{0, 0, 0, 0, 0, 0},
           { (mig_impl_routine_t) 0,
           (mig_stub_routine_t) _Xmach_port_assert_attributes, 5, 0, (routine_arg_descriptor_t)0, (mach_msg_size_t)sizeof(__Reply__mach_port_assert_attributes_t)},

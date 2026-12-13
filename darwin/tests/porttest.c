@@ -108,6 +108,57 @@ assert_attributes(mach_port_t task, mach_port_name_t name, int flavor,
 	return (m.rep.ret);
 }
 
+/*
+ * mach_port_is_connection_for_service (MIG 3240 in macOS 27), by hand:
+ * two names in, a 64-bit filter policy id out.  libxpc asks it for each
+ * message a service's listener receives.
+ */
+static kern_return_t
+is_connection_for_service(mach_port_t task, mach_port_name_t conn,
+    mach_port_name_t service, uint64_t *policy)
+{
+#pragma pack(push, 4)
+	union {
+		struct {
+			mach_msg_header_t	head;
+			NDR_record_t		ndr;
+			mach_port_name_t	conn;
+			mach_port_name_t	service;
+		} req;
+		struct {
+			mach_msg_header_t	head;
+			NDR_record_t		ndr;
+			kern_return_t		ret;
+			uint64_t		policy;
+			mach_msg_trailer_t	trailer;
+		} rep;
+	} m;
+#pragma pack(pop)
+	mach_port_t reply = mig_get_reply_port();
+	kern_return_t kr;
+
+	memset(&m, 0, sizeof(m));
+	m.req.head.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND,
+	    MACH_MSG_TYPE_MAKE_SEND_ONCE);
+	m.req.head.msgh_size = sizeof(m.req);
+	m.req.head.msgh_remote_port = task;
+	m.req.head.msgh_local_port = reply;
+	m.req.head.msgh_id = 3240;
+	m.req.ndr = NDR_record;
+	m.req.conn = conn;
+	m.req.service = service;
+	kr = mach_msg(&m.req.head, MACH_SEND_MSG | MACH_RCV_MSG,
+	    m.req.head.msgh_size, sizeof(m), reply, MACH_MSG_TIMEOUT_NONE,
+	    MACH_PORT_NULL);
+	if (kr != KERN_SUCCESS)
+		return (kr);
+	if (m.rep.head.msgh_id != 3340)
+		return (MIG_REPLY_MISMATCH);
+	if (m.rep.ret == KERN_SUCCESS && policy != NULL)
+		*policy = m.rep.policy;
+	return (m.rep.ret);
+}
+
 /* Receive with a timeout (ms) on a port or set; the value, or -1. */
 static int
 receive_value(mach_port_t name, mach_msg_timeout_t ms, mach_port_t *from)
@@ -457,6 +508,38 @@ main(void)
 	expect_kr(kr, KERN_INVALID_ARGUMENT, "assert a non-strict guard");
 	kr = mach_port_destruct(self, p2, 0, guard);
 	expect_kr(kr, KERN_SUCCESS, "destruct the guarded port");
+
+	/* is_connection_for_service: a service port has nothing to check */
+	{
+		mach_port_t svc, plain, conn;
+		uint64_t policy = 99;
+
+		memset(&opts, 0, sizeof(opts));
+		opts.flags = MPO_SERVICE_PORT | MPO_INSERT_SEND_RIGHT;
+		kr = mach_port_construct(self, &opts, 0, &svc);
+		if (kr == KERN_SUCCESS)
+			kr = mach_port_allocate(self, MACH_PORT_RIGHT_RECEIVE,
+			    &conn);
+		if (kr == KERN_SUCCESS)
+			kr = mach_port_allocate(self, MACH_PORT_RIGHT_RECEIVE,
+			    &plain);
+		expect_kr(kr, KERN_SUCCESS, "a service port, a connection, "
+		    "a plain port");
+		kr = is_connection_for_service(self, conn, svc, &policy);
+		expect(kr == KERN_SUCCESS && policy == 0,
+		    "is_connection_for_service: a service port, policy 0");
+		kr = is_connection_for_service(self, conn, plain, NULL);
+		expect_kr(kr, KERN_INVALID_CAPABILITY,
+		    "is_connection_for_service: not a service port");
+		kr = is_connection_for_service(self, conn, MACH_PORT_NULL, NULL);
+		expect_kr(kr, KERN_INVALID_NAME,
+		    "is_connection_for_service: a null name");
+		(void)mach_port_destruct(self, svc, -1, 0);
+		(void)mach_port_mod_refs(self, conn, MACH_PORT_RIGHT_RECEIVE,
+		    -1);
+		(void)mach_port_mod_refs(self, plain, MACH_PORT_RIGHT_RECEIVE,
+		    -1);
+	}
 
 	/* launchd's service ports come back guarded; others don't */
 	pd_round_trip(MPO_SERVICE_PORT, KERN_SUCCESS,

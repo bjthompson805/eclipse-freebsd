@@ -1761,6 +1761,8 @@ mach_port_construct(
 		return kr;	/* another thread destroyed it already */
 	/* port is locked and active */
 	port->ip_context = context;
+	if ((options->flags & MPO_PORT_TYPE_MASK) == MPO_SERVICE_PORT)
+		port->ip_service = 1;
 	if (options->flags & MPO_CONTEXT_AS_GUARD) {
 		port->ip_guarded = 1;
 		port->ip_strict_guard = (options->flags & MPO_STRICT) != 0;
@@ -1993,6 +1995,51 @@ mach_port_guard(
 	port->ip_strict_guard = strict != 0;
 	ip_unlock(port);
 	return KERN_SUCCESS;
+}
+
+/*
+ *	Routine:	mach_port_is_connection_for_service [kernel call]
+ *	Purpose:
+ *		xnu-12377: the message filter policy between a service port
+ *		and a connection port made from it.  The policy comes from
+ *		the sandbox labels the ports carry; none do here (Sandbox
+ *		profiles are accepted, not enforced), so for a service port
+ *		the answer is xnu's for one without a label: nothing to
+ *		check, policy 0.  libxpc asks on each new peer of a
+ *		service's listener (logd_helper's, for one); unserved, it
+ *		got MIG_BAD_ID.
+ *	Returns:
+ *		KERN_SUCCESS		Policy 0.
+ *		KERN_INVALID_NAME	A name is null or dead.
+ *		KERN_INVALID_RIGHT	service_port isn't a receive right.
+ *		KERN_INVALID_CAPABILITY	It isn't a service port.
+ */
+int
+mach_port_is_connection_for_service(
+	ipc_space_t space,
+	mach_port_name_t connection_port,
+	mach_port_name_t service_port,
+	uint64_t *filter_policy_id
+	)
+{
+	ipc_port_t port = IP_NULL;
+	kern_return_t kr;
+
+	if (space == IS_NULL)
+		return KERN_INVALID_TASK;
+	if (!MACH_PORT_NAME_VALID(connection_port) ||
+	    !MACH_PORT_NAME_VALID(service_port))
+		return KERN_INVALID_NAME;
+	kr = ipc_port_translate_receive(space, service_port, &port);
+	if (kr != KERN_SUCCESS)
+		return kr;
+	/* port is locked and active */
+	if (!port->ip_service)
+		kr = KERN_INVALID_CAPABILITY;
+	ip_unlock(port);
+	if (kr == KERN_SUCCESS)
+		*filter_policy_id = 0;
+	return kr;
 }
 
 /*
