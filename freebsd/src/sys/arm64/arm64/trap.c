@@ -290,6 +290,16 @@ data_abort(struct thread *td, struct trapframe *frame, uint64_t esr,
 
 	if (lower) {
 		map = &td->td_proc->p_vmspace->vm_map;
+		/*
+		 * With TBI0 the MMU ignores a user address's top byte, but the
+		 * fault address keeps it: look the address up without it, as
+		 * Linux's untagged_addr().  A tagged pointer to a page not yet
+		 * faulted in was otherwise SIGSEGV (Darwin's libobjc keeps a
+		 * flag in bit 63 of its pointers; darwin.ko turns TBI0 on).
+		 * Without TBI0 a tagged address really is invalid: kept.
+		 */
+		if ((td->td_proc->p_md.md_tcr & TCR_TBI0) != 0)
+			far &= ~TBI_ADDR_MASK;
 	} else if (!ADDR_IS_CANONICAL(far)) {
 		/* We received a TBI/PAC/etc. fault from the kernel */
 		error = KERN_INVALID_ADDRESS;
