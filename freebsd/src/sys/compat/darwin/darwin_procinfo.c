@@ -640,6 +640,8 @@ darwin_procinfo(struct thread *td, void *argp)
 	void *ubuf = (void *)a[4];
 	uint32_t bufsize = (uint32_t)a[5];
 
+	/* the Apple root's process 1 is its launchd (darwin_apple.c) */
+	pid = darwin_apple_pid_in(td, pid);
 	switch (callnum) {
 	case D_CALL_LISTPIDS:
 		return (darwin_listpids(td, (uint32_t)pid, (uint32_t)flavor,

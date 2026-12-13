@@ -35,8 +35,8 @@ Three names:
 | Comes from | This repository | The machine's own macOS recovery image, on its Recovery partition (read with `tools/apfs-fuse`) |
 | Ships | Yes | No: Apple's binaries can't be redistributed, so each machine makes its own |
 | ABI | arm64 | arm64e (pointer authentication) |
-| How programs reach it | `compat.darwin.darling_root`: absolute paths look there first, then in `/` (as the Linuxulator's `/compat/linux`) | A chroot (`sudo env DYLD_SHARED_REGION=private chroot -u $USER /compat/apple /usr/bin/sw_vers`), or the jail its launchd runs in |
-| launchd | Darling's, started by the `darwin` service | Not running yet. Apple's launchd runs only as process 1 and as root, so it runs as root in a FreeBSD jail on `/compat/apple` (the jail devfs ruleset, with the jail's `/dev/console` a log file, `private/var/log/console.log`, instead of the real console; `allow.set_hostname`), and inside the Apple root `darwin.ko` makes the process that execs `/sbin/launchd` process 1 (`compat.darwin.apple_launchd` gives its real ID) |
+| How programs reach it | `compat.darwin.darling_root`: absolute paths look there first, then in `/` (as the Linuxulator's `/compat/linux`) | A chroot (`sudo chroot -u $USER /compat/apple /usr/bin/sw_vers`), or the jail its launchd runs in |
+| launchd | Darling's, started by the `darwin` service | Boots and starts services, not yet usable (see [future.md](future.md)). Apple's launchd runs only as process 1 and as root, so it runs as root in a FreeBSD jail on `/compat/apple` (the jail devfs ruleset, with the jail's `/dev/console` a log file, `private/var/log/console.log`, instead of the real console; `allow.set_hostname`), and inside the Apple root `darwin.ko` makes the process that execs `/sbin/launchd` process 1 (`compat.darwin.apple_launchd` gives its real ID) |
 | What runs | Everything else in this document | So far Apple's shell tools (`ls`, `find`, `date`) and CoreFoundation tools (`sw_vers`, `plutil`) |
 
 The two can't be mixed: each has its own dyld, libSystem and frameworks at
@@ -54,6 +54,16 @@ ports, and its root gets its own `host_priv` (as xnu gives root
 reaching the Darling side, and a program in the Apple root without a
 bootstrap port of its own finds its jail's, never Darling's. `hostjail.sh`
 in `darwin/tests` checks both sides.
+
+The Apple root's arm64e programs share one copy of the dyld shared cache,
+as on a Mac (`darwin.ko`'s `darwin_shared_region.c`, xnu's shared region).
+The first program's dyld hands the cache files to the kernel, which slides
+them once: the pages that hold pointers get a slid copy (about 420 MB for
+macOS 27's cache), signed with the region's pointer-authentication keys;
+the rest stay the files' pages. Every arm64e program there gets those keys
+and maps the region, at about 2 MB a process instead of the 80 MB each
+took mapping the cache itself. Set `compat.darwin.shared_region_drop` after
+replacing the cache on disk.
 
 Making the Apple root is manual for now, from the macOS 27.2.1 (26B131)
 recovery image: open the Recovery container (partition 6) with

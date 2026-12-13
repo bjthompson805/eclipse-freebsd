@@ -66,6 +66,9 @@ struct darwin_pdata {
 	uint64_t	textoff;
 	/* in the Apple root (darwin_apple.c) */
 	bool		apple;
+	/* the shared region (darwin_shared_region.c), held; mapped here */
+	struct darwin_sr *sr;
+	bool		sr_mapped;
 	/* threads with any of xnu's uthread flags below set */
 	LIST_HEAD(, darwin_tdata) tdata;
 };
@@ -132,6 +135,7 @@ darwin_pdata_free(struct darwin_pdata *pd)
 	if (pd == NULL)
 		return;
 	darwin_cs_rele(pd->cs);
+	darwin_sr_rele(pd->sr);
 	darwin_workq_free(pd->wq);
 	while ((tdd = LIST_FIRST(&pd->tdata)) != NULL) {
 		LIST_REMOVE(tdd, link);
@@ -338,6 +342,53 @@ darwin_pdata_set_apple(struct proc *p, bool apple)
 	mtx_unlock(&darwin_pmtx);
 }
 
+/*
+ * p's shared region (darwin_shared_region.c): sr's reference is taken, the
+ * old one dropped; NULL for none.
+ */
+void
+darwin_pdata_set_sr(struct proc *p, struct darwin_sr *sr, bool mapped)
+{
+	struct darwin_pdata *pd;
+	struct darwin_sr *old;
+
+	pd = darwin_pdata_get(p);
+	old = pd->sr;
+	pd->sr = sr;
+	pd->sr_mapped = mapped;
+	mtx_unlock(&darwin_pmtx);
+	darwin_sr_rele(old);
+}
+
+/* The region has been mapped into p. */
+void
+darwin_pdata_set_sr_mapped(struct proc *p)
+{
+	struct darwin_pdata *pd;
+
+	mtx_lock(&darwin_pmtx);
+	if ((pd = darwin_pdata_find(p)) != NULL)
+		pd->sr_mapped = true;
+	mtx_unlock(&darwin_pmtx);
+}
+
+/* p's shared region, held, and whether it is mapped there; NULL: none. */
+struct darwin_sr *
+darwin_pdata_sr(struct proc *p, bool *mapped)
+{
+	struct darwin_pdata *pd;
+	struct darwin_sr *sr = NULL;
+
+	mtx_lock(&darwin_pmtx);
+	if ((pd = darwin_pdata_find(p)) != NULL && (sr = pd->sr) != NULL) {
+		darwin_sr_hold(sr);
+		if (mapped != NULL)
+			*mapped = pd->sr_mapped;
+	}
+	mtx_unlock(&darwin_pmtx);
+	return (sr);
+}
+
 /* Whether p runs in the Apple root. */
 bool
 darwin_proc_apple(struct proc *p)
@@ -373,6 +424,7 @@ darwin_pdata_fork(void *arg __unused, struct proc *p1, struct proc *p2,
 		npd->main_tid = FIRST_THREAD_IN_PROC(p2) != NULL ?
 		    FIRST_THREAD_IN_PROC(p2)->td_tid : 0;
 		darwin_cs_hold(npd->cs);	/* same image, same csflags */
+		darwin_sr_hold(npd->sr);	/* and the same mappings */
 		LIST_INSERT_HEAD(PHASH(p2), npd, link);
 		npd = NULL;
 	}

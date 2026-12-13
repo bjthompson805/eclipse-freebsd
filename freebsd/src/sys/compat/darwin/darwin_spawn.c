@@ -22,7 +22,9 @@
  * - POSIX_SPAWN_START_SUSPENDED is ENOTSUP: mach.ko has no task_suspend.
  * - Persona and posix_cred info: EPERM unless root (as xnu), ENOTSUP for
  *   root (not implemented).
- * - Ignored: coalitions, MAC policy extensions, the subsystem root path
+ * - Coalitions are darwin_coalition.c's: the named ones are checked and
+ *   held before the fork, and the child joins them before it runs.
+ * - Ignored: MAC policy extensions, the subsystem root path
  *   (xnu also ignores it without an entitlement), binary preferences (the
  *   arm64 slice is always taken), ASLR, jetsam, CPU monitor, QoS clamp,
  *   role, thread limit, max address, SMT and TECS.
@@ -174,6 +176,7 @@ struct darwin_spawn {
 	struct darwin_psfa	*fa;		/* NULL: none */
 	void			*pa;		/* port actions, mach.ko's */
 	int			npa;
+	struct darwin_coal_spawn coal;		/* coalitions to join */
 	const char		*path;		/* the caller's addresses */
 	char			**argv;
 	char			**envp;
@@ -489,6 +492,10 @@ darwin_posix_spawn(struct thread *td, void *argp)
 		goto out;
 	}
 
+	/* xnu: coalitions only for a new process, not SETEXEC */
+	if (ad.coal_info_size != 0 && (error = darwin_coal_spawn_get(td,
+	    ad.coal_info, ad.coal_info_size, &sp->coal)) != 0)
+		goto out;
 	bzero(&fr, sizeof(fr));
 	fr.fr_flags = RFFDG | RFPROC | RFMEM | RFSTOPPED;
 	fr.fr_procp = &p2;
@@ -496,6 +503,7 @@ darwin_posix_spawn(struct thread *td, void *argp)
 		goto out;
 	pid = p2->p_pid;
 	td2 = FIRST_THREAD_IN_PROC(p2);
+	darwin_coal_spawn_adopt(p2, &sp->coal);
 	if (sp->npa > 0 || (sp->have_sa && sp->sa.psa_apptype != 0))
 		sp->error = mach_spawn_port_actions(p2, sp->pa == NULL ? NULL :
 		    (char *)sp->pa + 8, sp->npa,
@@ -517,6 +525,7 @@ darwin_posix_spawn(struct thread *td, void *argp)
 		td->td_retval[0] = 0;
 
 out:
+	darwin_coal_spawn_release(&sp->coal);
 	free(sp->fa, M_DARWIN_SPAWN);
 	free(sp->pa, M_DARWIN_SPAWN);
 	free(sp, M_DARWIN_SPAWN);

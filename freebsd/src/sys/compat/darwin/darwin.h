@@ -93,6 +93,8 @@ int	darwin_sem_post(struct thread *, void *);
 bool	darwin_psem_busy(void);
 int	darwin_fsgetpath(struct thread *, void *);
 int	darwin_fsctl(struct thread *, void *);
+int	darwin_guarded_open_np(struct thread *, void *);
+int	darwin_guarded_close_np(struct thread *, void *);
 int	darwin_ffsctl(struct thread *, void *);
 int	darwin_getattrlistbulk(struct thread *, void *);
 int	darwin_atfd(int fd);
@@ -185,7 +187,8 @@ void	darwin_pdata_set_apple(struct proc *p, bool apple);
 bool	darwin_proc_apple(struct proc *p);
 
 /* darwin_apple.c: the Apple root, and its launchd as process 1 */
-int	darwin_apple_exec(struct image_params *imgp, bool *applep);
+bool	darwin_apple_root_is(struct thread *td);
+int	darwin_apple_exec(struct image_params *imgp, bool apple);
 void	darwin_apple_exit(struct proc *p);
 void	darwin_apple_exec_env(struct image_params *imgp);
 pid_t	darwin_apple_pid(struct proc *p);
@@ -194,6 +197,38 @@ int	darwin_proc_rlimit_control(struct thread *, void *);
 int	darwin_getpid(struct thread *, void *);
 int	darwin_getppid(struct thread *, void *);
 int	darwin_kill(struct thread *, void *);
+
+/* darwin_shared_region.c: the dyld shared cache, shared */
+struct darwin_sr;
+struct vm_map;
+void	darwin_sr_hold(struct darwin_sr *sr);
+void	darwin_sr_rele(struct darwin_sr *sr);
+void	darwin_sr_exec(struct thread *td, struct proc *p, struct vm_map *map);
+void	darwin_sr_setregs(struct thread *td);
+void	darwin_sr_fini(void);
+int	darwin_shared_region_check_np(struct thread *, void *);
+int	darwin_shared_region_map_and_slide_2_np(struct thread *, void *);
+/* darwin_pthread.c: a process's shared region */
+void	darwin_pdata_set_sr(struct proc *p, struct darwin_sr *sr, bool mapped);
+void	darwin_pdata_set_sr_mapped(struct proc *p);
+struct darwin_sr *darwin_pdata_sr(struct proc *p, bool *mapped);
+
+/* darwin_coalition.c: coalitions */
+struct darwin_coal;
+struct darwin_coal_spawn {		/* held until the child joins */
+	struct darwin_coal *c[2];	/* by COALITION_TYPE_ */
+};
+void	darwin_coalition_init(void);
+void	darwin_coalition_fini(void);
+int	darwin_coal_spawn_get(struct thread *td, uint64_t uaddr, uint64_t size,
+	    struct darwin_coal_spawn *cs);
+void	darwin_coal_spawn_adopt(struct proc *p2, struct darwin_coal_spawn *cs);
+void	darwin_coal_spawn_release(struct darwin_coal_spawn *cs);
+int	darwin_coalition(struct thread *, void *);
+int	darwin_coalition_info(struct thread *, void *);
+int	darwin_coalition_ledger(struct thread *, void *);
+/* mach_host_priv.c (mach.ko): tell cred's host a coalition terminated */
+void	mach_coalition_notify(struct ucred *cred, uint64_t id, uint32_t flags);
 
 /* darwin_cs.c: code signatures and csops */
 struct ucred;

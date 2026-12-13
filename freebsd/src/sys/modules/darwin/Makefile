@@ -2,6 +2,7 @@
 
 KMOD=	darwin
 SRCS=	darwin_apple.c \
+	darwin_coalition.c \
 	darwin_commpage.c \
 	darwin_cs.c \
 	darwin_file.c \
@@ -18,6 +19,7 @@ SRCS=	darwin_apple.c \
 	darwin_signal.c \
 	darwin_route.c \
 	darwin_setattr.c \
+	darwin_shared_region.c \
 	darwin_socket.c \
 	darwin_spawn.c \
 	darwin_sysctl.c \

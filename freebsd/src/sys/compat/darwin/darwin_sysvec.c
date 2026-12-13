@@ -371,6 +371,7 @@ darwin_exec_setregs(struct thread *td, struct image_params *imgp,
 	struct trapframe *tf = td->td_frame;
 
 	exec_setregs(td, imgp, stack);
+	darwin_sr_setregs(td);		/* the shared region's A keys */
 	darwin_exec_tbi(td);
 	tf->tf_x[0] = 0;
 	tf->tf_lr = 0;
@@ -1066,6 +1067,15 @@ darwin_sysvec_init(void)
 	/* darwin_kevent.c */
 	darwin_sysent_set(362, darwin_kqueue, 0, "kqueue");
 	darwin_sysent_set(443, darwin_kqueue, 2, "guarded_kqueue_np");
+	darwin_sysent_set(441, darwin_guarded_open_np, 5, "guarded_open_np");
+	darwin_sysent_set(442, darwin_guarded_close_np, 2, "guarded_close_np");
+	darwin_sysent_set(294, darwin_shared_region_check_np, 1,
+	    "shared_region_check_np");
+	darwin_sysent_set(536, darwin_shared_region_map_and_slide_2_np, 4,
+	    "shared_region_map_and_slide_2_np");
+	darwin_sysent_set(458, darwin_coalition, 3, "coalition");
+	darwin_sysent_set(459, darwin_coalition_info, 4, "coalition_info");
+	darwin_sysent_set(532, darwin_coalition_ledger, 4, "coalition_ledger");
 	darwin_sysent_set(363, darwin_kevent, 6, "kevent");
 	darwin_sysent_set(369, darwin_kevent64, 7, "kevent64");
 	darwin_sysent_set(374, darwin_kevent_qos, 8, "kevent_qos");

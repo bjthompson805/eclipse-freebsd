@@ -27,7 +27,9 @@
 #include <sys/systm.h>
 #include <sys/file.h>
 #include <sys/jail.h>
+#include <sys/lock.h>
 #include <sys/malloc.h>
+#include <sys/mutex.h>
 #include <sys/proc.h>
 #include <sys/ptrace.h>
 #include <sys/resourcevar.h>
@@ -55,6 +57,8 @@
 #define	D_CTL_KERN		1
 #define	D_CTL_HW		6
 #define	D_CTL_MACHDEP		7
+/* "security" has no number in xnu (OID_AUTO); this is the first auto one. */
+#define	D_CTL_SECURITY		100
 #define	D_SYSCTL_NAME2OID	3	/* {0,3}: name to MIB */
 #define	D_MAXPATHLEN		1024
 
@@ -77,6 +81,7 @@ enum {
 	DV_BOOTTIME,
 	DV_USRSTACK,
 	DV_CAPS,		/* hw.optional.arm.caps, from the FEAT_ flags */
+	DV_MEMPATH,		/* hw.mempath, set by process 1 */
 };
 
 struct darwin_sysctl_ent {
@@ -137,6 +142,7 @@ static const struct darwin_sysctl_ent darwin_sysctls[] = {
 	H("target",		26, DS_STR,  DV_CONST, 0, "J815AP"),
 	H("product",		27, DS_STR,  DV_CONST, 0, "Mac17,4"),
 	H("targettype",		0,  DS_STR,  DV_CONST, 0, "J815"),
+	H("mempath",		0,  DS_STR,  DV_MEMPATH, 0, NULL),
 	H("byteorder",		4,  DS_INT,  DV_CONST, 1234, NULL),
 	H("cputype",		0,  DS_INT,  DV_CONST, 0x0100000c, NULL),
 	/* CPU_SUBTYPE_ARM64_ALL: macOS says arm64e (2), not run here */
@@ -286,6 +292,15 @@ static const struct darwin_sysctl_ent darwin_sysctls[] = {
 	A("FEAT_MTE_NO_ADDRESS_TAGS", 0, -1),
 	A("sme_max_svl_b",	0, -1),
 	{ "hw.optional.arm.caps", D_CTL_HW, 0, DS_OPAQUE, DV_CAPS, 0, NULL, -1 },
+	/*
+	 * Lockdown Mode (xnu lockdown_mode.c): off.  libsystem_darwin's
+	 * os_lockdown_mode_enabled() asserts that the _public one can be read
+	 * (into 64 bits); Apple's launchd asks while it boots.
+	 */
+	{ "security.mac.lockdown_mode_state", D_CTL_SECURITY, 0, DS_INT,
+	    DV_CONST, 0, NULL, -1 },
+	{ "security.mac.lockdown_mode_state_public", D_CTL_SECURITY, 0, DS_QUAD,
+	    DV_CONST, 0, NULL, -1 },
 };
 
 #define	D_CAP_BIT_NB	80	/* xnu CAP_BIT_NB */
@@ -382,6 +397,51 @@ darwin_sysctl_sethostname(struct thread *td, void *newp, size_t newlen)
 	return (error);
 }
 
+/*
+ * hw.mempath (xnu kern_mib.c sysctl_mempath): the path of the jetsam
+ * properties, which launchd sets once at boot.  Only process 1 sets it --
+ * here the Apple root's launchd (darwin_apple.c) -- up to PATH_MAX.  xnu
+ * lets only holders of an entitlement read it; darwin.ko doesn't parse
+ * entitlements, so anyone may (my choice).  EIO while unset, as xnu.
+ */
+static char darwin_mempath[PATH_MAX];
+static size_t darwin_mempath_len;
+static struct mtx darwin_mempath_mtx;
+MTX_SYSINIT(darwin_mempath, &darwin_mempath_mtx, "darwin hw.mempath", MTX_DEF);
+
+static int
+darwin_sysctl_mempath(struct thread *td, void *oldp, void *oldlenp,
+    void *newp, size_t newlen)
+{
+	char *buf;
+	size_t len;
+	int error;
+
+	buf = malloc(PATH_MAX, M_TEMP, M_WAITOK | M_ZERO);
+	if (newp != NULL) {
+		if (darwin_apple_pid(td->td_proc) != 1)
+			error = EPERM;
+		else if (newlen >= PATH_MAX)
+			error = EOVERFLOW;
+		else if ((error = copyin(newp, buf, newlen)) == 0) {
+			mtx_lock(&darwin_mempath_mtx);
+			memcpy(darwin_mempath, buf, newlen);
+			darwin_mempath[newlen] = '\0';
+			darwin_mempath_len = newlen + 1;
+			mtx_unlock(&darwin_mempath_mtx);
+		}
+	} else {
+		mtx_lock(&darwin_mempath_mtx);
+		len = darwin_mempath_len;
+		memcpy(buf, darwin_mempath, len);
+		mtx_unlock(&darwin_mempath_mtx);
+		error = len == 0 ? EIO : darwin_sysctl_out(oldp, oldlenp, buf,
+		    len);
+	}
+	free(buf, M_TEMP);
+	return (error);
+}
+
 static int
 darwin_sysctl_answer(struct thread *td, const struct darwin_sysctl_ent *e,
     void *oldp, void *oldlenp, void *newp, size_t newlen)
@@ -389,9 +449,12 @@ darwin_sysctl_answer(struct thread *td, const struct darwin_sysctl_ent *e,
 	char *host;
 	int error, i;
 
+	if (e->src == DV_MEMPATH)
+		return (darwin_sysctl_mempath(td, oldp, oldlenp, newp,
+		    newlen));
 	/*
 	 * Every entry is read-only (CTLFLAG_RD in xnu, or set once by launchd)
-	 * but the hostname.
+	 * but the hostname and hw.mempath.
 	 */
 	if (newp != NULL)
 		return (e->src == DV_HOSTNAME ?

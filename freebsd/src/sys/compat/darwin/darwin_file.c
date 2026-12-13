@@ -139,6 +139,56 @@ darwin_open(struct thread *td, void *argp)
 	    darwin_oflags((int)a[1]), (int)a[2]));
 }
 
+/* SDK sys/fcntl.h, xnu kern_guarded.c */
+#define	D_O_CLOEXEC		0x01000000
+#define	D_GUARD_DUP		(1u << 1)
+/* CLOSE, DUP, SOCKET_IPC, FILEPORT, WRITE */
+#define	D_GUARD_ALL		0x1fu
+
+/*
+ * guarded_open_np(path, guard, guardflags, flags, mode) (441): xnu's checks
+ * (O_CLOEXEC, GUARD_DUP among known guard flags, a guard to read that isn't
+ * 0), then an open.  The guard itself isn't kept or enforced (my choice, as
+ * guarded_kqueue_np's): FreeBSD descriptors have none, and a program that
+ * honours its own guards never trips them.  Apple's launchd opens its
+ * LaunchDaemons directories with it.
+ */
+int
+darwin_guarded_open_np(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	u_int guardflags = (u_int)a[2];
+	int flags = (int)a[3], error;
+	uint64_t guard;
+
+	if ((flags & D_O_CLOEXEC) == 0 || (guardflags & D_GUARD_DUP) == 0 ||
+	    (guardflags & ~D_GUARD_ALL) != 0)
+		return (EINVAL);
+	if ((error = copyin((void *)a[1], &guard, sizeof(guard))) != 0)
+		return (error);
+	if (guard == 0)
+		return (EINVAL);
+	return (kern_openat(td, AT_FDCWD, (const char *)a[0], UIO_USERSPACE,
+	    darwin_oflags(flags), (int)a[4]));
+}
+
+/*
+ * guarded_close_np(fd, guard) (442): the guard is read (EFAULT), as xnu
+ * does, then the descriptor closed; guards aren't kept, so there is none to
+ * match (see guarded_open_np).
+ */
+int
+darwin_guarded_close_np(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	uint64_t guard;
+	int error;
+
+	if ((error = copyin((void *)a[1], &guard, sizeof(guard))) != 0)
+		return (error);
+	return (kern_close(td, (int)a[0]));
+}
+
 /* openat(fd, path, flags, mode), openat_nocancel */
 int
 darwin_openat(struct thread *td, void *argp)

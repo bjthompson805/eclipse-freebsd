@@ -20,8 +20,9 @@
  *    root signals it, and kill(-1, ...) reaches only the Apple root's
  *    processes.
  *
- * Every exec in the Apple root also gets DYLD_SHARED_REGION=private unless
- * it names a mode (darwin_apple_exec_env()).
+ * An arm64e image there uses the shared region (darwin_shared_region.c);
+ * any other gets DYLD_SHARED_REGION=private unless it names a mode
+ * (darwin_apple_exec_env()).
  *
  * Everywhere else (the Darling root, FreeBSD) process 1 stays FreeBSD's
  * init.  The launchd's real process ID is what FreeBSD shows (ps, top), and
@@ -85,8 +86,11 @@ SYSCTL_PROC(_compat_darwin, OID_AUTO, apple_launchd,
     darwin_apple_launchd_sysctl, "I",
     "The Apple root's launchd (its real process ID; 0 for none)");
 
-/* Whether td's root directory is the Apple root. */
-static bool
+/*
+ * Whether td's root directory is the Apple root (at exec, before the
+ * image's slice is picked; the image's vnode must not be locked).
+ */
+bool
 darwin_apple_root_is(struct thread *td)
 {
 	struct pwd *pwd;
@@ -109,22 +113,21 @@ darwin_apple_root_is(struct thread *td)
 }
 
 /*
- * The image activator, before the point of no return (the image's vnode
- * unlocked): whether the new image is in the Apple root (*applep), and the
- * launchd role for /sbin/launchd there (EBUSY: the Apple root has a live
- * launchd already).
+ * The image activator, before the point of no return, for an image in the
+ * Apple root or not (apple, from darwin_apple_root_is()): the launchd role
+ * for /sbin/launchd there (EBUSY: the Apple root has a live launchd
+ * already).
  */
 int
-darwin_apple_exec(struct image_params *imgp, bool *applep)
+darwin_apple_exec(struct image_params *imgp, bool apple)
 {
 	struct proc *p = imgp->proc;
 	const char *path;
 	int error = 0;
 
-	*applep = darwin_apple_root_is(curthread);
 	path = imgp->execpath != NULL ? imgp->execpath : imgp->args->fname;
 	mtx_lock(&darwin_apple_mtx);
-	if (*applep && path != NULL && strcmp(path, D_LAUNCHD_PATH) == 0) {
+	if (apple && path != NULL && strcmp(path, D_LAUNCHD_PATH) == 0) {
 		if (darwin_apple_launchd_proc != NULL &&
 		    darwin_apple_launchd_proc != p)
 			error = EBUSY;
@@ -146,8 +149,9 @@ darwin_apple_exec(struct image_params *imgp, bool *applep)
  * dyld maps the shared cache into the process itself only when the
  * environment says DYLD_SHARED_REGION=private; otherwise it wants xnu's
  * shared region (shared_region_check_np, shared_region_map_and_slide_2_np),
- * which darwin.ko doesn't have, and the program fails to start.  launchd
- * starts its programs with a clean environment, so an exec in the Apple
+ * which darwin.ko has for arm64e images only (darwin_shared_region.c: the
+ * cache is arm64e, and the region's pointers are signed).  launchd starts
+ * its programs with a clean environment, so any other exec in the Apple
  * root without the variable gets it (my choice; an exec that names
  * another mode keeps its own).  Darling's root doesn't use Apple's cache.
  */

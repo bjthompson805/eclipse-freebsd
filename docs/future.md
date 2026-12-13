@@ -82,8 +82,8 @@ Kernel and system-call work, as programs need it:
   78.1 stand-in.
 - The Apple root (arm64e): `darwin.ko` runs arm64e programs (FreeBSD's
   per-process PAC keys, Top Byte Ignore for Darwin processes), and Apple's
-  real dyld with the macOS 27.2.1 recovery image's shared cache, mapped
-  privately (`DYLD_SHARED_REGION=private`), runs Apple's `/bin/echo`,
+  real dyld with the macOS 27.2.1 shared cache, in a shared region
+  (`darwin_shared_region.c`), runs Apple's `/bin/echo`,
   `uname`, `date`, `ls` and `find` in a chroot at `/compat/apple` (Mach
   vouchers are in `mach.ko`'s `mach_voucher.c`; `getattrlistbulk`, which
   Libc's fts uses, is `bulktest`'s). CoreFoundation programs (`sw_vers`,
@@ -92,10 +92,13 @@ Kernel and system-call work, as programs need it:
   `EVFILT_DARWINKQ` filter slot (`sys/event.h`), and the thread entry
   points arm64e libpthread registers have their PAC stripped. They still
   log xzm's deferred reclamation buffer (MIG 16081) and libdispatch's
-  `EVFILT_MEMORYSTATUS` refusal. Toward Safari: Foundation and HTTPS, the
-  shared region calls (294, 536) and `map_with_linking_np` (550),
-  Sandbox's `__mac_syscall`s, the newer `mach_vm` routines (4820 and up),
-  memory-entry objects in `mach_vm_map`, then Apple's launchd and XPC.
+  `EVFILT_MEMORYSTATUS` refusal. Apple's launchd boots in its jail and
+  starts services, but `xpcproxy` finds no bootstrap port ("Invalid
+  bootstrap port"), `memorystatus_control` (440) is missing, and
+  `init_featureflags` overflows its stack in CarbonCore. Toward Safari:
+  those, Foundation and HTTPS, `map_with_linking_np` (550), Sandbox's
+  `__mac_syscall`s, the newer `mach_vm` routines (4820 and up), and
+  memory-entry objects in `mach_vm_map`.
 - The generated `mach_vm` MIG stubs (protect, inherit, remap,
   make_memory_entry) declare `vm_prot_t`/`vm_inherit_t` fields with FreeBSD's
   one-byte types, where Darwin's are `int`: those requests from Darwin don't

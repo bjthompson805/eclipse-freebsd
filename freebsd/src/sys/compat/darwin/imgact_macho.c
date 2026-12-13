@@ -50,6 +50,7 @@ static MALLOC_DEFINE(M_DARWIN, "darwin", "Darwin binary compatibility");
 /* One Mach-O file being loaded: the executable or the dynamic linker. */
 struct macho_image {
 	struct image_params *imgp;	/* vp, object, attr, first page */
+	bool		arm64e_first;	/* the Apple root: arm64e slices */
 	uint64_t	slice_off;
 	uint64_t	slice_size;
 	uint64_t	slide;
@@ -82,20 +83,23 @@ macho_read(struct macho_image *mi, void *buf, size_t len, off_t off)
 }
 
 /*
- * A universal file: pick the plain arm64 slice, or else the arm64e one.
- * Darling's userland is arm64; Apple's own binaries (dyld, the shared cache's
- * clients) ship arm64e only, next to x86_64. arm64e code needs nothing from
- * the loader: its pointer-authentication keys are FreeBSD's per-process user
- * keys (arm64/ptrauth.c), the same for every thread and new at each exec,
- * which is what xnu's arm64e ABI expects of a process.
+ * A universal file: pick the plain arm64 slice, or else the arm64e one --
+ * in the Apple root (mi->arm64e_first), the arm64e one first.  Darling's
+ * userland is arm64. Apple's own binaries go with its arm64e dyld shared
+ * cache: the recovery image's ship arm64e only, an installed macOS's next
+ * to x86_64 and an arm64 slice (subtype 12) that can't use that cache and
+ * dies with SIGILL here.  arm64e code needs nothing from the loader: its
+ * pointer-authentication keys are FreeBSD's per-process user keys
+ * (arm64/ptrauth.c), the same for every thread and new at each exec, which
+ * is what xnu's arm64e ABI expects of a process.
  */
 static int
 macho_pick_slice(struct macho_image *mi)
 {
 	const struct macho_fat_header *fh;
 	uint32_t magic, n, i, cputype, sub;
-	uint64_t e_off = 0, e_size = 0;
-	bool fat64, saw_arm64e = false;
+	uint64_t e_off = 0, e_size = 0, a_off = 0, a_size = 0;
+	bool fat64, saw_arm64e = false, saw_arm64 = false;
 	size_t esz;
 
 	fh = (const struct macho_fat_header *)mi->imgp->image_header;
@@ -141,6 +145,14 @@ macho_pick_slice(struct macho_image *mi)
 			}
 			continue;
 		}
+		if (mi->arm64e_first) {
+			if (!saw_arm64) {	/* if there is no arm64e */
+				saw_arm64 = true;
+				a_off = off;
+				a_size = size;
+			}
+			continue;
+		}
 		mi->slice_off = off;
 		mi->slice_size = size;
 		return (0);
@@ -148,6 +160,11 @@ macho_pick_slice(struct macho_image *mi)
 	if (saw_arm64e) {
 		mi->slice_off = e_off;
 		mi->slice_size = e_size;
+		return (0);
+	}
+	if (saw_arm64) {
+		mi->slice_off = a_off;
+		mi->slice_size = a_size;
 		return (0);
 	}
 	uprintf("Mach-O: no arm64 or arm64e slice\n");
@@ -405,7 +422,7 @@ macho_map_image(struct macho_image *mi, vm_map_t map, vm_offset_t *hip)
  */
 static int
 macho_load_dylinker(struct proc *p, const char *path, vm_map_t map,
-    vm_offset_t base, uint64_t *entry)
+    vm_offset_t base, bool arm64e_first, uint64_t *entry)
 {
 	struct {
 		struct nameidata nd;
@@ -425,6 +442,7 @@ macho_load_dylinker(struct proc *p, const char *path, vm_map_t map,
 	imgp->proc = p;
 	imgp->attr = &t->attr;
 	mi->imgp = imgp;
+	mi->arm64e_first = arm64e_first;	/* the executable's choice */
 
 	NDINIT(&t->nd, LOOKUP, ISOPEN | FOLLOW | LOCKSHARED | LOCKLEAF,
 	    UIO_SYSSPACE, path);
@@ -491,26 +509,40 @@ exec_macho_imgact(struct image_params *imgp)
 	vm_map_t map;
 	vm_offset_t hi;
 	uint64_t entry, textoff;
-	uint32_t csflags;
-	bool use_dyld, apple;
+	uint32_t csflags, magic;
+	bool use_dyld, apple, shared;
 	int error;
+
+	/* not Mach-O (thin or universal): let others try, before any work */
+	magic = *(const uint32_t *)imgp->image_header;
+	if (magic != MACHO_MH_MAGIC_64 && be32toh(magic) != MACHO_FAT_MAGIC &&
+	    be32toh(magic) != MACHO_FAT_MAGIC_64)
+		return (-1);
+	/*
+	 * Whether the image is in the Apple root (darwin_apple.c), which
+	 * picks its slice.  Unlocked: the root's path may lock directories
+	 * above the image.
+	 */
+	VOP_UNLOCK(imgp->vp);
+	apple = darwin_apple_root_is(curthread);
+	vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
 
 	mi = malloc(sizeof(*mi), M_DARWIN, M_WAITOK | M_ZERO);
 	mi->imgp = imgp;
+	mi->arm64e_first = apple;
 	error = macho_load_headers(mi, MACHO_MH_EXECUTE);
 	if (error != 0)
 		goto out;		/* -1: not Mach-O, let others try */
-	/*
-	 * Whether the image is in the Apple root, and that root's launchd
-	 * role (darwin_apple.c).  Unlocked: the root's path may lock
-	 * directories above the image.
-	 */
-	VOP_UNLOCK(imgp->vp);
-	error = darwin_apple_exec(imgp, &apple);
-	vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
-	if (error != 0)
+	/* the Apple root's launchd role (darwin_apple.c) */
+	if ((error = darwin_apple_exec(imgp, apple)) != 0)
 		goto out;
-	if (apple)
+	/*
+	 * An arm64e image there uses the shared region
+	 * (darwin_shared_region.c); any other maps the cache itself.
+	 */
+	shared = apple && (mi->mh.cpusubtype & MACHO_CPU_SUBTYPE_MASK) ==
+	    MACHO_CPU_SUBTYPE_ARM64E;
+	if (apple && !shared)
 		darwin_apple_exec_env(imgp);	/* the private shared cache */
 
 	/* the signature; unsigned if it doesn't pass xnu's checks */
@@ -555,7 +587,7 @@ exec_macho_imgact(struct image_params *imgp)
 		/* After the executable, as xnu does (without the random slide). */
 		VOP_UNLOCK(imgp->vp);
 		error = macho_load_dylinker(imgp->proc, mi->dylinker, map,
-		    roundup2(hi, MACHO_SEG_ALIGN), &entry);
+		    roundup2(hi, MACHO_SEG_ALIGN), mi->arm64e_first, &entry);
 		vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
 		if (error != 0)
 			goto out;
@@ -564,6 +596,8 @@ exec_macho_imgact(struct image_params *imgp)
 	error = darwin_commpage_map(map);
 	if (error != 0)
 		goto out;
+	if (shared)
+		darwin_sr_exec(curthread, imgp->proc, map);
 
 	/* Darwin has no brk(); the "data" end only feeds procstat. */
 	vmspace->vm_taddr = (caddr_t)(uintptr_t)mi->text_vmaddr;
@@ -623,6 +657,7 @@ darwin_modevent(module_t mod __unused, int type, void *data __unused)
 			error = darwin_commpage_init();
 		if (error == 0) {
 			darwin_pthread_init();
+			darwin_coalition_init();
 			darwin_ulock_init();
 			darwin_psynch_init();
 			darwin_workq_init();
@@ -642,7 +677,9 @@ darwin_modevent(module_t mod __unused, int type, void *data __unused)
 			(void)darwin_kqwl_fini();
 			darwin_psynch_fini();
 			darwin_ulock_fini();
+			darwin_coalition_fini();
 			darwin_pthread_fini();
+			darwin_sr_fini();
 			darwin_commpage_fini();
 			darwin_sysvec_fini();
 		}
