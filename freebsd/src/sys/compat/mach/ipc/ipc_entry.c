@@ -184,11 +184,26 @@ ipc_entry_hash_delete(
 	mach_port_index_t idx;
 	ipc_entry_t entryp;
 
+	/*
+	 * ie_index says whether the entry is in the reverse hash; its type
+	 * doesn't. An entry is put there as a pure send right and may change
+	 * before it gets here: ipc_entry_close()'s callers set its type to
+	 * NONE first. Leaving a hashed entry chained because of its type let
+	 * it be freed in a chain, and ipc_hash_lookup() then walked freed
+	 * memory (a panic in ipc_right_reverse, 2026-12-13). Such an entry
+	 * should have left the hash when its type changed: logged.
+	 */
 	if ((idx = entry->ie_index) == UINT_MAX)
 		return;
 	if ((entry->ie_bits & (MACH_PORT_TYPE_DEAD_NAME | MACH_PORT_TYPE_SEND)) !=
-		MACH_PORT_TYPE_SEND)
-		return;
+	    MACH_PORT_TYPE_SEND) {
+		static struct timeval last;
+		static int count;
+
+		if (ppsratecheck(&last, &count, 5))
+			printf("mach: name %#x (bits %#x) still in the reverse "
+			    "hash as it goes\n", entry->ie_name, entry->ie_bits);
+	}
 	if (space->is_reverse_hash == NULL || space->is_reverse_size == 0)
 		return;
 	if (idx >= space->is_reverse_size)

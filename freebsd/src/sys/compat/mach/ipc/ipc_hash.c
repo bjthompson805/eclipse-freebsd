@@ -294,7 +294,7 @@ ipc_hash_local_insert(
 	mach_port_index_t	index __unused,
 	ipc_entry_t		entry)
 {
-	ipc_entry_t *table, entryp;
+	ipc_entry_t *table;
 	ipc_entry_num_t size;
 	mach_port_index_t hindex;
 
@@ -314,9 +314,8 @@ ipc_hash_local_insert(
 
 	assert(entry->ie_object == obj);
 
-	if ((entryp = table[hindex]) != NULL)
-		entry->ie_link = entryp;
-
+	/* the bucket's chain, empty or not: no link left from before */
+	entry->ie_link = table[hindex];
 	table[hindex] = entry;
 	entry->ie_index = hindex;
 }
