@@ -202,8 +202,10 @@ darwin_pinfo_fill(struct proc *p, struct darwin_pinfo *pi)
 	uint32_t flags = 0;
 
 	memset(pi, 0, sizeof(*pi));
-	b->pbi_pid = p->p_pid;
-	b->pbi_ppid = p->p_pptr != NULL ? p->p_pptr->p_pid : 0;
+	/* as Darwin programs see them: the Apple root's launchd is 1 */
+	b->pbi_pid = darwin_apple_pid(p);
+	b->pbi_ppid = b->pbi_pid == 1 || p->p_pptr == NULL ? 0 :
+	    darwin_apple_pid(p->p_pptr);
 	if (p->p_state == PRS_NEW)
 		b->pbi_status = D_SIDL;
 	else if (p->p_state == PRS_ZOMBIE)
@@ -643,13 +645,15 @@ darwin_procinfo(struct thread *td, void *argp)
 		return (darwin_listpids(td, (uint32_t)pid, (uint32_t)flavor,
 		    ubuf, bufsize));
 	case D_CALL_PIDINFO:
-		return (darwin_pidinfo(td, pid, flavor, arg, ubuf, bufsize));
+		return (darwin_pidinfo(td, darwin_apple_pid_in(td, pid), flavor,
+		    arg, ubuf, bufsize));
 	case D_CALL_SETCONTROL:
 		return (darwin_setcontrol(td, pid, flavor, arg, ubuf, bufsize));
 	case D_CALL_TERMINATE:
-		return (darwin_terminate(td, pid));
+		return (darwin_terminate(td, darwin_apple_pid_in(td, pid)));
 	case D_CALL_DIRTYCONTROL:
-		return (darwin_dirtycontrol(td, pid, flavor, (uint32_t)arg));
+		return (darwin_dirtycontrol(td, darwin_apple_pid_in(td, pid),
+		    flavor, (uint32_t)arg));
 	default:
 		DARWIN_DPRINTF("pid %d: proc_info call %d pid %d flavor %d not "
 		    "supported\n", td->td_proc->p_pid, callnum, pid, flavor);

@@ -1415,7 +1415,10 @@ ipc_kmsg_copyin_header(
 		 */
 		dest_entry = ipc_entry_lookup(space, dest_name);
 		if (dest_entry == IE_NULL) {
-			printf("ipc_entry_lookup failed on %d %s:%d\n", dest_name, __FILE__, __LINE__);
+			/* a caller's error (MACH_SEND_INVALID_DEST), as above */
+			if (mach_debug_enable)
+				printf("ipc_entry_lookup failed on %d %s:%d\n",
+				    dest_name, __FILE__, __LINE__);
 			goto invalid_dest;
 		}
 		reply_entry = ipc_entry_lookup(space, reply_name);

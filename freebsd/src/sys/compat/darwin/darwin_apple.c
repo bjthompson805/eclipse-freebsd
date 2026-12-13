@@ -1,0 +1,255 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * The Apple root (docs/darwin.md, "Darling and Apple"): Apple's own
+ * userland, which its programs enter with a chroot to
+ * compat.darwin.apple_root (/compat/apple).  Its launchd insists on being
+ * process 1 ("launchd cannot be run directly"), so inside the Apple root,
+ * and only there, process 1 is Apple's launchd:
+ *
+ *  - a Darwin process is in the Apple root when, at exec, its root
+ *    directory is compat.darwin.apple_root; fork passes that on
+ *    (darwin_pthread.c keeps it with the rest of the process's state);
+ *  - there, an exec of /sbin/launchd makes the process the Apple root's
+ *    launchd, as xnu's bsd_init starts its init by that path.  There is
+ *    one: while it lives, another exec of /sbin/launchd there fails with
+ *    EBUSY.  The role ends when the process exits;
+ *  - the launchd's getpid is 1, and so is the pid in its audit tokens
+ *    (mach.ko asks darwin_apple_pid()); its getppid is 0 (xnu's process 1
+ *    has no parent); its children's getppid is 1; kill(1, ...) from the Apple
+ *    root signals it, and kill(-1, ...) reaches only the Apple root's
+ *    processes.
+ *
+ * Everywhere else (the Darling root, FreeBSD) process 1 stays FreeBSD's
+ * init.  The launchd's real process ID is what FreeBSD shows (ps, top), and
+ * compat.darwin.apple_launchd.
+ */
+
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/filedesc.h>
+#include <sys/imgact.h>
+#include <sys/kernel.h>
+#include <sys/lock.h>
+#include <sys/malloc.h>
+#include <sys/mutex.h>
+#include <sys/proc.h>
+#include <sys/signalvar.h>
+#include <sys/sx.h>
+#include <sys/sysctl.h>
+#include <sys/syscallsubr.h>
+#include <sys/vnode.h>
+
+#include <machine/atomic.h>
+
+#include <compat/darwin/darwin.h>
+
+#define	D_LAUNCHD_PATH	"/sbin/launchd"
+
+static char darwin_apple_root[MAXPATHLEN] = "/compat/apple";
+SYSCTL_DECL(_compat_darwin);
+SYSCTL_STRING(_compat_darwin, OID_AUTO, apple_root, CTLFLAG_RWTUN,
+    darwin_apple_root, sizeof(darwin_apple_root),
+    "The Apple root: Apple's userland, which its programs are chrooted to");
+
+/* The Apple root's launchd: its process, NULL when there is none. */
+static struct proc *darwin_apple_launchd_proc;
+static pid_t darwin_apple_launchd_pid;
+static struct mtx darwin_apple_mtx;
+MTX_SYSINIT(darwin_apple_mtx, &darwin_apple_mtx, "darwin apple root", MTX_DEF);
+
+/* The Apple root's launchd, as a real process ID; 0 when there is none. */
+static pid_t
+darwin_apple_launchd(void)
+{
+	pid_t pid;
+
+	mtx_lock(&darwin_apple_mtx);
+	pid = darwin_apple_launchd_proc != NULL ? darwin_apple_launchd_pid : 0;
+	mtx_unlock(&darwin_apple_mtx);
+	return (pid);
+}
+
+static int
+darwin_apple_launchd_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	int pid = darwin_apple_launchd();
+
+	return (sysctl_handle_int(oidp, &pid, 0, req));
+}
+SYSCTL_PROC(_compat_darwin, OID_AUTO, apple_launchd,
+    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0,
+    darwin_apple_launchd_sysctl, "I",
+    "The Apple root's launchd (its real process ID; 0 for none)");
+
+/* Whether td's root directory is the Apple root. */
+static bool
+darwin_apple_root_is(struct thread *td)
+{
+	struct pwd *pwd;
+	char *path, *freepath;
+	size_t len;
+	bool apple = false;
+
+	pwd = pwd_hold(td);
+	if (pwd->pwd_rdir != NULL && pwd->pwd_rdir != rootvnode &&
+	    vn_fullpath_global(pwd->pwd_rdir, &path, &freepath) == 0) {
+		len = strlen(darwin_apple_root);
+		while (len > 1 && darwin_apple_root[len - 1] == '/')
+			len--;
+		apple = strncmp(path, darwin_apple_root, len) == 0 &&
+		    path[len] == '\0';
+		free(freepath, M_TEMP);
+	}
+	pwd_drop(pwd);
+	return (apple);
+}
+
+/*
+ * The image activator, before the point of no return (the image's vnode
+ * unlocked): whether the new image is in the Apple root (*applep), and the
+ * launchd role for /sbin/launchd there (EBUSY: the Apple root has a live
+ * launchd already).
+ */
+int
+darwin_apple_exec(struct image_params *imgp, bool *applep)
+{
+	struct proc *p = imgp->proc;
+	const char *path;
+	int error = 0;
+
+	*applep = darwin_apple_root_is(curthread);
+	path = imgp->execpath != NULL ? imgp->execpath : imgp->args->fname;
+	mtx_lock(&darwin_apple_mtx);
+	if (*applep && path != NULL && strcmp(path, D_LAUNCHD_PATH) == 0) {
+		if (darwin_apple_launchd_proc != NULL &&
+		    darwin_apple_launchd_proc != p)
+			error = EBUSY;
+		else {
+			darwin_apple_launchd_proc = p;
+			darwin_apple_launchd_pid = p->p_pid;
+		}
+	} else if (darwin_apple_launchd_proc == p)
+		darwin_apple_launchd_proc = NULL;	/* became something else */
+	mtx_unlock(&darwin_apple_mtx);
+	if (error != 0)
+		printf("darwin: pid %d: %s refused: the Apple root has a "
+		    "launchd (pid %d)\n", p->p_pid, D_LAUNCHD_PATH,
+		    darwin_apple_launchd_pid);
+	return (error);
+}
+
+/* Process exit: the launchd role ends with its process. */
+void
+darwin_apple_exit(struct proc *p)
+{
+
+	mtx_lock(&darwin_apple_mtx);
+	if (darwin_apple_launchd_proc == p)
+		darwin_apple_launchd_proc = NULL;
+	mtx_unlock(&darwin_apple_mtx);
+}
+
+/*
+ * p's process ID as Darwin programs see it: 1 for the Apple root's launchd,
+ * the real one for every other.  Also mach.ko's hook for the pid in audit
+ * tokens (libxpc checks its own token's against getpid()), so it is called
+ * for every message sent: one pointer read, no lock (a launchd that is
+ * just exiting or starting may be seen either way).
+ */
+pid_t
+darwin_apple_pid(struct proc *p)
+{
+
+	return (p == atomic_load_ptr(&darwin_apple_launchd_proc) ? 1 :
+	    p->p_pid);
+}
+
+/*
+ * A process ID a Darwin program passed, as a real one: process 1 from the
+ * Apple root is its launchd (when it has one); anything else is as given.
+ */
+pid_t
+darwin_apple_pid_in(struct thread *td, pid_t pid)
+{
+	pid_t launchd;
+
+	if (pid == 1 && darwin_proc_apple(td->td_proc) &&
+	    (launchd = darwin_apple_launchd()) != 0)
+		return (launchd);
+	return (pid);
+}
+
+/* getpid (20) */
+int
+darwin_getpid(struct thread *td, void *argp __unused)
+{
+
+	td->td_retval[0] = darwin_apple_pid(td->td_proc);
+	return (0);
+}
+
+/* getppid (39) */
+int
+darwin_getppid(struct thread *td, void *argp __unused)
+{
+	struct proc *p = td->td_proc;
+	pid_t ppid = kern_getppid(td), launchd;
+
+	if (darwin_proc_apple(p) && (launchd = darwin_apple_launchd()) != 0) {
+		if (p->p_pid == launchd)
+			ppid = 0;
+		else if (ppid == launchd)
+			ppid = 1;
+	}
+	td->td_retval[0] = ppid;
+	return (0);
+}
+
+/*
+ * kill(-1, sig) in the Apple root: every process of the Apple root the
+ * caller may signal, but for the caller and the launchd (FreeBSD's killpg1
+ * likewise leaves out the caller, init and system processes).  Never a
+ * process outside it.
+ */
+static int
+darwin_apple_killall(struct thread *td, int sig, pid_t launchd)
+{
+	struct proc *p;
+	bool found = false;
+
+	if (sig < 0 || sig > _SIG_MAXSIG)
+		return (EINVAL);
+	sx_slock(&allproc_lock);
+	FOREACH_PROC_IN_SYSTEM(p) {
+		if (p == td->td_proc || p->p_pid == launchd ||
+		    p->p_state == PRS_NEW ||
+		    p->p_sysent != td->td_proc->p_sysent ||
+		    !darwin_proc_apple(p))
+			continue;
+		PROC_LOCK(p);
+		if ((p->p_flag & (P_SYSTEM | P_WEXIT)) == 0 &&
+		    p_cansignal(td, p, sig) == 0) {
+			found = true;
+			if (sig != 0)
+				kern_psignal(p, sig);
+		}
+		PROC_UNLOCK(p);
+	}
+	sx_sunlock(&allproc_lock);
+	return (found ? 0 : ESRCH);
+}
+
+/* kill(pid, signum, posix) (37) */
+int
+darwin_kill(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	pid_t pid = (pid_t)a[0], launchd;
+
+	if (pid == -1 && darwin_proc_apple(td->td_proc)) {
+		launchd = darwin_apple_launchd();
+		return (darwin_apple_killall(td, (int)a[1], launchd));
+	}
+	return (kern_kill(td, darwin_apple_pid_in(td, pid), (int)a[1]));
+}

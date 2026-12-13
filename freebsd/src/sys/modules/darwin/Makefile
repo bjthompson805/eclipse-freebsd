@@ -1,7 +1,8 @@
 .PATH: ${SRCTOP}/sys/compat/darwin
 
 KMOD=	darwin
-SRCS=	darwin_commpage.c \
+SRCS=	darwin_apple.c \
+	darwin_commpage.c \
 	darwin_cs.c \
 	darwin_file.c \
 	darwin_getattr.c \

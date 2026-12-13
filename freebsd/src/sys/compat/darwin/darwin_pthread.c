@@ -64,6 +64,8 @@ struct darwin_pdata {
 	uint32_t	csflags;
 	struct darwin_csblob *cs;
 	uint64_t	textoff;
+	/* in the Apple root (darwin_apple.c) */
+	bool		apple;
 	/* threads with any of xnu's uthread flags below set */
 	LIST_HEAD(, darwin_tdata) tdata;
 };
@@ -318,8 +320,36 @@ static void
 darwin_pdata_exit(void *arg __unused, struct proc *p)
 {
 
-	if (p->p_sysent == &darwin_sysvec)
+	if (p->p_sysent == &darwin_sysvec) {
+		darwin_apple_exit(p);
 		darwin_pdata_drop(p);
+	}
+}
+
+/* Whether a new image is in the Apple root (darwin_apple.c), after
+ * sv_onexec_old. */
+void
+darwin_pdata_set_apple(struct proc *p, bool apple)
+{
+	struct darwin_pdata *pd;
+
+	pd = darwin_pdata_get(p);
+	pd->apple = apple;
+	mtx_unlock(&darwin_pmtx);
+}
+
+/* Whether p runs in the Apple root. */
+bool
+darwin_proc_apple(struct proc *p)
+{
+	struct darwin_pdata *pd;
+	bool apple = false;
+
+	mtx_lock(&darwin_pmtx);
+	if ((pd = darwin_pdata_find(p)) != NULL)
+		apple = pd->apple;
+	mtx_unlock(&darwin_pmtx);
+	return (apple);
 }
 
 /* fork: the child keeps the registration (and the trampoline), as in xnu. */
@@ -382,6 +412,7 @@ darwin_pthread_init(void)
 	darwin_fork_tag = EVENTHANDLER_REGISTER(process_fork,
 	    darwin_pdata_fork, NULL, EVENTHANDLER_PRI_ANY);
 	mach_thread_dispatch_qaddr_hook = darwin_dispatch_qaddr;
+	mach_darwin_pid_hook = darwin_apple_pid;
 }
 
 void
@@ -391,6 +422,7 @@ darwin_pthread_fini(void)
 	int i;
 
 	mach_thread_dispatch_qaddr_hook = NULL;
+	mach_darwin_pid_hook = NULL;
 	EVENTHANDLER_DEREGISTER(process_exit, darwin_exit_tag);
 	EVENTHANDLER_DEREGISTER(process_fork, darwin_fork_tag);
 	for (i = 0; i < DARWIN_PHASH; i++)

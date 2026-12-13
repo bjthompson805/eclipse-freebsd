@@ -36,7 +36,7 @@ Three names:
 | Ships | Yes | No: Apple's binaries can't be redistributed, so each machine makes its own |
 | ABI | arm64 | arm64e (pointer authentication) |
 | How programs reach it | `compat.darwin.darling_root`: absolute paths look there first, then in `/` (as the Linuxulator's `/compat/linux`) | A chroot: `sudo env DYLD_SHARED_REGION=private chroot -u $USER /compat/apple /usr/bin/sw_vers` |
-| launchd | Darling's, started by the `darwin` service | None yet: Apple's launchd runs only as process 1 |
+| launchd | Darling's, started by the `darwin` service | Not running yet. Apple's launchd runs only as process 1: inside the Apple root, `darwin.ko` makes the process that execs `/sbin/launchd` process 1 (`compat.darwin.apple_launchd` gives its real ID). It also expects to be root |
 | What runs | Everything else in this document | So far Apple's shell tools (`ls`, `find`, `date`) and CoreFoundation tools (`sw_vers`, `plutil`) |
 
 The two can't be mixed: each has its own dyld, libSystem and frameworks at

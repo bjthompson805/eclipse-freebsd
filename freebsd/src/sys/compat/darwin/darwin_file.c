@@ -15,6 +15,7 @@
 #include <sys/fcntl.h>
 #include <sys/file.h>
 #include <sys/filedesc.h>
+#include <sys/ioccom.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mman.h>
@@ -892,6 +893,72 @@ darwin_csrctl(struct thread *td __unused, void *args __unused)
 	return (EPERM);
 }
 
+/* SDK sys/attr.h, sys/ioccom.h (the same as FreeBSD's IOCPARM_*) */
+#define	D_FSOPT_NOFOLLOW	0x00000001
+#define	D_IOCPARM_MAX		(IOCPARM_MASK + 1)
+
+/*
+ * File system controls on vp (xnu vfs_syscalls.c fsctl_internal): devices
+ * have none (ENOTTY); a size over IOCPARM_MAX is EINVAL; an IOC_IN
+ * request's data must be readable.  Then the file system answers, and none
+ * here has a Darwin control (APFSIOC_*, FSIOC_* and the rest): ENOTTY, as a
+ * Mac's volume answers one it doesn't support -- what callers check for
+ * (dyld's libignition takes ENOTTY from fsctl("/", APFSIOC_...) as "not
+ * APFS" and goes on; ENOSYS stopped Apple's launchd).
+ */
+static int
+darwin_fsctl_vp(struct vnode *vp, u_long cmd, void *udata)
+{
+	char *buf;
+	size_t size = IOCPARM_LEN(cmd);
+	int error;
+
+	if (vp->v_type == VCHR || vp->v_type == VBLK)
+		return (ENOTTY);
+	if (size > D_IOCPARM_MAX)
+		return (EINVAL);
+	if ((cmd & IOC_IN) != 0 && size > 0) {
+		buf = malloc(size, M_TEMP, M_WAITOK);
+		error = copyin(udata, buf, size);
+		free(buf, M_TEMP);
+		if (error != 0)
+			return (error);
+	}
+	return (ENOTTY);
+}
+
+/* fsctl(path, request, data, options) (242) */
+int
+darwin_fsctl(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	struct nameidata nd;
+	int error;
+
+	NDINIT(&nd, LOOKUP, ((u_int)a[3] & D_FSOPT_NOFOLLOW ? NOFOLLOW :
+	    FOLLOW) | AUDITVNODE1, UIO_USERSPACE, (const char *)a[0]);
+	if ((error = namei(&nd)) != 0)
+		return (error);
+	NDFREE_PNBUF(&nd);
+	error = darwin_fsctl_vp(nd.ni_vp, (u_long)a[1], (void *)a[2]);
+	vrele(nd.ni_vp);
+	return (error);
+}
+
+/* ffsctl(fd, request, data, options) (245) */
+int
+darwin_ffsctl(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	struct file *fp;
+	int error;
+
+	if ((error = getvnode(td, (int)a[0], &cap_no_rights, &fp)) != 0)
+		return (error);
+	error = darwin_fsctl_vp(fp->f_vnode, (u_long)a[1], (void *)a[2]);
+	fdrop(fp, td);
+	return (error);
+}
 
 /*
  * mremap_encrypted(addr, len, cryptid, cputype, cpusubtype): as xnu, cryptid 0

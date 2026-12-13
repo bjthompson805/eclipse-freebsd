@@ -45,7 +45,8 @@
 int darwin_debug = 0;
 int darwin_nodyld = 0;
 
-static SYSCTL_NODE(_compat, OID_AUTO, darwin, CTLFLAG_RW | CTLFLAG_MPSAFE, 0,
+/* not static: darwin_apple.c's sysctls are in it too */
+SYSCTL_NODE(_compat, OID_AUTO, darwin, CTLFLAG_RW | CTLFLAG_MPSAFE, 0,
     "Darwin (macOS) binary compatibility");
 SYSCTL_INT(_compat_darwin, OID_AUTO, debug, CTLFLAG_RWTUN, &darwin_debug, 0,
     "Log Mach-O execs and unimplemented Darwin calls");
@@ -743,14 +744,12 @@ static const struct {
 	{ 412,	SYS_writev,	"writev_nocancel" },
 	{ 415,	SYS_pwrite,	"pwrite_nocancel" },
 	{ 417,	SYS_poll,	"poll_nocancel" },
-	{ 20,	SYS_getpid,	"getpid" },
+	/* getpid (20), getppid (39), kill (37): darwin_apple.c */
 	{ 24,	SYS_getuid,	"getuid" },
 	{ 25,	SYS_geteuid,	"geteuid" },
-	{ 39,	SYS_getppid,	"getppid" },
 	{ 43,	SYS_getegid,	"getegid" },
 	{ 47,	SYS_getgid,	"getgid" },
 	{ 33,	SYS_access,	"access" },
-	{ 37,	SYS_kill,	"kill" },
 	{ 41,	SYS_dup,	"dup" },
 	{ 53,	SYS_sigaltstack, "sigaltstack" },
 	{ 58,	SYS_readlink,	"readlink" },
@@ -938,6 +937,10 @@ darwin_sysvec_init(void)
 	darwin_sysent_set(273, darwin_sem_post, 1, "sem_post");
 	darwin_sysent_set(420, darwin_sem_wait, 1, "sem_wait_nocancel");
 	darwin_sysent_set(427, darwin_fsgetpath, 4, "fsgetpath");
+	darwin_sysent_set(242, darwin_fsctl, 4, "fsctl");
+	darwin_sysent_set(446, darwin_proc_rlimit_control, 3,
+	    "proc_rlimit_control");
+	darwin_sysent_set(245, darwin_ffsctl, 4, "ffsctl");
 	darwin_sysent_set(220, darwin_getattrlist, 5, "getattrlist");
 	darwin_sysent_set(228, darwin_fgetattrlist, 5, "fgetattrlist");
 	darwin_sysent_set(476, darwin_getattrlistat, 6, "getattrlistat");
@@ -1022,6 +1025,9 @@ darwin_sysvec_init(void)
 	darwin_sysent_set(83, darwin_setitimer, 3, "setitimer");
 	darwin_sysent_set(86, darwin_getitimer, 2, "getitimer");
 	darwin_sysent_set(55, darwin_reboot, 2, "reboot");
+	darwin_sysent_set(20, darwin_getpid, 0, "getpid");
+	darwin_sysent_set(39, darwin_getppid, 0, "getppid");
+	darwin_sysent_set(37, darwin_kill, 3, "kill");
 	darwin_sysent_set(26, darwin_ptrace, 4, "ptrace");
 	darwin_sysent_set(173, darwin_waitid, 4, "waitid");
 	darwin_sysent_set(416, darwin_waitid, 4, "waitid_nocancel");

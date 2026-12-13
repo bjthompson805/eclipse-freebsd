@@ -487,18 +487,24 @@ proc_info(int op, pid_t pid, uint32_t flavor, uint64_t arg, void *addr,
  * credential's cr_audit (mach_audit.c keeps them); val[7] is xnu's pid
  * version, mach_proc_idversion() below. libxpc refuses its own token when
  * that is 0 (it checks pid and version against getpid() at start).
+ *
+ * val[5] is the pid as Darwin programs see it: darwin.ko's hook says (the
+ * Apple root's launchd is process 1 there, and its getpid() says so).
  */
+pid_t (*mach_darwin_pid_hook)(struct proc *p);
+
 void
 mach_audit_token_from_cred(struct ucred *cred, struct proc *p,
     audit_token_t *tok)
 {
+	pid_t (*pid_hook)(struct proc *) = mach_darwin_pid_hook;
 
 	tok->val[0] = cred->cr_audit.ai_auid;
 	tok->val[1] = cred->cr_uid;
 	tok->val[2] = cred->cr_gid;
 	tok->val[3] = cred->cr_ruid;
 	tok->val[4] = cred->cr_rgid;
-	tok->val[5] = p->p_pid;
+	tok->val[5] = pid_hook != NULL ? pid_hook(p) : p->p_pid;
 	tok->val[6] = cred->cr_audit.ai_asid;
 	tok->val[7] = mach_proc_idversion(p);
 }

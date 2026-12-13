@@ -492,7 +492,7 @@ exec_macho_imgact(struct image_params *imgp)
 	vm_offset_t hi;
 	uint64_t entry, textoff;
 	uint32_t csflags;
-	bool use_dyld;
+	bool use_dyld, apple;
 	int error;
 
 	mi = malloc(sizeof(*mi), M_DARWIN, M_WAITOK | M_ZERO);
@@ -500,6 +500,16 @@ exec_macho_imgact(struct image_params *imgp)
 	error = macho_load_headers(mi, MACHO_MH_EXECUTE);
 	if (error != 0)
 		goto out;		/* -1: not Mach-O, let others try */
+	/*
+	 * Whether the image is in the Apple root, and that root's launchd
+	 * role (darwin_apple.c).  Unlocked: the root's path may lock
+	 * directories above the image.
+	 */
+	VOP_UNLOCK(imgp->vp);
+	error = darwin_apple_exec(imgp, &apple);
+	vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
+	if (error != 0)
+		goto out;
 
 	/* the signature; unsigned if it doesn't pass xnu's checks */
 	if (mi->cs_size != 0 && darwin_cs_load(imgp->vp,
@@ -531,6 +541,7 @@ exec_macho_imgact(struct image_params *imgp)
 	/* p_textoff: the slice's offset in the file */
 	darwin_pdata_set_cs(imgp->proc, csflags, cs, mi->slice_off);
 	cs = NULL;
+	darwin_pdata_set_apple(imgp->proc, apple);
 
 	vmspace = imgp->proc->p_vmspace;
 	map = &vmspace->vm_map;

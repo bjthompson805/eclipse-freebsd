@@ -92,6 +92,8 @@ int	darwin_sem_trywait(struct thread *, void *);
 int	darwin_sem_post(struct thread *, void *);
 bool	darwin_psem_busy(void);
 int	darwin_fsgetpath(struct thread *, void *);
+int	darwin_fsctl(struct thread *, void *);
+int	darwin_ffsctl(struct thread *, void *);
 int	darwin_getattrlistbulk(struct thread *, void *);
 int	darwin_atfd(int fd);
 uint32_t darwin_mntflags(uint64_t f);
@@ -179,6 +181,18 @@ uint32_t darwin_pdata_cs(struct proc *p, struct darwin_csblob **csp,
 void	darwin_pdata_csflags(struct proc *p, uint32_t clear, uint32_t set,
 	    uint32_t *oldp);
 int	darwin_pdata_csflags_valid(struct proc *p, uint32_t set);
+void	darwin_pdata_set_apple(struct proc *p, bool apple);
+bool	darwin_proc_apple(struct proc *p);
+
+/* darwin_apple.c: the Apple root, and its launchd as process 1 */
+int	darwin_apple_exec(struct image_params *imgp, bool *applep);
+void	darwin_apple_exit(struct proc *p);
+pid_t	darwin_apple_pid(struct proc *p);
+pid_t	darwin_apple_pid_in(struct thread *td, pid_t pid);
+int	darwin_proc_rlimit_control(struct thread *, void *);
+int	darwin_getpid(struct thread *, void *);
+int	darwin_getppid(struct thread *, void *);
+int	darwin_kill(struct thread *, void *);
 
 /* darwin_cs.c: code signatures and csops */
 struct ucred;
@@ -315,6 +329,8 @@ int	mach_darwin_port_deallocate(mach_port_name_t name);
 /* mach_thread_act.c: thread_info's dispatch queue address (darwin_pthread.c) */
 extern uint64_t	(*mach_thread_dispatch_qaddr_hook)(struct proc *p,
 		    uint64_t thread_handle);
+/* proc_info.c: the pid in audit tokens (darwin_apple.c) */
+extern pid_t	(*mach_darwin_pid_hook)(struct proc *p);
 int	sys_semaphore_signal_trap(struct thread *, void *);
 int	sys_semaphore_signal_all_trap(struct thread *, void *);
 int	sys_semaphore_signal_thread_trap(struct thread *, void *);

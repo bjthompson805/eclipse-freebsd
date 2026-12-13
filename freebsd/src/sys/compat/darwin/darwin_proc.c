@@ -305,6 +305,60 @@ darwin_reboot(struct thread *td, void *argp)
 	return (EPERM);
 }
 
+/* SDK sys/resource.h (private part) */
+#define	D_RLIMIT_WAKEUPS_MONITOR	0x1
+#define	D_RLIMIT_CPU_USAGE_MONITOR	0x2
+#define	D_RLIMIT_THREAD_CPULIMITS	0x3
+#define	D_RLIMIT_FOOTPRINT_INTERVAL	0x4
+#define	D_FOOTPRINT_INTERVAL_RESET	0x1
+
+/*
+ * proc_rlimit_control(pid, flavor, arg) (446), xnu kern_resource.c: the
+ * target (-1: the caller; ESRCH) and xnu's permission check (root, or the
+ * same user: EACCES), then by flavor.  xnu itself ignores the wakeups
+ * monitor.  The CPU usage monitor, per-thread CPU limits and footprint
+ * intervals live in xnu's ledgers, which FreeBSD has none of: their
+ * arguments are checked as xnu checks them and the request accepted, with
+ * nothing enforced (my choice; launchd and others set them up at start and
+ * fail on an error).
+ */
+int
+darwin_proc_rlimit_control(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	pid_t pid = (pid_t)a[0];
+	int flavor = (int)a[1];
+	uint32_t arg = (uint32_t)a[2], percent;
+	struct ucred *my = td->td_ucred;
+	struct proc *p;
+	uid_t tuid;
+
+	if (pid == -1) {
+		p = td->td_proc;
+		PROC_LOCK(p);
+	} else if ((p = pfind(darwin_apple_pid_in(td, pid))) == NULL)
+		return (ESRCH);
+	tuid = p->p_ucred->cr_uid;
+	PROC_UNLOCK(p);
+	if (my->cr_uid != 0 && my->cr_ruid != 0 && my->cr_uid != tuid &&
+	    my->cr_ruid != tuid)
+		return (EACCES);
+	switch (flavor) {
+	case D_RLIMIT_WAKEUPS_MONITOR:
+	case D_RLIMIT_CPU_USAGE_MONITOR:
+		return (0);
+	case D_RLIMIT_THREAD_CPULIMITS:
+		percent = arg & 0xff;
+		if (pid != -1 || percent == 0 || percent >= 100)
+			return (EINVAL);
+		return (0);
+	case D_RLIMIT_FOOTPRINT_INTERVAL:
+		return ((arg & D_FOOTPRINT_INTERVAL_RESET) != 0 ? 0 : EINVAL);
+	default:
+		return (EINVAL);
+	}
+}
+
 /* SDK sys/ptrace.h */
 #define	D_PT_DENY_ATTACH	31
 
