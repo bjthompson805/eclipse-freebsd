@@ -59,6 +59,8 @@ struct _kernelrpc_mach_port_insert_member_trap_args;
 struct _kernelrpc_mach_port_extract_member_trap_args;
 struct _kernelrpc_mach_port_construct_trap_args;
 struct _kernelrpc_mach_port_destruct_trap_args;
+struct _kernelrpc_mach_port_guard_trap_args;
+struct _kernelrpc_mach_port_unguard_trap_args;
 struct _kernelrpc_mach_port_get_attributes_trap_args;
 struct _kernelrpc_mach_port_type_trap_args;
 struct mach_wait_quiet_args;
@@ -108,6 +110,10 @@ int sys__kernelrpc_mach_port_construct_trap(struct thread *,
     struct _kernelrpc_mach_port_construct_trap_args *);
 int sys__kernelrpc_mach_port_destruct_trap(struct thread *,
     struct _kernelrpc_mach_port_destruct_trap_args *);
+int sys__kernelrpc_mach_port_guard_trap(struct thread *,
+    struct _kernelrpc_mach_port_guard_trap_args *);
+int sys__kernelrpc_mach_port_unguard_trap(struct thread *,
+    struct _kernelrpc_mach_port_unguard_trap_args *);
 int sys__kernelrpc_mach_port_get_attributes_trap(struct thread *,
     struct _kernelrpc_mach_port_get_attributes_trap_args *);
 int sys__kernelrpc_mach_port_type_trap(struct thread *,
@@ -383,6 +389,8 @@ MACH_PORT_TRAP_GUARDED(insert_member)
 MACH_PORT_TRAP_GUARDED(extract_member)
 MACH_PORT_TRAP_GUARDED(construct)
 MACH_PORT_TRAP_GUARDED(destruct)
+MACH_PORT_TRAP_GUARDED(guard)
+MACH_PORT_TRAP_GUARDED(unguard)
 MACH_PORT_TRAP_GUARDED(get_attributes)
 MACH_PORT_TRAP_GUARDED(type)
 
@@ -575,6 +583,8 @@ static struct sysent _kernelrpc_mach_port_mod_refs_sysent = {
  * mach_port_insert_member / extract_member: 3 args (target, name, pset);
  * mach_port_construct: 4 (target, options, context, name);
  * mach_port_destruct: 4 (target, name, srdelta, guard);
+ * mach_port_guard: 4 (target, name, guard, strict);
+ * mach_port_unguard: 3 (target, name, guard);
  * mach_port_get_attributes: 5 (target, name, flavor, info, count);
  * mach_port_type: 3 (target, name, ptype).
  */
@@ -611,6 +621,18 @@ static struct sysent _kernelrpc_mach_port_construct_sysent = {
 static struct sysent _kernelrpc_mach_port_destruct_sysent = {
 	.sy_narg	= 4,
 	.sy_call	= (sy_call_t *)sys__kernelrpc_mach_port_destruct_trap_guarded,
+	.sy_auevent	= AUE_NULL,
+	.sy_flags	= 0,
+};
+static struct sysent _kernelrpc_mach_port_guard_sysent = {
+	.sy_narg	= 4,
+	.sy_call	= (sy_call_t *)sys__kernelrpc_mach_port_guard_trap_guarded,
+	.sy_auevent	= AUE_NULL,
+	.sy_flags	= 0,
+};
+static struct sysent _kernelrpc_mach_port_unguard_sysent = {
+	.sy_narg	= 3,
+	.sy_call	= (sy_call_t *)sys__kernelrpc_mach_port_unguard_trap_guarded,
 	.sy_auevent	= AUE_NULL,
 	.sy_flags	= 0,
 };
@@ -717,6 +739,10 @@ static int _kernelrpc_mach_port_construct_offset = NO_SYSCALL;
 static struct sysent _kernelrpc_mach_port_construct_old_sysent;
 static int _kernelrpc_mach_port_destruct_offset = NO_SYSCALL;
 static struct sysent _kernelrpc_mach_port_destruct_old_sysent;
+static int _kernelrpc_mach_port_guard_offset = NO_SYSCALL;
+static struct sysent _kernelrpc_mach_port_guard_old_sysent;
+static int _kernelrpc_mach_port_unguard_offset = NO_SYSCALL;
+static struct sysent _kernelrpc_mach_port_unguard_old_sysent;
 static int _kernelrpc_mach_port_get_attributes_offset = NO_SYSCALL;
 static struct sysent _kernelrpc_mach_port_get_attributes_old_sysent;
 static int _kernelrpc_mach_port_type_offset = NO_SYSCALL;
@@ -824,6 +850,14 @@ SYSCTL_INT(_mach_syscall, OID_AUTO, mach_port_destruct, CTLFLAG_RD,
     &_kernelrpc_mach_port_destruct_offset, 0,
     "Dynamically-allocated FreeBSD syscall number for mach_port_destruct "
     "(4-arg syscall; -1 if registration failed)");
+SYSCTL_INT(_mach_syscall, OID_AUTO, mach_port_guard, CTLFLAG_RD,
+    &_kernelrpc_mach_port_guard_offset, 0,
+    "Dynamically-allocated FreeBSD syscall number for mach_port_guard "
+    "(4-arg syscall; -1 if registration failed)");
+SYSCTL_INT(_mach_syscall, OID_AUTO, mach_port_unguard, CTLFLAG_RD,
+    &_kernelrpc_mach_port_unguard_offset, 0,
+    "Dynamically-allocated FreeBSD syscall number for mach_port_unguard "
+    "(3-arg syscall; -1 if registration failed)");
 SYSCTL_INT(_mach_syscall, OID_AUTO, mach_port_get_attributes, CTLFLAG_RD,
     &_kernelrpc_mach_port_get_attributes_offset, 0,
     "Dynamically-allocated FreeBSD syscall number for mach_port_get_attributes "
@@ -973,6 +1007,12 @@ mach_syscall_wire_register(void *arg __unused)
 	wire_one("mach_port_destruct", &_kernelrpc_mach_port_destruct_offset,
 	    &_kernelrpc_mach_port_destruct_sysent,
 	    &_kernelrpc_mach_port_destruct_old_sysent);
+	wire_one("mach_port_guard", &_kernelrpc_mach_port_guard_offset,
+	    &_kernelrpc_mach_port_guard_sysent,
+	    &_kernelrpc_mach_port_guard_old_sysent);
+	wire_one("mach_port_unguard", &_kernelrpc_mach_port_unguard_offset,
+	    &_kernelrpc_mach_port_unguard_sysent,
+	    &_kernelrpc_mach_port_unguard_old_sysent);
 	wire_one("mach_port_get_attributes",
 	    &_kernelrpc_mach_port_get_attributes_offset,
 	    &_kernelrpc_mach_port_get_attributes_sysent,
@@ -1021,6 +1061,10 @@ mach_syscall_wire_deregister(void *arg __unused)
 	unwire_one("mach_port_get_attributes",
 	    &_kernelrpc_mach_port_get_attributes_offset,
 	    &_kernelrpc_mach_port_get_attributes_old_sysent);
+	unwire_one("mach_port_unguard", &_kernelrpc_mach_port_unguard_offset,
+	    &_kernelrpc_mach_port_unguard_old_sysent);
+	unwire_one("mach_port_guard", &_kernelrpc_mach_port_guard_offset,
+	    &_kernelrpc_mach_port_guard_old_sysent);
 	unwire_one("mach_port_destruct", &_kernelrpc_mach_port_destruct_offset,
 	    &_kernelrpc_mach_port_destruct_old_sysent);
 	unwire_one("mach_port_construct", &_kernelrpc_mach_port_construct_offset,

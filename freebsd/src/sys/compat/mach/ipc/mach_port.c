@@ -1944,14 +1944,102 @@ mach_port_get_context(
 	return KERN_SUCCESS;
 }
 
-int	
+/*
+ *	Routine:	mach_port_guard [kernel call]
+ *	Purpose:
+ *		Guard a receive right with guard, kept in its context, as
+ *		xnu's mach_port_guard_locked(); strict hides the guard from
+ *		mach_port_get_context.  xnu also raises EXC_GUARD where
+ *		this returns an error; mach.ko raises no guard exceptions.
+ *	Returns:
+ *		KERN_SUCCESS		The port is guarded.
+ *		KERN_INVALID_TASK	The space is null or dead.
+ *		KERN_INVALID_NAME	The name doesn't denote a right.
+ *		KERN_INVALID_RIGHT	The right isn't a receive right.
+ *		KERN_INVALID_ARGUMENT	The port has a context already.
+ */
+int
 mach_port_guard(
-	ipc_space_t task,
+	ipc_space_t space,
 	mach_port_name_t name,
 	uint64_t guard,
 	boolean_t strict
 	)
-	UNSUPPORTED;
+{
+	ipc_port_t port = IP_NULL;
+	kern_return_t kr;
+
+	if (space == IS_NULL)
+		return KERN_INVALID_TASK;
+	if (!MACH_PORT_NAME_VALID(name))
+		return KERN_INVALID_NAME;
+
+	kr = ipc_port_translate_receive(space, name, &port);
+	if (kr != KERN_SUCCESS)
+		return kr;
+	/* port is locked and active */
+	if (port->ip_context != 0) {
+		ip_unlock(port);
+		return KERN_INVALID_ARGUMENT;
+	}
+	port->ip_context = guard;
+	port->ip_guarded = 1;
+	port->ip_strict_guard = strict != 0;
+	ip_unlock(port);
+	return KERN_SUCCESS;
+}
+
+/*
+ *	Routine:	mach_port_assert_attributes [kernel call]
+ *	Purpose:
+ *		Assert a port's attributes.  The one flavor, as in xnu:
+ *		MACH_PORT_GUARD_INFO, a receive right strictly guarded with
+ *		mpgi_guard (libxpc checks its listener ports with it and
+ *		traps when it fails).  No EXC_GUARD is raised on a mismatch.
+ *	Returns:
+ *		KERN_SUCCESS		The guard matches.
+ *		KERN_FAILURE		The info is too short.
+ *		KERN_INVALID_RIGHT	The name isn't a receive right.
+ *		KERN_INVALID_ARGUMENT	Unguarded, not strict, a wrong guard,
+ *					or another flavor.
+ */
+int
+mach_port_assert_attributes(
+	ipc_space_t space,
+	mach_port_name_t name,
+	int flavor,
+	mach_port_info_t info,
+	mach_msg_type_number_t count
+	)
+{
+	mach_port_guard_info_t mpgi;
+	ipc_port_t port = IP_NULL;
+	kern_return_t kr;
+
+	if (space == IS_NULL)
+		return KERN_INVALID_TASK;
+
+	switch (flavor) {
+	case MACH_PORT_GUARD_INFO:
+		if (count < MACH_PORT_GUARD_INFO_COUNT)
+			return KERN_FAILURE;
+		if (!MACH_PORT_NAME_VALID(name))
+			return KERN_INVALID_RIGHT;
+		/* info is a natural_t array: only 4-byte aligned */
+		bcopy(info, &mpgi, sizeof(mpgi));
+		kr = ipc_port_translate_receive(space, name, &port);
+		if (kr != KERN_SUCCESS)
+			return kr;
+		/* port is locked and active */
+		if (!port->ip_guarded || !port->ip_strict_guard ||
+		    port->ip_context != mpgi.mpgi_guard)
+			kr = KERN_INVALID_ARGUMENT;
+		ip_unlock(port);
+		return kr;
+	default:
+		return KERN_INVALID_ARGUMENT;
+	}
+}
 
 
 
@@ -2103,12 +2191,45 @@ mach_port_space_basic_info(
 	return KERN_SUCCESS;
 }
 
+/*
+ *	Routine:	mach_port_unguard [kernel call]
+ *	Purpose:
+ *		Remove a receive right's guard, given the guard, as xnu's
+ *		mach_port_unguard_locked() (without its EXC_GUARD).
+ *	Returns:
+ *		KERN_SUCCESS		The port is unguarded.
+ *		KERN_INVALID_TASK	The space is null or dead.
+ *		KERN_INVALID_NAME	The name doesn't denote a right.
+ *		KERN_INVALID_RIGHT	The right isn't a receive right.
+ *		KERN_INVALID_ARGUMENT	Unguarded already, or a wrong guard.
+ */
 int
 mach_port_unguard(
-	ipc_space_t task,
+	ipc_space_t space,
 	mach_port_name_t name,
 	uint64_t guard
 	)
-	UNSUPPORTED;
+{
+	ipc_port_t port = IP_NULL;
+	kern_return_t kr;
+
+	if (space == IS_NULL)
+		return KERN_INVALID_TASK;
+	if (!MACH_PORT_NAME_VALID(name))
+		return KERN_INVALID_NAME;
+
+	kr = ipc_port_translate_receive(space, name, &port);
+	if (kr != KERN_SUCCESS)
+		return kr;
+	/* port is locked and active */
+	if (!port->ip_guarded || port->ip_context != guard) {
+		ip_unlock(port);
+		return KERN_INVALID_ARGUMENT;
+	}
+	port->ip_context = 0;
+	port->ip_guarded = port->ip_strict_guard = 0;
+	ip_unlock(port);
+	return KERN_SUCCESS;
+}
 	
 	

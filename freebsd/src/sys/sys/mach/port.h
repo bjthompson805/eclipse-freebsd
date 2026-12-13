@@ -365,6 +365,14 @@ typedef int	mach_port_flavor_t;
 #define MACH_PORT_IMPORTANCE_RECEIVER	5	/* indicates recieve right accepts priority donation */
 #define MACH_PORT_DENAP_RECEIVER	6	/* indicates receive right accepts de-nap donation */
 #define MACH_PORT_INFO_EXT		7	/* uses mach_port_info_ext_t */
+#define MACH_PORT_GUARD_INFO		8	/* asserts the strict guard value */
+
+typedef struct mach_port_guard_info {
+	uint64_t	mpgi_guard;	/* guard value */
+} mach_port_guard_info_t;
+
+#define MACH_PORT_GUARD_INFO_COUNT	((natural_t) \
+	(sizeof(mach_port_guard_info_t)/sizeof(natural_t)))
 
 #define MACH_PORT_LIMITS_INFO_COUNT	((natural_t) \
 	(sizeof(mach_port_limits_t)/sizeof(natural_t)))

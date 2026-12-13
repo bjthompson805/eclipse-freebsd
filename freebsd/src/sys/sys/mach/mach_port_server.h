@@ -1659,7 +1659,7 @@ extern const struct mach_port_subsystem {
 	unsigned int	maxsize;	/* Max msg size */
 	vm_address_t	reserved;	/* Reserved */
 	struct routine_descriptor	/*Array of routine descriptors */
-		routine[36];
+		routine[43];
 } mach_port_subsystem;
 
 /* typedefs for all requests */

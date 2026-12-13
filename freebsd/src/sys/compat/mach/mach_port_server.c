@@ -3414,6 +3414,73 @@ mig_internal novalue _Xmach_port_set_attributes
 	__AfterRcvRpc(3218, "mach_port_set_attributes")
 }
 
+/*
+ * Routine mach_port_assert_attributes (3242, as macOS 27's libsystem_kernel
+ * sends it), written by hand after mach_port_set_attributes: the same
+ * request (name, flavor, an inline natural_t array of up to 17), and a
+ * reply with only the return code.
+ */
+#ifdef  __MigPackStructs
+#pragma pack(push, 4)
+#endif
+	typedef struct {
+		mach_msg_header_t Head;
+		NDR_record_t NDR;
+		mach_port_name_t name;
+		mach_port_flavor_t flavor;
+		mach_msg_type_number_t infoCnt;
+		integer_t info[17];
+	} __Request__mach_port_assert_attributes_t __attribute__((unused));
+	typedef struct {
+		mach_msg_header_t Head;
+		NDR_record_t NDR;
+		kern_return_t RetCode;
+	} __Reply__mach_port_assert_attributes_t __attribute__((unused));
+#ifdef  __MigPackStructs
+#pragma pack(pop)
+#endif
+
+kern_return_t mach_port_assert_attributes
+(
+	ipc_space_t task,
+	mach_port_name_t name,
+	mach_port_flavor_t flavor,
+	mach_port_info_t info,
+	mach_msg_type_number_t infoCnt
+);
+
+mig_internal novalue _Xmach_port_assert_attributes
+	(mach_msg_header_t *InHeadP, mach_msg_header_t *OutHeadP)
+{
+	typedef __Request__mach_port_assert_attributes_t Request;
+	typedef __Reply__mach_port_assert_attributes_t Reply;
+	Request *In0P = (Request *) InHeadP;
+	Reply *OutP = (Reply *) OutHeadP;
+	mach_msg_size_t msgh_size, fixed;
+	ipc_space_t task;
+
+	__DeclareRcvRpc(3242, "mach_port_assert_attributes")
+	__BeforeRcvRpc(3242, "mach_port_assert_attributes")
+
+	/* as __MIG_check__Request__mach_port_set_attributes_t */
+	msgh_size = In0P->Head.msgh_size;
+	fixed = (mach_msg_size_t)(sizeof(Request) - 68);
+	if ((In0P->Head.msgh_bits & MACH_MSGH_BITS_COMPLEX) ||
+	    msgh_size < fixed || msgh_size > (mach_msg_size_t)sizeof(Request) ||
+	    In0P->infoCnt > 17 || msgh_size != fixed + 4 * In0P->infoCnt)
+		{ MIG_RETURN_ERROR(OutP, MIG_BAD_ARGUMENTS); }
+
+	task = convert_port_to_space(In0P->Head.msgh_request_port);
+
+	OutP->RetCode = mach_port_assert_attributes(task, In0P->name,
+	    In0P->flavor, In0P->info, In0P->infoCnt);
+	space_deallocate(task);
+
+	OutP->NDR = NDR_record;
+
+	__AfterRcvRpc(3242, "mach_port_assert_attributes")
+}
+
 #if ( __MigTypeCheck )
 #if __MIG_check__Request__mach_port_subsystem__
 #if !defined(__MIG_check__Request__mach_port_allocate_qos_t__defined)
@@ -5158,11 +5225,11 @@ const struct mach_port_subsystem {
 	unsigned int	maxsize;	/* Max msg size */
 	vm_address_t	reserved;	/* Reserved */
 	struct routine_descriptor	/* Array of routine descriptors */
-		routine[36];
+		routine[43];
 } mach_port_subsystem = {
 	mach_port_server_routine,
 	3200,
-	3236,
+	3243,
 	(mach_msg_size_t)sizeof(union __ReplyUnion__mach_port_subsystem),
 	(vm_address_t)0,
 	{
@@ -5237,6 +5304,15 @@ const struct mach_port_subsystem {
           (mig_stub_routine_t) _Xmach_port_unguard, 4, 0, (routine_arg_descriptor_t)0, (mach_msg_size_t)sizeof(__Reply__mach_port_unguard_t)},
           { (mig_impl_routine_t) 0,
           (mig_stub_routine_t) _Xmach_port_space_basic_info, 2, 0, (routine_arg_descriptor_t)0, (mach_msg_size_t)sizeof(__Reply__mach_port_space_basic_info_t)},
+		/* 3236-3241: not served (MIG_BAD_ID) */
+		{0, 0, 0, 0, 0, 0},
+		{0, 0, 0, 0, 0, 0},
+		{0, 0, 0, 0, 0, 0},
+		{0, 0, 0, 0, 0, 0},
+		{0, 0, 0, 0, 0, 0},
+		{0, 0, 0, 0, 0, 0},
+          { (mig_impl_routine_t) 0,
+          (mig_stub_routine_t) _Xmach_port_assert_attributes, 5, 0, (routine_arg_descriptor_t)0, (mach_msg_size_t)sizeof(__Reply__mach_port_assert_attributes_t)},
 	}
 };
 
@@ -5261,7 +5337,7 @@ mig_external boolean_t mach_port_server
 	OutHeadP->msgh_id = InHeadP->msgh_id + 100;
 	OutHeadP->msgh_reserved = 0;
 
-	if ((InHeadP->msgh_id > 3235) || (InHeadP->msgh_id < 3200) ||
+	if ((InHeadP->msgh_id > 3242) || (InHeadP->msgh_id < 3200) ||
 	    ((routine = mach_port_subsystem.routine[InHeadP->msgh_id - 3200].stub_routine) == 0)) {
 		((mig_reply_error_t *)OutHeadP)->NDR = NDR_record;
 		((mig_reply_error_t *)OutHeadP)->RetCode = MIG_BAD_ID;
@@ -5278,7 +5354,7 @@ mig_external mig_routine_t mach_port_server_routine
 
 	msgh_id = InHeadP->msgh_id - 3200;
 
-	if ((msgh_id > 35) || (msgh_id < 0))
+	if ((msgh_id > 42) || (msgh_id < 0))
 		return 0;
 
 	return mach_port_subsystem.routine[msgh_id].stub_routine;

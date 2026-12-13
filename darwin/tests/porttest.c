@@ -57,6 +57,57 @@ send_value(mach_port_t port, int value)
 	    MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL));
 }
 
+/*
+ * mach_port_assert_attributes (MIG 3242 in macOS 27's libsystem_kernel;
+ * Darling's SDK predates it), sent by hand as that MIG stub does: name,
+ * flavor, then an inline natural_t array.
+ */
+#define	MACH_PORT_GUARD_INFO_FLAVOR	8
+static kern_return_t
+assert_attributes(mach_port_t task, mach_port_name_t name, int flavor,
+    uint64_t guard, int count)
+{
+	union {
+		struct {
+			mach_msg_header_t	head;
+			NDR_record_t		ndr;
+			mach_port_name_t	name;
+			int			flavor;
+			mach_msg_type_number_t	count;
+			integer_t		info[17];
+		} req;
+		struct {
+			mach_msg_header_t	head;
+			NDR_record_t		ndr;
+			kern_return_t		ret;
+			mach_msg_trailer_t	trailer;
+		} rep;
+	} m;
+	mach_port_t reply = mig_get_reply_port();
+	kern_return_t kr;
+
+	memset(&m, 0, sizeof(m));
+	m.req.head.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND,
+	    MACH_MSG_TYPE_MAKE_SEND_ONCE);
+	m.req.head.msgh_size = sizeof(m.req) - 4 * (17 - count);
+	m.req.head.msgh_remote_port = task;
+	m.req.head.msgh_local_port = reply;
+	m.req.head.msgh_id = 3242;
+	m.req.ndr = NDR_record;
+	m.req.name = name;
+	m.req.flavor = flavor;
+	m.req.count = count;
+	memcpy(m.req.info, &guard, sizeof(guard));
+	kr = mach_msg(&m.req.head, MACH_SEND_MSG | MACH_RCV_MSG,
+	    m.req.head.msgh_size, sizeof(m), reply, MACH_MSG_TIMEOUT_NONE,
+	    MACH_PORT_NULL);
+	if (kr != KERN_SUCCESS)
+		return (kr);
+	if (m.rep.head.msgh_id != 3342)
+		return (MIG_REPLY_MISMATCH);
+	return (m.rep.ret);
+}
+
 /* Receive with a timeout (ms) on a port or set; the value, or -1. */
 static int
 receive_value(mach_port_t name, mach_msg_timeout_t ms, mach_port_t *from)
@@ -284,6 +335,43 @@ main(void)
 	expect_kr(kr, KERN_SUCCESS, "construct plain");
 	kr = mach_port_destruct(self, p2, 0, 0);
 	expect_kr(kr, KERN_SUCCESS, "destruct unguarded (any guard)");
+
+	/* guard, unguard, and asserting the guard (libxpc's listeners) */
+	kr = mach_port_allocate(self, MACH_PORT_RIGHT_RECEIVE, &p2);
+	expect_kr(kr, KERN_SUCCESS, "allocate a port to guard");
+	kr = assert_attributes(self, p2, MACH_PORT_GUARD_INFO_FLAVOR, guard, 2);
+	expect_kr(kr, KERN_INVALID_ARGUMENT, "assert the guard of an unguarded "
+	    "port");
+	kr = mach_port_guard(self, p2, guard, TRUE);
+	expect_kr(kr, KERN_SUCCESS, "guard, strict");
+	kr = mach_port_guard(self, p2, guard, TRUE);
+	expect_kr(kr, KERN_INVALID_ARGUMENT, "guard again");
+	kr = mach_port_get_context(self, p2, &ctx);
+	expect(kr == KERN_SUCCESS && ctx == 0, "strict guard: context reads 0");
+	kr = assert_attributes(self, p2, MACH_PORT_GUARD_INFO_FLAVOR, guard, 2);
+	expect_kr(kr, KERN_SUCCESS, "assert the strict guard");
+	kr = assert_attributes(self, p2, MACH_PORT_GUARD_INFO_FLAVOR,
+	    guard + 1, 2);
+	expect_kr(kr, KERN_INVALID_ARGUMENT, "assert a wrong guard");
+	kr = assert_attributes(self, p2, MACH_PORT_GUARD_INFO_FLAVOR, guard, 1);
+	expect_kr(kr, KERN_FAILURE, "assert with a short info");
+	kr = assert_attributes(self, p2, 1, guard, 2);
+	expect_kr(kr, KERN_INVALID_ARGUMENT, "assert another flavor");
+	kr = mach_port_unguard(self, p2, guard + 1);
+	expect_kr(kr, KERN_INVALID_ARGUMENT, "unguard with a wrong guard");
+	kr = mach_port_unguard(self, p2, guard);
+	expect_kr(kr, KERN_SUCCESS, "unguard");
+	kr = mach_port_unguard(self, p2, guard);
+	expect_kr(kr, KERN_INVALID_ARGUMENT, "unguard again");
+	kr = mach_port_guard(self, p2, guard, FALSE);
+	expect_kr(kr, KERN_SUCCESS, "guard, not strict");
+	kr = mach_port_get_context(self, p2, &ctx);
+	expect(kr == KERN_SUCCESS && ctx == guard,
+	    "non-strict guard: context reads the guard");
+	kr = assert_attributes(self, p2, MACH_PORT_GUARD_INFO_FLAVOR, guard, 2);
+	expect_kr(kr, KERN_INVALID_ARGUMENT, "assert a non-strict guard");
+	kr = mach_port_destruct(self, p2, 0, guard);
+	expect_kr(kr, KERN_SUCCESS, "destruct the guarded port");
 
 	/*
 	 * A set too big for get_set_status's first buffer (one 16 KiB page =

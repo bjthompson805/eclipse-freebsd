@@ -533,7 +533,13 @@ mach_proc_uniqueid(struct proc *p)
 int32_t
 mach_proc_idversion(struct proc *p)
 {
-	int32_t v = (int32_t)mach_proc_uniqueid(p);
+	/*
+	 * Positive, as xnu's (a counter): libxpc reads the pid version as
+	 * an int64 and calls one at or over 2^31 a configuration error
+	 * ("unreasonably large PID or execcnt"); every xpcproxy whose
+	 * version had bit 31 set died of it.
+	 */
+	int32_t v = (int32_t)(mach_proc_uniqueid(p) & 0x7fffffff);
 
 	return (v != 0 ? v : 1);
 }

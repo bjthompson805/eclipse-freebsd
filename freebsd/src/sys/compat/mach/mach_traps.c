@@ -1066,14 +1066,26 @@ sys__kernelrpc_mach_port_destroy_trap(struct thread *td, struct _kernelrpc_mach_
 	return (mach_port_destroy(space, uap->name));
 }
 
+/* _kernelrpc_mach_port_guard_trap (-41), on the caller's own space as destruct */
 int
 sys__kernelrpc_mach_port_guard_trap(struct thread *td, struct _kernelrpc_mach_port_guard_trap_args *uap)
-	UNSUPPORTED;
+{
+	ipc_space_t space = current_task()->itk_space;
 
+	td->td_retval[0] = mach_port_guard(space, uap->name, uap->guard,
+	    uap->strict);
+	return (0);
+}
 
+/* _kernelrpc_mach_port_unguard_trap (-42) */
 int
 sys__kernelrpc_mach_port_unguard_trap(struct thread *td, struct _kernelrpc_mach_port_unguard_trap_args *uap)
-	UNSUPPORTED;
+{
+	ipc_space_t space = current_task()->itk_space;
+
+	td->td_retval[0] = mach_port_unguard(space, uap->name, uap->guard);
+	return (0);
+}
 
 int
 sys__kernelrpc_mach_vm_map_trap(struct thread *td, struct _kernelrpc_mach_vm_map_trap_args *uap)
