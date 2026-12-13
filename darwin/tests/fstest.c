@@ -271,6 +271,32 @@ done:
 		}
 	}
 
+	/* lchown (364): the link's owner, not its target's */
+	{
+		char t[] = "/tmp/fstest.XXXXXX", f[64], l[64];
+		struct stat ls, fs;
+
+		if (mkdtemp(t) != NULL) {
+			snprintf(f, sizeof(f), "%s/f", t);
+			snprintf(l, sizeof(l), "%s/l", t);
+			close(open(f, O_CREAT | O_WRONLY, 0644));
+			(void)symlink(f, l);
+			errno = 0;
+			if (geteuid() == 0)
+				CHECK(lchown(l, 1, 2) == 0 && lstat(l, &ls) == 0 &&
+				    ls.st_uid == 1 && ls.st_gid == 2 &&
+				    stat(f, &fs) == 0 && fs.st_uid == 0,
+				    "lchown sets the link's owner (%d)", errno);
+			else
+				CHECK(lchown(l, getuid(), -1) == 0 &&
+				    lchown(l, 0, -1) == -1 && errno == EPERM,
+				    "lchown: own uid, another EPERM (%d)", errno);
+			unlink(l);
+			unlink(f);
+			rmdir(t);
+		}
+	}
+
 	printf("%d/%d checks passed\n", checks - fails, checks);
 	return (fails != 0);
 }

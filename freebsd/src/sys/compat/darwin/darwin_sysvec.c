@@ -756,6 +756,7 @@ static const struct {
 	{ 120,	SYS_readv,	"readv" },
 	{ 121,	SYS_writev,	"writev" },
 	{ 123,	SYS_fchown,	"fchown" },
+	{ 364,	SYS_lchown,	"lchown" },
 	{ 124,	SYS_fchmod,	"fchmod" },
 	{ 128,	SYS_rename,	"rename" },
 	{ 131,	SYS_flock,	"flock" },
