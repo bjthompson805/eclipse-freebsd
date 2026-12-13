@@ -1,18 +1,34 @@
 #!/bin/sh
 #
 # The Darwin layer for macOS programs: loads mach.ko and darwin.ko, sets
-# the layer's switches, and starts Darling's launchd as the bootstrap
-# server of the Darling root's programs, for one user.
+# the layer's switches, starts Darling's launchd as the bootstrap server
+# of the Darling root's programs, for one user, and, if enabled, Apple's
+# launchd in the Apple root's jail.
 #
 # rc.conf:
 #   darwin_enable="YES"
-#   darwin_user="you"           # the user launchd and its jobs run as
+#   darwin_user="you"           # the user Darling's launchd and jobs run as
 #   darling_root="/compat/darling"
+#   darwin_apple_enable="NO"    # the Apple root (darwin/apple/mkroot.sh)
+#   darwin_apple_root="/compat/apple"
+#   darwin_apple_ruleset="40"   # the devfs ruleset its jail gets
+#   darwin_apple_minfree="3072" # MB; below it the guard stops the jail
+#   darwin_apple_maxproc="150"  # the guard stops a jail with more
 #
-# launchd starts as root only to publish its bootstrap port as mach.ko's
-# host-wide one (DARLING_HOST_BOOTSTRAP), then becomes darwin_user for good
-# (DARLING_LAUNCHD_USER; it takes HOME and the rest from the password
-# database). Installed into /usr/local/etc/rc.d from system/rc.d/darwin.
+# Darling's launchd starts as root only to publish its bootstrap port as
+# mach.ko's host-wide one (DARLING_HOST_BOOTSTRAP), then becomes
+# darwin_user for good (DARLING_LAUNCHD_USER; it takes HOME and the rest
+# from the password database). Installed into /usr/local/etc/rc.d from
+# system/rc.d/darwin.
+#
+# Apple's launchd runs only as process 1 and as root: it runs as root in a
+# FreeBSD jail on the Apple root ("apple"; docs/darwin.md), where darwin.ko
+# makes it process 1. A guard watches the jail and stops it when free
+# memory or its process count passes the limits above: each Apple-root
+# process keeps its own copy of the shared cache's slid data (~80 MB) and
+# launchd starts a hundred services at once (on 2026-12-12 that used up
+# the machine's memory). apple_start and apple_stop start and stop the
+# Apple jail alone.
 
 # PROVIDE: darwin
 # REQUIRE: LOGIN
@@ -27,7 +43,10 @@ rcvar="darwin_enable"
 start_cmd="darwin_start"
 stop_cmd="darwin_stop"
 status_cmd="darwin_status"
-extra_commands="status"
+apple_start_cmd="apple_start"
+apple_stop_cmd="apple_stop"
+apple_guard_cmd="apple_guard"
+extra_commands="status apple_start apple_stop apple_guard"
 
 load_rc_config $name
 
@@ -35,9 +54,17 @@ load_rc_config $name
 : ${darwin_user:=""}
 : ${darling_root:="/compat/darling"}
 : ${darling_log:="/var/log/darling-launchd.log"}
+: ${darwin_apple_enable:="NO"}
+: ${darwin_apple_root:="/compat/apple"}
+: ${darwin_apple_ruleset:="40"}
+: ${darwin_apple_minfree:="3072"}
+: ${darwin_apple_maxproc:="150"}
+: ${darwin_apple_log:="/var/log/apple-launchd.log"}
 
 launchd="${darling_root}/sbin/launchd"
 pidfile="/var/run/darling-launchd.pid"
+apple_pidfile="/var/run/apple-launchd.pid"
+apple_guard_pidfile="/var/run/apple-guard.pid"
 
 # launchd's pid, from the pidfile when it is still launchd
 darling_launchd_pid()
@@ -49,14 +76,10 @@ darling_launchd_pid()
 	echo "$pid"
 }
 
-darwin_start()
+darwin_modules()
 {
-	local m pid
+	local m
 
-	if [ -z "$darwin_user" ]; then
-		warn "darwin_user is not set"
-		return 1
-	fi
 	# darwin.ko depends on mach.ko; /dev/ptmx (Darwin's posix_openpt) is
 	# FreeBSD's pty.ko. Modules already loaded (a developer's own build)
 	# are kept.
@@ -65,11 +88,29 @@ darwin_start()
 	done
 	sysctl -q compat.darwin.nodyld=0 compat.darwin.debug=0 \
 	    compat.darwin.darling_root="$darling_root" > /dev/null
+}
 
-	if pid=$(darling_launchd_pid); then
+darwin_start()
+{
+	local pid
+
+	darwin_modules || return 1
+	if [ -z "$darwin_user" ]; then
+		warn "darwin_user is not set: Darling's launchd not started"
+	elif pid=$(darling_launchd_pid); then
 		echo "Darling launchd is running as pid $pid."
-		return 0
+	else
+		darling_start
 	fi
+	if checkyesno darwin_apple_enable; then
+		apple_start
+	fi
+}
+
+darling_start()
+{
+	local pid
+
 	# the system MDS databases (CSSM's module directory), which a root
 	# securityd installs at boot on macOS; once
 	if [ ! -f "${darling_root}/private/var/db/mds/system/mdsDirectory.db" ]; then
@@ -102,6 +143,9 @@ darwin_stop()
 {
 	local pid kids
 
+	if jls -j apple > /dev/null 2>&1; then
+		apple_stop
+	fi
 	pid=$(darling_launchd_pid) || { echo "Darling launchd is not running."; return 0; }
 	# launchd's jobs are its children; SIGTERM lets it stop them. Jobs still
 	# there after launchd has gone would hold Mach state (mach.ko could not
@@ -115,9 +159,152 @@ darwin_stop()
 	rm -f "$pidfile"
 }
 
+# ---- the Apple root ----
+
+# macOS's firmlinks (the root's usr/share/firmlinks) make a directory of
+# the sealed system volume show the Data volume's copy, with ".." still the
+# system volume's. A nullfs mount of System/Volumes/Data/<path> on the
+# empty directory mkroot.sh made behaves the same. $1: mount or unmount.
+apple_firmlinks()
+{
+	local r=$darwin_apple_root abs rel t rc=0
+
+	[ -f "$r/usr/share/firmlinks" ] || return 0
+	while IFS='	' read -r abs rel || [ -n "$abs" ]; do
+		[ -n "$abs" ] && [ -n "$rel" ] || continue
+		t=$r$abs
+		if [ "$1" = mount ]; then
+			# not on this Mac (AppleInternal), or mounted already
+			[ -d "$r/System/Volumes/Data/$rel" ] || continue
+			mount -t nullfs | grep -q " on $t (nullfs" && continue
+			if [ -L "$t" ] || [ ! -d "$t" ]; then
+				warn "$t is not a directory: not mounted"
+				rc=1
+				continue
+			fi
+			mount -t nullfs "$r/System/Volumes/Data/$rel" "$t" || rc=1
+		elif mount -t nullfs | grep -q " on $t (nullfs"; then
+			umount "$t" || rc=1
+		fi
+	done < "$r/usr/share/firmlinks"
+	return $rc
+}
+
+# Memory that can be had, in MB: free and inactive pages, and ZFS's ARC
+# above its minimum (it shrinks under pressure)
+apple_free_mb()
+{
+	local pg arc
+
+	pg=$(( $(sysctl -n vm.stats.vm.v_free_count) +
+	    $(sysctl -n vm.stats.vm.v_inactive_count) ))
+	arc=$(( $(sysctl -n kstat.zfs.misc.arcstats.size 2>/dev/null || echo 0) -
+	    $(sysctl -n kstat.zfs.misc.arcstats.c_min 2>/dev/null || echo 0) ))
+	[ "$arc" -lt 0 ] && arc=0
+	echo $(( (pg * $(sysctl -n hw.pagesize) + arc) / 1048576 ))
+}
+
+# Every process in the jail killed (SIGKILL first: jail -r's SIGTERM
+# leaves up to 10 s, and services whose launchd is gone can grow by
+# hundreds of MB a second), the jail removed, its firmlinks unmounted.
+apple_kill()
+{
+	pkill -KILL -j apple 2> /dev/null
+	jail -r apple 2> /dev/null
+	if [ -f "$apple_pidfile" ]; then
+		pkill -KILL -F "$apple_pidfile" 2> /dev/null
+		rm -f "$apple_pidfile"
+	fi
+	apple_firmlinks unmount ||
+	    warn "a firmlink of $darwin_apple_root is still in use"
+}
+
+apple_start()
+{
+	local r=$darwin_apple_root
+
+	if jls -j apple > /dev/null 2>&1; then
+		echo "The Apple jail is running."
+		return 0
+	fi
+	if [ ! -x "$r/sbin/launchd" ] || [ ! -f "$r/usr/share/firmlinks" ]; then
+		warn "no Apple root in $r (darwin/apple/mkroot.sh makes it)"
+		return 1
+	fi
+	darwin_modules || return 1
+	sysctl -q compat.darwin.apple_root="$r" > /dev/null
+	# a devfs mounted there by hand would show every device: the jail
+	# mounts its own, with the jail ruleset (4) plus darwin.ko's
+	# /dev/fsevents and "console", which is made a link to a log file
+	# below (4 hides links made later too). launchd spawns its boot tasks
+	# with /dev/console as their stdin, stdout and stderr.
+	while mount -t devfs | grep -q " on $r/dev "; do
+		umount "$r/dev" || return 1
+	done
+	devfs rule -s "$darwin_apple_ruleset" delset
+	devfs rule -s "$darwin_apple_ruleset" add include 4
+	devfs rule -s "$darwin_apple_ruleset" add path console unhide
+	devfs rule -s "$darwin_apple_ruleset" add path fsevents unhide
+	apple_firmlinks mount || { apple_firmlinks unmount; return 1; }
+	# allow.set_hostname: launchd sets kern.hostname (the jail's own).
+	# allow.chflags: system file flags, which macOS's root sets
+	# (dirhelper makes /var/folders/zz no-unlink).
+	if ! jail -c name=apple path="$r" host.hostname=apple ip4=inherit \
+	    ip6=inherit mount.devfs devfs_ruleset="$darwin_apple_ruleset" \
+	    allow.set_hostname allow.chflags persist; then
+		apple_firmlinks unmount
+		return 1
+	fi
+	touch "$r/private/var/log/console.log"
+	rm -f "$r/dev/console"
+	ln -s /private/var/log/console.log "$r/dev/console"
+	echo "Starting Apple launchd in $r."
+	touch "$darwin_apple_log" && chmod 644 "$darwin_apple_log"
+	# daemon(8) supervises it so launchd isn't a session leader (its own
+	# setsid() must work); env -i: launchd builds its jobs' environment
+	daemon -f -p "$apple_pidfile" -o "$darwin_apple_log" \
+	    env -i jexec apple /sbin/launchd
+	# "one": run whatever darwin_enable says
+	daemon -f -p "$apple_guard_pidfile" /bin/sh "$0" oneapple_guard
+}
+
+# The guard (daemon(8) runs it): stops the jail when it passes the limits,
+# and ends when the jail is gone.
+apple_guard()
+{
+	local f n
+
+	while jls -j apple > /dev/null 2>&1; do
+		f=$(apple_free_mb)
+		n=$(ps -J apple -o pid= 2> /dev/null | wc -l | tr -d ' ')
+		if [ "$f" -lt "$darwin_apple_minfree" ] ||
+		    [ "$n" -gt "$darwin_apple_maxproc" ]; then
+			logger -s -t darwin "Apple jail stopped by its guard:" \
+			    "${f} MB free (at least $darwin_apple_minfree)," \
+			    "$n processes (at most $darwin_apple_maxproc)"
+			apple_kill
+			break
+		fi
+		sleep 1
+	done
+	rm -f "$apple_guard_pidfile"
+}
+
+apple_stop()
+{
+	if [ -f "$apple_guard_pidfile" ]; then
+		pkill -F "$apple_guard_pidfile" 2> /dev/null
+		rm -f "$apple_guard_pidfile"
+	fi
+	if jls -j apple > /dev/null 2>&1; then
+		echo "Stopping the Apple jail."
+	fi
+	apple_kill
+}
+
 darwin_status()
 {
-	local pid m
+	local pid m rc=0
 
 	for m in mach darwin; do
 		kldstat -q -m "$m" && echo "$m.ko is loaded." || echo "$m.ko is not loaded."
@@ -126,8 +313,24 @@ darwin_status()
 		echo "Darling launchd is running as pid $pid."
 	else
 		echo "Darling launchd is not running."
-		return 1
+		rc=1
 	fi
+	if jls -j apple > /dev/null 2>&1; then
+		m=$(ps -J apple -o pid= 2> /dev/null | wc -l | tr -d ' ')
+		pid=$(sysctl -n compat.darwin.apple_launchd 2>/dev/null)
+		if [ -n "$pid" ] && [ "$pid" != 0 ]; then
+			echo "The Apple jail is running: launchd pid $pid," \
+			    "$m processes."
+		else
+			echo "The Apple jail is up, but its launchd has exited" \
+			    "($m processes left; service darwin apple_stop)."
+			rc=1
+		fi
+	elif checkyesno darwin_apple_enable; then
+		echo "The Apple jail is not running."
+		rc=1
+	fi
+	return $rc
 }
 
 run_rc_command "$1"

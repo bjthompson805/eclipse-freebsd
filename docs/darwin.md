@@ -35,8 +35,8 @@ Three names:
 | Comes from | This repository | The machine's own macOS recovery image, on its Recovery partition (read with `tools/apfs-fuse`) |
 | Ships | Yes | No: Apple's binaries can't be redistributed, so each machine makes its own |
 | ABI | arm64 | arm64e (pointer authentication) |
-| How programs reach it | `compat.darwin.darling_root`: absolute paths look there first, then in `/` (as the Linuxulator's `/compat/linux`) | A chroot (`sudo chroot -u $USER /compat/apple /usr/bin/sw_vers`), or the jail its launchd runs in |
-| launchd | Darling's, started by the `darwin` service | Boots and starts services, not yet usable (see [future.md](future.md)). Apple's launchd runs only as process 1 and as root, so it runs as root in a FreeBSD jail on `/compat/apple` (the jail devfs ruleset plus darwin.ko's `/dev/fsevents`, with the jail's `/dev/console` a log file, `private/var/log/console.log`, instead of the real console; `allow.set_hostname`; `allow.chflags`, as macOS's root sets system flags: dirhelper makes `/var/folders/zz` no-unlink; the firmlinks mounted by `darwin/apple/firmlinks.sh`), and inside the Apple root `darwin.ko` makes the process that execs `/sbin/launchd` process 1 (`compat.darwin.apple_launchd` gives its real ID) |
+| How programs reach it | `compat.darwin.darling_root`: absolute paths look there first, then in `/` (as the Linuxulator's `/compat/linux`) | The jail its launchd runs in (`sudo jexec apple /usr/bin/sw_vers`), or a chroot while that jail's firmlinks are mounted (`sudo chroot -u $USER /compat/apple /usr/bin/sw_vers`) |
+| launchd | Darling's, started by the `darwin` service | Boots and starts services, not yet usable (see [future.md](future.md)). Apple's launchd runs only as process 1 and as root, so it runs as root in a FreeBSD jail on `/compat/apple`, which the `darwin` service starts with `darwin_apple_enable="YES"` (or `service darwin apple_start`): the jail devfs ruleset plus darwin.ko's `/dev/fsevents`, with the jail's `/dev/console` a log file, `private/var/log/console.log`, instead of the real console; `allow.set_hostname`; `allow.chflags`, as macOS's root sets system flags (dirhelper makes `/var/folders/zz` no-unlink); the firmlinks mounted; and a guard that stops the jail when free memory or its process count passes `darwin_apple_minfree` or `darwin_apple_maxproc`. Inside the Apple root inside the Apple root `darwin.ko` makes the process that execs `/sbin/launchd` process 1 (`compat.darwin.apple_launchd` gives its real ID) |
 | What runs | Everything else in this document | So far Apple's shell tools (`ls`, `find`, `date`) and CoreFoundation tools (`sw_vers`, `plutil`) |
 
 The two can't be mixed: each has its own dyld, libSystem and frameworks at
@@ -76,8 +76,8 @@ cryptexes under `System/Volumes/Preboot/Cryptexes`, and the Data volume,
 `System/Volumes/Data`, made from `System/Library/Templates/Data` as
 macOS's installer makes a new one. macOS's firmlinks (its
 `usr/share/firmlinks`: `/Library`, `/private`, `/Applications`, ...) are
-empty directories there, and `darwin/apple/firmlinks.sh` nullfs-mounts
-the Data volume's directories on them when the root is used, so their
+empty directories there, and the `darwin` service nullfs-mounts the
+Data volume's directories on them when it starts the Apple jail, so their
 paths and `..` behave as on a Mac. The one file mkroot.sh adds that the
 Mac doesn't have is a do-nothing `mount_zfs` (launchd's mount boot task
 runs the root file system's mount helper, and the root is on ZFS).

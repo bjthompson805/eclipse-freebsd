@@ -36,3 +36,6 @@ seatd_enable="YES"
 # this user (system/rc.d/darwin).
 darwin_enable="YES"
 darwin_user="you"
+# Apple's own userland in /compat/apple (darwin/apple/mkroot.sh makes it
+# from the Mac's system): its launchd in a jail, with a memory guard.
+darwin_apple_enable="NO"

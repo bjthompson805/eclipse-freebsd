@@ -15,8 +15,9 @@
 #   System/Library/Templates/Data, as macOS's installer makes a new one,
 #   and the Mac's /Applications/Safari.app link in it;
 # - for each firmlink (the system's usr/share/firmlinks) whose Data path
-#   exists, its empty directory on the system volume: firmlinks.sh mounts
-#   the Data path there when the root is used;
+#   exists, its empty directory on the system volume: the darwin service
+#   (system/rc.d/darwin) mounts the Data path there when it starts the
+#   Apple jail;
 # - dev, the jail's devfs mount point.
 #
 # One file is not the Mac's: the Data volume's
@@ -105,3 +106,6 @@ install -o root -g wheel -m 555 "$HERE/mount_zfs" \
 
 mv "$P" "$DST"
 echo "== $DST: $(du -sh "$DST" | cut -f1)"
+[ "$DST" = /compat/apple ] || r=" darwin_apple_root=$DST"
+echo "Start it with: sysrc darwin_apple_enable=YES${r:-};" \
+    "service darwin apple_start"
