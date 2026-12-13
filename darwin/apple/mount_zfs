@@ -1,0 +1,9 @@
+#!/bin/sh
+# mount_zfs for the Apple root on FreeBSD (Eclipse FreeBSD's darwin layer).
+# The Apple root is a directory on a ZFS file system that FreeBSD has
+# already mounted read-write; macOS's "mount -P 2" boot task remounts / with
+# its file system's helper (on a Mac, mount_apfs makes the sealed system
+# volume writable). Here there is nothing to do, and a jail could not
+# remount it anyway. mkroot.sh installs this as the Data volume's
+# Library/Filesystems/zfs.fs/Contents/Resources/mount_zfs.
+exit 0
