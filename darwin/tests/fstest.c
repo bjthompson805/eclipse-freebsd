@@ -3,7 +3,7 @@
  * (darwin_file.c): the statfs of / and of an open fd agree, getfsstat
  * counts and lists mounts, and readdir sees every entry of a directory
  * (count given by the caller from FreeBSD's ls), with names, d_type,
- * rewinddir and telldir/seekdir.
+ * rewinddir and telldir/seekdir; renameatx_np's flags.
  * Build: semtest.sh fstest.  Run: fstest [dir count], dir as the Darwin
  * process sees it (inside /compat/darling), count = entries incl. . and ..
  */
@@ -230,6 +230,47 @@ done:
 		    0, "unlinkat AT_REMOVEDIR_DATALESS removes a directory (%d)",
 		    errno);
 	}
+
+	/* renameatx_np (488): RENAME_EXCL, NOFOLLOW_ANY, refusals */
+	{
+		char t[] = "/tmp/fstest.XXXXXX", a[64], b[64], c[64];
+		int fd;
+
+		if (mkdtemp(t) == NULL) {
+			CHECK(0, "mkdtemp (%d)", errno);
+		} else {
+			snprintf(a, sizeof(a), "%s/a", t);
+			snprintf(b, sizeof(b), "%s/b", t);
+			snprintf(c, sizeof(c), "%s/c", t);
+			fd = open(a, O_CREAT | O_WRONLY, 0644);
+			close(fd);
+			fd = open(b, O_CREAT | O_WRONLY, 0644);
+			close(fd);
+			CHECK(renameatx_np(AT_FDCWD, a, AT_FDCWD, b, RENAME_EXCL) ==
+			    -1 && errno == EEXIST && access(a, F_OK) == 0,
+			    "RENAME_EXCL onto an existing name -> EEXIST (%d)",
+			    errno);
+			/* RENAME_NOFOLLOW_ANY: 0x10, newer than this SDK */
+			CHECK(renamex_np(a, c, RENAME_EXCL | 0x10) ==
+			    0 && access(a, F_OK) == -1 && access(c, F_OK) == 0,
+			    "renamex_np EXCL|NOFOLLOW_ANY to a new name (%d)",
+			    errno);
+			CHECK(renamex_np(c, b, 0) == 0 && access(c, F_OK) == -1,
+			    "renamex_np(0) replaces, as rename (%d)", errno);
+			errno = 0;
+			CHECK(renamex_np(b, c, RENAME_EXCL | RENAME_SWAP) == -1 &&
+			    errno == EINVAL, "EXCL|SWAP -> EINVAL (%d)", errno);
+			errno = 0;
+			CHECK(renamex_np(b, c, 0x1000) == -1 && errno == EINVAL,
+			    "unknown flag -> EINVAL (%d)", errno);
+			errno = 0;
+			CHECK(renamex_np(b, c, RENAME_SWAP) == -1 && errno == ENOTSUP,
+			    "RENAME_SWAP -> ENOTSUP here (%d)", errno);
+			unlink(b);
+			rmdir(t);
+		}
+	}
+
 	printf("%d/%d checks passed\n", checks - fails, checks);
 	return (fails != 0);
 }

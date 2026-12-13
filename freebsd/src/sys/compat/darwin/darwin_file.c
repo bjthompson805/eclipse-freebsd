@@ -1206,6 +1206,44 @@ darwin_renameat(struct thread *td, void *argp)
 	    darwin_atfd((int)a[2]), (const char *)a[3], UIO_USERSPACE, 0));
 }
 
+/* renameatx_np's flags (SDK sys/stdio.h) */
+#define	D_RENAME_SECLUDE	0x01
+#define	D_RENAME_SWAP		0x02
+#define	D_RENAME_EXCL		0x04
+#define	D_RENAME_NOFOLLOW_ANY	0x10
+#define	D_RENAME_RESOLVE_BENEATH 0x20
+
+/*
+ * renameatx_np(fromfd, from, tofd, to, flags) (488; renamex_np in libc),
+ * xnu vfs_syscalls.c: unknown flags and EXCL with SWAP are EINVAL.
+ * RENAME_EXCL is FreeBSD's AT_RENAME_NOREPLACE (EEXIST when `to' exists).
+ * RENAME_NOFOLLOW_ANY acts as a plain rename, which follows neither last
+ * component (FreeBSD's namei has no "no symlink anywhere"; as getattrlist's
+ * FSOPT_NOFOLLOW_ANY).  SWAP and SECLUDE need the file system's support on
+ * xnu too, and are ENOTSUP, as there without it; RESOLVE_BENEATH is
+ * ENOTSUP (my choice: kern_renameat takes no resolve flags).  dirhelper
+ * makes the per-user /var/folders directories this way (NOFOLLOW_ANY), and
+ * coreservicesd exited without its cache directory.
+ */
+int
+darwin_renameatx_np(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	u_int flags = (u_int)a[4];
+
+	if ((flags & ~(D_RENAME_SECLUDE | D_RENAME_SWAP | D_RENAME_EXCL |
+	    D_RENAME_NOFOLLOW_ANY | D_RENAME_RESOLVE_BENEATH)) != 0 ||
+	    (flags & (D_RENAME_EXCL | D_RENAME_SWAP)) ==
+	    (D_RENAME_EXCL | D_RENAME_SWAP))
+		return (EINVAL);
+	if ((flags & (D_RENAME_SECLUDE | D_RENAME_SWAP |
+	    D_RENAME_RESOLVE_BENEATH)) != 0)
+		return (ENOTSUP);
+	return (kern_renameat(td, darwin_atfd((int)a[0]), (const char *)a[1],
+	    darwin_atfd((int)a[2]), (const char *)a[3], UIO_USERSPACE,
+	    (flags & D_RENAME_EXCL) != 0 ? AT_RENAME_NOREPLACE : 0));
+}
+
 /* ---- pathconf, fpathconf (191, 192) ---- */
 
 /*

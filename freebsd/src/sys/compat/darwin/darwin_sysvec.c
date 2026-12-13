@@ -1009,6 +1009,7 @@ darwin_sysvec_init(void)
 	darwin_sysent_set(346, darwin_fstatfs64, 2, "fstatfs64");
 	darwin_sysent_set(347, darwin_getfsstat64, 3, "getfsstat64");
 	darwin_sysent_set(465, darwin_renameat, 4, "renameat");
+	darwin_sysent_set(488, darwin_renameatx_np, 5, "renameatx_np");
 	darwin_sysent_set(466, darwin_faccessat, 4, "faccessat");
 	darwin_sysent_set(467, darwin_fchmodat, 4, "fchmodat");
 	darwin_sysent_set(468, darwin_fchownat, 5, "fchownat");

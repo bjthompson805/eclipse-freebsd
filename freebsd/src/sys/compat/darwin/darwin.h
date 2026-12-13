@@ -127,6 +127,7 @@ int	darwin_readlinkat(struct thread *, void *);
 int	darwin_symlinkat(struct thread *, void *);
 int	darwin_mkdirat(struct thread *, void *);
 int	darwin_renameat(struct thread *, void *);
+int	darwin_renameatx_np(struct thread *, void *);
 int	darwin_utimes(struct thread *, void *);
 int	darwin_futimes(struct thread *, void *);
 int	darwin_select(struct thread *, void *);
