@@ -224,6 +224,7 @@ int	darwin_coal_spawn_get(struct thread *td, uint64_t uaddr, uint64_t size,
 	    struct darwin_coal_spawn *cs);
 void	darwin_coal_spawn_adopt(struct proc *p2, struct darwin_coal_spawn *cs);
 void	darwin_coal_spawn_release(struct darwin_coal_spawn *cs);
+void	darwin_coal_ids(struct proc *p, uint64_t ids[2]);
 int	darwin_coalition(struct thread *, void *);
 int	darwin_coalition_info(struct thread *, void *);
 int	darwin_coalition_ledger(struct thread *, void *);

@@ -54,5 +54,6 @@ mtltest
 egltest
 metalwin
 hkeytest
+mactest
 *.core
 *.o

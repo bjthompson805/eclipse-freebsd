@@ -635,6 +635,32 @@ darwin_mach_absolute_time(struct thread *td, void *args __unused)
 	return (0);
 }
 
+/*
+ * mach_generate_activity_id(target, count, activity_id) (-43): count (1 to
+ * 16) ids from one machine-wide counter, the first stored, as xnu's
+ * ipc_voucher.c (target isn't looked at there either).  libdispatch makes
+ * os_activity ids with it and aborts without ("Could not generate an
+ * activity ID").
+ */
+static uint64_t darwin_activity_id = 1;
+
+static int
+darwin_generate_activity_id(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	int count = (int)a[1];
+	uint64_t id;
+
+	if (count <= 0 || count > 16) {
+		td->td_retval[0] = 4;		/* KERN_INVALID_ARGUMENT */
+		return (0);
+	}
+	id = atomic_fetchadd_64(&darwin_activity_id, count);
+	/* xnu returns copyout's error as the kern_return_t */
+	td->td_retval[0] = copyout(&id, (void *)a[2], sizeof(id));
+	return (0);
+}
+
 /* mach_timebase_info_trap(info): nanoseconds per tick as numer/denom. */
 static int
 darwin_mach_timebase_info(struct thread *td, void *argp)
@@ -790,6 +816,8 @@ static const struct {
 	{ 31,	"mach_msg_trap",	"mach_msg_trap" },
 	{ 40,	"mach_port_get_attributes",
 	    "_kernelrpc_mach_port_get_attributes_trap" },
+	{ 41,	"mach_port_guard",	"_kernelrpc_mach_port_guard_trap" },
+	{ 42,	"mach_port_unguard",	"_kernelrpc_mach_port_unguard_trap" },
 	{ 44,	"task_name_for_pid",	"task_name_for_pid" },
 	{ 45,	"task_for_pid",		"task_for_pid" },
 	{ 51,	"macx_triggers",	"macx_triggers" },
@@ -873,6 +901,8 @@ darwin_sysvec_init(void)
 	    "mach_continuous_time");
 	darwin_sysent_set(DARWIN_MACH_BASE + 89, darwin_mach_timebase_info, 1,
 	    "mach_timebase_info_trap");
+	darwin_sysent_set(DARWIN_MACH_BASE + 43, darwin_generate_activity_id, 3,
+	    "mach_generate_activity_id");
 	darwin_sysent_set(DARWIN_MACH_BASE + 50, darwin_special_reply_port_trap,
 	    0, "thread_get_special_reply_port");
 	darwin_sysent_set(DARWIN_MACH_BASE + 32, mach_darwin_msg_overwrite, 8,

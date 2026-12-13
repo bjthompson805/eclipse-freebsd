@@ -32,7 +32,11 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/capsicum.h>
 #include <sys/endian.h>
+#include <sys/file.h>
+#include <sys/filedesc.h>
+#include <sys/namei.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
@@ -847,12 +851,106 @@ darwin_csops_audittoken(struct thread *td, void *argp)
  * custom or private shared cache (DYLD_SHARED_REGION=private, which is how
  * Apple's own shared cache runs here). Not granted: libSystem override.
  *
+ * Sandbox's call 2 is the check behind sandbox_check(),
+ * sandbox_check_by_audit_token() and rootless_check_trusted*() (read from
+ * macOS 27's libsystem_sandbox): arg points at { uint64_t *result; pid;
+ * const char *operation; filter type; filter argument; flags; pid version
+ * (flags 0x40000000: by audit token); ... }, and the policy stores 0
+ * (allowed) or 1 (denied) through result.  The answer here is a Mac's for
+ * a process without a sandbox profile, with System Integrity Protection
+ * on: everything is allowed but writing to a protected file
+ * (darwin_sip_protected()).  rootless_check_trusted_fd() asks exactly
+ * that, as pid 1, "file-write-data", filter 0xf0 (a descriptor, or a path
+ * pointer), and calls a file trusted when the write is denied: Apple's
+ * launchd checks each LaunchDaemons plist with it.  ENOPOLICY made every
+ * check -1, "denied": launchd refused its services' lookups (error 159,
+ * "Sandbox restriction") and their plists weren't trusted.
+ *
  * Any other policy or call: ENOPOLICY, xnu's answer when no policy of that
  * name is registered (mac_base.c); logged with compat.darwin.debug.
  */
 #define	D_ENOPOLICY			DARWIN_ERRNO(103)
 #define	AMFI_CHECK_DYLD_POLICY_SELF	90
 #define	AMFI_DYLD_OUTPUT_PERMISSIVE	0x1ff	/* bits 0-8, dyld's enum */
+#define	SANDBOX_CHECK			2
+#define	SANDBOX_FILTER_VNODE		0xf0	/* a descriptor or a path */
+
+/*
+ * Whether path (as the process sees it) is protected by SIP, after
+ * rootless.conf's main entries: the system, its tools and libraries,
+ * Apple's /Library/Apple; not /usr/local.
+ */
+static bool
+darwin_sip_path(const char *path)
+{
+	static const char *const prot[] = {
+		"/System/", "/bin/", "/sbin/", "/usr/", "/Library/Apple/",
+		"/private/var/db/dyld/",
+	};
+	u_int i;
+
+	if (strncmp(path, "/usr/local/", 11) == 0)
+		return (false);
+	for (i = 0; i < nitems(prot); i++)
+		if (strncmp(path, prot[i], strlen(prot[i])) == 0)
+			return (true);
+	return (false);
+}
+
+/* The file named by arg, a descriptor or a path pointer: SIP-protected? */
+static bool
+darwin_sip_protected(struct thread *td, uint64_t arg)
+{
+	struct nameidata nd;
+	struct file *fp;
+	struct vnode *vp;
+	char *path, *freepath, *upath;
+	bool prot = false;
+
+	if (arg < 0x100000000ULL) {		/* below __PAGEZERO: an fd */
+		if (getvnode(td, (int)arg, &cap_no_rights, &fp) != 0)
+			return (false);
+		vp = fp->f_vnode;
+		vref(vp);
+		fdrop(fp, td);
+	} else {
+		NDINIT(&nd, LOOKUP, FOLLOW, UIO_USERSPACE, (const char *)arg);
+		if (namei(&nd) != 0) {
+			/* not there (yet): by the name as given */
+			upath = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
+			if (copyinstr((const char *)arg, upath, MAXPATHLEN,
+			    NULL) == 0)
+				prot = darwin_sip_path(upath);
+			free(upath, M_TEMP);
+			return (prot);
+		}
+		NDFREE_PNBUF(&nd);
+		vp = nd.ni_vp;
+	}
+	if (vn_fullpath(vp, &path, &freepath) == 0) {
+		prot = darwin_sip_path(darwin_path_view(path));
+		free(freepath, M_TEMP);
+	}
+	vrele(vp);
+	return (prot);
+}
+
+/* __mac_syscall("Sandbox", 2, arg): see above. */
+static int
+darwin_sandbox_check(struct thread *td, void *uarg)
+{
+	uint64_t a[8], denied = 0;
+	char op[64];
+	int error;
+
+	if ((error = copyin(uarg, a, sizeof(a))) != 0)
+		return (error);
+	if (a[2] != 0 && copyinstr((void *)(uintptr_t)a[2], op, sizeof(op),
+	    NULL) == 0 && strncmp(op, "file-write", 10) == 0 &&
+	    a[3] == SANDBOX_FILTER_VNODE)
+		denied = darwin_sip_protected(td, a[4]);
+	return (copyout(&denied, (void *)(uintptr_t)a[0], sizeof(denied)));
+}
 
 int
 darwin_mac_syscall(struct thread *td, void *argp)
@@ -873,6 +971,8 @@ darwin_mac_syscall(struct thread *td, void *argp)
 			return (error);
 		return (copyout(&out, (void *)(uintptr_t)args[1], sizeof(out)));
 	}
+	if (strcmp(policy, "Sandbox") == 0 && call == SANDBOX_CHECK)
+		return (darwin_sandbox_check(td, (void *)a[2]));
 	DARWIN_DPRINTF("pid %d: __mac_syscall(\"%s\", %d) not supported\n",
 	    td->td_proc->p_pid, policy, call);
 	return (D_ENOPOLICY);

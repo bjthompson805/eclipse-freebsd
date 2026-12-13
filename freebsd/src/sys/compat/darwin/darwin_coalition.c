@@ -131,6 +131,21 @@ darwin_coal_of(struct proc *p, int type)
 	return (&darwin_coal_default[type]);
 }
 
+/*
+ * p's coalition ids, by type (proc_info's PROC_PIDCOALITIONINFO: xnu
+ * proc_coalitionids()).  p is held.
+ */
+void
+darwin_coal_ids(struct proc *p, uint64_t ids[D_COALITION_NUM_TYPES])
+{
+	int i;
+
+	mtx_lock(&darwin_coal_mtx);
+	for (i = 0; i < D_COALITION_NUM_TYPES; i++)
+		ids[i] = darwin_coal_of(p, i)->id;
+	mtx_unlock(&darwin_coal_mtx);
+}
+
 /* The coalition id as td's jail sees it: its own, or a default. */
 static struct darwin_coal *
 darwin_coal_find(struct thread *td, uint64_t id)

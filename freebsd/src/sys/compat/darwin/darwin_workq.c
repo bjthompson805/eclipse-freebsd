@@ -422,13 +422,15 @@ wq_thread_sigmask(bool parked)
  * a stop (ptrace, SIGSTOP, procstat) or exit ends the sleep early.  Then,
  * in a syscall (WQOPS_THREAD_RETURN), ERESTART: the stop is taken on the
  * way out and the call comes back here, wt still idle; a new worker, not
- * yet in user space (in_syscall false), suspends or exits in place.
+ * yet in user space (in_syscall false), suspends or exits in place, or,
+ * with SIGKILL pending, leaves as DIE for user space, where it is taken.
  * Returns 0 with wt RUN or DIE, or ERESTART.
  */
 static int
 wq_park(struct darwin_wq *wq, struct darwin_wqthread *wt, bool in_syscall)
 {
 	struct proc *p = wq->p;
+	bool kill;
 	int error;
 
 	mtx_assert(&wq->mtx, MA_OWNED);
@@ -461,8 +463,25 @@ wq_park(struct darwin_wq *wq, struct darwin_wqthread *wt, bool in_syscall)
 			mtx_unlock(&wq->mtx);
 			PROC_LOCK(p);
 			(void)thread_suspend_check(0);	/* may not return */
+			/*
+			 * SIGKILL can't be blocked: with it pending every
+			 * sleep ends at once, and it is taken only on the way
+			 * to user space.  Go there, to die.  (A worker that
+			 * parked again spun forever, unkillable, and kept the
+			 * process and darwin.ko from going: 2026-12-13, amfid
+			 * in the Apple jail when the jail was removed.)
+			 */
+			kill = (p->p_flag & P_WEXIT) != 0 ||
+			    SIGISMEMBER(p->p_sigqueue.sq_signals, SIGKILL) ||
+			    SIGISMEMBER(curthread->td_sigqueue.sq_signals,
+			    SIGKILL);
 			PROC_UNLOCK(p);
 			mtx_lock(&wq->mtx);
+			if (kill && wt->state == WQT_IDLE) {
+				TAILQ_REMOVE(&wq->idlelist, wt, idle);
+				wq->nidle--;
+				wt->state = WQT_DIE;
+			}
 		}
 	}
 	return (0);

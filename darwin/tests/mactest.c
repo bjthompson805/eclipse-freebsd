@@ -1,0 +1,103 @@
+/*
+ * mactest: __mac_syscall (381) as darwin.ko answers it.  AMFI's call 90
+ * (dyld's policy check) and Sandbox's call 2, the check behind
+ * sandbox_check() and rootless_check_trusted_fd(): a process without a
+ * sandbox profile on a Mac with System Integrity Protection, so everything
+ * is allowed but writing to a protected file.  The argument blocks are
+ * those macOS 27's dyld and libsystem_sandbox build.
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+int __mac_syscall(const char *policy, int call, void *arg);
+
+static int passed, failed;
+
+static void
+expect(int ok, const char *what)
+{
+	printf("%s: %s\n", ok ? "ok" : "FAIL", what);
+	if (ok)
+		passed++;
+	else
+		failed++;
+}
+
+/* Sandbox call 2: the result (0 allowed, 1 denied), or -1 with errno. */
+static long
+sb_check(int pid, const char *op, uint64_t ftype, uint64_t farg)
+{
+	uint64_t result = 0xdead, a[22];
+
+	memset(a, 0, sizeof(a));
+	a[0] = (uintptr_t)&result;
+	a[1] = pid;
+	a[2] = (uintptr_t)op;
+	a[3] = ftype;
+	a[4] = farg;
+	a[5] = 0x20000005;
+	if (__mac_syscall("Sandbox", 2, a) != 0)
+		return (-1);
+	return ((long)result);
+}
+
+int
+main(void)
+{
+	char msg[160], tmp[] = "/tmp/mactest.XXXXXX";
+	uint64_t amfi[2], out = 0;
+	long r;
+	int fd, tfd;
+
+	amfi[0] = 0;
+	amfi[1] = (uintptr_t)&out;
+	expect(__mac_syscall("AMFI", 90, amfi) == 0 && out == 0x1ff,
+	    "AMFI 90: dyld's policy, permissive");
+
+	r = sb_check(getpid(), "mach-lookup", 0, 0);
+	snprintf(msg, sizeof(msg), "Sandbox 2: mach-lookup allowed (%ld)", r);
+	expect(r == 0, msg);
+	r = sb_check(getpid(), "file-read-data", 0xf0,
+	    (uintptr_t)"/System/Library");
+	expect(r == 0, "Sandbox 2: reading /System allowed");
+
+	fd = open("/usr/lib/libSystem.B.dylib", O_RDONLY);
+	r = sb_check(1, "file-write-data", 0xf0, fd);
+	snprintf(msg, sizeof(msg), "rootless: /usr/lib/libSystem.B.dylib by fd "
+	    "%d is protected (%ld)", fd, r);
+	expect(fd >= 0 && r == 1, msg);
+	close(fd);
+
+	tfd = mkstemp(tmp);
+	r = sb_check(1, "file-write-data", 0xf0, tfd);
+	snprintf(msg, sizeof(msg), "rootless: a /tmp file is not (%ld)", r);
+	expect(tfd >= 0 && r == 0, msg);
+	close(tfd);
+	unlink(tmp);
+
+	expect(sb_check(1, "file-write-data", 0xf0,
+	    (uintptr_t)"/System/Library/CoreServices") == 1,
+	    "rootless: /System/Library/CoreServices by path is protected");
+	expect(sb_check(1, "file-write-create", 0xf0,
+	    (uintptr_t)"/System/no-such-file") == 1,
+	    "rootless: a new file in /System is protected");
+	expect(sb_check(1, "file-write-data", 0xf0,
+	    (uintptr_t)"/usr/local/no-such-file") == 0,
+	    "rootless: /usr/local is not");
+	expect(sb_check(1, "file-write-data", 0, 0) == 0,
+	    "file-write with no filter: allowed");
+
+	errno = 0;
+	expect(__mac_syscall("Sandbox", 99, amfi) == -1 && errno == 103,
+	    "another Sandbox call: ENOPOLICY");
+	errno = 0;
+	expect(__mac_syscall("NoSuchPolicy", 1, amfi) == -1 && errno == 103,
+	    "an unknown policy: ENOPOLICY");
+
+	printf("mactest: %d/%d passed\n", passed, passed + failed);
+	return (failed != 0);
+}

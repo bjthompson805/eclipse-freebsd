@@ -4,12 +4,14 @@
  *
  *   LISTPIDS     all, by process group, tty, uid, ruid or parent; zombies too
  *   PIDINFO      PROC_PIDTBSDINFO, PROC_PIDPATHINFO, PROC_PIDT_SHORTBSDINFO,
- *                PROC_PIDUNIQIDENTIFIERINFO, PROC_PIDT_BSDINFOWITHUNIQID, for
+ *                PROC_PIDUNIQIDENTIFIERINFO, PROC_PIDT_BSDINFOWITHUNIQID,
+ *                PROC_PIDCOALITIONINFO, PROC_PIDEXITREASONBASICINFO, for
  *                any process (xnu's same-user rule; root sees all)
  *   SETCONTROL   the caller's process control value and thread name
  *   TERMINATE    SIGTERM, as xnu without memorystatus
  *   DIRTYCONTROL memorystatus dirty tracking: the state is kept and reported
  *                (there is no jetsam or idle exit acting on it)
+ *   PIDRUSAGE    proc_pid_rusage(): rusage_info v0 to v6, live or zombie
  *
  * launchd needs these to know a process it did not start (its "anonymous
  * jobs") and to list, track and stop its jobs.
@@ -21,6 +23,13 @@
  * 32 bits, never 0 (mach.ko's mach_proc_uniqueid/idversion, which audit
  * tokens carry too); p_uuid (the executable's LC_UUID) is zero; e_tdev is FreeBSD's
  * tty dev_t, NODEV without a tty; pbi_name is p_comm; pbi_pjobc is 0.
+ * No exit reasons are kept (xnu's os_reason), so PROC_PIDEXITREASONBASICINFO
+ * answers ENOENT, as xnu does for a process that exited without one.
+ * rusage_info: times in mach_absolute_time units (CNTVCT_EL0), a zombie's
+ * including its reaped children's (FreeBSD folds them in at exit), its
+ * exit time the time of the call; the resident size and phys footprint are
+ * the resident pages, the lifetime maximum ru_maxrss; the energy, QoS,
+ * wakeup and disk counters stay 0.
  */
 
 #include <sys/param.h>
@@ -43,6 +52,13 @@
 #include <sys/vnode.h>
 #include <sys/wait.h>
 
+#include <vm/vm.h>
+#include <vm/pmap.h>
+#include <vm/vm_map.h>
+#include <vm/vm_extern.h>
+
+#include <machine/armreg.h>
+
 #include <compat/darwin/darwin.h>
 
 /* bsd/sys/proc_info.h */
@@ -51,6 +67,7 @@
 #define	D_CALL_SETCONTROL	5
 #define	D_CALL_TERMINATE	7
 #define	D_CALL_DIRTYCONTROL	8
+#define	D_CALL_PIDRUSAGE	9
 
 #define	D_PROC_ALL_PIDS		1
 #define	D_PROC_PGRP_ONLY	2
@@ -65,6 +82,8 @@
 #define	D_PROC_PIDT_SHORTBSDINFO	13
 #define	D_PROC_PIDUNIQIDENTIFIERINFO	17
 #define	D_PROC_PIDT_BSDINFOWITHUNIQID	18
+#define	D_PROC_PIDCOALITIONINFO		20
+#define	D_PROC_PIDEXITREASONBASICINFO	25
 #define	D_PROC_PIDPATHINFO_MAXSIZE	(4 * 1024)
 #define	D_MAXPATHLEN			1024
 
@@ -174,6 +193,65 @@ CTASSERT(sizeof(struct darwin_proc_uniqidentifierinfo) == 56);
 struct darwin_proc_bsdinfowithuniqid {
 	struct darwin_proc_bsdinfo		pbsd;
 	struct darwin_proc_uniqidentifierinfo	p_uniqidentifier;
+};
+
+struct darwin_proc_pidcoalitioninfo {
+	uint64_t	coalition_id[2];	/* by COALITION_TYPE_ */
+	uint64_t	reserved1;
+	uint64_t	reserved2;
+	uint64_t	reserved3;
+};
+CTASSERT(sizeof(struct darwin_proc_pidcoalitioninfo) == 40);
+
+struct darwin_proc_exitreasonbasicinfo {
+	uint32_t	beri_namespace;
+	uint64_t	beri_code;
+	uint64_t	beri_flags;
+	uint32_t	beri_reason_buf_size;
+} __packed;
+CTASSERT(sizeof(struct darwin_proc_exitreasonbasicinfo) == 24);
+
+/* bsd/sys/resource.h rusage_info_v6; each older version is a prefix */
+struct darwin_rusage_info {
+	uint8_t		ri_uuid[16];
+	uint64_t	ri_user_time;
+	uint64_t	ri_system_time;
+	uint64_t	ri_pkg_idle_wkups;
+	uint64_t	ri_interrupt_wkups;
+	uint64_t	ri_pageins;
+	uint64_t	ri_wired_size;
+	uint64_t	ri_resident_size;
+	uint64_t	ri_phys_footprint;
+	uint64_t	ri_proc_start_abstime;
+	uint64_t	ri_proc_exit_abstime;		/* v0 ends */
+	uint64_t	ri_child_user_time;
+	uint64_t	ri_child_system_time;
+	uint64_t	ri_child_pkg_idle_wkups;
+	uint64_t	ri_child_interrupt_wkups;
+	uint64_t	ri_child_pageins;
+	uint64_t	ri_child_elapsed_abstime;	/* v1 ends */
+	uint64_t	ri_diskio_bytesread;
+	uint64_t	ri_diskio_byteswritten;		/* v2 ends */
+	uint64_t	ri_cpu_time_qos[7];
+	uint64_t	ri_billed_system_time;
+	uint64_t	ri_serviced_system_time;	/* v3 ends */
+	uint64_t	ri_logical_writes;
+	uint64_t	ri_lifetime_max_phys_footprint;
+	uint64_t	ri_instructions;
+	uint64_t	ri_cycles;
+	uint64_t	ri_billed_energy;
+	uint64_t	ri_serviced_energy;
+	uint64_t	ri_interval_max_phys_footprint;
+	uint64_t	ri_runnable_time;		/* v4 ends */
+	uint64_t	ri_flags;			/* v5 ends */
+	uint64_t	ri_v6[11];
+	uint64_t	ri_reserved[9];
+};
+CTASSERT(sizeof(struct darwin_rusage_info) == 464);
+
+/* sizeof(struct rusage_info_vN), by flavor N */
+static const uint32_t darwin_rusage_size[] = {
+	96, 144, 160, 232, 296, 304, 464
 };
 
 /* Everything PIDINFO reports, gathered under the locks. */
@@ -317,6 +395,13 @@ darwin_pidinfo(struct thread *td, int pid, int flavor, uint64_t arg,
 	case D_PROC_PIDT_BSDINFOWITHUNIQID:
 		size = sizeof(struct darwin_proc_bsdinfowithuniqid);
 		break;
+	case D_PROC_PIDCOALITIONINFO:
+		size = sizeof(struct darwin_proc_pidcoalitioninfo);
+		check_same = 0;
+		break;
+	case D_PROC_PIDEXITREASONBASICINFO:
+		size = sizeof(struct darwin_proc_exitreasonbasicinfo);
+		break;
 	default:
 		DARWIN_DPRINTF("pid %d: proc_info pid %d flavor %d not "
 		    "supported\n", td->td_proc->p_pid, pid, flavor);
@@ -326,7 +411,8 @@ darwin_pidinfo(struct thread *td, int pid, int flavor, uint64_t arg,
 		return (ENOMEM);
 	if (flavor == D_PROC_PIDPATHINFO && bufsize > D_PROC_PIDPATHINFO_MAXSIZE)
 		return (EOVERFLOW);
-	if (flavor != D_PROC_PIDPATHINFO && arg != 0)
+	if ((flavor != D_PROC_PIDPATHINFO && arg != 0) ||
+	    flavor == D_PROC_PIDEXITREASONBASICINFO)
 		findzomb = 1;
 
 	sx_slock(&proctree_lock);
@@ -336,6 +422,19 @@ darwin_pidinfo(struct thread *td, int pid, int flavor, uint64_t arg,
 		return (ESRCH);
 	}
 	if (check_same && (error = darwin_same_user(td, p)) != 0) {
+		PROC_UNLOCK(p);
+		sx_sunlock(&proctree_lock);
+		return (error);
+	}
+	if (flavor == D_PROC_PIDEXITREASONBASICINFO) {
+		/*
+		 * xnu proc_pidexitreasoninfo(): only the parent, or the
+		 * debugger waiting to be it; ENOENT without a reason, and
+		 * none is kept here.
+		 */
+		error = p->p_pptr == td->td_proc ||
+		    ((p->p_flag & P_TRACED) != 0 &&
+		    p->p_oppid == td->td_proc->p_pid) ? ENOENT : EACCES;
 		PROC_UNLOCK(p);
 		sx_sunlock(&proctree_lock);
 		return (error);
@@ -350,6 +449,17 @@ darwin_pidinfo(struct thread *td, int pid, int flavor, uint64_t arg,
 	sx_sunlock(&proctree_lock);
 	/* the process control bits (PROC_FLAG_PC_*), kept by darwin.ko */
 	pcf = (uint32_t)darwin_pdata_pcontrol(p, 0, 0) << D_PROC_FLAG_PC_SHIFT;
+	if (flavor == D_PROC_PIDCOALITIONINFO) {
+		struct darwin_proc_pidcoalitioninfo pci;
+
+		memset(&pci, 0, sizeof(pci));
+		darwin_coal_ids(p, pci.coalition_id);
+		PRELE(p);
+		error = copyout(&pci, ubuf, sizeof(pci));
+		if (error == 0)
+			td->td_retval[0] = sizeof(pci);
+		return (error);
+	}
 	PRELE(p);
 
 	switch (flavor) {
@@ -631,6 +741,85 @@ darwin_setcontrol(struct thread *td, int pid, int flavor, uint64_t arg,
 	}
 }
 
+/* A time as mach_absolute_time() counts it (CNTVCT_EL0 at freq). */
+static uint64_t
+darwin_tv_abs(const struct timeval *tv, uint64_t freq)
+{
+
+	return ((uint64_t)tv->tv_sec * freq +
+	    (uint64_t)tv->tv_usec * freq / 1000000);
+}
+
+/*
+ * proc_pid_rusage(pid, flavor, buffer): xnu proc_pid_rusage() and
+ * gather_rusage_info(), with what FreeBSD keeps (see the top).
+ */
+static int
+darwin_pid_rusage(struct thread *td, int pid, int flavor, void *ubuf)
+{
+	struct darwin_rusage_info *ri;
+	struct rusage ru, cru;
+	struct timeval ut, st, cut, cst, now, start;
+	struct vmspace *vm;
+	struct proc *p;
+	uint64_t freq, cnt;
+	int error, zombie;
+
+	if (flavor < 0 || flavor >= (int)nitems(darwin_rusage_size))
+		return (EINVAL);
+	if ((p = pfind_any(pid)) == NULL)
+		return (ESRCH);
+	if ((error = darwin_same_user(td, p)) != 0) {
+		PROC_UNLOCK(p);
+		return (error);
+	}
+	zombie = p->p_state == PRS_ZOMBIE;
+	PROC_STATLOCK(p);
+	if (zombie) {
+		ru = p->p_ru;
+		calcru(p, &ut, &st);
+	} else {
+		rufetch(p, &ru);
+		calcru(p, &ut, &st);
+	}
+	PROC_STATUNLOCK(p);
+	cru = p->p_stats->p_cru;
+	calccru(p, &cut, &cst);
+	start = p->p_stats->p_start;
+	_PHOLD(p);
+	PROC_UNLOCK(p);
+
+	ri = malloc(sizeof(*ri), M_TEMP, M_WAITOK | M_ZERO);
+	freq = READ_SPECIALREG(cntfrq_el0);
+	if (freq == 0)
+		freq = 1000000000;
+	__asm __volatile("isb; mrs %0, cntvct_el0" : "=r" (cnt));
+	getmicrouptime(&now);
+	ri->ri_user_time = darwin_tv_abs(&ut, freq);
+	ri->ri_system_time = darwin_tv_abs(&st, freq);
+	ri->ri_pageins = ru.ru_majflt;
+	/* the start as mach_absolute_time() read it then */
+	timevalsub(&now, &start);
+	ri->ri_proc_start_abstime = cnt - MIN(cnt, darwin_tv_abs(&now, freq));
+	if (zombie)
+		ri->ri_proc_exit_abstime = cnt;
+	ri->ri_child_user_time = darwin_tv_abs(&cut, freq);
+	ri->ri_child_system_time = darwin_tv_abs(&cst, freq);
+	ri->ri_child_pageins = cru.ru_majflt;
+	ri->ri_lifetime_max_phys_footprint = (uint64_t)ru.ru_maxrss * 1024;
+	if (!zombie && (vm = vmspace_acquire_ref(p)) != NULL) {
+		ri->ri_resident_size = ptoa((uint64_t)vmspace_resident_count(vm));
+		ri->ri_phys_footprint = ri->ri_resident_size;
+		ri->ri_wired_size =
+		    ptoa((uint64_t)pmap_wired_count(vmspace_pmap(vm)));
+		vmspace_free(vm);
+	}
+	PRELE(p);
+	error = copyout(ri, ubuf, darwin_rusage_size[flavor]);
+	free(ri, M_TEMP);
+	return (error);
+}
+
 int
 darwin_procinfo(struct thread *td, void *argp)
 {
@@ -656,6 +845,8 @@ darwin_procinfo(struct thread *td, void *argp)
 	case D_CALL_DIRTYCONTROL:
 		return (darwin_dirtycontrol(td, darwin_apple_pid_in(td, pid),
 		    flavor, (uint32_t)arg));
+	case D_CALL_PIDRUSAGE:
+		return (darwin_pid_rusage(td, pid, flavor, ubuf));
 	default:
 		DARWIN_DPRINTF("pid %d: proc_info call %d pid %d flavor %d not "
 		    "supported\n", td->td_proc->p_pid, callnum, pid, flavor);

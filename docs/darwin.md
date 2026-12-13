@@ -65,14 +65,18 @@ and maps the region, at about 2 MB a process instead of the 80 MB each
 took mapping the cache itself. Set `compat.darwin.shared_region_drop` after
 replacing the cache on disk.
 
-Making the Apple root is manual for now, from the macOS 27.2.1 (26B131)
-recovery image: open the Recovery container (partition 6) with
-`tools/apfs-fuse`, copy out `arm64eBaseSystem.dmg` and extract it to
-`/compat/apple`; re-link its symbolic links from `readlink` (apfs-fuse
-reports their size as 0, so `tar` loses the targets); fill
-`System/Volumes/Data` from `System/Library/Templates/Data`; and mount
-`devfs` on `/compat/apple/dev`. Safari's own framework isn't in the
-recovery image; it will have to be copied from a booted macOS.
+The Apple root is the Mac's installed macOS 27.2.1 (26B131) system. In
+macOS, `darwin/apple/fetch-macos.sh` writes it as tarballs to the FAT32
+partition both systems mount (`/System`, `/usr` without `/usr/local`,
+`/bin`, `/sbin`, the OS and App cryptexes with the dyld shared cache,
+WebKit and Safari, and `Safari.app`). Unpacking them into `/compat/apple`
+is manual for now: the system at the root, the cryptexes under
+`System/Volumes/Preboot/Cryptexes`, `System/Volumes/Data` filled from
+`System/Library/Templates/Data`, and the root's links (`Library`,
+`private`, `Users`, ...) into the Data volume as macOS's firmlinks show
+them. The recovery image's BaseSystem was the first Apple root; launchd
+boots that one as a recovery environment, and it lacks Safari's
+frameworks, so it was replaced.
 
 Constants and structure layouts come from Apple's sources (xnu, dyld, Libc,
 libpthread, from apple-oss-distributions or Darling's copies), the macOS
@@ -142,9 +146,9 @@ a pass count. On the reference Mac every test passes:
 
 | Area | Tests |
 |---|---|
-| Mach IPC, threads, signals | `semtest` 41, `thrtest` 13, `sigtest` 10, `psynchtest` 7, `porttest` 44, `thractest` 25, `exctest` 10, `timertest` 18, `psemtest` 19 |
+| Mach IPC, threads, signals | `semtest` 41, `thrtest` 13, `sigtest` 10, `psynchtest` 7, `porttest` 60, `thractest` 25, `exctest` 10, `timertest` 18, `psemtest` 19 |
 | libdispatch, kqueue | `disptest` 7, `kqdeftest` 14, `kqporttest` 21, `kqusertest` 13, `kqwltest` 31 |
-| System calls | `sysctltest` 35, `ioctltest` 33, `fstest` 20, `proctest` 49, `socktest` 42, `spawntest` 15, `procinfotest` 25, `attrtest` 28, `galtest` 49, `bulktest` 19, `hosttest` 3 + 10 in a jail (`hostjail.sh`), `audittest` 9 (14 as root), `shmtest` 10, `sptest` 10 |
+| System calls | `sysctltest` 35, `ioctltest` 33, `fstest` 20, `proctest` 49, `socktest` 42, `spawntest` 15, `procinfotest` 31, `mactest` 11, `attrtest` 28, `galtest` 49, `bulktest` 19, `hosttest` 3 + 10 in a jail (`hostjail.sh`), `audittest` 9 (14 as root), `shmtest` 10, `sptest` 10 |
 | Foundation, networking | `foundtest` 10, `wltest` 13, `tlstest` 33, `httpstest` 3, `cstest` 20 |
 | GUI, input, audio, images | `guitest` 4, `inputtest` 7, `audiotest` 6, `imgtest` 7 |
 | Metal | `mtltest` 136 (compute, render, textures and views, indirect draws, indirect command buffers, scratch) |

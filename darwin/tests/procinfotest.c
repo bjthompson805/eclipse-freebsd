@@ -2,10 +2,12 @@
  * procinfotest: proc_info (xnu syscall 336) through libproc, as launchd uses
  * it for processes it did not start and for its jobs: pid lists, short and
  * full BSD info and unique ids for other processes (zombies too), the path,
- * dirty tracking, process control and proc_terminate.
+ * dirty tracking, process control and proc_terminate; coalition ids, exit
+ * reasons and proc_pid_rusage (Apple's launchd asks for each of its jobs).
  */
 #include <errno.h>
 #include <libproc.h>
+#include <mach/mach_time.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -38,6 +40,14 @@ struct proc_uniqidentifierinfo {
 	uint64_t	p_reserve3;
 	uint64_t	p_reserve4;
 };
+#define	PROC_PIDCOALITIONINFO		20
+struct proc_pidcoalitioninfo {
+	uint64_t	coalition_id[2];
+	uint64_t	reserved1;
+	uint64_t	reserved2;
+	uint64_t	reserved3;
+};
+#define	PROC_PIDEXITREASONBASICINFO	25
 
 static int passed, failed;
 
@@ -162,6 +172,63 @@ main(void)
 	errno = 0;
 	n = proc_pidinfo(child, PROC_PIDT_SHORTBSDINFO, 0, &sh, sizeof(sh));
 	expect(n <= 0 && errno == ESRCH, "and without: ESRCH");
+
+	/* coalitions, exit reasons, rusage_info: what launchd asks of a job */
+	{
+		struct proc_pidcoalitioninfo ci;
+		struct proc_exitreasonbasicinfo beri;
+		/* rusage_info_v6 is 464 bytes; the SDK's v5 is its prefix */
+		union {
+			struct rusage_info_v5 ri;
+			char	v6[464];
+		} me_ri, ch_ri;
+		uint64_t now;
+
+		memset(&ci, 0xff, sizeof(ci));
+		n = proc_pidinfo(me, PROC_PIDCOALITIONINFO, 0, &ci, sizeof(ci));
+		snprintf(msg, sizeof(msg), "PROC_PIDCOALITIONINFO: %llu, %llu",
+		    (unsigned long long)ci.coalition_id[0],
+		    (unsigned long long)ci.coalition_id[1]);
+		expect(n == sizeof(ci) && ci.coalition_id[0] == 1 &&
+		    ci.coalition_id[1] == 2 && ci.reserved1 == 0, msg);
+
+		errno = 0;
+		n = proc_pidinfo(child, PROC_PIDEXITREASONBASICINFO, 0, &beri,
+		    sizeof(beri));
+		expect(n <= 0 && errno == ENOENT,
+		    "EXITREASONBASICINFO of our zombie: ENOENT (no reason)");
+		errno = 0;
+		n = proc_pidinfo(getppid(), PROC_PIDEXITREASONBASICINFO, 0,
+		    &beri, sizeof(beri));
+		expect(n <= 0 && errno == EACCES,
+		    "EXITREASONBASICINFO of a non-child: EACCES");
+
+		memset(&me_ri, 0, sizeof(me_ri));
+		n = proc_pid_rusage(me, 6, (rusage_info_t *)&me_ri);
+		now = mach_absolute_time();
+		snprintf(msg, sizeof(msg), "proc_pid_rusage(us, v6): start %llu "
+		    "now %llu resident %llu", me_ri.ri.ri_proc_start_abstime,
+		    (unsigned long long)now, me_ri.ri.ri_resident_size);
+		expect(n == 0 && me_ri.ri.ri_proc_start_abstime != 0 &&
+		    me_ri.ri.ri_proc_start_abstime < now &&
+		    me_ri.ri.ri_proc_exit_abstime == 0 &&
+		    me_ri.ri.ri_resident_size > 0, msg);
+		memset(&ch_ri, 0, sizeof(ch_ri));
+		n = proc_pid_rusage(child, RUSAGE_INFO_V2,
+		    (rusage_info_t *)&ch_ri);
+		snprintf(msg, sizeof(msg), "proc_pid_rusage(zombie, v2): "
+		    "start %llu exit %llu", ch_ri.ri.ri_proc_start_abstime,
+		    ch_ri.ri.ri_proc_exit_abstime);
+		expect(n == 0 && ch_ri.ri.ri_proc_exit_abstime >
+		    ch_ri.ri.ri_proc_start_abstime &&
+		    ch_ri.ri.ri_proc_start_abstime >=
+		    me_ri.ri.ri_proc_start_abstime &&
+		    ch_ri.v6[200] == 0, msg);
+		errno = 0;
+		n = proc_pid_rusage(me, 7, (rusage_info_t *)&me_ri);
+		expect(n != 0 && errno == EINVAL, "proc_pid_rusage flavor 7: "
+		    "EINVAL");
+	}
 
 	/* waitid (173): look without reaping, then the plain wait */
 	{
