@@ -3,7 +3,9 @@
 arm64 macOS programs run natively on Eclipse FreeBSD: their own dyld and
 libSystem, built from Apple's open source, talk to the FreeBSD kernel
 through Darwin's system-call ABI. There is no Linux compatibility layer, no
-user-space kernel server and no virtual machine.
+user-space kernel server and no virtual machine. Apple's own closed
+userland can run too, as an optional second root (see
+[Two Darwin roots](#two-darwin-roots)).
 
 ## How it fits together
 
@@ -12,11 +14,42 @@ user-space kernel server and no virtual machine.
 | `mach.ko` | `freebsd/src/sys/compat/mach`, `sys/sys/mach`, `sys/modules/mach` | Mach IPC: ports, rights, messages, port sets, tasks and threads, the clock service and semaphores. From NextBSD (CMU/OSF Mach by way of NextBSD and ravynOS), made unloadable and extended for Darwin processes |
 | `darwin.ko` | `freebsd/src/sys/compat/darwin`, `sys/modules/darwin` | The Mach-O image activator (thin and universal, arm64 and arm64e), Darwin's arm64 syscall ABI (`svc #0x80`, the number in x16, BSD calls ≥ 0, Mach traps < 0), Darwin errno, the commpage, `/compat/darwin` as the root Darwin programs see, the kernel side of libpthread (`bsdthread_*`, `ulock`, psynch, workqueues, `kevent_qos`), signals and Mach exceptions, and translations where structures differ (termios, statfs, sockets, sysctl) |
 | Kernel hooks | `sys/arm64/arm64/trap.c`, `sys/kern/kern_event.c`, `sys/arm64/conf/GENERIC-MACH` | The `svc` immediate check, `EVFILT_MACHPORT`, `SV_ABI_DARWIN` |
-| Apple's userland | `darwin/darling` | dyld, libSystem, Libc, libmalloc, libdispatch, objc4, CoreFoundation, launchd, built by Darling's build system with `DARLING_NATIVE_KERNEL` |
+| Darling's userland (Apple's open source) | `darwin/darling` | dyld, libSystem, Libc, libmalloc, libdispatch, objc4, CoreFoundation, launchd, built by Darling's build system with `DARLING_NATIVE_KERNEL` |
 | Frameworks | `darwin/darling` | Foundation, AppKit (Cocotron, with windows and input through any Wayland compositor; tested on Hyprland), CoreAudio (through PulseAudio), IOKit, Security (keychain, TLS), CFNetwork, ImageIO |
 | Host libraries | built by `darling/src/native/macho/build-native-libs.sh` | Wayland, X11, cairo, freetype, fontconfig, PulseAudio, ffmpeg and others, built from their sources as Mach-O dylibs in `/compat/darwin/usr/lib/native` |
 | Metal | `darwin/darling/src/external/metal`, `graphics/mesa/src/asahi/metal`, `graphics/mesa/src/compiler/air` | Darling's Metal.framework over Indium on AGX: Apple's shader IR (AIR, LLVM bitcode in `.metallib` files) goes through `air2nir` into NIR, then Mesa's AGX compiler; commands go to `agxdrm` like Honeykrisp's |
 | OpenGL | `darwin/metal/mesa-darwin-gl.sh` | Mesa's asahi GL driver and EGL as Mach-O, under Darling's OpenGL.framework |
+
+## Two Darwin roots
+
+Darwin programs run against one of two userlands, each in its own root.
+They can't be mixed: each has its own dyld, libSystem and frameworks at the
+same paths, and a program loads only its own root's.
+
+| | `/compat/darwin`: Darling's userland | `/compat/macos`: Apple's userland |
+|---|---|---|
+| What it is | Built here from source (`darwin/build.sh`): Apple's open-source pieces (dyld, libSystem, CoreFoundation, launchd) and Darling's reimplementations of the closed frameworks (Foundation, AppKit, Metal over AGX) | Apple's own binaries: the real dyld and the arm64e dyld shared cache (WebKit, AppKit, SkyLight, Foundation), with Apple's command-line tools and daemons |
+| Where it comes from | This repository | The user's own Mac: the macOS recovery image on its Recovery partition, read with `tools/apfs-fuse` |
+| Ships with the project | Yes: the base every install has | No: Apple's binaries can't be redistributed. An optional extra, made on each machine from that machine's own recovery image |
+| ABI | arm64 | arm64e (pointer authentication) |
+| How programs see it | `darwin.ko`'s emulation path (`compat.darwin.emul_path`, as the Linuxulator's `/compat/linux`): any Mach-O finds its libraries there, no chroot | A chroot: `sudo env DYLD_SHARED_REGION=private chroot -u $USER /compat/macos /usr/bin/sw_vers` |
+| launchd | Darling's (launchd-842), started by the `darwin` service | None yet: Apple's launchd runs only as pid 1 (see [future.md](future.md)) |
+| What runs | Everything in this document: the tests, the GUI frameworks, Metal, OpenGL | Toward Safari: so far Apple's shell tools (`ls`, `find`, `date`) and CoreFoundation tools (`sw_vers`, `plutil`); nothing that needs Apple's daemons |
+
+Darling's root can't run Safari: Apple's closed frameworks need Apple's
+exact libSystem, objc runtime and shared cache, which Darling reimplements
+only in part. Apple's root can't replace Darling's: it can't ship, and
+Apple's Metal and graphics drive Apple's GPU kernel driver, which doesn't
+exist here (Darling's Metal goes through `agxdrm`).
+
+Making the macOS root is manual for now, from the macOS 27.2.1 (26B131)
+recovery image: open the Recovery container (partition 6) with
+`tools/apfs-fuse`, copy out `arm64eBaseSystem.dmg` and extract it to
+`/compat/macos`; re-link its symbolic links from `readlink` (apfs-fuse
+reports their size as 0, so `tar` loses the targets); fill
+`System/Volumes/Data` from `System/Library/Templates/Data`; and mount
+`devfs` on `/compat/macos/dev`. Safari's own framework isn't in the
+recovery image; it will have to be copied from a booted macOS.
 
 Constants and structure layouts come from Apple's sources (xnu, dyld, Libc,
 libpthread, from apple-oss-distributions or Darling's copies), the macOS
