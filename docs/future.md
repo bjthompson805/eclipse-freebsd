@@ -84,15 +84,16 @@ Kernel and system-call work, as programs need it:
   per-process PAC keys, Top Byte Ignore for Darwin processes), and Apple's
   real dyld with the macOS 27.2.1 recovery image's shared cache, mapped
   privately (`DYLD_SHARED_REGION=private`), runs Apple's `/bin/echo`,
-  `uname` and `date` in a chroot at `/compat/macos` (Mach vouchers are in
-  `mach.ko`'s `mach_voucher.c`). `ls` works but reports `getattrlistbulk`'s
-  ENOTSUP. CoreFoundation programs (`sw_vers`, `plutil`) stopped in
-  libdispatch's start for want of the kevent workqueue and workloops;
-  `darwin.ko` now has both (`darwin_kqwl.c`, `kevent_id`, `kqwltest`), on a
-  kernel with the `EVFILT_DARWINKQ` filter slot (`sys/event.h`). That
-  kernel and `kqwltest` have not run on the Mac yet. Toward Safari after
-  that: the shared region calls (294, 536)
-  and `map_with_linking_np` (550), `getattrlistbulk`,
+  `uname`, `date`, `ls` and `find` in a chroot at `/compat/macos` (Mach
+  vouchers are in `mach.ko`'s `mach_voucher.c`; `getattrlistbulk`, which
+  Libc's fts uses, is `bulktest`'s). CoreFoundation programs (`sw_vers`,
+  `plutil`) run too: libdispatch has the kevent workqueue and workloops
+  (`darwin_kqwl.c`, `kevent_id`, `kqwltest`) on a kernel with the
+  `EVFILT_DARWINKQ` filter slot (`sys/event.h`), and the thread entry
+  points arm64e libpthread registers have their PAC stripped. They still
+  log xzm's deferred reclamation buffer (MIG 16081) and libdispatch's
+  `EVFILT_MEMORYSTATUS` refusal. Toward Safari: Foundation and HTTPS, the
+  shared region calls (294, 536) and `map_with_linking_np` (550),
   Sandbox's `__mac_syscall`s, the newer `mach_vm` routines (4820 and up),
   memory-entry objects in `mach_vm_map`, then Apple's launchd and XPC.
 - The generated `mach_vm` MIG stubs (protect, inherit, remap,

@@ -892,19 +892,6 @@ darwin_csrctl(struct thread *td __unused, void *args __unused)
 	return (EPERM);
 }
 
-/*
- * getattrlistbulk(dirfd, alist, buf, size, options): not supported yet
- * (getattrlist, fgetattrlist and getattrlistat are in darwin_getattr.c).
- * ENOTSUP is what Libc's callers handle: fts (ls, rm, find) falls back to
- * readdir() when the first getattrlistbulk fails. (xnu itself answers it
- * on every file system.)
- */
-int
-darwin_getattrlistbulk(struct thread *td __unused, void *args __unused)
-{
-
-	return (ENOTSUP);
-}
 
 /*
  * mremap_encrypted(addr, len, cryptid, cputype, cpusubtype): as xnu, cryptid 0

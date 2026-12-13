@@ -1,10 +1,11 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * getattrlist (220), fgetattrlist (228) and getattrlistat (476), as xnu
- * answers them (xnu-12377 bsd/vfs/vfs_attrlist.c: getattrlist_internal,
- * vfs_attr_pack_internal, attr_pack_common/_dir/_file/_common_extended,
- * getvolattrlist).
+ * getattrlist (220), fgetattrlist (228), getattrlistat (476) and
+ * getattrlistbulk (461), as xnu answers them (xnu-12377
+ * bsd/vfs/vfs_attrlist.c: getattrlist_internal, vfs_attr_pack_internal,
+ * attr_pack_common/_dir/_file/_common_extended, getvolattrlist,
+ * getattrlistbulk and readdirattr).
  *
  * The buffer: a uint32_t length, then the attribute_set_t of what was
  * returned when ATTR_CMN_RETURNED_ATTRS is asked for, then the fixed-size
@@ -80,6 +81,7 @@ static MALLOC_DEFINE(M_DARWIN_GA, "darwin_getattr", "Darwin getattrlist");
 #define	D_FSOPT_NOFOLLOW		0x00000001
 #define	D_FSOPT_PACK_INVAL_ATTRS	0x00000008
 #define	D_FSOPT_ATTR_CMN_EXTENDED	0x00000020
+#define	D_FSOPT_LIST_SNAPSHOT		0x00000040	/* attr_private.h */
 #define	D_FSOPT_NOFOLLOW_ANY		0x00000800
 #define	D_FSOPT_RESOLVE_BENEATH		0x00001000
 
@@ -115,6 +117,7 @@ static MALLOC_DEFINE(M_DARWIN_GA, "darwin_getattr", "Darwin getattrlist");
 #define	D_ATTR_CMN_ERROR		0x20000000
 #define	D_ATTR_CMN_DATA_PROTECT_FLAGS	0x40000000
 #define	D_ATTR_CMN_RETURNED_ATTRS	0x80000000
+#define	D_ATTR_BULK_REQUIRED	(D_ATTR_CMN_NAME | D_ATTR_CMN_RETURNED_ATTRS)
 /* xnu's getvolattrlist_common_tab, and what it refuses without RETURNED_ATTRS */
 #define	D_ATTR_CMN_VOL_TAB		0xA7E7FFFF
 #define	D_ATTR_CMN_VOL_INVALID		(D_ATTR_CMN_EXTENDED_SECURITY | \
@@ -549,7 +552,8 @@ gi_lastname(const char *path, char *buf, size_t size)
 
 /*
  * What needs the vnode unlocked (and referenced): its name and parent
- * (vn_vptocnp), its paths.
+ * (vn_vptocnp), its paths.  A name or parent already set (getattrlistbulk:
+ * the directory entry's) is kept.
  */
 static int
 gi_unlocked(struct ginfo *gi, struct vnode *vp, struct thread *td)
@@ -559,9 +563,10 @@ gi_unlocked(struct ginfo *gi, struct vnode *vp, struct thread *td)
 	size_t len;
 	char *gpath, *gfree;
 	const char *mnt;
+	bool want_name = (gi->req[G_CMN] & D_ATTR_CMN_NAME) && gi->name == NULL;
 	int error;
 
-	if (gi->req[G_CMN] & D_ATTR_CMN_NAME) {
+	if (want_name) {
 		if ((vp->v_vflag & VV_ROOT) != 0) {
 			gi_lastname(darwin_path_view(
 			    vp->v_mount->mnt_stat.f_mntonname), gi->namebuf,
@@ -571,11 +576,13 @@ gi_unlocked(struct ginfo *gi, struct vnode *vp, struct thread *td)
 			gi->name = "";
 		}
 	}
-	if ((vp->v_vflag & VV_ROOT) != 0) {
+	if (gi->parent_ok) {
+		/* given */
+	} else if ((vp->v_vflag & VV_ROOT) != 0) {
 		gi->parentid = 1;	/* APFS and HFS's root parent */
 		gi->parent_ok = true;
-	} else if (gi->req[G_CMN] & (D_ATTR_CMN_NAME | D_ATTR_CMN_PAROBJID |
-	    D_ATTR_CMN_PARENTID)) {
+	} else if (want_name || (gi->req[G_CMN] & (D_ATTR_CMN_PAROBJID |
+	    D_ATTR_CMN_PARENTID))) {
 		/* vn_vptocnp consumes a reference and returns the parent's */
 		len = sizeof(gi->namebuf) - 1;
 		dvp = vp;
@@ -585,7 +592,8 @@ gi_unlocked(struct ginfo *gi, struct vnode *vp, struct thread *td)
 
 			memmove(gi->namebuf, gi->namebuf + len, nlen);
 			gi->namebuf[nlen] = '\0';
-			gi->name = gi->namebuf;
+			if (want_name)
+				gi->name = gi->namebuf;
 			vn_lock(dvp, LK_SHARED | LK_RETRY);
 			if (VOP_GETATTR(dvp, &dva, td->td_ucred) == 0) {
 				gi->parentid = dva.va_fileid;
@@ -1077,16 +1085,43 @@ gi_validate(const struct d_galist *al, uint64_t options,
 	return (0);
 }
 
+/* A request for the (validated) attribute list al. */
+static struct ginfo *
+gi_alloc(const struct d_galist *al, uint64_t options)
+{
+	struct ginfo *gi;
+	int i;
+
+	gi = malloc(sizeof(*gi), M_DARWIN_GA, M_WAITOK | M_ZERO);
+	for (i = 0; i < G_COUNT; i++)
+		gi->req[i] = al->attrs[i];
+	if ((options & D_FSOPT_ATTR_CMN_EXTENDED) == 0)
+		gi->req[G_FORK] = 0;
+	gi->volume = gi->req[G_VOL] != 0;
+	return (gi);
+}
+
+static void
+gi_free(struct ginfo *gi)
+{
+
+	if (gi->pathfree != NULL)
+		free(gi->pathfree, M_TEMP);
+	if (gi->relfree != NULL)
+		free(gi->relfree, M_TEMP);
+	free(gi->sf, M_DARWIN_GA);
+	free(gi, M_DARWIN_GA);
+}
+
 /*
- * getattrlist on a referenced, unlocked vnode, which is released here: the
- * attribute list and the result buffer are the caller's.
+ * Gather and pack vp's attributes (vp referenced and unlocked, and kept):
+ * the whole result -- its length, the returned set, the values -- in a new
+ * buffer, *bufp, of *totalp bytes.
  */
 static int
-darwin_getattrlist_vp(struct thread *td, struct vnode *vp,
-    const void *ualist, void *ubuf, size_t bufsize, uint64_t options)
+gi_build(struct thread *td, struct vnode *vp, struct ginfo *gi,
+    uint64_t options, char **bufp, size_t *totalp)
 {
-	struct d_galist al;
-	struct ginfo *gi;
 	struct gab ab;
 	struct vnode *rvp = NULL;
 	size_t total = 0, hdr;
@@ -1094,22 +1129,9 @@ darwin_getattrlist_vp(struct thread *td, struct vnode *vp,
 	bool return_valid;
 	int i, error;
 
-	gi = malloc(sizeof(*gi), M_DARWIN_GA, M_WAITOK | M_ZERO);
+	*bufp = NULL;
 	ab.base = NULL;
-	if (bufsize < sizeof(uint32_t)) {
-		error = ERANGE;
-		goto out;
-	}
-	if ((error = copyin(ualist, &al, sizeof(al))) != 0)
-		goto out;
-	if ((error = gi_validate(&al, options, vp->v_type)) != 0)
-		goto out;
-	for (i = 0; i < G_COUNT; i++)
-		gi->req[i] = al.attrs[i];
-	if (!use_fork)
-		gi->req[G_FORK] = 0;
 	return_valid = (gi->req[G_CMN] & D_ATTR_CMN_RETURNED_ATTRS) != 0;
-	gi->volume = gi->req[G_VOL] != 0;
 	gi->mp = vp->v_mount;
 	if (gi->mp == NULL) {
 		error = EBADF;
@@ -1187,18 +1209,47 @@ darwin_getattrlist_vp(struct thread *td, struct vnode *vp,
 		memcpy(ab.base + sizeof(uint32_t), ab.actual,
 		    sizeof(ab.actual));
 	}
-	error = copyout(ab.base, ubuf, MIN(bufsize, total));
+	*bufp = ab.base;
+	*totalp = total;
+	ab.base = NULL;
 out:
 	if (rvp != NULL)
 		vrele(rvp);
-	vrele(vp);
 	free(ab.base, M_DARWIN_GA);
-	if (gi->pathfree != NULL)
-		free(gi->pathfree, M_TEMP);
-	if (gi->relfree != NULL)
-		free(gi->relfree, M_TEMP);
-	free(gi->sf, M_DARWIN_GA);
-	free(gi, M_DARWIN_GA);
+	return (error);
+}
+
+/*
+ * getattrlist on a referenced, unlocked vnode, which is released here: the
+ * attribute list and the result buffer are the caller's.
+ */
+static int
+darwin_getattrlist_vp(struct thread *td, struct vnode *vp,
+    const void *ualist, void *ubuf, size_t bufsize, uint64_t options)
+{
+	struct d_galist al;
+	struct ginfo *gi;
+	char *buf;
+	size_t total;
+	int error;
+
+	if (bufsize < sizeof(uint32_t)) {
+		error = ERANGE;
+		goto out;
+	}
+	if ((error = copyin(ualist, &al, sizeof(al))) != 0)
+		goto out;
+	if ((error = gi_validate(&al, options, vp->v_type)) != 0)
+		goto out;
+	gi = gi_alloc(&al, options);
+	error = gi_build(td, vp, gi, options, &buf, &total);
+	gi_free(gi);
+	if (error == 0) {
+		error = copyout(buf, ubuf, MIN(bufsize, total));
+		free(buf, M_DARWIN_GA);
+	}
+out:
+	vrele(vp);
 	return (error);
 }
 
@@ -1261,4 +1312,255 @@ darwin_fgetattrlist(struct thread *td, void *argp)
 	fdrop(fp, td);
 	return (darwin_getattrlist_vp(td, vp, (const void *)a[1],
 	    (void *)a[2], (size_t)a[3], (uint64_t)a[4]));
+}
+
+/* ---- getattrlistbulk ---- */
+
+/*
+ * xnu's get_error_attributes: an entry whose attributes couldn't be had
+ * still gives its name, and its error if ATTR_CMN_ERROR was asked for.
+ * (Under FSOPT_PACK_INVAL_ATTRS xnu also leaves zeroed room for the other
+ * attributes asked for; not here.)  A new buffer, as gi_build's.
+ */
+static void
+gb_error_entry(const char *name, bool want_error, int error, char **bufp,
+    size_t *totalp)
+{
+	struct d_gattrref ar;
+	uint32_t actual[G_COUNT] = { D_ATTR_CMN_RETURNED_ATTRS |
+	    D_ATTR_CMN_NAME };
+	size_t fixed, namelen = strlen(name) + 1, total;
+	uint32_t e;
+	char *b;
+
+	fixed = sizeof(uint32_t) + sizeof(actual) + sizeof(ar) +
+	    (want_error ? sizeof(e) : 0);
+	total = fixed + roundup2(namelen, 4);
+	b = malloc(total, M_DARWIN_GA, M_WAITOK | M_ZERO);
+	*(uint32_t *)b = (uint32_t)total;
+	fixed = sizeof(uint32_t) + sizeof(actual);
+	if (want_error) {
+		actual[G_CMN] |= D_ATTR_CMN_ERROR;
+		e = (uint32_t)darwin_errno(error);
+		memcpy(b + fixed, &e, sizeof(e));
+		fixed += sizeof(e);
+	}
+	ar.attr_dataoffset = (int32_t)sizeof(ar);	/* right after it */
+	ar.attr_length = (uint32_t)namelen;
+	memcpy(b + fixed, &ar, sizeof(ar));
+	memcpy(b + fixed + sizeof(ar), name, namelen);
+	memcpy(b + sizeof(uint32_t), actual, sizeof(actual));
+	*bufp = b;
+	*totalp = total;
+}
+
+/*
+ * One entry of a directory being listed: dvp's child name, looked up as
+ * xnu's readdirattr does (not following a symlink, not crossing into a
+ * file system mounted on it), its attributes packed with the entry's name
+ * and dvp as its parent.  An entry that can't be looked up is skipped
+ * (*bufp NULL); one whose attributes can't be had is an error entry.
+ */
+static void
+gb_entry(struct thread *td, struct vnode *dvp, uint64_t dvp_id,
+    const char *name, const struct d_galist *al, uint64_t options,
+    char **bufp, size_t *totalp)
+{
+	struct nameidata nd;
+	struct ginfo *gi;
+	struct vnode *vp;
+	int error;
+
+	*bufp = NULL;
+	NDINIT_ATVP(&nd, LOOKUP, NOFOLLOW | NOCROSSMOUNT, UIO_SYSSPACE, name,
+	    dvp);
+	if (namei(&nd) != 0)
+		return;
+	NDFREE_PNBUF(&nd);
+	vp = nd.ni_vp;
+	gi = gi_alloc(al, options);
+	gi->name = name;
+	gi->parentid = dvp_id;
+	gi->parent_ok = true;
+	/* what the object type doesn't have isn't asked for (gi_build) */
+	error = gi_build(td, vp, gi, options, bufp, totalp);
+	gi_free(gi);
+	vrele(vp);
+	if (error != 0)
+		gb_error_entry(name, (al->attrs[G_CMN] & D_ATTR_CMN_ERROR) != 0,
+		    error, bufp, totalp);
+}
+
+/* xnu's: the length, the returned set and the name's reference */
+#define	D_GB_MIN_BUF	(sizeof(uint32_t) + G_COUNT * sizeof(uint32_t) + \
+	sizeof(struct d_gattrref))
+#define	D_GB_READ_SIZE	8192
+/* what LIST_DIRECTORY alone allows (xnu's LIST_DIR_ATTRS); the rest: SEARCH */
+#define	D_GB_LIST_ATTRS	(D_ATTR_CMN_NAME | D_ATTR_CMN_OBJTYPE | \
+	D_ATTR_CMN_FILEID | D_ATTR_CMN_RETURNED_ATTRS | D_ATTR_CMN_ERROR)
+
+/*
+ * getattrlistbulk(dirfd, alist, buf, size, options) (461), as xnu's
+ * getattrlistbulk with its readdirattr fallback: the directory's entries
+ * from the descriptor's offset, without . and .., each one's getattrlist
+ * result (FSOPT_ATTR_CMN_EXTENDED always) padded to 8 bytes, as many as
+ * fit; the count, 0 at the end, ERANGE if not even one fits.
+ *
+ * xnu keeps the place in a per-descriptor cache of entries; here it is the
+ * descriptor's offset (lseek to 0 starts over, as there): after a buffer
+ * fills, the offset of the next entry (d_off, which ZFS, UFS, tmpfs, devfs
+ * and the others give).  A file system that gives none resumes after the
+ * entries VOP_READDIR returned with it, skipping what didn't fit.  Not
+ * done: FSOPT_LIST_SNAPSHOT (ENOTSUP).
+ */
+int
+darwin_getattrlistbulk(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	char *ubuf = (char *)a[2];
+	size_t bufsize = (size_t)a[3], used = 0, total, entlen, left;
+	uint64_t options = (uint64_t)a[4] | D_FSOPT_ATTR_CMN_EXTENDED;
+	static const char zero[8];
+	struct d_galist al;
+	struct file *fp;
+	struct vnode *dvp;
+	struct vattr dva;
+	struct dirent *dp;
+	struct iovec iov;
+	struct uio uio;
+	off_t off, resume, next;
+	char *dbuf = NULL, *ent;
+	int count = 0, eof = 0, len = 0, pos = 0, acc, error;
+
+	if ((error = copyin((void *)a[1], &al, sizeof(al))) != 0)
+		return (error);
+	if (al.bitmapcount != D_ATTR_BIT_MAP_COUNT || al.attrs[G_VOL] != 0 ||
+	    (al.attrs[G_CMN] & D_ATTR_BULK_REQUIRED) != D_ATTR_BULK_REQUIRED)
+		return (EINVAL);
+	/* entries of either type: both tables */
+	if ((error = gi_validate(&al, options, VDIR)) != 0 ||
+	    (error = gi_validate(&al, options, VREG)) != 0)
+		return (error);
+	error = getvnode(td, (int)a[0], &cap_read_rights, &fp);
+	if (error != 0)
+		return (error);
+	if ((fp->f_flag & FREAD) == 0) {
+		fdrop(fp, td);
+		return (EBADF);
+	}
+	dvp = fp->f_vnode;
+	off = foffset_lock(fp, 0);
+	resume = off;
+
+	vn_lock(dvp, LK_SHARED | LK_RETRY);
+	if (dvp->v_type != VDIR)
+		error = dvp->v_type == VBAD ? EBADF : ENOTDIR;
+	else if (options & D_FSOPT_LIST_SNAPSHOT)
+		error = ENOTSUP;
+	else {
+		acc = VREAD;
+		if ((al.attrs[G_CMN] & ~D_GB_LIST_ATTRS) ||
+		    al.attrs[G_FILE] || al.attrs[G_DIR])
+			acc |= VEXEC;
+		error = VOP_ACCESS(dvp, acc, td->td_ucred, td);
+		if (error == 0)
+			error = VOP_GETATTR(dvp, &dva, td->td_ucred);
+	}
+	VOP_UNLOCK(dvp);
+	if (error != 0)
+		goto out;
+
+	dbuf = malloc(D_GB_READ_SIZE, M_DARWIN_GA, M_WAITOK);
+	while (bufsize - used > D_GB_MIN_BUF) {
+		if (pos >= len) {
+			/* the next run of entries, from where the last ended */
+			if (eof)
+				break;
+			iov.iov_base = dbuf;
+			iov.iov_len = D_GB_READ_SIZE;
+			uio.uio_iov = &iov;
+			uio.uio_iovcnt = 1;
+			uio.uio_offset = off;
+			uio.uio_resid = D_GB_READ_SIZE;
+			uio.uio_segflg = UIO_SYSSPACE;
+			uio.uio_rw = UIO_READ;
+			uio.uio_td = td;
+			vn_lock(dvp, LK_SHARED | LK_RETRY);
+			if (VN_IS_DOOMED(dvp))
+				error = EBADF;
+			else
+				error = VOP_READDIR(dvp, &uio, fp->f_cred, &eof,
+				    NULL, NULL);
+			VOP_UNLOCK(dvp);
+			if (error != 0)
+				break;
+			len = D_GB_READ_SIZE - uio.uio_resid;
+			pos = 0;
+			off = uio.uio_offset;
+			if (len == 0) {
+				eof = 1;
+				resume = off;
+				break;
+			}
+		}
+		dp = (struct dirent *)(dbuf + pos);
+		if (dp->d_reclen == 0 || pos + dp->d_reclen > len) {
+			pos = len;		/* malformed: the run's end */
+			resume = off;
+			continue;
+		}
+		/* where the entry after this one starts */
+		next = pos + dp->d_reclen == len || dp->d_off == 0 ? off :
+		    dp->d_off;
+		if (dp->d_fileno == 0 || dp->d_type == DT_WHT ||
+		    dp->d_namlen == 0 || (dp->d_name[0] == '.' &&
+		    (dp->d_namlen == 1 || (dp->d_namlen == 2 &&
+		    dp->d_name[1] == '.')))) {
+			pos += dp->d_reclen;
+			resume = next;
+			continue;
+		}
+		gb_entry(td, dvp, dva.va_fileid, dp->d_name, &al, options,
+		    &ent, &total);
+		if (ent == NULL) {		/* gone meanwhile: skipped */
+			pos += dp->d_reclen;
+			resume = next;
+			continue;
+		}
+		left = bufsize - used;
+		if (total > left) {
+			free(ent, M_DARWIN_GA);
+			break;			/* for the next call */
+		}
+		/* padded to 8, if that fits; if not, the last entry */
+		entlen = roundup2(total, 8);
+		if (entlen > left)
+			entlen = total;
+		*(uint32_t *)ent = (uint32_t)entlen;
+		error = copyout(ent, ubuf + used, total);
+		if (error == 0 && entlen > total)
+			error = copyout(zero, ubuf + used + total,
+			    entlen - total);
+		free(ent, M_DARWIN_GA);
+		if (error != 0)
+			break;
+		used += entlen;
+		count++;
+		pos += dp->d_reclen;
+		resume = next;
+		if (entlen == total && total % 8 != 0)
+			break;
+	}
+	/* xnu: entries returned make the call a success */
+	if (count > 0)
+		error = 0;
+	else if (error == 0 && !(eof && pos >= len))
+		error = ERANGE;		/* not at the end: none fit */
+out:
+	foffset_unlock(fp, resume, 0);
+	fdrop(fp, td);
+	free(dbuf, M_DARWIN_GA);
+	if (error == 0)
+		td->td_retval[0] = count;
+	return (error);
 }

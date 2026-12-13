@@ -87,8 +87,8 @@ a pass count. On the reference Mac every test passes:
 | Area | Tests |
 |---|---|
 | Mach IPC, threads, signals | `semtest` 41, `thrtest` 13, `sigtest` 10, `psynchtest` 7, `porttest` 44, `thractest` 25, `exctest` 10, `timertest` 18, `psemtest` 19 |
-| libdispatch, kqueue | `disptest` 7, `kqdeftest` 14, `kqporttest` 21, `kqusertest` 13 |
-| System calls | `sysctltest` 35, `ioctltest` 33, `fstest` 20, `proctest` 49, `socktest` 42, `spawntest` 15, `procinfotest` 25, `attrtest` 28, `galtest` 49, `audittest` 9 (14 as root), `shmtest` 10, `sptest` 10 |
+| libdispatch, kqueue | `disptest` 7, `kqdeftest` 14, `kqporttest` 21, `kqusertest` 13, `kqwltest` 31 |
+| System calls | `sysctltest` 35, `ioctltest` 33, `fstest` 20, `proctest` 49, `socktest` 42, `spawntest` 15, `procinfotest` 25, `attrtest` 28, `galtest` 49, `bulktest` 19, `audittest` 9 (14 as root), `shmtest` 10, `sptest` 10 |
 | Foundation, networking | `foundtest` 10, `wltest` 13, `tlstest` 33, `httpstest` 3, `cstest` 20 |
 | GUI, input, audio, images | `guitest` 4, `inputtest` 7, `audiotest` 6, `imgtest` 7 |
 | Metal | `mtltest` 136 (compute, render, textures and views, indirect draws, indirect command buffers, scratch) |
