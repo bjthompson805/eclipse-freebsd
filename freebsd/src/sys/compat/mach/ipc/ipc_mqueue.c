@@ -717,6 +717,17 @@ ipc_mqueue_copyin(
 
 	bits = entry->ie_bits;
 	object = entry->ie_object;
+	/*
+	 * Only a receive right or a port set can be received from, as xnu
+	 * checks before anything else.  The reference was taken first here,
+	 * and a dead name or a send right without an object (ie_object NULL)
+	 * panicked the kernel in io_reference (2026-12-12, Apple's launchd).
+	 */
+	if ((bits & (MACH_PORT_TYPE_RECEIVE | MACH_PORT_TYPE_PORT_SET)) == 0 ||
+	    object == IO_NULL) {
+		mr = MACH_RCV_INVALID_NAME;
+		goto error;
+	}
 	ipc_object_reference(object);
 
 	if (bits & MACH_PORT_TYPE_RECEIVE) {
@@ -742,10 +753,6 @@ ipc_mqueue_copyin(
 		assert(pset->ips_local_name == name);
 #endif
 		is_read_unlock(space);
-	} else {
-		ipc_object_release(object);
-		mr = MACH_RCV_INVALID_NAME;
-		goto error;
 	}
 
 	/*
@@ -1124,6 +1131,27 @@ rx_done:
 	mr = ipc_mqueue_finish_receive(kmsgp, port, option, max_size);
 
 	LAUNCHD_TRACE("receive finish_receive returned mr=%d", mr);
+
+	/*
+	 * A message handed to this thread (ipc_mqueue_run) that its buffer
+	 * can't hold, with MACH_RCV_LARGE: back at the head of the port's
+	 * queue, unreceived, and its size in ith_msize, as
+	 * ipc_mqueue_post_on_thread() does for one found queued (xnu checks
+	 * before the handoff).  The caller asks again with a larger buffer;
+	 * without this the message was lost and the caller waited forever
+	 * (libxpc's xpcproxy, waiting for launchd's reply).
+	 */
+	if (mr == MACH_RCV_TOO_LARGE && (option & MACH_RCV_LARGE) &&
+	    *kmsgp != IKM_NULL && ip_active(port)) {
+		kmsg = *kmsgp;
+		self->ith_msize = ipc_kmsg_copyout_size(kmsg, thread_map(self));
+		self->ith_receiver_name = port->ip_receiver_name;
+		ipc_kmsg_enqueue_macro(&port->ip_messages.imq_messages, kmsg);
+		port->ip_messages.imq_messages.ikmq_base = kmsg;
+		port->ip_msgcount++;
+		port->ip_seqno--;
+		*kmsgp = IKM_NULL;
+	}
 
 	io_unlock(self->ith_object);
 	io_release(self->ith_object);

@@ -514,6 +514,20 @@ mach_msg_receive(
 		 * the moment its first message arrives.)
 		 */
 		if (mr == MACH_RCV_TOO_LARGE && (option & MACH_RCV_LARGE)) {
+			/*
+			 * The size it needs in the caller's msgh_size (and
+			 * the port's name with MACH_RCV_LARGE_IDENTITY), as
+			 * mach_msg_receive_results_error() and xnu do.
+			 */
+			if ((option & MACH_RCV_LARGE_IDENTITY) &&
+			    copyout(&self->ith_receiver_name,
+			    (char *)msg + offsetof(mach_msg_header_t,
+			    msgh_local_port), sizeof(mach_port_name_t)) != 0)
+				mr = MACH_RCV_INVALID_DATA;
+			if (copyout(&self->ith_msize, (char *)msg +
+			    offsetof(mach_msg_header_t, msgh_size),
+			    sizeof(mach_msg_size_t)) != 0)
+				mr = MACH_RCV_INVALID_DATA;
 			FREE_SCATTER_LIST(slist, slist_size, slist_rt);
 			return mr;
 		}
