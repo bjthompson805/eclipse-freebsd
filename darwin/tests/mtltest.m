@@ -17,6 +17,7 @@
  */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -26,13 +27,17 @@ static NSString *
 metal_run_dir(void)
 {
 	const char *e = getenv("METAL_RUN_DIR");
+	NSString *dir = [[NSProcessInfo processInfo].arguments[0]
+	    stringByDeletingLastPathComponent];
+	char path[PATH_MAX], real[PATH_MAX];
 
 	if (e != NULL)
 		return @(e);
-	return [[[[NSProcessInfo processInfo].arguments[0]
-	    stringByDeletingLastPathComponent]
-	    stringByAppendingPathComponent: @"../../obj/metal-run"]
-	    stringByStandardizingPath];
+	/* realpath, not stringByStandardizingPath: that drops the ".." of
+	 * "./../../obj" (a test run as ./mtltest) */
+	snprintf(path, sizeof(path), "%s/../../obj/metal-run",
+	    dir.length > 0 ? dir.fileSystemRepresentation : ".");
+	return @(realpath(path, real) != NULL ? real : path);
 }
 
 #define N 256
