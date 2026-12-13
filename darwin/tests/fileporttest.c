@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/event.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"	/* syscall */
@@ -128,6 +129,69 @@ main(void)
 	usleep(100000);		/* the no-senders notification */
 	n = read(p[0], buf, sizeof(buf));
 	expect(n == 0, "all gone: the reader sees EOF");
+	close(p[0]);
+
+	/*
+	 * A fileport in a message that is never received: destroying the
+	 * port destroys the message, and its send right with it.
+	 */
+	{
+		mach_port_t q;
+		struct {
+			mach_msg_header_t h;
+			mach_msg_body_t b;
+			mach_msg_port_descriptor_t p;
+		} sm;
+
+		pipe(p);
+		makeport(p[1], &name);
+		close(p[1]);
+		mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &q);
+		mach_port_insert_right(mach_task_self(), q, q,
+		    MACH_MSG_TYPE_MAKE_SEND);
+		memset(&sm, 0, sizeof(sm));
+		sm.h.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0) |
+		    MACH_MSGH_BITS_COMPLEX;
+		sm.h.msgh_size = sizeof(sm);
+		sm.h.msgh_remote_port = q;
+		sm.b.msgh_descriptor_count = 1;
+		sm.p.name = name;
+		sm.p.disposition = MACH_MSG_TYPE_MOVE_SEND;
+		sm.p.type = MACH_MSG_PORT_DESCRIPTOR;
+		expect(mach_msg(&sm.h, MACH_SEND_MSG, sizeof(sm), 0,
+		    MACH_PORT_NULL, 0, MACH_PORT_NULL) == 0,
+		    "a fileport sent, never received");
+		mach_port_mod_refs(mach_task_self(), q, MACH_PORT_RIGHT_RECEIVE,
+		    -1);
+		mach_port_deallocate(mach_task_self(), q);
+		usleep(100000);
+		n = read(p[0], buf, sizeof(buf));
+		expect(n == 0, "its port destroyed: the reader sees EOF");
+		close(p[0]);
+	}
+
+	/* A fileport its process still holds when it exits. */
+	{
+		pid_t pid;
+		int st;
+
+		pipe(p);
+		if ((pid = fork()) == 0) {
+			mach_port_t mine;
+
+			makeport(p[1], &mine);
+			close(p[1]);
+			close(p[0]);
+			_exit(MACH_PORT_VALID(mine) ? 0 : 1);
+		}
+		close(p[1]);
+		waitpid(pid, &st, 0);
+		usleep(100000);
+		n = read(p[0], buf, sizeof(buf));
+		expect(WIFEXITED(st) && WEXITSTATUS(st) == 0 && n == 0,
+		    "held by a process that exits: the reader sees EOF");
+		close(p[0]);
+	}
 
 	printf("fileporttest: %d/%d passed\n", passed, passed + failed);
 	return (failed != 0);
