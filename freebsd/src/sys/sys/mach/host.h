@@ -117,6 +117,10 @@ typedef struct host	host_data_t;
 
 extern host_data_t	realhost;
 
+/* The host of a credential: its jail's, else realhost (kern/ipc_host.c). */
+struct ucred;
+extern host_t		mach_host_for_cred(struct ucred *cred);
+
 /* Userland-settable host special-port slots (mach_host_priv.c, nextbsd-userland#84). */
 extern boolean_t	host_special_port_settable(int which);
 

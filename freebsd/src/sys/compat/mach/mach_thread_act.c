@@ -614,7 +614,7 @@ mach_exc_check(exception_mask_t mask, ipc_port_t port,
     exception_behavior_t behavior)
 {
 
-	if (mask & ~EXC_MASK_ALL)
+	if (mask & ~EXC_MASK_VALID)
 		return (KERN_INVALID_ARGUMENT);
 	if (IP_VALID(port)) {
 		switch (behavior & ~MACH_EXCEPTION_MASK) {
@@ -730,7 +730,7 @@ thread_get_exception_ports(thread_act_t act, exception_mask_t mask,
     exception_flavor_array_t flavors)
 {
 
-	if (act == THREAD_NULL || (mask & ~EXC_MASK_ALL) != 0)
+	if (act == THREAD_NULL || (mask & ~EXC_MASK_VALID) != 0)
 		return (KERN_INVALID_ARGUMENT);
 	act_lock(act);
 	if (act->ith_self == IP_NULL) {

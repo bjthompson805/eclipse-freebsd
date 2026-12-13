@@ -904,13 +904,31 @@ task_get_special_port(
 	 * is the cross-task discovery path G2b adds: any
 	 * process can find the bootstrap server's port without
 	 * needing the per-task slot to be populated first.
+	 * "Host-wide" is the task's host: a jailed task's is its
+	 * jail's (mach_host_for_cred), so the Apple root's
+	 * programs find their own launchd, never the Darling
+	 * root's on realhost.
 	 */
 	if (which == TASK_BOOTSTRAP_PORT && port == IP_NULL) {
-		host_lock(&realhost);
-		if (IP_VALID(realhost.special[HOST_BOOTSTRAP_PORT]))
-			port = ipc_port_copy_send(
-			    realhost.special[HOST_BOOTSTRAP_PORT]);
-		host_unlock(&realhost);
+		struct proc *p = task->itk_p;
+		struct ucred *cred = NULL;
+		host_t host;
+
+		if (p != NULL) {
+			PROC_LOCK(p);
+			cred = crhold(p->p_ucred);
+			PROC_UNLOCK(p);
+		}
+		host = mach_host_for_cred(cred);
+		if (cred != NULL)
+			crfree(cred);
+		if (host != HOST_NULL) {
+			host_lock(host);
+			if (IP_VALID(host->special[HOST_BOOTSTRAP_PORT]))
+				port = ipc_port_copy_send(
+				    host->special[HOST_BOOTSTRAP_PORT]);
+			host_unlock(host);
+		}
 	}
 
 	*portp = port;
@@ -1591,7 +1609,7 @@ host_set_exception_ports(
 	if (!host)
 		return KERN_INVALID_ARGUMENT;
 
-	if (exception_mask & ~EXC_MASK_ALL)
+	if (exception_mask & ~EXC_MASK_VALID)
 		return KERN_INVALID_ARGUMENT;
 
 	if (IP_VALID(new_port)) {
@@ -1648,7 +1666,7 @@ task_set_exception_ports(
 		return KERN_INVALID_ARGUMENT;
 	}
 
-	if (exception_mask & ~EXC_MASK_ALL) {
+	if (exception_mask & ~EXC_MASK_VALID) {
 		return KERN_INVALID_ARGUMENT;
 	}
 
@@ -1745,7 +1763,7 @@ host_swap_exception_ports(
 	if (!host)
 		return KERN_INVALID_ARGUMENT;
 
-	if (exception_mask & ~EXC_MASK_ALL) {
+	if (exception_mask & ~EXC_MASK_VALID) {
 		return KERN_INVALID_ARGUMENT;
 	}
 
@@ -1835,7 +1853,7 @@ task_swap_exception_ports(
 	if (task == TASK_NULL)
 		return KERN_INVALID_ARGUMENT;
 
-	if (exception_mask & ~EXC_MASK_ALL) {
+	if (exception_mask & ~EXC_MASK_VALID) {
 		return KERN_INVALID_ARGUMENT;
 	}
 
@@ -1948,7 +1966,7 @@ host_get_exception_ports(
 	if (!host)
 		return KERN_INVALID_ARGUMENT;
 
-	if (exception_mask & ~EXC_MASK_ALL) {
+	if (exception_mask & ~EXC_MASK_VALID) {
 		return KERN_INVALID_ARGUMENT;
 	}
 
@@ -2005,7 +2023,7 @@ task_get_exception_ports(
 	if (task == TASK_NULL)
 		return KERN_INVALID_ARGUMENT;
 
-	if (exception_mask & ~EXC_MASK_ALL) {
+	if (exception_mask & ~EXC_MASK_VALID) {
 		return KERN_INVALID_ARGUMENT;
 	}
 

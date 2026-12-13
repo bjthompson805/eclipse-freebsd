@@ -35,8 +35,8 @@ Three names:
 | Comes from | This repository | The machine's own macOS recovery image, on its Recovery partition (read with `tools/apfs-fuse`) |
 | Ships | Yes | No: Apple's binaries can't be redistributed, so each machine makes its own |
 | ABI | arm64 | arm64e (pointer authentication) |
-| How programs reach it | `compat.darwin.darling_root`: absolute paths look there first, then in `/` (as the Linuxulator's `/compat/linux`) | A chroot: `sudo env DYLD_SHARED_REGION=private chroot -u $USER /compat/apple /usr/bin/sw_vers` |
-| launchd | Darling's, started by the `darwin` service | Not running yet. Apple's launchd runs only as process 1: inside the Apple root, `darwin.ko` makes the process that execs `/sbin/launchd` process 1 (`compat.darwin.apple_launchd` gives its real ID). It also expects to be root |
+| How programs reach it | `compat.darwin.darling_root`: absolute paths look there first, then in `/` (as the Linuxulator's `/compat/linux`) | A chroot (`sudo env DYLD_SHARED_REGION=private chroot -u $USER /compat/apple /usr/bin/sw_vers`), or the jail its launchd runs in |
+| launchd | Darling's, started by the `darwin` service | Not running yet. Apple's launchd runs only as process 1 and as root, so it runs as root in a FreeBSD jail on `/compat/apple` (the jail devfs ruleset, with the jail's `/dev/console` a log file, `private/var/log/console.log`, instead of the real console; `allow.set_hostname`), and inside the Apple root `darwin.ko` makes the process that execs `/sbin/launchd` process 1 (`compat.darwin.apple_launchd` gives its real ID) |
 | What runs | Everything else in this document | So far Apple's shell tools (`ls`, `find`, `date`) and CoreFoundation tools (`sw_vers`, `plutil`) |
 
 The two can't be mixed: each has its own dyld, libSystem and frameworks at
@@ -45,6 +45,15 @@ Apple's exact libSystem, objc runtime and shared cache, which Darling
 reimplements only in part. Apple can't replace Darling: it can't ship, and
 Apple's Metal drives Apple's GPU kernel driver, which doesn't exist here
 (Darling's Metal goes through `agxdrm`).
+
+Each jail is also its own Mach host (`mach.ko`'s `kern/ipc_host.c`). FreeBSD
+and unjailed processes share one host, whose `HOST_BOOTSTRAP_PORT` is the
+Darling launchd's; a jail has its own special ports and host exception
+ports, and its root gets its own `host_priv` (as xnu gives root
+`host_priv`). So the Apple launchd can run as root in its jail without
+reaching the Darling side, and a program in the Apple root without a
+bootstrap port of its own finds its jail's, never Darling's. `hostjail.sh`
+in `darwin/tests` checks both sides.
 
 Making the Apple root is manual for now, from the macOS 27.2.1 (26B131)
 recovery image: open the Recovery container (partition 6) with
@@ -125,7 +134,7 @@ a pass count. On the reference Mac every test passes:
 |---|---|
 | Mach IPC, threads, signals | `semtest` 41, `thrtest` 13, `sigtest` 10, `psynchtest` 7, `porttest` 44, `thractest` 25, `exctest` 10, `timertest` 18, `psemtest` 19 |
 | libdispatch, kqueue | `disptest` 7, `kqdeftest` 14, `kqporttest` 21, `kqusertest` 13, `kqwltest` 31 |
-| System calls | `sysctltest` 35, `ioctltest` 33, `fstest` 20, `proctest` 49, `socktest` 42, `spawntest` 15, `procinfotest` 25, `attrtest` 28, `galtest` 49, `bulktest` 19, `audittest` 9 (14 as root), `shmtest` 10, `sptest` 10 |
+| System calls | `sysctltest` 35, `ioctltest` 33, `fstest` 20, `proctest` 49, `socktest` 42, `spawntest` 15, `procinfotest` 25, `attrtest` 28, `galtest` 49, `bulktest` 19, `hosttest` 3 + 10 in a jail (`hostjail.sh`), `audittest` 9 (14 as root), `shmtest` 10, `sptest` 10 |
 | Foundation, networking | `foundtest` 10, `wltest` 13, `tlstest` 33, `httpstest` 3, `cstest` 20 |
 | GUI, input, audio, images | `guitest` 4, `inputtest` 7, `audiotest` 6, `imgtest` 7 |
 | Metal | `mtltest` 136 (compute, render, textures and views, indirect draws, indirect command buffers, scratch) |

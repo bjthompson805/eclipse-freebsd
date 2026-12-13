@@ -45,6 +45,7 @@ cstest-unsigned
 attrtest
 galtest
 bulktest
+hosttest
 kqwltest
 httpstest
 pathtest

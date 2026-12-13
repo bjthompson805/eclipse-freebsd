@@ -154,6 +154,9 @@
 #include <sys/proc.h>
 #include <sys/ucred.h>
 #include <sys/jail.h>
+#include <sys/malloc.h>
+#include <sys/osd.h>
+#include <sys/queue.h>
 
 /*
  * Forward declarations
@@ -242,11 +245,10 @@ void ipc_host_init(void)
  *		  of 0 (cr_uid). td_ucred is refreshed at syscall entry,
  *		  so a set-id exec or a setuid() takes effect on the
  *		  next call; a right already copied out is kept, as in
- *		  XNU;
- *		- the credential must not be jailed: host_priv controls
- *		  host-wide state (the bootstrap and kextd special
- *		  ports, the host exception ports), which a jail's root
- *		  must not reach.
+ *		  XNU.
+ *		A jailed root gets its jail's host_priv
+ *		(mach_host_for_cred): host-wide state stays out of
+ *		its reach.
  *	Conditions:
  *		Nothing locked.
  */
@@ -260,16 +262,168 @@ mach_host_priv_allowed(struct thread *td)
 		return (FALSE);
 	if (cred == NULL || cred->cr_uid != 0)
 		return (FALSE);
-	if (jailed(cred))
-		return (FALSE);
 	return (TRUE);
+}
+
+/*
+ * A Mach host per jail.  realhost is the host of FreeBSD and of every
+ * unjailed process (the Darling root's launchd keeps its bootstrap port
+ * there); a jail -- the Apple root runs as one (docs/darwin.md) -- gets a
+ * host of its own: its own special ports (HOST_BOOTSTRAP_PORT above all),
+ * host exception ports, and host and host_priv ports.  So a jail's root
+ * can be given host_priv, as XNU gives it to root, without reaching the
+ * state the rest of the system shares.
+ *
+ * A jail's host is made when one of its processes first needs it and
+ * kept in the jail's OSD.  When the jail goes, its ports are destroyed
+ * (rights to them, wherever they went, stop converting to the host) and
+ * the rights it held are released; the structure itself is kept until
+ * mach.ko unloads, since routines hold host_t pointers converted from
+ * ports without a reference (a few hundred bytes a jail).
+ */
+struct mach_jail_host {
+	LIST_ENTRY(mach_jail_host) link;
+	struct host	host;
+};
+
+static MALLOC_DEFINE(M_MACH_HOST, "mach jail host", "Mach hosts of jails");
+static LIST_HEAD(, mach_jail_host) mach_jail_hosts =
+    LIST_HEAD_INITIALIZER(mach_jail_hosts);
+static struct mtx mach_jail_hosts_mtx;
+MTX_SYSINIT(mach_jail_hosts, &mach_jail_hosts_mtx, "mach jail hosts",
+    MTX_DEF);
+static int mach_jail_host_slot;
+
+static ipc_port_t
+mach_host_port(host_t host, ipc_kobject_type_t type)
+{
+	ipc_port_t port;
+
+	port = ipc_port_alloc_kernel();
+	if (port != IP_NULL)
+		ipc_kobject_set(port, (ipc_kobject_t)host, type);
+	return (port);
+}
+
+/* Destroy a jail host's ports and release the rights it holds. */
+static void
+mach_jail_host_clear(struct mach_jail_host *jh)
+{
+	host_t host = &jh->host;
+	ipc_port_t special[HOST_MAX_SPECIAL_PORT + 1];
+	ipc_port_t exc[EXC_TYPES_COUNT];
+	ipc_port_t self, priv, security;
+	int i;
+
+	host_lock(host);
+	for (i = 0; i <= HOST_MAX_SPECIAL_PORT; i++) {
+		special[i] = host->special[i];
+		host->special[i] = IP_NULL;
+	}
+	for (i = 0; i < EXC_TYPES_COUNT; i++) {
+		exc[i] = host->exc_actions[i].port;
+		host->exc_actions[i].port = IP_NULL;
+	}
+	self = host->host_self;
+	priv = host->host_priv_self;
+	security = host->host_security_self;
+	host->host_self = host->host_priv_self = host->host_security_self =
+	    IP_NULL;
+	host_unlock(host);
+	for (i = 0; i <= HOST_MAX_SPECIAL_PORT; i++)
+		if (IP_VALID(special[i]))
+			ipc_port_release_send(special[i]);
+	for (i = 0; i < EXC_TYPES_COUNT; i++)
+		if (IP_VALID(exc[i]))
+			ipc_port_release_send(exc[i]);
+	if (self != IP_NULL)
+		ipc_port_dealloc_kernel(self);
+	if (priv != IP_NULL)
+		ipc_port_dealloc_kernel(priv);
+	if (security != IP_NULL)
+		ipc_port_dealloc_kernel(security);
+}
+
+/* The jail OSD destructor: the jail is gone. */
+static void
+mach_jail_host_dtor(void *value)
+{
+
+	mach_jail_host_clear(value);
+}
+
+static struct mach_jail_host *
+mach_jail_host_alloc(void)
+{
+	struct mach_jail_host *jh;
+	host_t host;
+
+	jh = malloc(sizeof(*jh), M_MACH_HOST, M_WAITOK | M_ZERO);
+	host = &jh->host;
+	mtx_init(&host->lock, "mach jail host", NULL, MTX_DEF);
+	host->host_self = mach_host_port(host, IKOT_HOST);
+	host->host_priv_self = mach_host_port(host, IKOT_HOST_PRIV);
+	host->host_security_self = mach_host_port(host, IKOT_HOST_SECURITY);
+	mtx_lock(&mach_jail_hosts_mtx);
+	LIST_INSERT_HEAD(&mach_jail_hosts, jh, link);
+	mtx_unlock(&mach_jail_hosts_mtx);
+	if (host->host_self == IP_NULL || host->host_priv_self == IP_NULL ||
+	    host->host_security_self == IP_NULL) {
+		mach_jail_host_clear(jh);
+		return (NULL);
+	}
+	return (jh);
+}
+
+/*
+ *	Routine:	mach_host_for_cred
+ *	Purpose:
+ *		The host of a credential: realhost unless it is jailed,
+ *		else its jail's (made on first use).  HOST_NULL if a
+ *		jail's host can't be made -- never realhost for a
+ *		jailed credential.
+ *	Conditions:
+ *		Nothing locked; may sleep.
+ */
+host_t
+mach_host_for_cred(struct ucred *cred)
+{
+	struct prison *pr;
+	struct mach_jail_host *jh, *njh;
+	void **rsv;
+
+	if (cred == NULL || !jailed(cred))
+		return (&realhost);
+	pr = cred->cr_prison;
+	mtx_lock(&pr->pr_mtx);
+	jh = osd_jail_get(pr, mach_jail_host_slot);
+	mtx_unlock(&pr->pr_mtx);
+	if (jh != NULL)
+		return (&jh->host);
+
+	if ((njh = mach_jail_host_alloc()) == NULL)
+		return (HOST_NULL);
+	rsv = osd_reserve(mach_jail_host_slot);
+	mtx_lock(&pr->pr_mtx);
+	jh = osd_jail_get(pr, mach_jail_host_slot);
+	if (jh == NULL) {
+		(void)osd_jail_set_reserved(pr, mach_jail_host_slot, rsv, njh);
+		jh = njh;
+		njh = NULL;
+	} else
+		osd_free_reserved(rsv);
+	mtx_unlock(&pr->pr_mtx);
+	if (njh != NULL)
+		mach_jail_host_clear(njh);	/* another thread's won */
+	return (&jh->host);
 }
 
 /*
  *	Routine:	mach_host_self [mach trap]
  *	Purpose:
- *		Give the caller send rights for his own host port:
- *		the host_priv port if mach_host_priv_allowed(), the
+ *		Give the caller send rights for his own host port --
+ *		his jail's, or realhost (mach_host_for_cred): the
+ *		host_priv port if mach_host_priv_allowed(), the
  *		unprivileged host port otherwise, as XNU does. Every
  *		host_t routine accepts either (convert_port_to_host).
  *	Conditions:
@@ -282,12 +436,15 @@ mach_host_priv_allowed(struct thread *td)
 mach_port_name_t
 mach_host_self(void)
 {
+	host_t host = mach_host_for_cred(curthread->td_ucred);
 	ipc_port_t sright;
 
+	if (host == HOST_NULL)
+		return (MACH_PORT_NAME_NULL);
 	if (mach_host_priv_allowed(curthread))
-		sright = ipc_port_make_send(realhost.host_priv_self);
+		sright = ipc_port_make_send(host->host_priv_self);
 	else
-		sright = ipc_port_make_send(realhost.host_self);
+		sright = ipc_port_make_send(host->host_self);
 	return ipc_port_copyout_send(sright, current_space());
 }
 
@@ -659,7 +816,27 @@ ipc_host_sysinit(void *arg __unused)
 {
 
 	ipc_host_init();
+	mach_jail_host_slot = osd_jail_register(mach_jail_host_dtor, NULL);
 }
+
+/*
+ * Unload: every jail's host goes (the OSD deregistration runs the
+ * destructor for the live jails), then the structures.  Before
+ * ipc_bootstrap_sysuninit (SI_SUB_KLD) takes the IPC zones away.
+ */
+static void
+ipc_host_sysuninit(void *arg __unused)
+{
+	struct mach_jail_host *jh;
+
+	osd_jail_deregister(mach_jail_host_slot);
+	while ((jh = LIST_FIRST(&mach_jail_hosts)) != NULL) {
+		LIST_REMOVE(jh, link);
+		mtx_destroy(&jh->host.lock);
+		free(jh, M_MACH_HOST);
+	}
+}
+SYSUNINIT(ipc_host, SI_SUB_INTRINSIC, SI_ORDER_ANY, ipc_host_sysuninit, NULL);
 
 /*
  * Out-of-tree fix: bumped from SI_SUB_CPU to SI_SUB_INTRINSIC.

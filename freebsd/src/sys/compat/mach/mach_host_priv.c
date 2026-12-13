@@ -62,8 +62,9 @@ UNSUPPORTED;
  *		host_get_host_port() / host_get_host_priv_port()
  *		macros are this with HOST_PORT / HOST_PRIV_PORT).
  *		This tree does not keep the kernel ports in
- *		realhost.special[] as XNU does, so they are taken
- *		from realhost directly:
+ *		special[] as XNU does, so they are taken from the
+ *		host directly.  The host is host_priv's: realhost, or
+ *		a jail's own (kern/ipc_host.c mach_host_for_cred):
  *
  *		HOST_PORT		the unprivileged host port
  *		HOST_PRIV_PORT		the host_priv port (the caller
@@ -96,17 +97,21 @@ host_get_special_port(
 
 	switch (which) {
 	case HOST_PORT:
-		*port = ipc_port_make_send(realhost.host_self);
+		host_lock(host_priv);
+		*port = ipc_port_make_send(host_priv->host_self);
+		host_unlock(host_priv);
 		break;
 	case HOST_PRIV_PORT:
-		*port = ipc_port_make_send(realhost.host_priv_self);
+		host_lock(host_priv);
+		*port = ipc_port_make_send(host_priv->host_priv_self);
+		host_unlock(host_priv);
 		break;
 	default:
 		if (!host_special_port_settable(which))
 			return (KERN_INVALID_ARGUMENT);
-		host_lock(&realhost);
-		*port = ipc_port_copy_send(realhost.special[which]);
-		host_unlock(&realhost);
+		host_lock(host_priv);
+		*port = ipc_port_copy_send(host_priv->special[which]);
+		host_unlock(host_priv);
 		break;
 	}
 	return (KERN_SUCCESS);
@@ -181,8 +186,9 @@ host_special_port_settable(int which)
  *		Set one of the host's userland-settable special ports
  *		(nextbsd-userland#84, Phase B2). Reached over MIG
  *		(host_priv 413), which needs a host_priv request port:
- *		mach_host_self() hands that to unjailed euid-0 tasks
- *		(kern/ipc_host.c). The old host_set_special_port
+ *		mach_host_self() hands that to euid-0 tasks, a jailed
+ *		one its jail's (kern/ipc_host.c), so a jail's root sets
+ *		its jail's slots only. The old host_set_special_port
  *		trap is gone (#84 Phase C); MIG is the only path.
  *	Conditions:
  *		Nothing locked. If successful, consumes the supplied
@@ -208,10 +214,14 @@ host_set_special_port(
 	if (!host_special_port_settable(which))
 		return (KERN_INVALID_ARGUMENT);
 
-	host_lock(&realhost);
-	old = realhost.special[which];
-	realhost.special[which] = port;
-	host_unlock(&realhost);
+	host_lock(host_priv);
+	if (host_priv->host_priv_self == IP_NULL) {
+		host_unlock(host_priv);
+		return (KERN_INVALID_HOST);	/* a jail's, gone */
+	}
+	old = host_priv->special[which];
+	host_priv->special[which] = port;
+	host_unlock(host_priv);
 
 	if (IP_VALID(old))
 		ipc_port_release_send(old);

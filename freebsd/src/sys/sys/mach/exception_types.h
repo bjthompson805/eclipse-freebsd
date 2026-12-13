@@ -2,7 +2,7 @@
 #define _MACH_EXCEPTION_TYPES_H_
 
 #if defined(__i386__) || defined(__amd64__) || defined(__arm64__) || defined(__aarch64__)
-#define EXC_TYPES_COUNT 13
+#define EXC_TYPES_COUNT 14	/* xnu's: through EXC_CORPSE_NOTIFY */
 #else
 #define EXC_TYPES_COUNT 2
 #endif
@@ -48,7 +48,9 @@
 
 #define EXC_GUARD               12      /* Violated guarded resource protections */
 
-#define EXC_MAX EXC_GUARD
+#define EXC_CORPSE_NOTIFY       13      /* Abnormal process exited to corpse state */
+
+#define EXC_MAX EXC_CORPSE_NOTIFY
 
 #define EXC_MASK_BAD_ACCESS             (1 << EXC_BAD_ACCESS)
 #define EXC_MASK_BAD_INSTRUCTION        (1 << EXC_BAD_INSTRUCTION)
@@ -62,6 +64,7 @@
 #define EXC_MASK_CRASH                  (1 << EXC_CRASH)
 #define EXC_MASK_RESOURCE               (1 << EXC_RESOURCE)
 #define EXC_MASK_GUARD                  (1 << EXC_GUARD)
+#define EXC_MASK_CORPSE_NOTIFY          (1 << EXC_CORPSE_NOTIFY)
 
 #define EXC_MASK_ALL    (EXC_MASK_BAD_ACCESS |                  \
                          EXC_MASK_BAD_INSTRUCTION |             \
@@ -75,6 +78,13 @@
                          EXC_MASK_RESOURCE |                    \
                          EXC_MASK_GUARD |                       \
                          EXC_MASK_MACHINE)
+
+/*
+ * What task, thread and host exception ports may be set for, as xnu
+ * checks it: EXC_MASK_ALL leaves out the two a handler must ask for by
+ * name (launchd asks for both).
+ */
+#define EXC_MASK_VALID  (EXC_MASK_ALL | EXC_MASK_CRASH | EXC_MASK_CORPSE_NOTIFY)
 
 
 

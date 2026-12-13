@@ -293,15 +293,29 @@ darwin_vfork(struct thread *td, void *args __unused)
  * reboot(howto, msg): refused for everyone, root included (my choice). A
  * Darwin program has no business rebooting the FreeBSD host, and launchd
  * acting as the system launchd (not process 1) ends its shutdown with it.
- * xnu answers EPERM to a non-root caller.
+ * xnu answers EPERM to a non-root caller.  With RB_PANIC (launchd's way
+ * to stop the system on a fatal error) the message is logged: it says
+ * why.
  */
+#define	D_RB_PANIC	0x800
+
 int
 darwin_reboot(struct thread *td, void *argp)
 {
 	register_t *a = argp;
+	char *msg;
 
-	DARWIN_DPRINTF("pid %d (%s): reboot(%#lx) refused\n",
-	    td->td_proc->p_pid, td->td_proc->p_comm, (u_long)a[0]);
+	if (((u_long)a[0] & D_RB_PANIC) != 0 && a[1] != 0) {
+		msg = malloc(1024, M_TEMP, M_WAITOK | M_ZERO);
+		if (copyinstr((void *)a[1], msg, 1024, NULL) != 0)
+			msg[0] = '\0';
+		printf("darwin: pid %d (%s): reboot(%#lx) refused: %s\n",
+		    td->td_proc->p_pid, td->td_proc->p_comm, (u_long)a[0],
+		    msg);
+		free(msg, M_TEMP);
+	} else
+		DARWIN_DPRINTF("pid %d (%s): reboot(%#lx) refused\n",
+		    td->td_proc->p_pid, td->td_proc->p_comm, (u_long)a[0]);
 	return (EPERM);
 }
 

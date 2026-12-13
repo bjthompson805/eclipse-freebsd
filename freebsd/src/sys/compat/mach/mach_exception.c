@@ -286,6 +286,7 @@ mach_exception_triage(int exception, int64_t code, int64_t subcode)
 	int64_t codes[2];
 	thread_t act;
 	task_t task;
+	host_t host;
 	kern_return_t kr;
 	int i;
 
@@ -315,8 +316,12 @@ mach_exception_triage(int exception, int64_t code, int64_t subcode)
 			    codes, task->exc_actions, &task->itk_lock_data);
 			break;
 		case 2:
+			/* the process's host: its jail's, or realhost */
+			host = mach_host_for_cred(td->td_ucred);
+			if (host == HOST_NULL)
+				break;
 			kr = mach_exception_deliver(td, act, task, exception,
-			    codes, realhost.exc_actions, &realhost.lock);
+			    codes, host->exc_actions, &host->lock);
 			break;
 		}
 		if (kr == KERN_SUCCESS || kr == MACH_RCV_PORT_DIED)
