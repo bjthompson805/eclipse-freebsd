@@ -3,8 +3,9 @@
  * entries of a directory with their attributes, without . and .., each one
  * padded to 8 bytes; the place kept in the descriptor across calls (lseek
  * to 0 starts over), 0 at the end, ERANGE when not even one fits, and the
- * errors.  Values against lstat().  Run as the user.  Build: sh semtest.sh
- * bulktest.
+ * errors.  Values against lstat().  Run as the user: bulktest [dir], its
+ * directory made in dir (/tmp).  Build: sh semtest.sh bulktest.
+ * bulkmount.sh runs it in a nullfs mount, which must unmount afterwards.
  */
 #include <sys/attr.h>
 #include <sys/stat.h>
@@ -159,14 +160,17 @@ list_all(int fd, size_t size, const char *dir, ino_t dirino, char seen[][32],
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
-	char dir[] = "/tmp/bulktest.XXXXXX", path[1024], seen[NENT + 8][32];
+	char dir[1024], path[1024], seen[NENT + 8][32];
 	struct attrlist al;
 	struct stat dst;
 	char buf[4096];
 	int fd, ffd, i, n, calls, good, r, all;
 
+	/* the directory is made in argv[1] if given (bulkmount.sh), /tmp else */
+	snprintf(dir, sizeof(dir), "%s/bulktest.XXXXXX",
+	    argc > 1 ? argv[1] : "/tmp");
 	if (mkdtemp(dir) == NULL) {
 		perror("mkdtemp");
 		return (1);

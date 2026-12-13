@@ -1372,6 +1372,14 @@ gb_entry(struct thread *td, struct vnode *dvp, uint64_t dvp_id,
 	int error;
 
 	*bufp = NULL;
+	/*
+	 * namei() consumes a reference on a starting directory given as a
+	 * vnode; dvp's is the open file's, so namei gets one of its own.
+	 * Without it each entry looked up dropped one of the directory's
+	 * references: its use count went below zero (saturated), and on
+	 * nullfs (the Apple root's firmlinks) the vnode was freed in use.
+	 */
+	vrefact(dvp);
 	NDINIT_ATVP(&nd, LOOKUP, NOFOLLOW | NOCROSSMOUNT, UIO_SYSSPACE, name,
 	    dvp);
 	if (namei(&nd) != 0)
