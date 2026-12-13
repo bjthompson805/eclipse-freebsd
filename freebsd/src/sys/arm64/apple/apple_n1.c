@@ -3098,8 +3098,8 @@ n1w_attach_if(struct n1_softc *sc)
 }
 
 /*
- * Userland control: /dev/n1wifi (apple_n1_wifi.h, documented in m1n1-env
- * docs/n1-wifi-interface.md). Scan and join run on the driver's own
+ * Userland control: /dev/n1wifi (apple_n1_wifi.h, documented in
+ * docs/subsystems/n1-wifi-interface.md). Scan and join run on the driver's own
  * taskqueue, since each takes seconds of polling; their results come back
  * as devctl notifications (system N1WIFI) and in N1WIFI_STATUS. Firmware
  * commands are those of aurora-silicon's centauri_wifi.c (cfg80211 ops

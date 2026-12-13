@@ -5,7 +5,7 @@
  * Aurora's drm/asahi g17/fw (m5/compute.rs, kick.rs, queue.rs, channels.rs).
  * Plain C over byte buffers, so that the same file builds in the kernel and
  * on the host, where it is checked byte for byte against the Rust encoders
- * (m1n1-env tools/agx_graph).
+ * (research/agx_graph).
  */
 
 #ifndef	_ARM64_APPLE_APPLE_AGX_FW_H_

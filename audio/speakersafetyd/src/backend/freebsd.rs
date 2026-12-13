@@ -2,7 +2,7 @@
 // Copyright (C) The Asahi Linux Contributors
 /*!
     FreeBSD backend: the M5 speaker interface of apple_macaudio
-    (m1n1-env docs/speaker-interface.md).
+    (docs/subsystems/speaker-interface.md).
 
     - Controls are sysctls under dev.pcm.<spk>.speaker. Holding
       /dev/spkctl<spk> open is the element lock: the kernel lets only the

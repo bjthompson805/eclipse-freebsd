@@ -333,8 +333,8 @@ cpu_idle(int busy)
 		cpu_idleclock();
 	/*
 	 * Apple M5 (T8142) secondary cores can come back from WFI with every
-	 * general register cleared (x0-x30; only sp survives, m1n1-env
-	 * tools/smp_wfi_regs.py). x18 is our pcpu pointer: keep it and the
+	 * general register cleared (x0-x30; only sp survives,
+	 * research/smp/smp_wfi_regs.py). x18 is our pcpu pointer: keep it and the
 	 * callee-saved registers on the stack around the wait, and tell the
 	 * compiler that x0-x17 do not survive it.
 	 */

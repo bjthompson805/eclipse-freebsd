@@ -2,16 +2,18 @@
 # WoW's shaders all the way to M5 machine code, offline: air_agx (mesa-aurora
 # m5-metal, src/asahi/metal) over the AIR corpus (~/Games/wow/air-corpus/*.bc)
 # and the Metal-source corpus compiled by msl-corpus.sh
-# (~/m1n1-env/obj/msl-corpus/lib/*.metallib). Reports, per stage, how many
+# (obj/msl-corpus/lib/*.metallib). Reports, per stage, how many
 # compile, fail or are skipped, and the failures by cause.
 #
-# usage: agx-corpus.sh [OUTDIR]     (default: ~/m1n1-env/obj/agx-corpus)
+# usage: agx-corpus.sh [OUTDIR]     (default: obj/agx-corpus)
 #        AIR_AGX_SAMPLES=1|2|4|8 sets the fragments' sample count (default 1)
+# Needs air_agx from graphics/build-mesa.sh host (obj/mesa-host).
 set -e
-X=${AIR_AGX:-$HOME/m1n1-env/obj/mesa-m5-native/src/asahi/metal/air_agx}
+R=$(cd "$(dirname "$0")/../../.." && pwd)
+X=${AIR_AGX:-$R/obj/mesa-host/src/asahi/metal/air_agx}
 C=${AIR_CORPUS:-$HOME/Games/wow/air-corpus}
-L=${MSL_LIBS:-$HOME/m1n1-env/obj/msl-corpus/lib}
-O=${1:-$HOME/m1n1-env/obj/agx-corpus}
+L=${MSL_LIBS:-$R/obj/msl-corpus/lib}
+O=${1:-$R/obj/agx-corpus}
 mkdir -p "$O"
 
 if [ "${AGX_CORPUS_ONE:-}" ]; then

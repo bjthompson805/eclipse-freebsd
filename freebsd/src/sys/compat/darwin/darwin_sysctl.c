@@ -12,7 +12,7 @@
  * FreeBSD's where the answer describes what the running kernel provides:
  * CPU and memory counts, limits, page size, timebase, hostname, boot time.
  * Features FreeBSD doesn't support for user programs read as 0 (SME, MTE,
- * arm64e).  Sources: m1n1-env tools/wow/darwin/identity/README.md.
+ * arm64e).  Sources: darwin/identity/README.md.
  *
  * Names not in the table are refused with ENOENT (logged with
  * compat.darwin.debug), not passed to FreeBSD's sysctl, whose answers have

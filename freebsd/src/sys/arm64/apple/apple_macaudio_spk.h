@@ -28,7 +28,7 @@
 /*
  * The macaudio card's speakers (apple_macaudio_spk.c): the speaker and
  * speaker-sense sound(4) devices, children of the card's jack device, and
- * the speaker protection interlock.  See ~/m1n1-env/docs/speaker-interface.md
+ * the speaker protection interlock.  See docs/subsystems/speaker-interface.md
  * for the userland interface.
  */
 

@@ -4,7 +4,7 @@ The daemon's algorithm is unchanged: the thermal model, the per-speaker
 ceilings from `conf/apple/j815.conf`, group linking, the unlock heartbeat
 once per sense period, cold/warm boot via the flag file, and panic on any
 error so the kernel relocks the speakers. Only the I/O layer differs. The
-kernel contract is m1n1-env `docs/speaker-interface.md` (apple_macaudio
+kernel contract is `docs/subsystems/speaker-interface.md` (apple_macaudio
 `apple_macaudio_spk.c`, `tas2764.c`, freebsd-src-m5 branch `m5-speakers`).
 
 ## Layout

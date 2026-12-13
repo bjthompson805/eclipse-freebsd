@@ -4,16 +4,17 @@
 # natively under the Darwin layer (MSL -> AIR), then HakiOS's front end
 # (AIR -> NIR). Reports how many compile and how many functions translate.
 #
-# usage: msl-corpus.sh [OUTDIR]     (default: ~/m1n1-env/obj/msl-corpus)
+# usage: msl-corpus.sh [OUTDIR]     (default: obj/msl-corpus)
 # Needs: darwin.ko loaded, Apple's Metal.xctoolchain in
 # /compat/darling/Library/Developer/Toolchains (fetch-metal-toolchain.sh),
-# air2nir in ~/m1n1-env/obj/mesa-m5-native, and the sources in
-# ~/Games/wow/msl-corpus/{src,embedded}/*.metal (kept outside git).
+# air2nir from graphics/build-mesa.sh host (obj/mesa-host), and the sources
+# in ~/Games/wow/msl-corpus/{src,embedded}/*.metal (kept outside git).
 set -e
+R=$(cd "$(dirname "$0")/../../.." && pwd)
 T=/compat/darling/Library/Developer/Toolchains/Metal.xctoolchain/usr/bin
-A=${AIR2NIR:-$HOME/m1n1-env/obj/mesa-m5-native/src/compiler/air/air2nir}
+A=${AIR2NIR:-$R/obj/mesa-host/src/compiler/air/air2nir}
 C=${MSL_CORPUS:-$HOME/Games/wow/msl-corpus}
-O=${1:-$HOME/m1n1-env/obj/msl-corpus}
+O=${1:-$R/obj/msl-corpus}
 STD=${MSL_STD:-macos-metal2.3}
 mkdir -p "$O/lib"
 : > "$O/compile.tsv"

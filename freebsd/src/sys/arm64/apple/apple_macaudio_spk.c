@@ -48,7 +48,7 @@
  * dev.pcm.<speaker>.speaker and an owner device, /dev/spkctl<unit>: the
  * process that holds it open owns every speaker control, as speakersafetyd
  * holds SNDRV_CTL_IOCTL_ELEM_LOCK on each.  See
- * ~/m1n1-env/docs/speaker-interface.md.
+ * docs/subsystems/speaker-interface.md.
  *
  * SAFETY INVARIANTS (never louder than macaudio in the same state):
  *  - Without an unlocked volume lock (owner + magic ping within 250 ms of

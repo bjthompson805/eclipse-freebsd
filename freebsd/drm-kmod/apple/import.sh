@@ -1,10 +1,13 @@
 #!/bin/sh
-# Re-import drm/apple + soc/apple + io-pgtable-dart from aurora (ref/aurora/linux-b4cd7b3) and apply the
+# Re-import drm/apple + soc/apple + io-pgtable-dart from aurora (a checkout of aurora-silicon/linux at
+# b4cd7b3: $AURORA_LINUX, default obj/ref/aurora-linux) and apply the
 # mechanical Linux 7.3 -> drm-kmod 6.12 renames. Local FreeBSD edits belong in compat/ or in
 # patches/*.diff (applied after the renames), never directly in src/ or soc/.
 set -e
-R=$HOME/m1n1-env/ref/aurora/linux-b4cd7b3
 D=$(cd $(dirname $0) && pwd)
+R=${AURORA_LINUX:-$(cd $D/../../.. && pwd)/obj/ref/aurora-linux}
+[ -d "$R/drivers/gpu/drm/apple" ] ||
+    { echo "no aurora-silicon/linux checkout at $R (set AURORA_LINUX)" >&2; exit 1; }
 rm -rf $D/src $D/soc $D/iommu $D/include/linux/soc/apple
 mkdir -p $D/src $D/soc $D/iommu $D/include/linux/soc
 cp -R $R/drivers/gpu/drm/apple/. $D/src/

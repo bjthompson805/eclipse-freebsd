@@ -1,6 +1,6 @@
 /*
  * M5: DejaVu Sans Mono 24x48 (normal and bold), generated with
- * ~/m1n1-env/tools/ttf2bdf_cell.py and vtfontcvt -f source, so the
+ * tools/console/ttf2bdf_cell.py and vtfontcvt -f source, so the
  * kernel's own boot messages are readable on the 2880x1800 panel.
  */
 /* Generated 24x48 console font source. */

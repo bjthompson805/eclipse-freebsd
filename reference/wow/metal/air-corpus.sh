@@ -3,14 +3,15 @@
 # m5-metal) over every module of WoW's AIR corpus and reports how many
 # translate (nir_validate passing) and why the others don't.
 #
-# usage: air-corpus.sh [OUTDIR]     (default: ~/m1n1-env/obj/air-corpus)
-# Needs: the native build ~/m1n1-env/obj/mesa-m5-native (ninja
-# src/compiler/air/air2nir) and the corpus ~/Games/wow/air-corpus (*.bc,
-# extracted from the game's mtl_1_1 .bls files; kept outside git).
+# usage: air-corpus.sh [OUTDIR]     (default: obj/air-corpus)
+# Needs: air2nir from graphics/build-mesa.sh host (obj/mesa-host) and the
+# corpus ~/Games/wow/air-corpus (*.bc, extracted from the game's mtl_1_1
+# .bls files; kept outside git).
 set -e
-A=${AIR2NIR:-$HOME/m1n1-env/obj/mesa-m5-native/src/compiler/air/air2nir}
+R=$(cd "$(dirname "$0")/../../.." && pwd)
+A=${AIR2NIR:-$R/obj/mesa-host/src/compiler/air/air2nir}
 C=${AIR_CORPUS:-$HOME/Games/wow/air-corpus}
-O=${1:-$HOME/m1n1-env/obj/air-corpus}
+O=${1:-$R/obj/air-corpus}
 mkdir -p "$O"
 
 if [ "${AIR_CORPUS_ONE:-}" ]; then
