@@ -136,6 +136,10 @@
 #define THR_ACT_NULL NULL
 
 static boolean_t ref_task_name_port_locked(ipc_port_t, task_t *);
+static void task_note_apple_bootstrap(task_t, ipc_port_t);
+/* darwin.ko's (proc_info.c): Apple-root membership, pid as it sees it */
+extern pid_t (*mach_darwin_pid_hook)(struct proc *p);
+extern bool (*mach_darwin_apple_hook)(struct proc *p);
 
 /*
  *	Routine:	ipc_task_init
@@ -924,7 +928,10 @@ task_get_special_port(
 			crfree(cred);
 		if (host != HOST_NULL) {
 			host_lock(host);
-			if (IP_VALID(host->special[HOST_BOOTSTRAP_PORT]))
+			/* the Apple root's launchd's, before slot 13 */
+			if (IP_VALID(host->apple_bootstrap))
+				port = ipc_port_copy_send(host->apple_bootstrap);
+			else if (IP_VALID(host->special[HOST_BOOTSTRAP_PORT]))
 				port = ipc_port_copy_send(
 				    host->special[HOST_BOOTSTRAP_PORT]);
 			host_unlock(host);
@@ -1006,7 +1013,58 @@ task_set_special_port(
 
 	if (IP_VALID(old))
 		ipc_port_release_send(old);
+	if (which == TASK_BOOTSTRAP_PORT)
+		task_note_apple_bootstrap(task, port);
 	return KERN_SUCCESS;
+}
+
+/*
+ * A child of the Apple root's launchd (its process 1, by darwin.ko's
+ * hooks) set its bootstrap port: xpcproxy does, with the system domain's
+ * port launchd hands it.  (launchd sets its own to MACH_PORT_NULL.)  Keep
+ * a send right on the jail's host for tasks that have none (see
+ * task_get_special_port()): the first one, until its port dies, so that a
+ * later user domain's port doesn't take the system domain's place.
+ */
+static void
+task_note_apple_bootstrap(task_t task, ipc_port_t port)
+{
+	pid_t (*pid_hook)(struct proc *) = mach_darwin_pid_hook;
+	bool (*apple_hook)(struct proc *) = mach_darwin_apple_hook;
+	struct proc *p = task->itk_p, *pp;
+	struct ucred *cred;
+	ipc_port_t old;
+	host_t host;
+	bool child;
+
+	if (p == NULL || !IP_VALID(port) || pid_hook == NULL ||
+	    apple_hook == NULL || !apple_hook(p))
+		return;
+	sx_slock(&proctree_lock);
+	pp = p->p_pptr;
+	child = pp != NULL && apple_hook(pp) && pid_hook(pp) == 1;
+	sx_sunlock(&proctree_lock);
+	if (!child)
+		return;
+	PROC_LOCK(p);
+	cred = crhold(p->p_ucred);
+	PROC_UNLOCK(p);
+	host = mach_host_for_cred(cred);
+	crfree(cred);
+	if (host == HOST_NULL || host == &realhost)
+		return;
+	port = ipc_port_copy_send(port);
+	host_lock(host);
+	old = host->apple_bootstrap;
+	if (IP_VALID(old) && ip_active(old)) {
+		host_unlock(host);
+		ipc_port_release_send(port);
+		return;
+	}
+	host->apple_bootstrap = port;
+	host_unlock(host);
+	if (IP_VALID(old))
+		ipc_port_release_send(old);
 }
 
 

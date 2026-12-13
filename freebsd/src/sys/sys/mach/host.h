@@ -105,6 +105,15 @@ struct	host {
 	 * not by host_lock (nextbsd-userland#93).
 	 */
 	struct ipc_port *calendar_notify;
+	/*
+	 * A jail host running the Apple root: the system domain's bootstrap
+	 * port, as launchd's children (xpcproxy) set it, a send right.  A
+	 * task with none (started from outside, by jexec) gets this one, as
+	 * every process on a Mac inherits it from launchd.  Apple's launchd
+	 * puts its ktrace background port in slot 13, which on realhost is
+	 * HOST_BOOTSTRAP_PORT.  Under host_lock.
+	 */
+	struct ipc_port *apple_bootstrap;
 };
 
 #define host_lock(host)		mtx_lock(&(host)->lock)

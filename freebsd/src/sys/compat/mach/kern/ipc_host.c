@@ -312,10 +312,12 @@ mach_jail_host_clear(struct mach_jail_host *jh)
 	host_t host = &jh->host;
 	ipc_port_t special[HOST_MAX_SPECIAL_PORT + 1];
 	ipc_port_t exc[EXC_TYPES_COUNT];
-	ipc_port_t self, priv, security;
+	ipc_port_t self, priv, security, apple_bootstrap;
 	int i;
 
 	host_lock(host);
+	apple_bootstrap = host->apple_bootstrap;
+	host->apple_bootstrap = IP_NULL;
 	for (i = 0; i <= HOST_MAX_SPECIAL_PORT; i++) {
 		special[i] = host->special[i];
 		host->special[i] = IP_NULL;
@@ -330,6 +332,8 @@ mach_jail_host_clear(struct mach_jail_host *jh)
 	host->host_self = host->host_priv_self = host->host_security_self =
 	    IP_NULL;
 	host_unlock(host);
+	if (IP_VALID(apple_bootstrap))
+		ipc_port_release_send(apple_bootstrap);
 	for (i = 0; i <= HOST_MAX_SPECIAL_PORT; i++)
 		if (IP_VALID(special[i]))
 			ipc_port_release_send(special[i]);
