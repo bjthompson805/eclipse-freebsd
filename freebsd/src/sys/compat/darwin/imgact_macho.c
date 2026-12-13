@@ -510,6 +510,8 @@ exec_macho_imgact(struct image_params *imgp)
 	vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
 	if (error != 0)
 		goto out;
+	if (apple)
+		darwin_apple_exec_env(imgp);	/* the private shared cache */
 
 	/* the signature; unsigned if it doesn't pass xnu's checks */
 	if (mi->cs_size != 0 && darwin_cs_load(imgp->vp,

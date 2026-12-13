@@ -187,6 +187,7 @@ bool	darwin_proc_apple(struct proc *p);
 /* darwin_apple.c: the Apple root, and its launchd as process 1 */
 int	darwin_apple_exec(struct image_params *imgp, bool *applep);
 void	darwin_apple_exit(struct proc *p);
+void	darwin_apple_exec_env(struct image_params *imgp);
 pid_t	darwin_apple_pid(struct proc *p);
 pid_t	darwin_apple_pid_in(struct thread *td, pid_t pid);
 int	darwin_proc_rlimit_control(struct thread *, void *);

@@ -20,6 +20,9 @@
  *    root signals it, and kill(-1, ...) reaches only the Apple root's
  *    processes.
  *
+ * Every exec in the Apple root also gets DYLD_SHARED_REGION=private unless
+ * it names a mode (darwin_apple_exec_env()).
+ *
  * Everywhere else (the Darling root, FreeBSD) process 1 stays FreeBSD's
  * init.  The launchd's real process ID is what FreeBSD shows (ps, top), and
  * compat.darwin.apple_launchd.
@@ -137,6 +140,34 @@ darwin_apple_exec(struct image_params *imgp, bool *applep)
 		    "launchd (pid %d)\n", p->p_pid, D_LAUNCHD_PATH,
 		    darwin_apple_launchd_pid);
 	return (error);
+}
+
+/*
+ * dyld maps the shared cache into the process itself only when the
+ * environment says DYLD_SHARED_REGION=private; otherwise it wants xnu's
+ * shared region (shared_region_check_np, shared_region_map_and_slide_2_np),
+ * which darwin.ko doesn't have, and the program fails to start.  launchd
+ * starts its programs with a clean environment, so an exec in the Apple
+ * root without the variable gets it (my choice; an exec that names
+ * another mode keeps its own).  Darling's root doesn't use Apple's cache.
+ */
+#define	D_SHARED_REGION_VAR	"DYLD_SHARED_REGION="
+
+void
+darwin_apple_exec_env(struct image_params *imgp)
+{
+	struct image_args *args = imgp->args;
+	const char *s = exec_args_get_begin_envv(args);
+	int i;
+
+	for (i = 0; s != NULL && i < args->envc; i++) {
+		if (strncmp(s, D_SHARED_REGION_VAR,
+		    sizeof(D_SHARED_REGION_VAR) - 1) == 0)
+			return;
+		s += strlen(s) + 1;
+	}
+	(void)exec_args_add_env(args, D_SHARED_REGION_VAR "private",
+	    UIO_SYSSPACE);
 }
 
 /* Process exit: the launchd role ends with its process. */
