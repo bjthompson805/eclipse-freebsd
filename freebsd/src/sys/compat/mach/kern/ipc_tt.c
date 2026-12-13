@@ -133,6 +133,9 @@
 #include <sys/mach/task_server.h>
 #include <sys/mach/host_priv_server.h>
 
+#include <vm/vm.h>
+#include <vm/vm_extern.h>	/* vmspace_acquire_ref() */
+
 #define THR_ACT_NULL NULL
 
 static boolean_t ref_task_name_port_locked(ipc_port_t, task_t *);
@@ -1484,6 +1487,55 @@ convert_port_to_map(
 	map = (task == current_task()) ? current_map() : VM_MAP_NULL;
 	task_deallocate(task);
 	return (map);
+}
+
+/*
+ *	Routine:	convert_port_to_map_ref
+ *	Purpose:
+ *		convert_port_to_map() for the routines that work on the map
+ *		they are given and nothing else (mach_vm_map): another
+ *		task's map too, as xnu allows its task port's holder.  Its
+ *		process must be fully alive (mach_task_get_usage()'s
+ *		test), and *vmp gets a reference on its vmspace, which the
+ *		caller drops with vmspace_free(); NULL for the caller's
+ *		own map, which needs none.
+ *	Conditions:
+ *		Nothing locked.
+ */
+vm_map_t
+convert_port_to_map_ref(
+	ipc_port_t	port,
+	struct vmspace	**vmp)
+{
+	struct vmspace *vm;
+	struct proc *p;
+	task_t task;
+
+	*vmp = NULL;
+	task = convert_port_to_task(port);
+	if (task == TASK_NULL)
+		return VM_MAP_NULL;
+	if (task == current_task()) {
+		task_deallocate(task);
+		return (current_map());
+	}
+	vm = NULL;
+	if ((p = task->itk_p) != NULL) {
+		PROC_LOCK(p);
+		if (mach_proc_task(p) == task && p->p_state == PRS_NORMAL &&
+		    (p->p_flag & (P_WEXIT | P_INEXEC)) == 0) {
+			_PHOLD(p);
+			PROC_UNLOCK(p);
+			vm = vmspace_acquire_ref(p);
+			PRELE(p);
+		} else
+			PROC_UNLOCK(p);
+	}
+	task_deallocate(task);
+	if (vm == NULL)
+		return (VM_MAP_NULL);
+	*vmp = vm;
+	return (&vm->vm_map);
 }
 
 static boolean_t

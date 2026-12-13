@@ -160,6 +160,12 @@ extern boolean_t ref_space_port_locked(
 extern vm_map_t convert_port_to_map(
 	ipc_port_t	port);
 
+/* The same, another task's map too, its vmspace referenced in *vmp */
+struct vmspace;
+extern vm_map_t convert_port_to_map_ref(
+	ipc_port_t	port,
+	struct vmspace	**vmp);
+
 /* Convert from a port to a thread */
 extern thread_t	convert_port_to_thread(
 	ipc_port_t		port);

@@ -4,12 +4,14 @@
  * between tasks: a copy (MAP_MEM_VM_COPY, what dispatch_data sends), a
  * shared range, a new object (MAP_MEM_NAMED_CREATE), a part of a parent
  * entry, copy-on-write and shared mappings, the protections an entry
- * allows, and mappings that outlive the entry's port.
+ * allows, mappings that outlive the entry's port, and a mapping into
+ * another task through its task port.
  */
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int passed, failed;
@@ -146,6 +148,93 @@ main(void)
 	mach_port_deallocate(self, entry);
 	mach_vm_deallocate(self, m2, pg);
 	mach_vm_deallocate(self, m1, 3 * pg);
+
+	/*
+	 * Into another task, as coreservicesd shares its memory with its
+	 * clients: a child sends its task port and a reply port through a
+	 * registered port it inherits; the parent maps a shared object into
+	 * it and writes there; the child reads what the parent wrote.
+	 */
+	{
+		struct {
+			mach_msg_header_t h;
+			mach_msg_body_t b;
+			mach_msg_port_descriptor_t task;
+			mach_msg_trailer_t t;
+		} tm;
+		struct {
+			mach_msg_header_t h;
+			mach_vm_address_t addr;
+			mach_msg_trailer_t t;
+		} am;
+		mach_port_t rp, *reg;
+		mach_msg_type_number_t nreg;
+		mach_vm_address_t caddr = 0;
+		pid_t pid;
+		int st;
+
+		mach_port_allocate(self, MACH_PORT_RIGHT_RECEIVE, &rp);
+		mach_port_insert_right(self, rp, rp, MACH_MSG_TYPE_MAKE_SEND);
+		mach_ports_register(self, &rp, 1);
+		if ((pid = fork()) == 0) {
+			mach_port_t me = mach_task_self(), cp;
+
+			if (mach_ports_lookup(me, &reg, &nreg) != 0 || nreg < 1)
+				_exit(2);
+			mach_port_allocate(me, MACH_PORT_RIGHT_RECEIVE, &cp);
+			memset(&tm, 0, sizeof(tm));
+			tm.h.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND,
+			    MACH_MSG_TYPE_MAKE_SEND) | MACH_MSGH_BITS_COMPLEX;
+			tm.h.msgh_size = sizeof(tm) - sizeof(tm.t);
+			tm.h.msgh_remote_port = reg[0];
+			tm.h.msgh_local_port = cp;
+			tm.b.msgh_descriptor_count = 1;
+			tm.task.name = me;
+			tm.task.disposition = MACH_MSG_TYPE_COPY_SEND;
+			tm.task.type = MACH_MSG_PORT_DESCRIPTOR;
+			if (mach_msg(&tm.h, MACH_SEND_MSG, tm.h.msgh_size, 0,
+			    MACH_PORT_NULL, 0, MACH_PORT_NULL) != 0)
+				_exit(3);
+			memset(&am, 0, sizeof(am));
+			if (mach_msg(&am.h, MACH_RCV_MSG, 0, sizeof(am), cp, 0,
+			    MACH_PORT_NULL) != 0 || am.addr == 0)
+				_exit(4);
+			_exit(strcmp((char *)am.addr, "from the parent") == 0 ?
+			    0 : 5);
+		}
+		memset(&tm, 0, sizeof(tm));
+		kr = mach_msg(&tm.h, MACH_RCV_MSG, 0, sizeof(tm), rp, 0,
+		    MACH_PORT_NULL);
+		expect(kr == KERN_SUCCESS && tm.b.msgh_descriptor_count == 1,
+		    "the child's task port arrives");
+		size = pg;
+		kr = mach_make_memory_entry_64(self, &size, 0,
+		    VM_PROT_READ | VM_PROT_WRITE | MAP_MEM_NAMED_CREATE,
+		    &entry, MACH_PORT_NULL);
+		m1 = map_entry(entry, pg, 0, FALSE,
+		    VM_PROT_READ | VM_PROT_WRITE, &kr);
+		kr = mach_vm_map(tm.task.name, &caddr, pg, 0,
+		    VM_FLAGS_ANYWHERE, entry, 0, FALSE, VM_PROT_READ,
+		    VM_PROT_READ, VM_INHERIT_NONE);
+		expect_kr(kr, KERN_SUCCESS, "mach_vm_map into the child");
+		strcpy((char *)m1, "from the parent");
+		memset(&am, 0, sizeof(am));
+		am.h.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND, 0);
+		am.h.msgh_size = sizeof(am) - sizeof(am.t);
+		am.h.msgh_remote_port = tm.h.msgh_remote_port;
+		am.addr = caddr;
+		mach_msg(&am.h, MACH_SEND_MSG, am.h.msgh_size, 0,
+		    MACH_PORT_NULL, 0, MACH_PORT_NULL);
+		waitpid(pid, &st, 0);
+		expect(WIFEXITED(st) && WEXITSTATUS(st) == 0,
+		    "the child reads what the parent wrote there");
+		mach_port_deallocate(self, tm.task.name);
+		mach_port_deallocate(self, entry);
+		mach_vm_deallocate(self, m1, pg);
+		mach_ports_register(self, NULL, 0);
+		mach_port_mod_refs(self, rp, MACH_PORT_RIGHT_RECEIVE, -1);
+		mach_port_deallocate(self, rp);
+	}
 
 	/* nothing there */
 	mach_vm_deallocate(self, src, 4 * pg);

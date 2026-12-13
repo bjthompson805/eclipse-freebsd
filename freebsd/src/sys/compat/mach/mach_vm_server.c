@@ -2766,6 +2766,7 @@ mig_internal novalue _Xmach_vm_map
 	Request *In0P = (Request *) InHeadP;
 	Reply *OutP = (Reply *) OutHeadP;
 	vm_map_t target_task;
+	struct vmspace *vm;
 	ipc_port_t object;
 	int error;
 
@@ -2782,7 +2783,13 @@ mig_internal novalue _Xmach_vm_map
 
 	object = (ipc_port_t)In0P->object.name;
 
-	target_task = convert_port_to_map(In0P->Head.msgh_request_port);
+	/*
+	 * Another task's map too (coreservicesd maps its shared memory into
+	 * its clients): mach_vm_map works on the map alone, with its vmspace
+	 * referenced meanwhile.
+	 */
+	target_task = convert_port_to_map_ref(In0P->Head.msgh_request_port,
+	    &vm);
 	if (target_task == VM_MAP_NULL)
 		{ MIG_RETURN_ERROR(OutP, KERN_INVALID_ARGUMENT); }
 	if (IP_VALID(object)) {
@@ -2801,7 +2808,10 @@ mig_internal novalue _Xmach_vm_map
 		OutP->RetCode = error == 0 ? KERN_SUCCESS :
 		    error == ENOMEM ? KERN_NO_SPACE : KERN_INVALID_ARGUMENT;
 	}
-	vm_map_deallocate(target_task);
+	if (vm != NULL)
+		vmspace_free(vm);
+	else
+		vm_map_deallocate(target_task);
 	if (OutP->RetCode != KERN_SUCCESS) {
 		MIG_RETURN_ERROR(OutP, OutP->RetCode);
 	}
