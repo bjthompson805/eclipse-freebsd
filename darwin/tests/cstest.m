@@ -26,6 +26,7 @@ int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 #define	CS_OPS_BLOB		10
 #define	CS_OPS_IDENTITY		11
 #define	CS_OPS_TEAMID		14
+#define	CS_OPS_DER_ENTITLEMENTS_BLOB 16
 
 #define	CS_VALID		0x00000001
 #define	CS_ADHOC		0x00000002
@@ -148,6 +149,10 @@ signed_checks(const char *self)
 	r = csops(0, CS_OPS_ENTITLEMENTS_BLOB, hdr, sizeof(hdr));
 	expect(r == 0 && be32(hdr) == 0 && be32(hdr + 4) == 0,
 	    "ENTITLEMENTS_BLOB: none, a zero header");
+	memset(hdr, 0x55, sizeof(hdr));
+	r = csops(0, CS_OPS_DER_ENTITLEMENTS_BLOB, hdr, sizeof(hdr));
+	expect(r == 0 && be32(hdr) == 0x55555555,
+	    "DER_ENTITLEMENTS_BLOB: none, 0 and nothing copied");
 	r = csops(0, CS_OPS_PIDOFFSET, &off, sizeof(off));
 	expect(r == 0 && off == 0, "PIDOFFSET: 0 (thin file)");
 
@@ -227,6 +232,10 @@ unsigned_checks(void)
 	errno = 0;
 	r = csops(0, CS_OPS_IDENTITY, buf, sizeof(buf));
 	expect(r == -1 && errno == EINVAL, "unsigned: IDENTITY EINVAL");
+	errno = 0;
+	r = csops(0, CS_OPS_DER_ENTITLEMENTS_BLOB, buf, sizeof(buf));
+	expect(r == -1 && errno == EINVAL,
+	    "unsigned: DER_ENTITLEMENTS_BLOB EINVAL");
 }
 
 int

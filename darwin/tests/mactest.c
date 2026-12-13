@@ -105,6 +105,23 @@ main(void)
 		expect(__mac_syscall("Sandbox", 0, ap) == -1 && errno == EINVAL,
 		    "Sandbox 0 without a profile: EINVAL");
 	}
+	/* 261/264, rootless_mkdir_nounlink()'s: a directory, protected */
+	{
+		uint64_t r[2] = { 0, (uintptr_t)"" };
+		int dfd = open("/tmp", O_RDONLY | O_DIRECTORY);
+		int ffd = open("/usr/lib/libSystem.B.dylib", O_RDONLY);
+
+		r[0] = dfd;
+		expect(__mac_syscall("Sandbox", 261, r) == 0 &&
+		    __mac_syscall("Sandbox", 264, r) == 0,
+		    "Sandbox 261/264: a directory is protected");
+		r[0] = ffd;
+		errno = 0;
+		expect(__mac_syscall("Sandbox", 261, r) == -1 &&
+		    errno == ENOTDIR, "Sandbox 261 on a file: ENOTDIR");
+		close(dfd);
+		close(ffd);
+	}
 	/* Quarantine 87, _qtn_proc_apply_to_pid()'s: accepted */
 	{
 		uint64_t q[9];

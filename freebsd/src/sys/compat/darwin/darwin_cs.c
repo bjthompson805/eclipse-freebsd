@@ -91,8 +91,10 @@ static MALLOC_DEFINE(M_DARWIN_CS, "darwin_cs", "Darwin code signatures");
 #define	D_CSMAGIC_CODEDIRECTORY		0xfade0c02
 #define	D_CSMAGIC_EMBEDDED_SIGNATURE	0xfade0cc0
 #define	D_CSMAGIC_EMBEDDED_ENTITLEMENTS	0xfade7171
+#define	D_CSMAGIC_EMBEDDED_DER_ENTITLEMENTS 0xfade7172
 #define	D_CSSLOT_CODEDIRECTORY		0
 #define	D_CSSLOT_ENTITLEMENTS		5
+#define	D_CSSLOT_DER_ENTITLEMENTS	7
 #define	D_CSSLOT_ALTERNATE_CODEDIRECTORIES 0x1000
 #define	D_CSSLOT_ALTERNATE_CODEDIRECTORY_LIMIT (0x1000 + 5)
 #define	D_CS_HASHTYPE_SHA1		1
@@ -177,6 +179,8 @@ struct darwin_csblob {
 	const char	*team;
 	const struct d_cs_blob *ents;	/* checked: ents_error 0 */
 	int		ents_error;
+	const struct d_cs_blob *der;	/* DER entitlements, checked */
+	int		der_error;
 };
 
 /* xnu's cs_find_md: the slot size of each hash type, 0 unsupported. */
@@ -424,22 +428,24 @@ cs_find_blob(const uint8_t *addr, size_t length, uint32_t type,
 }
 
 /*
- * xnu's csblob_get_entitlements: the entitlements blob must match the
+ * xnu's csblob_get_entitlements and csblob_get_der_entitlements: the
+ * entitlements blob (XML in special slot 5, DER in 7) must match the
  * CodeDirectory's special slot (all zero, or no slot, when there is none).
  */
 static int
-cs_check_entitlements(const struct d_cs_cd *cd, const struct d_cs_blob *ents)
+cs_check_entitlements(const struct d_cs_cd *cd, const struct d_cs_blob *ents,
+    uint32_t slotno)
 {
 	static const uint8_t zero[D_CS_HASH_MAX_SIZE];
 	uint8_t hash[D_CS_HASH_MAX_SIZE];
 	const uint8_t *slot;
 	size_t hsize = cd->hashSize;
 
-	if (be32toh(cd->nSpecialSlots) < D_CSSLOT_ENTITLEMENTS)
+	if (be32toh(cd->nSpecialSlots) < slotno)
 		slot = NULL;
 	else
 		slot = (const uint8_t *)cd + be32toh(cd->hashOffset) -
-		    hsize * D_CSSLOT_ENTITLEMENTS;
+		    hsize * slotno;
 	if (slot == NULL)
 		return (ents != NULL ? EBADEXEC : 0);
 	if (ents == NULL)
@@ -496,9 +502,15 @@ darwin_cs_load(struct vnode *vp, struct ucred *cred, uint64_t off,
 	if (be32toh(cd->version) >= D_CS_SUPPORTSTEAMID &&
 	    (o = be32toh(cd->teamOffset)) != 0)
 		cs->team = (const char *)cd + o;
-	cs->ents_error = cs_check_entitlements(cd, ents);
+	cs->ents_error = cs_check_entitlements(cd, ents, D_CSSLOT_ENTITLEMENTS);
 	if (cs->ents_error == 0)
 		cs->ents = ents;
+	ents = cs_find_blob((const uint8_t *)mem, size,
+	    D_CSSLOT_DER_ENTITLEMENTS, D_CSMAGIC_EMBEDDED_DER_ENTITLEMENTS);
+	cs->der_error = cs_check_entitlements(cd, ents,
+	    D_CSSLOT_DER_ENTITLEMENTS);
+	if (cs->der_error == 0)
+		cs->der = ents;
 	*csp = cs;
 	return (0);
 }
@@ -621,6 +633,7 @@ darwin_cs_exec_flags(uint32_t oldflags, const struct darwin_csblob *cs)
 #define	D_CS_OPS_CLEARPLATFORM		13
 #define	D_CS_OPS_TEAMID			14
 #define	D_CS_OPS_CLEAR_LV		15
+#define	D_CS_OPS_DER_ENTITLEMENTS_BLOB	16
 
 /* xnu's csops_copy_token: a blob, or its length in a header (ERANGE). */
 static int
@@ -675,6 +688,7 @@ darwin_csops_internal(struct thread *td, pid_t pid, int ops, void *uaddr,
 	case D_CS_OPS_CDHASH:
 	case D_CS_OPS_PIDOFFSET:
 	case D_CS_OPS_ENTITLEMENTS_BLOB:
+	case D_CS_OPS_DER_ENTITLEMENTS_BLOB:
 	case D_CS_OPS_IDENTITY:
 	case D_CS_OPS_BLOB:
 	case D_CS_OPS_TEAMID:
@@ -745,6 +759,24 @@ darwin_csops_internal(struct thread *td, pid_t pid, int ops, void *uaddr,
 		else
 			error = cs_copy_token(cs->ents, cs->ents == NULL ? 0 :
 			    be32toh(cs->ents->length), usize, uaddr);
+		break;
+	case D_CS_OPS_DER_ENTITLEMENTS_BLOB:
+		/*
+		 * xnu-12377: EBADEXEC without a signature or with a DER blob
+		 * that doesn't match its slot; with no DER entitlements, 0
+		 * and nothing copied out.  libxpc's entitlement checks
+		 * (xpc_connection_copy_entitlement_value) read this one:
+		 * without it every check failed, and services such as
+		 * logd_helper ignored their clients.
+		 */
+		if ((flags & (D_CS_VALID | D_CS_DEBUGGED)) == 0)
+			error = EINVAL;
+		else if ((flags & D_CS_SIGNED) == 0 || cs == NULL ||
+		    cs->der_error != 0)
+			error = D_EBADEXEC;
+		else if (cs->der != NULL)
+			error = cs_copy_token(cs->der, be32toh(cs->der->length),
+			    usize, uaddr);
 		break;
 	case D_CS_OPS_MARKRESTRICT:
 		(void)darwin_pdata_csflags(p, 0, D_CS_RESTRICT, &old);
@@ -883,6 +915,14 @@ darwin_csops_audittoken(struct thread *td, void *argp)
  * can't know the list, so every name is built in, and applying one is
  * accepted and not enforced, as call 0 is.
  *
+ * Calls 261 and 264 are rootless_mkdir_nounlink()'s ("rootless_mkdir_
+ * protected"): 261 protects a new directory, 264 checks it is protected;
+ * arg points at { descriptor; storage class name or ""; }.  dirhelper makes
+ * /var/folders/zz this way, and without it no per-user folder exists and
+ * confstr(_CS_DARWIN_USER_DIR) waits forever (tccd's "confstr failed").
+ * Here a directory descriptor is protected, and checks as protected, with
+ * nothing enforced; anything else is EBADF or ENOTDIR.
+ *
  * Quarantine's call 87 is _qtn_proc_apply_to_pid(): arg points at { pid
  * (0: the caller); the qtn_proc; its identifier, metadata, metadata size,
  * path exclusion pattern and flags; tracking data and its size }, read
@@ -904,6 +944,8 @@ darwin_csops_audittoken(struct thread *td, void *argp)
 #define	SANDBOX_APPLY_BUILTIN		1
 #define	SANDBOX_CHECK			2
 #define	SANDBOX_BUILTIN_QUERY		22
+#define	SANDBOX_ROOTLESS_PROTECT_DIR	261
+#define	SANDBOX_ROOTLESS_CHECK_DIR	264
 #define	SANDBOX_FILTER_VNODE		0xf0	/* a descriptor or a path */
 #define	SANDBOX_PROFILE_MAX		(64 * 1024 * 1024)
 #define	QTN_PROC_APPLY			87
@@ -1025,6 +1067,24 @@ darwin_sandbox_builtin(struct thread *td, int call, void *uarg)
 	return (0);
 }
 
+/* __mac_syscall("Sandbox", 261 or 264, arg): see above. */
+static int
+darwin_rootless_dir(struct thread *td, void *uarg)
+{
+	struct file *fp;
+	uint64_t a[2];
+	int error;
+
+	if ((error = copyin(uarg, a, sizeof(a))) != 0)
+		return (error);
+	if ((error = getvnode(td, (int)a[0], &cap_no_rights, &fp)) != 0)
+		return (error);
+	if (fp->f_vnode->v_type != VDIR)
+		error = ENOTDIR;
+	fdrop(fp, td);
+	return (error);
+}
+
 /* __mac_syscall("Quarantine", 87, arg): see above. */
 static int
 darwin_qtn_proc_apply(struct thread *td, void *uarg)
@@ -1074,6 +1134,9 @@ darwin_mac_syscall(struct thread *td, void *argp)
 	if (strcmp(policy, "Sandbox") == 0 && (call == SANDBOX_APPLY_BUILTIN ||
 	    call == SANDBOX_BUILTIN_QUERY))
 		return (darwin_sandbox_builtin(td, call, (void *)a[2]));
+	if (strcmp(policy, "Sandbox") == 0 && (call ==
+	    SANDBOX_ROOTLESS_PROTECT_DIR || call == SANDBOX_ROOTLESS_CHECK_DIR))
+		return (darwin_rootless_dir(td, (void *)a[2]));
 	if (strcmp(policy, "Quarantine") == 0 && call == QTN_PROC_APPLY)
 		return (darwin_qtn_proc_apply(td, (void *)a[2]));
 	DARWIN_DPRINTF("pid %d: __mac_syscall(\"%s\", %d) not supported\n",

@@ -82,6 +82,7 @@ enum {
 	DV_USRSTACK,
 	DV_CAPS,		/* hw.optional.arm.caps, from the FEAT_ flags */
 	DV_MEMPATH,		/* hw.mempath, set by process 1 */
+	DV_BOOTSESSION,		/* kern.bootsessionuuid, from kern.boot_id */
 };
 
 struct darwin_sysctl_ent {
@@ -133,6 +134,7 @@ static const struct darwin_sysctl_ent darwin_sysctls[] = {
 	K("argmax",		8,  DS_INT,  DV_ARGMAX, 0, NULL),
 	K("hostname",		10, DS_STR,  DV_HOSTNAME, 0, NULL),
 	K("boottime",		21, DS_OPAQUE, DV_BOOTTIME, 0, NULL),
+	K("bootsessionuuid",	0,  DS_STR,  DV_BOOTSESSION, 0, NULL),
 	K("maxfilesperproc",	29, DS_INT,  DV_MAXFILESPERPROC, 0, NULL),
 	K("usrstack64",		59, DS_QUAD, DV_USRSTACK, 0, NULL),
 
@@ -442,6 +444,34 @@ darwin_sysctl_mempath(struct thread *td, void *oldp, void *oldlenp,
 	return (error);
 }
 
+/*
+ * kern.bootsessionuuid: xnu makes a random UUID at boot, and libtrace (logd
+ * at start, and os_log's clients) aborts without it: "BUG IN LIBTRACE:
+ * Unable to grab boot uuid".  FreeBSD's kern.boot_id is the same thing, 16
+ * random bytes made once a boot; it is shown as xnu shows its UUID, upper
+ * case, with RFC 9562's version 4 bits.
+ */
+static int
+darwin_sysctl_bootsession(struct thread *td, void *oldp, void *oldlenp)
+{
+	uint8_t u[16];
+	char buf[37];
+	size_t len = sizeof(u);
+	int error;
+
+	error = kernel_sysctlbyname(td, "kern.boot_id", u, &len, NULL, 0,
+	    NULL, 0);
+	if (error != 0)
+		return (error);
+	u[6] = (u[6] & 0x0f) | 0x40;
+	u[8] = (u[8] & 0x3f) | 0x80;
+	snprintf(buf, sizeof(buf), "%02X%02X%02X%02X-%02X%02X-%02X%02X-"
+	    "%02X%02X-%02X%02X%02X%02X%02X%02X", u[0], u[1], u[2], u[3], u[4],
+	    u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14],
+	    u[15]);
+	return (darwin_sysctl_out(oldp, oldlenp, buf, sizeof(buf)));
+}
+
 static int
 darwin_sysctl_answer(struct thread *td, const struct darwin_sysctl_ent *e,
     void *oldp, void *oldlenp, void *newp, size_t newlen)
@@ -475,6 +505,8 @@ darwin_sysctl_answer(struct thread *td, const struct darwin_sysctl_ent *e,
 			free(host, M_TEMP);
 			return (error);
 		}
+		if (e->src == DV_BOOTSESSION)
+			return (darwin_sysctl_bootsession(td, oldp, oldlenp));
 		return (darwin_sysctl_out(oldp, oldlenp, e->str,
 		    strlen(e->str) + 1));
 	case DS_OPAQUE:

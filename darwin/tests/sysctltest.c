@@ -101,6 +101,15 @@ main(void)
 	    "kern.osversion %s", str("kern.osversion"));
 	CHECK(strcmp(str("kern.osproductversion"), "27.2.1") == 0,
 	    "kern.osproductversion %s", str("kern.osproductversion"));
+	/* libtrace's boot UUID: 36 characters, upper case, the same twice */
+	{
+		const char *a = str("kern.bootsessionuuid");
+		const char *b = str("kern.bootsessionuuid");
+
+		CHECK(strlen(a) == 36 && a[8] == '-' && a[14] == '4' &&
+		    strspn(a, "0123456789ABCDEF-") == 36 && strcmp(a, b) == 0,
+		    "kern.bootsessionuuid %s", a);
+	}
 	CHECK(strncmp(str("kern.version"), "Darwin Kernel Version 27.2.0: ",
 	    30) == 0 && strstr(str("kern.version"), "xnu-13432.41.4~25") != NULL,
 	    "kern.version %s", str("kern.version"));
