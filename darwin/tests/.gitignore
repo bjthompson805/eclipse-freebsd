@@ -57,5 +57,6 @@ hkeytest
 mactest
 memtest
 iopoltest
+fsidtest
 *.core
 *.o

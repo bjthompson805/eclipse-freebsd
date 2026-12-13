@@ -1475,6 +1475,67 @@ darwin_statfs_conv(const struct statfs *sf, struct darwin_statfs64 *ds)
 	    sizeof(ds->f_mntfromname));
 }
 
+/*
+ * A mount's fsid, as Darwin shows it.  FreeBSD clears f_fsid for a jail
+ * with enforce_statfs 2, the default (prison_enforce_statfs()), yet stat
+ * still gives its first word as st_dev, and darwin.ko's getattrlist gives
+ * DEVID and FSID from the mount.  Darwin shows f_fsid to every process, and
+ * its programs match it against those: in the Apple jail, CarbonCore made a
+ * volume under its real id, looked it up under f_fsid[0], 0, and prepared
+ * it again without end (init_featureflags grew by ~800 MB/s).  A cleared
+ * fsid is filled in from the mount; the helpers below find the mount.
+ */
+static bool
+darwin_fsid_hidden(const struct statfs *sf)
+{
+
+	return (sf->f_fsid.val[0] == 0 && sf->f_fsid.val[1] == 0);
+}
+
+/* sf came from the mount vp is on. */
+static void
+darwin_fsid_vnode(struct statfs *sf, struct vnode *vp)
+{
+	struct mount *mp;
+
+	if ((mp = atomic_load_ptr(&vp->v_mount)) != NULL)
+		sf->f_fsid = mp->mnt_stat.f_fsid;
+}
+
+/*
+ * sf is one of getfsstat's: the mount the caller can see with its type,
+ * source, and (as the jail shows it) the end of its path, "/" for the one
+ * its root is on.
+ */
+static void
+darwin_fsid_listed(struct thread *td, struct statfs *sf)
+{
+	struct prison *pr = td->td_ucred->cr_prison;
+	struct mount *mp;
+	size_t len, olen;
+	bool match;
+
+	olen = strlen(sf->f_mntonname);
+	mtx_lock(&mountlist_mtx);
+	TAILQ_FOREACH(mp, &mountlist, mnt_list) {
+		if (mp->mnt_stat.f_type != sf->f_type ||
+		    strcmp(mp->mnt_stat.f_mntfromname, sf->f_mntfromname) != 0 ||
+		    prison_canseemount(td->td_ucred, mp) != 0)
+			continue;
+		len = strlen(mp->mnt_stat.f_mntonname);
+		if (mp == pr->pr_root->v_mount)
+			match = strcmp(sf->f_mntonname, "/") == 0;
+		else
+			match = len >= olen && strcmp(mp->mnt_stat.f_mntonname +
+			    len - olen, sf->f_mntonname) == 0;
+		if (match) {
+			sf->f_fsid = mp->mnt_stat.f_fsid;
+			break;
+		}
+	}
+	mtx_unlock(&mountlist_mtx);
+}
+
 static int
 darwin_statfs_out(const struct statfs *sf, void *uaddr)
 {
@@ -1493,11 +1554,20 @@ int
 darwin_statfs64(struct thread *td, void *argp)
 {
 	register_t *a = argp;
+	struct nameidata nd;
 	struct statfs *sf;
 	int error;
 
 	sf = malloc(sizeof(*sf), M_STATFS, M_WAITOK);
 	error = kern_statfs(td, (const char *)a[0], UIO_USERSPACE, sf);
+	if (error == 0 && darwin_fsid_hidden(sf)) {
+		NDINIT(&nd, LOOKUP, FOLLOW, UIO_USERSPACE, (const char *)a[0]);
+		if (namei(&nd) == 0) {
+			NDFREE_PNBUF(&nd);
+			darwin_fsid_vnode(sf, nd.ni_vp);
+			vrele(nd.ni_vp);
+		}
+	}
 	if (error == 0)
 		error = darwin_statfs_out(sf, (void *)a[1]);
 	free(sf, M_STATFS);
@@ -1510,10 +1580,16 @@ darwin_fstatfs64(struct thread *td, void *argp)
 {
 	register_t *a = argp;
 	struct statfs *sf;
+	struct file *fp;
 	int error;
 
 	sf = malloc(sizeof(*sf), M_STATFS, M_WAITOK);
 	error = kern_fstatfs(td, (int)a[0], sf);
+	if (error == 0 && darwin_fsid_hidden(sf) &&
+	    getvnode(td, (int)a[0], &cap_fstatfs_rights, &fp) == 0) {
+		darwin_fsid_vnode(sf, fp->f_vnode);
+		fdrop(fp, td);
+	}
 	if (error == 0)
 		error = darwin_statfs_out(sf, (void *)a[1]);
 	free(sf, M_STATFS);
@@ -1543,6 +1619,8 @@ darwin_getfsstat64(struct thread *td, void *argp)
 	if (error == 0 && buf != NULL) {
 		ds = malloc(sizeof(*ds), M_TEMP, M_WAITOK);
 		for (i = 0, sp = buf; i < count && error == 0; i++, sp++) {
+			if (darwin_fsid_hidden(sp))
+				darwin_fsid_listed(td, sp);
 			darwin_statfs_conv(sp, ds);
 			error = copyout(ds, (struct darwin_statfs64 *)a[0] + i,
 			    sizeof(*ds));
