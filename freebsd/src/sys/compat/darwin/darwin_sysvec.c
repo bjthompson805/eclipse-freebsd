@@ -971,6 +971,7 @@ darwin_sysvec_init(void)
 	darwin_sysent_set(242, darwin_fsctl, 4, "fsctl");
 	darwin_sysent_set(446, darwin_proc_rlimit_control, 3,
 	    "proc_rlimit_control");
+	darwin_sysent_set(322, darwin_iopolicysys, 2, "iopolicysys");
 	darwin_sysent_set(245, darwin_ffsctl, 4, "ffsctl");
 	darwin_sysent_set(220, darwin_getattrlist, 5, "getattrlist");
 	darwin_sysent_set(228, darwin_fgetattrlist, 5, "fgetattrlist");

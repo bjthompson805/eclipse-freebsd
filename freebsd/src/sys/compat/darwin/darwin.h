@@ -185,6 +185,13 @@ void	darwin_pdata_csflags(struct proc *p, uint32_t clear, uint32_t set,
 int	darwin_pdata_csflags_valid(struct proc *p, uint32_t set);
 void	darwin_pdata_set_apple(struct proc *p, bool apple);
 bool	darwin_proc_apple(struct proc *p);
+/*
+ * iopolicysys's policies (darwin_proc.c), kept here: one slot per xnu
+ * IOPOL_TYPE_* (0-14) and one for the disk policy's DARWIN_BG scope.
+ */
+#define	D_IOPOL_NSLOT		16
+#define	D_IOPOL_SLOT_BG		15
+int	darwin_pdata_iopol(struct proc *p, lwpid_t tid, int slot, int set);
 
 /* darwin_apple.c: the Apple root, and its launchd as process 1 */
 bool	darwin_apple_root_is(struct thread *td);
@@ -194,6 +201,7 @@ void	darwin_apple_exec_env(struct image_params *imgp);
 pid_t	darwin_apple_pid(struct proc *p);
 pid_t	darwin_apple_pid_in(struct thread *td, pid_t pid);
 int	darwin_proc_rlimit_control(struct thread *, void *);
+int	darwin_iopolicysys(struct thread *, void *);	/* darwin_proc.c */
 int	darwin_getpid(struct thread *, void *);
 int	darwin_getppid(struct thread *, void *);
 int	darwin_kill(struct thread *, void *);

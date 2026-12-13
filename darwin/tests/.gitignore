@@ -56,5 +56,6 @@ metalwin
 hkeytest
 mactest
 memtest
+iopoltest
 *.core
 *.o

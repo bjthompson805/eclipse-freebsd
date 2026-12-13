@@ -206,7 +206,12 @@ main(void)
 	close(ffd);
 	r = getattrlistbulk(-1, &al, buf, sizeof(buf), 0);
 	expect(r == -1 && errno == EBADF, "no descriptor: EBADF");
-	r = getattrlistbulk(fd, &al, buf, 36, 0);
+	/*
+	 * 32 bytes: the smallest entry (length, returned attrs, name ref and a
+	 * 1-character name) is 36, and 36 holds "lnk" or "sub" exactly, which
+	 * comes first in about one ZFS directory in eight.
+	 */
+	r = getattrlistbulk(fd, &al, buf, 32, 0);
 	expect(r == -1 && errno == ERANGE, "a buffer no entry fits: ERANGE");
 
 	/* -- one call takes them all -- */

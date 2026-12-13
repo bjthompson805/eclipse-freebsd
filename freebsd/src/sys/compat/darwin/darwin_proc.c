@@ -373,6 +373,178 @@ darwin_proc_rlimit_control(struct thread *td, void *argp)
 	}
 }
 
+/* xnu bsd/sys/resource.h, resource_private.h */
+#define	D_IOPOL_CMD_GET		1
+#define	D_IOPOL_CMD_SET		2
+#define	D_IOPOL_TYPE_DISK	0
+#define	D_IOPOL_SCOPE_PROCESS	0
+#define	D_IOPOL_SCOPE_THREAD	1
+#define	D_IOPOL_SCOPE_DARWIN_BG	2
+#define	D_IOPOL_DEFAULT		0
+#define	D_IOPOL_IMPORTANT	1
+#define	D_IOPOL_PASSIVE		2
+#define	D_IOPOL_THROTTLE	3
+#define	D_IOPOL_UTILITY		4
+#define	D_IOPOL_STANDARD	5
+
+struct d_iopol_param {		/* xnu struct _iopol_param_t */
+	int	iop_scope;
+	int	iop_iotype;
+	int	iop_policy;
+};
+
+/*
+ * The VFS policy types, as xnu's iopolicysys_vfs_*() take them: the
+ * highest policy, whether the thread scope is allowed, whether setting
+ * needs root or an entitlement (root here: darwin.ko doesn't parse
+ * entitlements), whether only "on" can be set and never cleared, and
+ * whether any non-zero policy means "on".
+ */
+#define	IOPF_THREAD	0x01
+#define	IOPF_PRIV	0x02
+#define	IOPF_ONCE	0x04
+#define	IOPF_ANY	0x08
+static const struct {
+	uint8_t	max;		/* 0: not a VFS type */
+	uint8_t	flags;
+} d_iopol_vfs[D_IOPOL_SLOT_BG] = {
+	[1] = { 1, IOPF_PRIV },			/* HFS_CASE_SENSITIVITY */
+	[2] = { 1, IOPF_THREAD },		/* ATIME_UPDATES */
+	[3] = { 2, IOPF_THREAD },		/* MATERIALIZE_DATALESS_FILES */
+	[4] = { 1, IOPF_PRIV },			/* STATFS_NO_DATA_VOLUME */
+	[5] = { 1, 0 },				/* TRIGGER_RESOLVE */
+	[6] = { 1, IOPF_PRIV },			/* IGNORE_CONTENT_PROTECTION */
+	[7] = { 1, IOPF_THREAD | IOPF_PRIV | IOPF_ANY }, /* IGNORE_PERMISSIONS */
+	[8] = { 2, IOPF_THREAD | IOPF_PRIV },	/* SKIP_MTIME_UPDATE */
+	[9] = { 1, IOPF_PRIV },			/* ALLOW_LOW_SPACE_WRITES */
+	[10] = { 1, IOPF_PRIV | IOPF_ONCE },	/* DISALLOW_RW_FOR_O_EVTONLY */
+	[11] = { 1, IOPF_ONCE },		/* ALTLINK */
+	[12] = { 1, IOPF_ONCE },		/* NOCACHE_WRITE_FS_BLKSIZE */
+	[13] = { 1, IOPF_THREAD | IOPF_PRIV },	/* SUPPORT_LONG_PATHS */
+	[14] = { 1, IOPF_THREAD | IOPF_PRIV },	/* ENTITLED_RESERVE_ACCESS */
+};
+
+/*
+ * The disk policy, as xnu's iopolicysys_disk(): process, thread or (macOS
+ * only) DARWIN_BG scope.  xnu keeps a throttle tier, so IMPORTANT (and
+ * DEFAULT, which sets it) read back as DEFAULT, and an unset DARWIN_BG
+ * policy as UTILITY, its default tier.  xnu strips a thread's QoS when it
+ * gets a non-passive policy (EIDRM, returning -2); darwin.ko keeps no
+ * thread QoS to strip.
+ */
+static int
+d_iopol_disk(struct thread *td, int cmd, struct d_iopol_param *ip)
+{
+	int slot = D_IOPOL_TYPE_DISK, policy = ip->iop_policy;
+	lwpid_t tid = 0;
+
+	switch (ip->iop_scope) {
+	case D_IOPOL_SCOPE_PROCESS:
+		break;
+	case D_IOPOL_SCOPE_THREAD:
+		tid = td->td_tid;
+		break;
+	case D_IOPOL_SCOPE_DARWIN_BG:
+		slot = D_IOPOL_SLOT_BG;
+		break;
+	default:
+		return (EINVAL);
+	}
+	if (cmd == D_IOPOL_CMD_GET) {
+		policy = darwin_pdata_iopol(td->td_proc, tid, slot, -1);
+		if (slot == D_IOPOL_SLOT_BG && policy == D_IOPOL_DEFAULT)
+			policy = D_IOPOL_UTILITY;
+		ip->iop_policy = policy;
+		return (0);
+	}
+	switch (policy) {
+	case D_IOPOL_DEFAULT:
+		policy = slot == D_IOPOL_SLOT_BG ? D_IOPOL_UTILITY :
+		    D_IOPOL_DEFAULT;
+		break;
+	case D_IOPOL_UTILITY:
+	case D_IOPOL_THROTTLE:
+		break;
+	case D_IOPOL_IMPORTANT:
+	case D_IOPOL_STANDARD:
+	case D_IOPOL_PASSIVE:
+		if (slot == D_IOPOL_SLOT_BG)
+			return (EINVAL);
+		if (policy == D_IOPOL_IMPORTANT)
+			policy = D_IOPOL_DEFAULT;	/* tier 0 */
+		break;
+	default:
+		return (EINVAL);
+	}
+	darwin_pdata_iopol(td->td_proc, tid, slot, policy);
+	return (0);
+}
+
+static int
+d_iopol_vfs_cmd(struct thread *td, int cmd, int type,
+    struct d_iopol_param *ip)
+{
+	int flags = d_iopol_vfs[type].flags, policy = ip->iop_policy;
+	lwpid_t tid = 0;
+
+	switch (ip->iop_scope) {
+	case D_IOPOL_SCOPE_PROCESS:
+		break;
+	case D_IOPOL_SCOPE_THREAD:
+		if ((flags & IOPF_THREAD) == 0)
+			return (EINVAL);
+		tid = td->td_tid;
+		break;
+	default:
+		return (EINVAL);
+	}
+	if (cmd == D_IOPOL_CMD_GET) {
+		ip->iop_policy = darwin_pdata_iopol(td->td_proc, tid, type, -1);
+		return (0);
+	}
+	if ((flags & IOPF_ANY) != 0)
+		policy = policy != 0;
+	if (policy < 0 || policy > d_iopol_vfs[type].max)
+		return (EINVAL);
+	if ((flags & IOPF_ONCE) != 0 && policy != d_iopol_vfs[type].max)
+		return (EINVAL);
+	if ((flags & IOPF_PRIV) != 0 && td->td_ucred->cr_uid != 0)
+		return (EPERM);
+	darwin_pdata_iopol(td->td_proc, tid, type, policy);
+	return (0);
+}
+
+/*
+ * iopolicysys(cmd, arg) (322), xnu kern_resource.c: get or set an I/O
+ * policy of the process or the calling thread.  FreeBSD has no I/O tiers
+ * and none of the VFS behaviors, so a policy is checked as xnu checks it,
+ * kept, and read back; it changes nothing (my choice: xpcproxy asserts that
+ * setiopolicy_np succeeds for a service with LowPriorityIO).
+ */
+int
+darwin_iopolicysys(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	int cmd = (int)a[0], type, error;
+	struct d_iopol_param ip;
+
+	if ((error = copyin((void *)a[1], &ip, sizeof(ip))) != 0)
+		return (error);
+	if (cmd != D_IOPOL_CMD_GET && cmd != D_IOPOL_CMD_SET)
+		return (EINVAL);
+	type = ip.iop_iotype;
+	if (type == D_IOPOL_TYPE_DISK)
+		error = d_iopol_disk(td, cmd, &ip);
+	else if (type > 0 && type < D_IOPOL_SLOT_BG &&
+	    d_iopol_vfs[type].max != 0)
+		error = d_iopol_vfs_cmd(td, cmd, type, &ip);
+	else
+		error = EINVAL;
+	if (error == 0 && cmd == D_IOPOL_CMD_GET)
+		error = copyout(&ip, (void *)a[1], sizeof(ip));
+	return (error);
+}
+
 /* SDK sys/ptrace.h */
 #define	D_PT_DENY_ATTACH	31
 

@@ -91,6 +91,23 @@ main(void)
 	expect(sb_check(1, "file-write-data", 0, 0) == 0,
 	    "file-write with no filter: allowed");
 
+	/* call 0, sandbox_apply_bytecode()'s: accepted, not enforced */
+	{
+		static const char prof[16] = "bytecode";
+		uint64_t ap[4] = { (uintptr_t)prof, sizeof(prof), 0, 0 };
+
+		expect(__mac_syscall("Sandbox", 0, ap) == 0,
+		    "Sandbox 0: a profile is accepted");
+		expect(sb_check(getpid(), "mach-lookup", 0, 0) == 0,
+		    "and the process stays unsandboxed");
+		ap[0] = 0;
+		errno = 0;
+		expect(__mac_syscall("Sandbox", 0, ap) == -1 && errno == EINVAL,
+		    "Sandbox 0 without a profile: EINVAL");
+	}
+	errno = 0;
+	expect(__mac_syscall("Sandbox", 22, (void *)&amfi) == -1 &&
+	    errno == 103, "Sandbox 22 (builtin query): ENOPOLICY");
 	errno = 0;
 	expect(__mac_syscall("Sandbox", 99, amfi) == -1 && errno == 103,
 	    "another Sandbox call: ENOPOLICY");

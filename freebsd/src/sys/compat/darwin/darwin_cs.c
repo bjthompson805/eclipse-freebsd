@@ -866,14 +866,28 @@ darwin_csops_audittoken(struct thread *td, void *argp)
  * check -1, "denied": launchd refused its services' lookups (error 159,
  * "Sandbox restriction") and their plists weren't trusted.
  *
+ * Sandbox's call 0 applies a compiled profile (sandbox_apply_bytecode(),
+ * behind sandbox_init*()): arg points at { profile bytes; size; container
+ * path or NULL; its length + 1 }, nothing comes back.  It is accepted and
+ * not enforced (my choice: there is no Seatbelt here to run the profile,
+ * and the daemons that sandbox themselves, notifyd first, exit when it
+ * fails: "sandbox initialization failed: Policy not found").  The process
+ * stays unsandboxed, and call 2 answers for it as for any other; the jail
+ * around the Apple root is what confines it.
+ *
+ * Call 22 is sandbox_builtin_query(name): ENOPOLICY says no built-in
+ * profile of that name, and libsandbox compiles the .sb file instead.
+ *
  * Any other policy or call: ENOPOLICY, xnu's answer when no policy of that
  * name is registered (mac_base.c); logged with compat.darwin.debug.
  */
 #define	D_ENOPOLICY			DARWIN_ERRNO(103)
 #define	AMFI_CHECK_DYLD_POLICY_SELF	90
 #define	AMFI_DYLD_OUTPUT_PERMISSIVE	0x1ff	/* bits 0-8, dyld's enum */
+#define	SANDBOX_APPLY			0
 #define	SANDBOX_CHECK			2
 #define	SANDBOX_FILTER_VNODE		0xf0	/* a descriptor or a path */
+#define	SANDBOX_PROFILE_MAX		(64 * 1024 * 1024)
 
 /*
  * Whether path (as the process sees it) is protected by SIP, after
@@ -952,6 +966,22 @@ darwin_sandbox_check(struct thread *td, void *uarg)
 	return (copyout(&denied, (void *)(uintptr_t)a[0], sizeof(denied)));
 }
 
+/* __mac_syscall("Sandbox", 0, arg): see above. */
+static int
+darwin_sandbox_apply(struct thread *td, void *uarg)
+{
+	uint64_t a[4];
+	int error;
+
+	if ((error = copyin(uarg, a, sizeof(a))) != 0)
+		return (error);
+	if (a[0] == 0 || a[1] == 0 || a[1] > SANDBOX_PROFILE_MAX)
+		return (EINVAL);
+	DARWIN_DPRINTF("pid %d: sandbox profile (%ju bytes) not enforced\n",
+	    td->td_proc->p_pid, (uintmax_t)a[1]);
+	return (0);
+}
+
 int
 darwin_mac_syscall(struct thread *td, void *argp)
 {
@@ -973,6 +1003,8 @@ darwin_mac_syscall(struct thread *td, void *argp)
 	}
 	if (strcmp(policy, "Sandbox") == 0 && call == SANDBOX_CHECK)
 		return (darwin_sandbox_check(td, (void *)a[2]));
+	if (strcmp(policy, "Sandbox") == 0 && call == SANDBOX_APPLY)
+		return (darwin_sandbox_apply(td, (void *)a[2]));
 	DARWIN_DPRINTF("pid %d: __mac_syscall(\"%s\", %d) not supported\n",
 	    td->td_proc->p_pid, policy, call);
 	return (D_ENOPOLICY);

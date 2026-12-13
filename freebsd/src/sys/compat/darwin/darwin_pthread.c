@@ -69,6 +69,8 @@ struct darwin_pdata {
 	/* the shared region (darwin_shared_region.c), held; mapped here */
 	struct darwin_sr *sr;
 	bool		sr_mapped;
+	/* iopolicysys's process-wide policies, kept across fork as xnu's */
+	uint8_t		iopol[D_IOPOL_NSLOT];
 	/* threads with any of xnu's uthread flags below set */
 	LIST_HEAD(, darwin_tdata) tdata;
 };
@@ -82,6 +84,7 @@ struct darwin_tdata {
 #define	D_UT_CANCELED		0x02	/* cancel acted on */
 #define	D_UT_CANCELDISABLE	0x04
 #define	D_UT_NO_SIGMASK		0x08	/* no signals (exiting thread) */
+	uint8_t		iopol[D_IOPOL_NSLOT];	/* iopolicysys, thread scope */
 };
 
 /* Threads with a cancel pending, system wide: 0 keeps syscalls fast. */
@@ -1078,6 +1081,42 @@ darwin_tdata_flags(struct proc *p, lwpid_t tid)
 		flags = tdd->flags;
 	mtx_unlock(&darwin_pmtx);
 	return (flags);
+}
+
+/*
+ * iopolicysys's stored policies (darwin_proc.c): slot's value for p, or
+ * with tid not 0 for that thread of p; set >= 0 sets it first.  Never set
+ * is 0.  A new image starts over (exec drops the entry); xnu keeps a
+ * task's policies across exec, which only GET could tell.
+ */
+int
+darwin_pdata_iopol(struct proc *p, lwpid_t tid, int slot, int set)
+{
+	struct darwin_pdata *pd;
+	struct darwin_tdata *tdd;
+	int v = 0;
+
+	KASSERT(slot >= 0 && slot < D_IOPOL_NSLOT, ("iopol slot %d", slot));
+	if (set < 0) {
+		mtx_lock(&darwin_pmtx);
+		if ((pd = darwin_pdata_find(p)) != NULL) {
+			if (tid == 0)
+				v = pd->iopol[slot];
+			else if ((tdd = darwin_tdata_find(pd, tid)) != NULL)
+				v = tdd->iopol[slot];
+		}
+		mtx_unlock(&darwin_pmtx);
+		return (v);
+	}
+	if (tid == 0) {
+		pd = darwin_pdata_get(p);
+		pd->iopol[slot] = set;
+	} else {
+		tdd = darwin_tdata_get(p, tid, &pd);
+		tdd->iopol[slot] = set;
+	}
+	mtx_unlock(&darwin_pmtx);
+	return (set);
 }
 
 /*
