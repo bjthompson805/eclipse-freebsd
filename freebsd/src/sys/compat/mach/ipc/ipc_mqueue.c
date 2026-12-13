@@ -196,6 +196,38 @@ extern unsigned long mach_rcvlarge_notify, mach_psetport_drained;
 #include <sys/mach/ipc/ipc_pset.h>
 #include <sys/mach/ipc/ipc_space.h>
 #include <sys/mach/thread.h>
+#include <sys/mach/task.h>
+#include <sys/proc.h>
+#include <sys/sysctl.h>
+
+/*
+ * mach.log_blocked_sends: log a sender about to wait on a full queue, with
+ * the queue's owner (a full queue nobody drains hangs every sender; the
+ * Apple root's logging stalled that way).  0 by default.
+ */
+static int mach_log_blocked_sends;
+SYSCTL_DECL(_mach);
+SYSCTL_INT(_mach, OID_AUTO, log_blocked_sends, CTLFLAG_RW,
+    &mach_log_blocked_sends, 0, "log sends that wait on a full queue");
+
+static void	ipc_mqueue_wake_sender(ipc_port_t port);
+
+/* port is locked. */
+static void
+ipc_mqueue_log_blocked(ipc_port_t port, ipc_kmsg_t kmsg)
+{
+	struct proc *p = NULL;
+	ipc_space_t space = port->ip_receiver;
+
+	if (port->ip_receiver_name != MACH_PORT_NAME_NULL && space != NULL &&
+	    space != ipc_space_kernel && space->is_task != NULL)
+		p = space->is_task->itk_p;
+	printf("mach: pid %d (%s) waits to send id %d: queue of pid %d (%s), "
+	    "name 0x%x, full (%d/%d)\n", curproc->p_pid, curproc->p_comm,
+	    kmsg->ikm_header->msgh_id, p != NULL ? p->p_pid : -1,
+	    p != NULL ? p->p_comm : "in transit", port->ip_receiver_name,
+	    port->ip_msgcount, port->ip_qlimit);
+}
 
 
 /*
@@ -378,6 +410,9 @@ ipc_mqueue_send(
 
 		/* must block waiting for queue to clear */
 
+		if (mach_log_blocked_sends && !(option & MACH_SEND_TIMEOUT &&
+		    timeout == 0))
+			ipc_mqueue_log_blocked(port, kmsg);
 		self = current_thread();
 
 		if (option & MACH_SEND_TIMEOUT) {
@@ -882,6 +917,15 @@ ipc_mqueue_port_receive_now(
 	if (ipc_kmsg_queue_first(&port->ip_messages.imq_messages) == IKM_NULL)
 		return (FALSE);
 	ipc_mqueue_post_on_thread(port, option, max_size, thread);
+	/*
+	 * A message taken makes room: let a blocked sender in, as
+	 * ipc_mqueue_finish_receive() does for mach_msg's receives (xnu's
+	 * ipc_mqueue_release_msgcount()).  Without it a port served through
+	 * kevent drained while its senders slept on a full queue for good:
+	 * every Apple-root process blocked registering with logd's firehose.
+	 */
+	if (thread->ith_kmsg != IKM_NULL)
+		ipc_mqueue_wake_sender(port);
 	return (TRUE);
 }
 
@@ -1208,23 +1252,33 @@ ipc_mqueue_finish_receive(
 									== 0);
 	}
 
-	if (ip_active(port)) {
-		ipc_thread_queue_t senders;
-		ipc_thread_t sender;
-
-		assert(port->ip_msgcount >= 0);
-		senders = &port->ip_blocked;
-		sender = ipc_thread_queue_first(senders);
-
-		MPASS(sender == NULL || sender->ith_state == MACH_SEND_IN_PROGRESS);
-
-		if ((sender != ITH_NULL) &&
-			(port->ip_msgcount < port->ip_qlimit)) {
-			ipc_thread_rmqueue(senders, sender);
-			sender->ith_state = MACH_MSG_SUCCESS;
-			thread_go(sender);
-		}
-	}
+	ipc_mqueue_wake_sender(port);
 	*kmsgp = kmsg;
 	return mr;
+}
+
+/*
+ * port, locked, has room again: the first sender blocked on it (if any)
+ * retries.
+ */
+static void
+ipc_mqueue_wake_sender(ipc_port_t port)
+{
+	ipc_thread_queue_t senders;
+	ipc_thread_t sender;
+
+	if (!ip_active(port))
+		return;
+	assert(port->ip_msgcount >= 0);
+	senders = &port->ip_blocked;
+	sender = ipc_thread_queue_first(senders);
+
+	MPASS(sender == NULL || sender->ith_state == MACH_SEND_IN_PROGRESS);
+
+	if ((sender != ITH_NULL) &&
+		(port->ip_msgcount < port->ip_qlimit)) {
+		ipc_thread_rmqueue(senders, sender);
+		sender->ith_state = MACH_MSG_SUCCESS;
+		thread_go(sender);
+	}
 }

@@ -269,6 +269,54 @@ main(void)
 		dispatch_source_cancel(s);
 	}
 
+	/*
+	 * A sender blocked on a full queue goes on once kevent's direct
+	 * receive takes a message (logd's firehose port, which every process
+	 * registers with, filled up and stayed full).
+	 */
+	{
+		mach_port_t f = new_port();
+		mach_port_limits_t lim = { 1 };
+		static char fbuf[512];
+		__block kern_return_t skr = -1;
+		dispatch_semaphore_t done = dispatch_semaphore_create(0);
+
+		mach_port_set_attributes(mach_task_self(), f,
+		    MACH_PORT_LIMITS_INFO, (mach_port_info_t)&lim,
+		    MACH_PORT_LIMITS_INFO_COUNT);
+		send_id(f, 201, 8);
+		dispatch_async(dispatch_get_global_queue(0, 0), ^{
+			skr = send_id(f, 202, 8);
+			dispatch_semaphore_signal(done);
+		});
+		usleep(200000);
+		expect(dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) != 0,
+		    "queue limit 1, full: a second sender waits");
+		change(kq, f, EV_ADD, RCV_OPTS, fbuf, sizeof(fbuf));
+		/* past what earlier checks left on the kqueue */
+		while ((n = take(kq, 1000, &ev)) == 1 && ev.ident != f)
+			continue;
+		r = (int)dispatch_semaphore_wait(done,
+		    dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+		if (n != 1 || r != 0)
+			printf("  %d event(s): ident 0x%llx (port 0x%x), flags "
+			    "0x%x, fflags 0x%x, ext %llx/%llx (buffer %p), "
+			    "id %d; sender %s (0x%x)\n", n,
+			    (unsigned long long)ev.ident, f, ev.flags,
+			    ev.fflags, (unsigned long long)ev.ext[0],
+			    (unsigned long long)ev.ext[1], fbuf,
+			    ((mach_msg_header_t *)fbuf)->msgh_id,
+			    r == 0 ? "done" : "still waiting", skr);
+		expect(n == 1 && ((mach_msg_header_t *)fbuf)->msgh_id == 201 &&
+		    r == 0 && skr == KERN_SUCCESS,
+		    "kevent receives the first: the sender goes on");
+		change(kq, f, EV_DELETE, 0, NULL, 0);
+		expect(drain_one(f) == 202, "and its message is queued");
+		mach_port_mod_refs(mach_task_self(), f, MACH_PORT_RIGHT_RECEIVE,
+		    -1);
+		mach_port_deallocate(mach_task_self(), f);
+	}
+
 	printf("kqporttest: %d/%d passed\n", passed, passed + failed);
 	return (failed != 0);
 }
