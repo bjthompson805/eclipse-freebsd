@@ -30,7 +30,10 @@
  *    and keeps the logical-writes limit; nothing enforces it.
  *
  * Coalitions are per jail (my choice, as mach.ko's hosts): a process sees
- * those its jail made, and the two defaults.
+ * those its jail made, and the two defaults.  When a jail starts dying its
+ * launchd reaps nothing more, so its coalitions are freed then, or when
+ * their last member leaves; each holds its creator's credential, which
+ * would keep the jail dying until darwin.ko was unloaded.
  */
 
 #include <sys/param.h>
@@ -41,6 +44,7 @@
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mutex.h>
+#include <sys/osd.h>
 #include <sys/proc.h>
 #include <sys/queue.h>
 #include <sys/ucred.h>
@@ -79,6 +83,7 @@ struct darwin_coal {
 	bool		efficient;
 	bool		termrequested;
 	bool		terminated;	/* requested and empty: notified */
+	bool		orphaned;	/* its jail is dying: freed when empty */
 	int		active;		/* members, and spawns about to join */
 	uint64_t	started;	/* processes that joined */
 	uint64_t	exited;		/* and left */
@@ -106,6 +111,17 @@ static LIST_HEAD(, darwin_coal_member) darwin_coal_members[DARWIN_COAL_MHASH];
 #define	MHASH(p)	(&darwin_coal_members[(p)->p_pid % DARWIN_COAL_MHASH])
 static u_int darwin_coal_nmembers;	/* fork and exit skip the lock at 0 */
 static eventhandler_tag darwin_coal_fork_tag, darwin_coal_exit_tag;
+static int darwin_coal_jail_slot;	/* for PR_METHOD_REMOVE */
+
+static void
+darwin_coal_free(struct darwin_coal *c)
+{
+
+	mtx_assert(&darwin_coal_mtx, MA_OWNED);
+	LIST_REMOVE(c, link);
+	crfree(c->cred);
+	free(c, M_DARWIN_COAL);
+}
 
 static struct darwin_coal_member *
 darwin_coal_member_find(struct proc *p)
@@ -173,7 +189,8 @@ struct darwin_coal_note {
 /*
  * c loses one active process.  Emptied with its termination requested, it
  * is terminated, and *note says whom to tell (xnu
- * coalition_remove_active()).
+ * coalition_remove_active()).  Emptied with its jail dying, it is freed;
+ * the caller doesn't use it again.
  */
 static void
 darwin_coal_deactivate(struct darwin_coal *c, struct darwin_coal_note *note)
@@ -182,7 +199,11 @@ darwin_coal_deactivate(struct darwin_coal *c, struct darwin_coal_note *note)
 	mtx_assert(&darwin_coal_mtx, MA_OWNED);
 	KASSERT(c->active > 0, ("darwin coalition %ju: active %d",
 	    (uintmax_t)c->id, c->active));
-	if (--c->active == 0 && c->termrequested && !c->terminated) {
+	if (--c->active == 0 && c->orphaned) {
+		darwin_coal_free(c);
+		return;
+	}
+	if (c->active == 0 && c->termrequested && !c->terminated) {
 		c->terminated = true;
 		note->id = c->id;
 		note->cred = crhold(c->cred);
@@ -582,9 +603,35 @@ darwin_coalition_ledger(struct thread *td, void *argp)
 	return (error);
 }
 
+/*
+ * A jail starts dying (removed, or its last process gone): its coalitions
+ * without members go now, the others when they empty.
+ */
+static int
+darwin_coal_jail_remove(void *obj, void *data __unused)
+{
+	struct prison *pr = obj;
+	struct darwin_coal *c, *tc;
+
+	mtx_lock(&darwin_coal_mtx);
+	LIST_FOREACH_SAFE(c, &darwin_coals, link, tc) {
+		if (c->cred->cr_prison != pr)
+			continue;
+		if (c->active == 0)
+			darwin_coal_free(c);
+		else
+			c->orphaned = true;
+	}
+	mtx_unlock(&darwin_coal_mtx);
+	return (0);
+}
+
 void
 darwin_coalition_init(void)
 {
+	osd_method_t methods[PR_MAXMETHOD] = {
+		[PR_METHOD_REMOVE] = darwin_coal_jail_remove,
+	};
 	int i;
 
 	for (i = 0; i < DARWIN_COAL_MHASH; i++)
@@ -600,6 +647,7 @@ darwin_coalition_init(void)
 	    darwin_coal_fork, NULL, EVENTHANDLER_PRI_ANY);
 	darwin_coal_exit_tag = EVENTHANDLER_REGISTER(process_exit,
 	    darwin_coal_exit, NULL, EVENTHANDLER_PRI_ANY);
+	darwin_coal_jail_slot = osd_jail_register(NULL, methods);
 }
 
 void
@@ -609,6 +657,7 @@ darwin_coalition_fini(void)
 	struct darwin_coal *c;
 	int i;
 
+	osd_jail_deregister(darwin_coal_jail_slot);
 	EVENTHANDLER_DEREGISTER(process_fork, darwin_coal_fork_tag);
 	EVENTHANDLER_DEREGISTER(process_exit, darwin_coal_exit_tag);
 	for (i = 0; i < DARWIN_COAL_MHASH; i++)
