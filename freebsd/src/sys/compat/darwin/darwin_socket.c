@@ -10,8 +10,9 @@
  *   SHUT_*, SOL_SOCKET and the IPPROTO_* numbers are the same.
  * - AF_INET6 is 30 on Darwin, 28 on FreeBSD (28 is Darwin's AF_ISDN), so
  *   every address is copied through the kernel and its family translated.
- *   Only AF_UNSPEC, AF_UNIX, AF_INET and AF_INET6 are accepted (my choice:
- *   others, routing sockets and AF_SYSTEM included, are refused and logged).
+ *   Only AF_UNSPEC, AF_UNIX, AF_INET and AF_INET6 are accepted, and
+ *   AF_SYSTEM's kernel event sockets (below) (my choice: others, routing
+ *   sockets and kernel control included, are refused and logged).
  * - Control messages: Darwin aligns them to 4 bytes (__DARWIN_ALIGN32,
  *   CMSG_LEN(0) 12), FreeBSD to 8 (CMSG_LEN(0) 16), so they are repacked
  *   both ways, as freebsd32 does for 32-bit processes, and their types
@@ -593,6 +594,96 @@ exit:
 
 /* ---- the calls ---- */
 
+/*
+ * Kernel event sockets: socket(PF_SYSTEM 32, SOCK_RAW, SYSPROTO_EVENT 1),
+ * xnu kern_event.c.  On xnu one delivers a struct kern_event_msg for each
+ * kernel event its filter passes (interfaces, addresses, power, ...).  No
+ * FreeBSD event is translated yet, so these deliver none, as on a Mac
+ * whose interfaces never change: an AF_UNIX datagram socket, never bound
+ * or connected, that nothing can send to.  A read waits (or EAGAIN), and
+ * kevent, FIONBIO, SO_RCVBUF and close work as on any socket; getsockname
+ * and SO_TYPE tell AF_UNIX and SOCK_DGRAM (my choice).  configd's
+ * KernelEventMonitor opens one when it loads and crashed without it
+ * (prime() used the queue load() made after the socket).  Marked by
+ * so_user_cookie, which no Darwin option reaches, for the ioctls below.
+ * Other PF_SYSTEM sockets (kernel control, SYSPROTO_CONTROL) are refused.
+ */
+#define	D_PF_SYSTEM		32
+#define	D_SYSPROTO_EVENT	1
+#define	D_KEV_COOKIE		0x6b657673	/* 'kevs' */
+
+/* the event socket ioctls, group 'e' (SDK sys/kern_event.h) */
+#define	D_SIOCGKEVID		0x40046501	/* _IOR('e', 1, u_int32_t) */
+#define	D_SIOCSKEVFILT		0x800c6502	/* _IOW('e', 2, kev_request) */
+#define	D_SIOCGKEVFILT		0x400c6503	/* _IOR('e', 3, kev_request) */
+
+struct darwin_kev_request {
+	uint32_t	vendor_code;
+	uint32_t	kev_class;
+	uint32_t	kev_subclass;
+};
+
+static int
+darwin_kev_socket(struct thread *td)
+{
+	struct file *fp;
+	struct socket *so;
+	int error, fd;
+
+	error = kern_socket(td, AF_UNIX, SOCK_DGRAM, 0);
+	if (error != 0)
+		return (error);
+	fd = td->td_retval[0];
+	if ((error = getsock(td, fd, &cap_no_rights, &fp)) != 0) {
+		(void)kern_close(td, fd);
+		return (error);
+	}
+	so = fp->f_data;
+	SOCK_LOCK(so);
+	so->so_user_cookie = D_KEV_COOKIE;
+	SOCK_UNLOCK(so);
+	fdrop(fp, td);
+	td->td_retval[0] = fd;
+	return (0);
+}
+
+/*
+ * An event socket's ioctl (darwin_ioctl.c, group 'e'): 0 or an error, or
+ * ENOIOCTL when fd isn't an event socket or com isn't one of these.
+ */
+int
+darwin_kev_ioctl(struct thread *td, int fd, u_long com, void *uaddr)
+{
+	struct darwin_kev_request req;
+	struct file *fp;
+	uint32_t id;
+	bool kev;
+
+	if (com != D_SIOCGKEVID && com != D_SIOCSKEVFILT &&
+	    com != D_SIOCGKEVFILT)
+		return (ENOIOCTL);
+	if (getsock(td, fd, &cap_ioctl_rights, &fp) != 0)
+		return (ENOIOCTL);
+	kev = ((struct socket *)fp->f_data)->so_user_cookie == D_KEV_COOKIE;
+	fdrop(fp, td);
+	if (!kev)
+		return (ENOIOCTL);
+
+	switch (com) {
+	case D_SIOCGKEVID:
+		/* the id of the last event posted: none ever was */
+		id = 0;
+		return (copyout(&id, uaddr, sizeof(id)));
+	case D_SIOCSKEVFILT:
+		/* checked and dropped: no event would pass it anyway */
+		return (copyin(uaddr, &req, sizeof(req)));
+	default:
+		/* KEV_ANY_VENDOR (0) for all (my choice: the filter isn't kept) */
+		memset(&req, 0, sizeof(req));
+		return (copyout(&req, uaddr, sizeof(req)));
+	}
+}
+
 /* socket(domain, type, protocol) */
 int
 darwin_socket(struct thread *td, void *argp)
@@ -600,6 +691,9 @@ darwin_socket(struct thread *td, void *argp)
 	register_t *a = argp;
 	int af;
 
+	if ((int)a[0] == D_PF_SYSTEM && (int)a[1] == SOCK_RAW &&
+	    (int)a[2] == D_SYSPROTO_EVENT)
+		return (darwin_kev_socket(td));
 	if ((af = darwin_af_in((int)a[0])) <= 0) {
 		darwin_sock_log(td, "socket domain", (int)a[0], (int)a[1]);
 		return (EAFNOSUPPORT);

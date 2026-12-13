@@ -4,7 +4,8 @@
  * 127.0.0.1 and ::1 (AF_INET6 is 30 here), UDP control messages
  * (IP_RECVTTL, IPV6_PKTINFO), options whose number or unit differs
  * (SO_NOSIGPIPE, TCP_KEEPALIVE, IPV6_TCLASS, SO_LINGER in ticks, SO_RCVTIMEO
- * timeval, SO_ERROR), MSG_PEEK/MSG_DONTWAIT, and refusals.
+ * timeval, SO_ERROR), MSG_PEEK/MSG_DONTWAIT, kernel event sockets, and
+ * refusals.
  * Build: semtest.sh socktest.  Run: socktest <scratch dir>
  */
 #define	__APPLE_USE_RFC_3542	/* SDK netinet6/in6.h: the RFC 3542 numbers */
@@ -15,7 +16,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/ioctl.h>
+#include <sys/kern_event.h>
 #include <sys/socket.h>
+#include <sys/sys_domain.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <netinet/in.h>
@@ -162,6 +166,31 @@ main(int argc, char **argv)
 	n = setsockopt(sv[0], SOL_SOCKET, 0x1085, "/usr/libexec/x", 15);
 	CHECK(geteuid() == 0 ? n == 0 : n == -1 && errno == EPERM,
 	    "SO_EXECPATH: root only (%d)", errno);
+
+	/* a kernel event socket: opens, takes its filter, delivers nothing */
+	{
+		struct kev_request req = { KEV_VENDOR_APPLE,
+		    KEV_NETWORK_CLASS, KEV_ANY_SUBCLASS };
+		u_int32_t id = 7;
+		int ks, nb = 1;
+
+		ks = socket(PF_SYSTEM, SOCK_RAW, SYSPROTO_EVENT);
+		CHECK(ks >= 0, "PF_SYSTEM event socket (%d)", errno);
+		CHECK(ioctl(ks, SIOCSKEVFILT, &req) == 0 &&
+		    ioctl(ks, SIOCGKEVID, &id) == 0 && id == 0,
+		    "event socket: SIOCSKEVFILT, SIOCGKEVID (%d)", errno);
+		n = ioctl(ks, FIONBIO, &nb);
+		n = n == 0 ? recv(ks, buf, sizeof(buf), 0) : 0;
+		CHECK(n == -1 && errno == EAGAIN, "event socket: no events (%d)",
+		    errno);
+		close(ks);
+		errno = 0;
+		CHECK(ioctl(sv[0], SIOCSKEVFILT, &req) == -1 && errno == ENOTTY,
+		    "SIOCSKEVFILT on another socket refused (%d)", errno);
+		errno = 0;
+		ks = socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL);
+		CHECK(ks == -1, "PF_SYSTEM control socket refused (%d)", errno);
+	}
 
 	/* SO_NOSIGPIPE (0x1022 on Darwin) */
 	v = 1;

@@ -307,6 +307,11 @@ darwin_ioctl(struct thread *td, void *argp)
 		}
 	}
 
+	/* kernel event sockets' (darwin_socket.c) */
+	if (IOCGROUP(com) == 'e' &&
+	    (error = darwin_kev_ioctl(td, fd, com, uaddr)) != ENOIOCTL)
+		return (error);
+
 	if (IOCGROUP(com) == 'd' && darwin_is_drm_fd(td, fd)) {
 		if (com == D_DRM_IOCTL_PRIME_HANDLE_TO_FD)
 			return (darwin_drm_prime_handle_to_fd(td, fd, uaddr));
