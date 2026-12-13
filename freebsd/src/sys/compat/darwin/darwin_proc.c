@@ -373,6 +373,95 @@ darwin_proc_rlimit_control(struct thread *td, void *argp)
 	}
 }
 
+/* xnu bsd/sys/kauth.h */
+#define	D_KAUTH_EXTLOOKUP_REGISTER	0
+#define	D_KAUTH_EXTLOOKUP_RESULT	0x01
+#define	D_KAUTH_EXTLOOKUP_WORKER	0x02
+#define	D_KAUTH_EXTLOOKUP_DEREGISTER	0x04
+#define	D_KAUTH_GET_CACHE_SIZES		0x08
+#define	D_KAUTH_SET_CACHE_SIZES		0x10
+#define	D_KAUTH_CLEAR_CACHES		0x20
+#define	D_KAUTH_CACHES_MAX_SIZE		10000
+
+static struct mtx darwin_kauth_mtx;
+MTX_SYSINIT(darwin_kauth, &darwin_kauth_mtx, "darwin identitysvc", MTX_DEF);
+static pid_t darwin_kauth_resolver;	/* 0: none */
+static u_int darwin_kauth_gen;		/* bumped by DEREGISTER */
+static uint32_t darwin_kauth_cache[2] = { 100, 100 };	/* group, id */
+
+/*
+ * identitysvc(opcode, message) (293), xnu kern_credential.c: the identity
+ * resolver's side of kauth.  opendirectoryd registers (root only), then
+ * calls in for work, which in xnu are the kernel's requests to map a
+ * user, group or GUID through Directory Services.  FreeBSD never asks, so
+ * a worker waits until a signal, or until the resolver deregisters (EIO,
+ * as xnu).  A result has no request to complete.  The cache sizes are kept
+ * and read back; there are no caches.  xnu also wants an entitlement,
+ * which darwin.ko doesn't parse: root stands in.  Unimplemented, it was
+ * ENOSYS at once, and opendirectoryd's resolver thread spun on it.
+ */
+int
+darwin_identitysvc(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	int opcode = (int)a[0], error = 0;
+	void *message = (void *)a[1];
+	uint32_t sz[2];
+	pid_t pid = td->td_proc->p_pid;
+	u_int gen;
+
+	if (td->td_ucred->cr_uid != 0)
+		return (EPERM);
+	if (opcode == D_KAUTH_EXTLOOKUP_REGISTER) {
+		mtx_lock(&darwin_kauth_mtx);
+		darwin_kauth_resolver = pid;
+		mtx_unlock(&darwin_kauth_mtx);
+		return (0);
+	}
+	mtx_lock(&darwin_kauth_mtx);
+	if (pid != darwin_kauth_resolver) {
+		mtx_unlock(&darwin_kauth_mtx);
+		return (EPERM);
+	}
+	mtx_unlock(&darwin_kauth_mtx);
+	switch (opcode) {
+	case D_KAUTH_GET_CACHE_SIZES:
+		mtx_lock(&darwin_kauth_mtx);
+		memcpy(sz, darwin_kauth_cache, sizeof(sz));
+		mtx_unlock(&darwin_kauth_mtx);
+		return (copyout(sz, message, sizeof(sz)));
+	case D_KAUTH_SET_CACHE_SIZES:
+		if ((error = copyin(message, sz, sizeof(sz))) != 0)
+			return (error);
+		if (sz[0] > D_KAUTH_CACHES_MAX_SIZE ||
+		    sz[1] > D_KAUTH_CACHES_MAX_SIZE)
+			return (EINVAL);
+		mtx_lock(&darwin_kauth_mtx);
+		memcpy(darwin_kauth_cache, sz, sizeof(sz));
+		mtx_unlock(&darwin_kauth_mtx);
+		return (0);
+	case D_KAUTH_CLEAR_CACHES:
+		return (0);
+	case D_KAUTH_EXTLOOKUP_DEREGISTER:
+		mtx_lock(&darwin_kauth_mtx);
+		darwin_kauth_resolver = 0;
+		darwin_kauth_gen++;
+		wakeup(&darwin_kauth_gen);
+		mtx_unlock(&darwin_kauth_mtx);
+		return (0);
+	}
+	/* RESULT, WORKER, or both: there is never a request */
+	if ((opcode & D_KAUTH_EXTLOOKUP_WORKER) == 0)
+		return (0);
+	mtx_lock(&darwin_kauth_mtx);
+	gen = darwin_kauth_gen;
+	while (error == 0 && gen == darwin_kauth_gen)
+		error = msleep(&darwin_kauth_gen, &darwin_kauth_mtx, PCATCH,
+		    "kauthwk", 0);
+	mtx_unlock(&darwin_kauth_mtx);
+	return (error != 0 ? error : EIO);
+}
+
 /* xnu bsd/sys/resource.h, resource_private.h */
 #define	D_IOPOL_CMD_GET		1
 #define	D_IOPOL_CMD_SET		2

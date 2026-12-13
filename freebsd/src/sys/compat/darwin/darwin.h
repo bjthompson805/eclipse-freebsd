@@ -202,6 +202,7 @@ pid_t	darwin_apple_pid(struct proc *p);
 pid_t	darwin_apple_pid_in(struct thread *td, pid_t pid);
 int	darwin_proc_rlimit_control(struct thread *, void *);
 int	darwin_iopolicysys(struct thread *, void *);	/* darwin_proc.c */
+int	darwin_identitysvc(struct thread *, void *);	/* darwin_proc.c */
 int	darwin_getpid(struct thread *, void *);
 int	darwin_getppid(struct thread *, void *);
 int	darwin_kill(struct thread *, void *);
