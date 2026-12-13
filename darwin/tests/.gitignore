@@ -63,5 +63,6 @@ fileporttest
 fseventstest
 madvtest
 mstest
+guardtest
 *.core
 *.o

@@ -191,6 +191,78 @@ darwin_guarded_close_np(struct thread *td, void *argp)
 	return (kern_close(td, (int)a[0]));
 }
 
+/*
+ * guarded_open_dprotected_np(path, guard, guardflags, flags, dpclass,
+ * dpflags, mode) (484): guarded_open_np's checks and open; there are no
+ * data protection classes here (APFS's, keyed to the user's keybag), so
+ * dpclass and dpflags are taken and ignored.  SQLite opens its databases
+ * this way.
+ */
+int
+darwin_guarded_open_dprotected_np(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	register_t b[5] = { a[0], a[1], a[2], a[3], a[6] };
+
+	return (darwin_guarded_open_np(td, b));
+}
+
+/*
+ * guarded_write_np(fd, guard, buf, nbyte) (485), guarded_pwrite_np(fd,
+ * guard, buf, nbyte, offset) (486), guarded_writev_np(fd, guard, iov,
+ * iovcnt) (487): the guard is read (EFAULT), as xnu does, then the write;
+ * guards aren't kept, so there is none to match (see guarded_open_np).
+ * SQLite writes its guarded database and journal files through these.
+ */
+int
+darwin_guarded_write_np(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	struct write_args wa;
+	uint64_t guard;
+	int error;
+
+	if ((error = copyin((void *)a[1], &guard, sizeof(guard))) != 0)
+		return (error);
+	wa.fd = (int)a[0];
+	wa.buf = (const void *)a[2];
+	wa.nbyte = (size_t)a[3];
+	return (sys_write(td, &wa));
+}
+
+int
+darwin_guarded_pwrite_np(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	struct pwrite_args pa;
+	uint64_t guard;
+	int error;
+
+	if ((error = copyin((void *)a[1], &guard, sizeof(guard))) != 0)
+		return (error);
+	pa.fd = (int)a[0];
+	pa.buf = (const void *)a[2];
+	pa.nbyte = (size_t)a[3];
+	pa.offset = (off_t)a[4];
+	return (sys_pwrite(td, &pa));
+}
+
+int
+darwin_guarded_writev_np(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	struct writev_args wa;
+	uint64_t guard;
+	int error;
+
+	if ((error = copyin((void *)a[1], &guard, sizeof(guard))) != 0)
+		return (error);
+	wa.fd = (int)a[0];
+	wa.iovp = (struct iovec *)a[2];
+	wa.iovcnt = (u_int)a[3];
+	return (sys_writev(td, &wa));
+}
+
 /* openat(fd, path, flags, mode), openat_nocancel */
 int
 darwin_openat(struct thread *td, void *argp)

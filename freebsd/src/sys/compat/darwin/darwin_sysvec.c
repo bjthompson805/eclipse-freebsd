@@ -1125,6 +1125,13 @@ darwin_sysvec_init(void)
 	darwin_sysent_set(443, darwin_kqueue, 2, "guarded_kqueue_np");
 	darwin_sysent_set(441, darwin_guarded_open_np, 5, "guarded_open_np");
 	darwin_sysent_set(442, darwin_guarded_close_np, 2, "guarded_close_np");
+	darwin_sysent_set(484, darwin_guarded_open_dprotected_np, 7,
+	    "guarded_open_dprotected_np");
+	darwin_sysent_set(485, darwin_guarded_write_np, 4, "guarded_write_np");
+	darwin_sysent_set(486, darwin_guarded_pwrite_np, 5,
+	    "guarded_pwrite_np");
+	darwin_sysent_set(487, darwin_guarded_writev_np, 4,
+	    "guarded_writev_np");
 	darwin_sysent_set(294, darwin_shared_region_check_np, 1,
 	    "shared_region_check_np");
 	darwin_sysent_set(536, darwin_shared_region_map_and_slide_2_np, 4,
