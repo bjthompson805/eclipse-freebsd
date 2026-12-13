@@ -658,6 +658,7 @@ darwin_modevent(module_t mod __unused, int type, void *data __unused)
 		if (error == 0) {
 			darwin_pthread_init();
 			darwin_coalition_init();
+			darwin_identitysvc_init();
 			darwin_ulock_init();
 			darwin_psynch_init();
 			darwin_workq_init();
@@ -677,6 +678,7 @@ darwin_modevent(module_t mod __unused, int type, void *data __unused)
 			(void)darwin_kqwl_fini();
 			darwin_psynch_fini();
 			darwin_ulock_fini();
+			darwin_identitysvc_fini();
 			darwin_coalition_fini();
 			darwin_pthread_fini();
 			darwin_sr_fini();

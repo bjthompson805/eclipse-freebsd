@@ -3,6 +3,8 @@
  * darwin.ko answers them.  Run as a user: EPERM.  Run as root (sudo): the
  * resolver registers, reads and sets the cache sizes, and a worker waits
  * for work, which never comes, until the resolver deregisters (EIO).
+ * Each jail has its own resolver: kauthjail.sh runs the root part in one,
+ * away from the darwin service's opendirectoryd.
  */
 #include <errno.h>
 #include <pthread.h>

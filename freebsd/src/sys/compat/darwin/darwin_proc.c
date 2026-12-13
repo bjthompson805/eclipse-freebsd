@@ -10,8 +10,10 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/lock.h>
+#include <sys/jail.h>
 #include <sys/malloc.h>
 #include <sys/mutex.h>
+#include <sys/osd.h>
 #include <sys/proc.h>
 #include <sys/resource.h>
 #include <sys/rwlock.h>
@@ -383,22 +385,102 @@ darwin_proc_rlimit_control(struct thread *td, void *argp)
 #define	D_KAUTH_CLEAR_CACHES		0x20
 #define	D_KAUTH_CACHES_MAX_SIZE		10000
 
+/*
+ * One identity resolver per jail (my choice: xnu has one for the system;
+ * here Darling's opendirectoryd and the Apple root's would take the role
+ * from each other).  An entry is freed when its jail starts dying, by its
+ * last waiting worker if it has any.
+ */
+struct darwin_kauth {
+	LIST_ENTRY(darwin_kauth) link;
+	struct prison	*pr;		/* compared, never followed */
+	pid_t		resolver;	/* 0: none */
+	u_int		gen;		/* bumped by DEREGISTER */
+	u_int		waiters;
+	bool		dead;		/* its jail is dying */
+	uint32_t	cache[2];	/* group, id */
+};
+static MALLOC_DEFINE(M_DARWIN_KAUTH, "darwin_kauth", "identitysvc state");
 static struct mtx darwin_kauth_mtx;
 MTX_SYSINIT(darwin_kauth, &darwin_kauth_mtx, "darwin identitysvc", MTX_DEF);
-static pid_t darwin_kauth_resolver;	/* 0: none */
-static u_int darwin_kauth_gen;		/* bumped by DEREGISTER */
-static uint32_t darwin_kauth_cache[2] = { 100, 100 };	/* group, id */
+static LIST_HEAD(, darwin_kauth) darwin_kauths =
+    LIST_HEAD_INITIALIZER(darwin_kauths);
+static int darwin_kauth_jail_slot;
+
+static struct darwin_kauth *
+darwin_kauth_find(struct prison *pr)
+{
+	struct darwin_kauth *k;
+
+	mtx_assert(&darwin_kauth_mtx, MA_OWNED);
+	LIST_FOREACH(k, &darwin_kauths, link)
+		if (k->pr == pr && !k->dead)
+			return (k);
+	return (NULL);
+}
+
+static void
+darwin_kauth_free(struct darwin_kauth *k)
+{
+
+	mtx_assert(&darwin_kauth_mtx, MA_OWNED);
+	LIST_REMOVE(k, link);
+	free(k, M_DARWIN_KAUTH);
+}
+
+/* A jail starts dying: its entry goes, after its waiting workers (EIO). */
+static int
+darwin_kauth_jail_remove(void *obj, void *data __unused)
+{
+	struct darwin_kauth *k;
+
+	mtx_lock(&darwin_kauth_mtx);
+	if ((k = darwin_kauth_find(obj)) != NULL) {
+		k->dead = true;
+		k->gen++;
+		if (k->waiters == 0)
+			darwin_kauth_free(k);
+		else
+			wakeup(&k->gen);
+	}
+	mtx_unlock(&darwin_kauth_mtx);
+	return (0);
+}
+
+void
+darwin_identitysvc_init(void)
+{
+	osd_method_t methods[PR_MAXMETHOD] = {
+		[PR_METHOD_REMOVE] = darwin_kauth_jail_remove,
+	};
+
+	darwin_kauth_jail_slot = osd_jail_register(NULL, methods);
+}
+
+/* Unload: no Darwin process is left, so no worker waits. */
+void
+darwin_identitysvc_fini(void)
+{
+	struct darwin_kauth *k;
+
+	osd_jail_deregister(darwin_kauth_jail_slot);
+	mtx_lock(&darwin_kauth_mtx);
+	while ((k = LIST_FIRST(&darwin_kauths)) != NULL)
+		darwin_kauth_free(k);
+	mtx_unlock(&darwin_kauth_mtx);
+}
 
 /*
  * identitysvc(opcode, message) (293), xnu kern_credential.c: the identity
  * resolver's side of kauth.  opendirectoryd registers (root only), then
  * calls in for work, which in xnu are the kernel's requests to map a
  * user, group or GUID through Directory Services.  FreeBSD never asks, so
- * a worker waits until a signal, or until the resolver deregisters (EIO,
- * as xnu).  A result has no request to complete.  The cache sizes are kept
- * and read back; there are no caches.  xnu also wants an entitlement,
- * which darwin.ko doesn't parse: root stands in.  Unimplemented, it was
- * ENOSYS at once, and opendirectoryd's resolver thread spun on it.
+ * a worker waits until a signal, or until the resolver deregisters or its
+ * jail dies (EIO, as xnu).  A result has no request to complete.  The
+ * cache sizes are kept and read back; there are no caches.  xnu also
+ * wants an entitlement, which darwin.ko doesn't parse: root stands in.
+ * Unimplemented, it was ENOSYS at once, and opendirectoryd's resolver
+ * thread spun on it.
  */
 int
 darwin_identitysvc(struct thread *td, void *argp)
@@ -406,6 +488,8 @@ darwin_identitysvc(struct thread *td, void *argp)
 	register_t *a = argp;
 	int opcode = (int)a[0], error = 0;
 	void *message = (void *)a[1];
+	struct prison *pr = td->td_ucred->cr_prison;
+	struct darwin_kauth *k, *nk;
 	uint32_t sz[2];
 	pid_t pid = td->td_proc->p_pid;
 	u_int gen;
@@ -413,51 +497,63 @@ darwin_identitysvc(struct thread *td, void *argp)
 	if (td->td_ucred->cr_uid != 0)
 		return (EPERM);
 	if (opcode == D_KAUTH_EXTLOOKUP_REGISTER) {
+		nk = malloc(sizeof(*nk), M_DARWIN_KAUTH, M_WAITOK | M_ZERO);
+		nk->pr = pr;
+		nk->cache[0] = nk->cache[1] = 100;
 		mtx_lock(&darwin_kauth_mtx);
-		darwin_kauth_resolver = pid;
+		if ((k = darwin_kauth_find(pr)) == NULL) {
+			k = nk;
+			nk = NULL;
+			LIST_INSERT_HEAD(&darwin_kauths, k, link);
+		}
+		k->resolver = pid;
 		mtx_unlock(&darwin_kauth_mtx);
+		free(nk, M_DARWIN_KAUTH);
 		return (0);
 	}
-	mtx_lock(&darwin_kauth_mtx);
-	if (pid != darwin_kauth_resolver) {
-		mtx_unlock(&darwin_kauth_mtx);
-		return (EPERM);
-	}
-	mtx_unlock(&darwin_kauth_mtx);
-	switch (opcode) {
-	case D_KAUTH_GET_CACHE_SIZES:
-		mtx_lock(&darwin_kauth_mtx);
-		memcpy(sz, darwin_kauth_cache, sizeof(sz));
-		mtx_unlock(&darwin_kauth_mtx);
-		return (copyout(sz, message, sizeof(sz)));
-	case D_KAUTH_SET_CACHE_SIZES:
+	if (opcode == D_KAUTH_SET_CACHE_SIZES) {
 		if ((error = copyin(message, sz, sizeof(sz))) != 0)
 			return (error);
 		if (sz[0] > D_KAUTH_CACHES_MAX_SIZE ||
 		    sz[1] > D_KAUTH_CACHES_MAX_SIZE)
 			return (EINVAL);
-		mtx_lock(&darwin_kauth_mtx);
-		memcpy(darwin_kauth_cache, sz, sizeof(sz));
+	}
+	mtx_lock(&darwin_kauth_mtx);
+	if ((k = darwin_kauth_find(pr)) == NULL || k->resolver != pid) {
+		mtx_unlock(&darwin_kauth_mtx);
+		return (EPERM);
+	}
+	switch (opcode) {
+	case D_KAUTH_GET_CACHE_SIZES:
+		memcpy(sz, k->cache, sizeof(sz));
+		mtx_unlock(&darwin_kauth_mtx);
+		return (copyout(sz, message, sizeof(sz)));
+	case D_KAUTH_SET_CACHE_SIZES:
+		memcpy(k->cache, sz, sizeof(sz));
 		mtx_unlock(&darwin_kauth_mtx);
 		return (0);
 	case D_KAUTH_CLEAR_CACHES:
+		mtx_unlock(&darwin_kauth_mtx);
 		return (0);
 	case D_KAUTH_EXTLOOKUP_DEREGISTER:
-		mtx_lock(&darwin_kauth_mtx);
-		darwin_kauth_resolver = 0;
-		darwin_kauth_gen++;
-		wakeup(&darwin_kauth_gen);
+		k->resolver = 0;
+		k->gen++;
+		wakeup(&k->gen);
 		mtx_unlock(&darwin_kauth_mtx);
 		return (0);
 	}
 	/* RESULT, WORKER, or both: there is never a request */
-	if ((opcode & D_KAUTH_EXTLOOKUP_WORKER) == 0)
+	if ((opcode & D_KAUTH_EXTLOOKUP_WORKER) == 0) {
+		mtx_unlock(&darwin_kauth_mtx);
 		return (0);
-	mtx_lock(&darwin_kauth_mtx);
-	gen = darwin_kauth_gen;
-	while (error == 0 && gen == darwin_kauth_gen)
-		error = msleep(&darwin_kauth_gen, &darwin_kauth_mtx, PCATCH,
-		    "kauthwk", 0);
+	}
+	gen = k->gen;
+	k->waiters++;
+	while (error == 0 && gen == k->gen)
+		error = msleep(&k->gen, &darwin_kauth_mtx, PCATCH, "kauthwk",
+		    0);
+	if (--k->waiters == 0 && k->dead)
+		darwin_kauth_free(k);
 	mtx_unlock(&darwin_kauth_mtx);
 	return (error != 0 ? error : EIO);
 }
