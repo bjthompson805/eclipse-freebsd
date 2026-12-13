@@ -51,6 +51,8 @@
 #define	D_CMSG_HDRLEN		D_CMSG_ALIGN(sizeof(struct cmsghdr))	/* 12 */
 #define	D_CMSG_SPACE(l)		(D_CMSG_HDRLEN + D_CMSG_ALIGN(l))
 
+#define	D_SO_EXECPATH		0x1085	/* xnu sys/socket.h, private */
+
 /* xnu uipc_socket.c: SO_LINGER is in ticks of hz (100, kern_time.c HZ). */
 #define	D_HZ			100
 
@@ -281,8 +283,31 @@ darwin_setsockopt(struct thread *td, void *argp)
 	socklen_t valsize = (socklen_t)a[4];
 	struct timeval tv;
 	struct linger l;
+	struct file *fp;
+	char *path;
 	int fname, error;
 
+	/*
+	 * SO_EXECPATH (0x1085): the program a socket is made for, which xnu
+	 * keeps for the Application Firewall; privileged.  launchd sets it on
+	 * each socket it makes for a service, and dropped the socket when it
+	 * failed: launch_activate_socket() then gave services none, and
+	 * diagnosticd (log stream) and logd's syslog socket went without.
+	 * Here the path is checked and nothing is kept: there is no firewall.
+	 */
+	if (level == SOL_SOCKET && name == D_SO_EXECPATH) {
+		if (td->td_ucred->cr_uid != 0)
+			return (EPERM);
+		if ((error = getsock(td, s, &cap_setsockopt_rights, &fp)) != 0)
+			return (error);
+		fdrop(fp, td);
+		if (uval == NULL || valsize == 0 || valsize > MAXPATHLEN)
+			return (EINVAL);
+		path = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
+		error = copyinstr(uval, path, valsize, NULL);
+		free(path, M_TEMP);
+		return (error == ENAMETOOLONG ? EINVAL : error);
+	}
 	if ((fname = darwin_opt_in(level, name)) < 0) {
 		darwin_sock_log(td, "setsockopt", level, name);
 		return (ENOPROTOOPT);

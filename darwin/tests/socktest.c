@@ -157,6 +157,12 @@ main(int argc, char **argv)
 	n = recv(sv[1], buf, 3, MSG_DONTWAIT);
 	CHECK(n == -1 && errno == EAGAIN, "MSG_DONTWAIT -> EAGAIN (%d)", errno);
 
+	/* SO_EXECPATH (0x1085): launchd's, privileged; checked, not kept */
+	errno = 0;
+	n = setsockopt(sv[0], SOL_SOCKET, 0x1085, "/usr/libexec/x", 15);
+	CHECK(geteuid() == 0 ? n == 0 : n == -1 && errno == EPERM,
+	    "SO_EXECPATH: root only (%d)", errno);
+
 	/* SO_NOSIGPIPE (0x1022 on Darwin) */
 	v = 1;
 	CHECK(setsockopt(sv[0], SOL_SOCKET, SO_NOSIGPIPE, &v, sizeof(v)) == 0,

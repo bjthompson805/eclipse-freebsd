@@ -681,6 +681,21 @@ darwin_mach_timebase_info(struct thread *td, void *argp)
 	return (0);
 }
 
+/*
+ * _exclaves_ctl_trap (-88): xnu built without CONFIG_EXCLAVES answers
+ * KERN_NOT_SUPPORTED, and so does a Mac without exclaves.  Here there
+ * are none either.  The generic answer for an unknown trap
+ * (MACH_SEND_INVALID_DEST) made diagnosticd trap at start, so log stream
+ * never got anything.
+ */
+static int
+darwin_exclaves_ctl(struct thread *td, void *argp __unused)
+{
+
+	td->td_retval[0] = 46;		/* KERN_NOT_SUPPORTED */
+	return (0);
+}
+
 struct sysentvec darwin_sysvec = {
 	.sv_size	= DARWIN_SYS_SIZE,
 	.sv_table	= darwin_sysent,
@@ -903,6 +918,8 @@ darwin_sysvec_init(void)
 	    "mach_timebase_info_trap");
 	darwin_sysent_set(DARWIN_MACH_BASE + 43, darwin_generate_activity_id, 3,
 	    "mach_generate_activity_id");
+	darwin_sysent_set(DARWIN_MACH_BASE + 88, darwin_exclaves_ctl, 8,
+	    "_exclaves_ctl_trap");
 	darwin_sysent_set(DARWIN_MACH_BASE + 50, darwin_special_reply_port_trap,
 	    0, "thread_get_special_reply_port");
 	darwin_sysent_set(DARWIN_MACH_BASE + 32, mach_darwin_msg_overwrite, 8,
@@ -986,6 +1003,8 @@ darwin_sysvec_init(void)
 	darwin_sysent_set(524, darwin_setattrlistat, 6, "setattrlistat");
 	darwin_sysent_set(489, darwin_mremap_encrypted, 5, "mremap_encrypted");
 	darwin_sysent_set(344, darwin_getdirentries64, 4, "getdirentries64");
+	darwin_sysent_set(430, darwin_fileport_makeport, 2, "fileport_makeport");
+	darwin_sysent_set(431, darwin_fileport_makefd, 1, "fileport_makefd");
 	darwin_sysent_set(345, darwin_statfs64, 2, "statfs64");
 	darwin_sysent_set(346, darwin_fstatfs64, 2, "fstatfs64");
 	darwin_sysent_set(347, darwin_getfsstat64, 3, "getfsstat64");
