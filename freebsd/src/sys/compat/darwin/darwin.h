@@ -306,6 +306,7 @@ int	darwin_swtch_pri(struct thread *, void *);	/* darwin_pthread.c */
 
 /* darwin_workq.c */
 void	darwin_workq_init(void);
+u_int	darwin_workq_max_threads(bool constrained);
 void	darwin_workq_free(void *wq);
 void	darwin_workq_thread_exit(struct thread *td);
 int	darwin_workq_allow_kill(struct thread *td, int enable);

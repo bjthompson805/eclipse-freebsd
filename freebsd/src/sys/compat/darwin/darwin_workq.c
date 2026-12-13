@@ -153,6 +153,14 @@ darwin_workq_init(void)
 	    mp_ncpus * WORKQUEUE_CONSTRAINED_FACTOR);
 }
 
+/* kern.wq_max_threads, kern.wq_max_constrained_threads (darwin_sysctl.c) */
+u_int
+darwin_workq_max_threads(bool constrained)
+{
+
+	return (constrained ? wq_max_constrained : wq_max_threads);
+}
+
 static struct darwin_wqthread *
 wq_find_thread(struct darwin_wq *wq, struct thread *td)
 {

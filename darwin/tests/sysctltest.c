@@ -115,6 +115,15 @@ main(void)
 	    "kern.version %s", str("kern.version"));
 	CHECK(num("kern.osrevision", NULL) == 199506, "kern.osrevision %lld",
 	    (long long)num("kern.osrevision", NULL));
+	/* the workqueue's limits: ints, constrained below the whole */
+	{
+		int64_t wq = num("kern.wq_max_threads", &len);
+		int64_t wqc = num("kern.wq_max_constrained_threads", NULL);
+
+		CHECK(len == 4 && wq >= 64 && wq <= 512 && wqc > 0 && wqc <= wq,
+		    "kern.wq_max_threads %lld, constrained %lld",
+		    (long long)wq, (long long)wqc);
+	}
 
 	/* uname: Libc reads {1,1} {1,10} {1,2} {1,4} {6,1} */
 	CHECK(uname(&u) == 0 && strcmp(u.sysname, "Darwin") == 0 &&

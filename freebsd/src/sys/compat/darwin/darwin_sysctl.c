@@ -83,6 +83,8 @@ enum {
 	DV_CAPS,		/* hw.optional.arm.caps, from the FEAT_ flags */
 	DV_MEMPATH,		/* hw.mempath, set by process 1 */
 	DV_BOOTSESSION,		/* kern.bootsessionuuid, from kern.boot_id */
+	DV_WQ_MAX,		/* kern.wq_max_threads, darwin_workq.c's */
+	DV_WQ_MAX_CONSTRAINED,	/* kern.wq_max_constrained_threads */
 };
 
 struct darwin_sysctl_ent {
@@ -137,6 +139,14 @@ static const struct darwin_sysctl_ent darwin_sysctls[] = {
 	K("bootsessionuuid",	0,  DS_STR,  DV_BOOTSESSION, 0, NULL),
 	K("maxfilesperproc",	29, DS_INT,  DV_MAXFILESPERPROC, 0, NULL),
 	K("usrstack64",		59, DS_QUAD, DV_USRSTACK, 0, NULL),
+	/*
+	 * The workqueue's thread limits (xnu pthread_workqueue.c; read-only
+	 * here).  opendirectoryd sizes its request slots from the first
+	 * (half of it) and had none without it: every request waited.
+	 */
+	K("wq_max_threads",	0,  DS_INT,  DV_WQ_MAX, 0, NULL),
+	K("wq_max_constrained_threads", 0, DS_INT, DV_WQ_MAX_CONSTRAINED, 0,
+	    NULL),
 
 	/* Machine: this Mac's ADT (root model, compatible) and macOS */
 	H("machine",		1,  DS_STR,  DV_CONST, 0, "arm64"),
@@ -371,6 +381,10 @@ darwin_sysctl_value(struct thread *td, const struct darwin_sysctl_ent *e)
 		return (ARG_MAX);
 	case DV_USRSTACK:
 		return (td->td_proc->p_vmspace->vm_stacktop);
+	case DV_WQ_MAX:
+		return (darwin_workq_max_threads(false));
+	case DV_WQ_MAX_CONSTRAINED:
+		return (darwin_workq_max_threads(true));
 	default:
 		return (e->val);
 	}
