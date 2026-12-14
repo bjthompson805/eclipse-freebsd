@@ -21,10 +21,12 @@
  * services, which aren't here yet.
  *
  * The framebuffer's user client answers what IOMobileFramebufferOpen
- * needs first: the display size (8) and the layer's default surface
- * (83, GetLayerDefaultSurface: a send right to an IOSurface darwin.ko
- * owns, 1920x1080 BGRA, which IOMFB then looks up with
- * IOSurfaceLookupFromMachPort).  Every other method is the stub's.
+ * needs first: the display size (8), the layer's default surface (83,
+ * GetLayerDefaultSurface: a send right to an IOSurface darwin.ko owns,
+ * 1920x1080 BGRA, which IOMFB then looks up with
+ * IOSurfaceLookupFromMachPort) and the current mode (79, GetBlock's
+ * block 0x41).  Every other method is the stub's.  The supported modes
+ * are the entry's TimingElements and ColorElements (one each).
  *
  * IOMobileFramebuffer.framework's getDisplayListNumber counts the
  * displays: each child of IODeviceTree:/arm-io whose device_type is
@@ -75,7 +77,20 @@ static struct darwin_iokit_stub darwin_pvgpu_fb = {
 
 /* IOMobileFramebufferUserClient's methods (IOMobileFramebuffer.framework) */
 #define	IOMFB_M_DISPLAY_SIZE	8	/* -> width, height */
+#define	IOMFB_M_GET_BLOCK	79	/* type, ... -> the block */
 #define	IOMFB_M_LAYER_SURFACE	83	/* layer -> a port to its surface */
+
+/*
+ * GetBlock's block 0x41 (44 bytes), IOMobileFramebufferGetDigitalOutMode's:
+ * the current color mode's ID at 4, the timing mode's at 8.
+ */
+#define	IOMFB_BLOCK_DIGITAL_OUT_MODE	0x41
+#define	IOMFB_BLOCK_DIGITAL_OUT_SIZE	44
+
+/* The one mode: its timing and color element IDs */
+#define	PVGPU_TIMING_ID		1
+#define	PVGPU_COLOR_ID		1
+#define	PVGPU_RATE		(60 << 16)	/* 16.16, as PreciseSyncRate */
 
 static struct darwin_surface *darwin_pvgpu_surface;
 
@@ -117,6 +132,18 @@ darwin_pvgpu_fb_method(void *priv, struct iokit_call *c)
 		c->scalar_out_cnt = 2;
 		c->struct_out_size = 0;
 		return (0);
+	case IOMFB_M_GET_BLOCK:
+		if (c->scalar_in_cnt < 1 ||
+		    c->scalar_in[0] != IOMFB_BLOCK_DIGITAL_OUT_MODE ||
+		    c->struct_out_size < 12)
+			break;
+		memset(c->struct_out, 0, c->struct_out_size);
+		((uint32_t *)c->struct_out)[1] = PVGPU_COLOR_ID;
+		((uint32_t *)c->struct_out)[2] = PVGPU_TIMING_ID;
+		c->struct_out_size = MIN(c->struct_out_size,
+		    IOMFB_BLOCK_DIGITAL_OUT_SIZE);
+		c->scalar_out_cnt = 0;
+		return (0);
 	case IOMFB_M_LAYER_SURFACE:
 		if (c->scalar_out_cnt < 1 || darwin_pvgpu_surface == NULL)
 			break;
@@ -129,6 +156,97 @@ darwin_pvgpu_fb_method(void *priv, struct iokit_call *c)
 		return (0);
 	}
 	return (darwin_iokit_stub_method(&darwin_pvgpu_fb, pc->type, c));
+}
+
+static void
+dict_num(struct iokit_value *d, const char *key, uint64_t v)
+{
+
+	iokit_value_dict_set(d, key, iokit_value_number(v, 32));
+}
+
+/* {Active, Total, FrontPorch, SyncWidth, BackPorch} of one direction */
+static struct iokit_value *
+mode_attrs(uint32_t active, uint32_t front, uint32_t sync, uint32_t back)
+{
+	struct iokit_value *d = iokit_value_dict();
+
+	dict_num(d, "Active", active);
+	dict_num(d, "FrontPorch", front);
+	dict_num(d, "SyncWidth", sync);
+	dict_num(d, "BackPorch", back);
+	dict_num(d, "Total", active + front + sync + back);
+	return (d);
+}
+
+/*
+ * The framebuffer's modes, as IOMobileFramebufferGetSupported-
+ * DigitalOutModes reads them (its properties TimingElements and
+ * ColorElements) and QuartzCore parses them: 1920x1080 at 60 Hz, the
+ * preferred one, and 1280x720 (CEA-861's timings, rates 16.16), with
+ * one color mode, 8-bit RGB, SDR.
+ */
+/* A TimingElements entry: one CEA-861 timing at 60 Hz, color mode 1. */
+static struct iokit_value *
+mode_timing(uint32_t id, uint32_t w, uint32_t hfp, uint32_t hsync,
+    uint32_t hbp, uint32_t h, uint32_t vfp, uint32_t vsync, uint32_t vbp,
+    uint32_t pclk, bool preferred, uint32_t score)
+{
+	struct iokit_value *t, *cmodes, *cm;
+
+	cm = iokit_value_dict();
+	dict_num(cm, "ID", PVGPU_COLOR_ID);
+	dict_num(cm, "Score", score);
+	cmodes = iokit_value_array();
+	iokit_value_array_add(cmodes, cm);
+
+	t = iokit_value_dict();
+	dict_num(t, "ID", id);
+	iokit_value_dict_set(t, "HorizontalAttributes",
+	    mode_attrs(w, hfp, hsync, hbp));
+	iokit_value_dict_set(t, "VerticalAttributes",
+	    mode_attrs(h, vfp, vsync, vbp));
+	dict_num(t, "PreciseSyncRate", PVGPU_RATE);
+	dict_num(t, "SyncRate", PVGPU_RATE);
+	dict_num(t, "PixelClock", pclk);
+	dict_num(t, "Score", score);
+	iokit_value_dict_set(t, "IsVirtual", iokit_value_bool(false));
+	iokit_value_dict_set(t, "IsPreferred", iokit_value_bool(preferred));
+	iokit_value_dict_set(t, "IsOverscanned", iokit_value_bool(false));
+	iokit_value_dict_set(t, "ColorModes", cmodes);
+	return (t);
+}
+
+/*
+ * Two timings: QuartzCore parses a display's modes only if it has more
+ * than one color element or at least two timings (its mode builder skips
+ * the parse otherwise, and the display keeps no mode at all).
+ */
+static void
+darwin_pvgpu_modes(struct iokit_object *fb)
+{
+	struct iokit_value *timings, *colors, *col;
+
+	timings = iokit_value_array();
+	iokit_value_array_add(timings, mode_timing(PVGPU_TIMING_ID,
+	    PVGPU_WIDTH, 88, 44, 148, PVGPU_HEIGHT, 4, 5, 36, 148500000,
+	    true, 100));
+	iokit_value_array_add(timings, mode_timing(PVGPU_TIMING_ID + 1,
+	    1280, 110, 40, 220, 720, 5, 5, 20, 74250000, false, 50));
+	iokit_entry_set_property(fb, "TimingElements", timings);
+
+	col = iokit_value_dict();
+	dict_num(col, "ID", PVGPU_COLOR_ID);
+	dict_num(col, "Score", 100);
+	dict_num(col, "PixelEncoding", 0);	/* RGB */
+	dict_num(col, "Depth", 8);
+	dict_num(col, "Colorimetry", 0);
+	dict_num(col, "EOTF", 0);		/* SDR */
+	dict_num(col, "DynamicRange", 0);
+	iokit_value_dict_set(col, "IsVirtual", iokit_value_bool(false));
+	colors = iokit_value_array();
+	iokit_value_array_add(colors, col);
+	iokit_entry_set_property(fb, "ColorElements", colors);
 }
 
 static const struct iokit_uc_ops darwin_pvgpu_fb_ops = {
@@ -192,6 +310,7 @@ darwin_pvgpu_init(struct iokit_object *pe)
 	iokit_entry_set_property(fb, "external", iokit_value_bool(false));
 	/* 0: named "primary", which QuartzCore's display 0 has to be */
 	iokit_entry_set_property(fb, "primary", iokit_value_number(0, 32));
+	darwin_pvgpu_modes(fb);
 	darwin_pvgpu_surface = darwin_iosurface_create_kernel(PVGPU_WIDTH,
 	    PVGPU_HEIGHT, 4, PVGPU_FORMAT);
 	iokit_entry_set_userclient(fb, darwin_pvgpu_fb.cls,
