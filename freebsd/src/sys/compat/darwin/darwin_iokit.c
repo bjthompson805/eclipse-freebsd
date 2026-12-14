@@ -9,7 +9,10 @@
  *	Root
  *	  J815AP		IOPlatformExpertDevice (IOService plane;
  *	    IOPMrootDomain	   "device-tree" in IODeviceTree)
+ *	    n1w			IOEthernetController, one per interface
+ *	      n1w0		  IOEthernetInterface
  *	  IOResources		IOResources
+ *	    IONetworkStack	IONetworkStack
  *	  IOPowerConnection	(IOPower plane)
  *	    IOPMrootDomain	(IOPower plane)
  *
@@ -20,20 +23,72 @@
  * would have to be made up).  IOPMrootDomain has IOUserClientClass
  * RootDomainUserClient, so IORegisterForSystemPower's IOServiceOpen of it
  * works.  Its methods aren't implemented yet.
+ *
+ * Network interfaces: configd's InterfaceNamer waits for IONetworkStack
+ * before it says the registry is quiet, and only then does
+ * PreferencesMonitor make the network services; SCNetworkInterface knows
+ * an interface by its IONetworkInterface entry and that entry's
+ * controller (IOKit/network/IONetworkInterface.h, IONetworkController.h
+ * keys).  Each of the host's Ethernet interfaces (IFT_ETHER, in the host's
+ * vnet; the Apple jail shares it) gets a controller named for its FreeBSD
+ * driver with its MAC address, and an interface below it with its own
+ * name as the BSD name, the name split into prefix and unit (so
+ * InterfaceNamer leaves it named), type, MTU and media lengths.  They are
+ * Ethernet, not Wi-Fi (IO80211Controller), whatever the hardware is: Apple's
+ * Wi-Fi stack (airportd, CoreWLAN) has nothing to talk to here.  A name
+ * with no unit is marked IOSelfNamed instead.  Interfaces come and go
+ * with FreeBSD's: added when ether_ifattach has set the address (or when
+ * renamed or moved back into the host's vnet), removed on departure.  No
+ * IOKit notification says so, so a daemon sees only the ones there when
+ * it looks.  IONetworkStack has IOUserClientClass IONetworkStackUserClient
+ * (IOServiceOpen of it works); its naming commands aren't implemented.
  */
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/eventhandler.h>
 #include <sys/jail.h>
 #include <sys/kernel.h>
+#include <sys/lock.h>
+#include <sys/malloc.h>
 #include <sys/proc.h>
+#include <sys/queue.h>
+#include <sys/socket.h>
+#include <sys/sx.h>
 #include <sys/ucred.h>
+
+#include <net/ethernet.h>
+#include <net/if.h>
+#include <net/if_var.h>
+#include <net/if_types.h>
+#include <net/vnet.h>
 
 #include <sys/mach/iokit.h>
 
 #include <compat/darwin/darwin.h>
 
 #define	ENTRY_CLASSES(c)	c "\0IOService\0IORegistryEntry\0"
+#define	NETCTL_CLASSES		ENTRY_CLASSES("IOEthernetController\0" \
+				    "IONetworkController")
+#define	NETIF_CLASSES		ENTRY_CLASSES("IOEthernetInterface\0" \
+				    "IONetworkInterface")
+
+static MALLOC_DEFINE(M_DARWIN_IOKIT, "darwin_iokit", "Darwin I/O Registry");
+
+/* One of the host's Ethernet interfaces in the registry. */
+struct darwin_netif {
+	LIST_ENTRY(darwin_netif) link;
+	if_t		ifp;		/* compared, never followed */
+	struct iokit_object *ctl;	/* the controller; the interface under it */
+};
+
+static struct sx darwin_netif_sx;
+SX_SYSINIT(darwin_netif, &darwin_netif_sx, "darwin I/O Registry netifs");
+static LIST_HEAD(, darwin_netif) darwin_netifs =
+    LIST_HEAD_INITIALIZER(darwin_netifs);
+static struct iokit_object *darwin_netif_parent;	/* the platform expert */
+static eventhandler_tag darwin_netif_attach_tag, darwin_netif_arrival_tag,
+    darwin_netif_departure_tag;
 
 static void
 prop_cdata(struct iokit_object *e, const char *key, const char *s, size_t len)
@@ -45,10 +100,189 @@ prop_cdata(struct iokit_object *e, const char *key, const char *s, size_t len)
 /* NUL-terminated string data, as the device tree's string properties */
 #define	PROP_CDATA(e, key, lit)	prop_cdata(e, key, lit, sizeof(lit))
 
+static bool
+darwin_netif_wanted(if_t ifp)
+{
+
+	if (if_gettype(ifp) != IFT_ETHER || if_getaddrlen(ifp) != ETHER_ADDR_LEN)
+		return (false);
+#ifdef VIMAGE
+	if (if_getvnet(ifp) != vnet0)
+		return (false);
+#endif
+	return (true);
+}
+
+static struct darwin_netif *
+darwin_netif_find(if_t ifp)
+{
+	struct darwin_netif *ni;
+
+	sx_assert(&darwin_netif_sx, SA_XLOCKED);
+	LIST_FOREACH(ni, &darwin_netifs, link)
+		if (ni->ifp == ifp)
+			return (ni);
+	return (NULL);
+}
+
+/*
+ * The controller and interface entries for ifp, as IONetworkController's
+ * and IONetworkInterface's own properties (their kIO* keys).
+ */
+static void
+darwin_netif_add(if_t ifp)
+{
+	struct iokit_object *ctl, *nif;
+	struct darwin_netif *ni;
+	const char *name;
+	size_t plen;
+	u_long unit;
+	char prefix[IFNAMSIZ];
+
+	if (!darwin_netif_wanted(ifp))
+		return;
+	sx_xlock(&darwin_netif_sx);
+	if (darwin_netif_parent == NULL || darwin_netif_find(ifp) != NULL) {
+		sx_xunlock(&darwin_netif_sx);
+		return;
+	}
+
+	name = if_name(ifp);
+	for (plen = strlen(name); plen > 0 &&
+	    name[plen - 1] >= '0' && name[plen - 1] <= '9'; plen--)
+		;
+	strlcpy(prefix, name, MIN(plen + 1, sizeof(prefix)));
+	unit = strtoul(name + plen, NULL, 10);
+
+	ctl = iokit_entry_create(NETCTL_CLASSES, if_getdname(ifp));
+	iokit_entry_set_property(ctl, "IOMACAddress",
+	    iokit_value_data(if_getlladdr(ifp), ETHER_ADDR_LEN));
+	iokit_entry_set_property(ctl, "IOFeatures", iokit_value_number(0, 32));
+	if (plen == 0 || name[plen] == '\0')
+		iokit_entry_set_property(ctl, "IOSelfNamed",
+		    iokit_value_bool(true));
+
+	nif = iokit_entry_create(NETIF_CLASSES, name);
+	iokit_entry_set_property(nif, "BSD Name", iokit_value_string(name));
+	iokit_entry_set_property(nif, "IOInterfaceType",
+	    iokit_value_number(IFT_ETHER, 8));
+	iokit_entry_set_property(nif, "IOMaxTransferUnit",
+	    iokit_value_number(if_getmtu(ifp), 32));
+	iokit_entry_set_property(nif, "IOMediaAddressLength",
+	    iokit_value_number(ETHER_ADDR_LEN, 8));
+	iokit_entry_set_property(nif, "IOMediaHeaderLength",
+	    iokit_value_number(ETHER_HDR_LEN, 8));
+	if (plen > 0 && name[plen] != '\0') {
+		iokit_entry_set_property(nif, "IOInterfaceNamePrefix",
+		    iokit_value_string(prefix));
+		iokit_entry_set_property(nif, "IOInterfaceUnit",
+		    iokit_value_number(unit, 32));
+	}
+
+	iokit_entry_attach(nif, ctl, IOKIT_PLANE_SERVICE);
+	iokit_entry_attach(ctl, darwin_netif_parent, IOKIT_PLANE_SERVICE);
+
+	ni = malloc(sizeof(*ni), M_DARWIN_IOKIT, M_WAITOK | M_ZERO);
+	ni->ifp = ifp;
+	ni->ctl = ctl;
+	LIST_INSERT_HEAD(&darwin_netifs, ni, link);
+	sx_xunlock(&darwin_netif_sx);
+}
+
+static void
+darwin_netif_remove(if_t ifp)
+{
+	struct darwin_netif *ni;
+
+	sx_xlock(&darwin_netif_sx);
+	if ((ni = darwin_netif_find(ifp)) != NULL) {
+		LIST_REMOVE(ni, link);
+		iokit_entry_detach(ni->ctl);
+		free(ni, M_DARWIN_IOKIT);
+	}
+	sx_xunlock(&darwin_netif_sx);
+}
+
+/* ether_ifattach_event: the address is set by now (ifnet_arrival isn't) */
+static void
+darwin_netif_attach_event(void *arg __unused, struct ifnet *ifp)
+{
+
+	darwin_netif_add(ifp);
+}
+
+/*
+ * ifnet_arrival_event: a rename's second half, or a move back into the
+ * host's vnet.  A new interface arrives with its address still zero and
+ * is left to ether_ifattach_event.
+ */
+static void
+darwin_netif_arrival_event(void *arg __unused, if_t ifp)
+{
+	static const uint8_t zero[ETHER_ADDR_LEN];
+
+	if (darwin_netif_wanted(ifp) &&
+	    memcmp(if_getlladdr(ifp), zero, sizeof(zero)) != 0)
+		darwin_netif_add(ifp);
+}
+
+static void
+darwin_netif_departure_event(void *arg __unused, if_t ifp)
+{
+
+	darwin_netif_remove(ifp);
+}
+
+static int
+darwin_netif_add_cb(if_t ifp, void *arg __unused)
+{
+
+	darwin_netif_add(ifp);
+	return (0);
+}
+
+static void
+darwin_netif_init(struct iokit_object *pe)
+{
+
+	sx_xlock(&darwin_netif_sx);
+	darwin_netif_parent = pe;
+	sx_xunlock(&darwin_netif_sx);
+	darwin_netif_attach_tag = EVENTHANDLER_REGISTER(ether_ifattach_event,
+	    darwin_netif_attach_event, NULL, EVENTHANDLER_PRI_ANY);
+	darwin_netif_arrival_tag = EVENTHANDLER_REGISTER(ifnet_arrival_event,
+	    darwin_netif_arrival_event, NULL, EVENTHANDLER_PRI_ANY);
+	darwin_netif_departure_tag = EVENTHANDLER_REGISTER(
+	    ifnet_departure_event, darwin_netif_departure_event, NULL,
+	    EVENTHANDLER_PRI_ANY);
+	CURVNET_SET(vnet0);
+	(void)if_foreach_sleep(NULL, NULL, darwin_netif_add_cb, NULL);
+	CURVNET_RESTORE();
+}
+
+/* Before the registry goes: the entries go with it. */
+static void
+darwin_netif_fini(void)
+{
+	struct darwin_netif *ni;
+
+	EVENTHANDLER_DEREGISTER(ether_ifattach_event, darwin_netif_attach_tag);
+	EVENTHANDLER_DEREGISTER(ifnet_arrival_event, darwin_netif_arrival_tag);
+	EVENTHANDLER_DEREGISTER(ifnet_departure_event,
+	    darwin_netif_departure_tag);
+	sx_xlock(&darwin_netif_sx);
+	darwin_netif_parent = NULL;
+	while ((ni = LIST_FIRST(&darwin_netifs)) != NULL) {
+		LIST_REMOVE(ni, link);
+		free(ni, M_DARWIN_IOKIT);
+	}
+	sx_xunlock(&darwin_netif_sx);
+}
+
 void
 darwin_iokit_init(void)
 {
-	struct iokit_object *root, *pe, *res, *conn, *pm;
+	struct iokit_object *root, *pe, *res, *stack, *conn, *pm;
 	char uuid[HOSTUUIDLEN];
 	int i;
 
@@ -76,6 +310,12 @@ darwin_iokit_init(void)
 	iokit_entry_set_property(res, "IOBSD", iokit_value_string("IOService"));
 	iokit_entry_attach(res, root, IOKIT_PLANE_SERVICE);
 
+	stack = iokit_entry_create(ENTRY_CLASSES("IONetworkStack"),
+	    "IONetworkStack");
+	iokit_entry_set_property(stack, "IOUserClientClass",
+	    iokit_value_string("IONetworkStackUserClient"));
+	iokit_entry_attach(stack, res, IOKIT_PLANE_SERVICE);
+
 	conn = iokit_entry_create(ENTRY_CLASSES("IOPowerConnection"),
 	    "IOPowerConnection");
 	iokit_entry_attach(conn, root, IOKIT_PLANE_POWER);
@@ -86,11 +326,14 @@ darwin_iokit_init(void)
 	    iokit_value_string("RootDomainUserClient"));
 	iokit_entry_attach(pm, pe, IOKIT_PLANE_SERVICE);
 	iokit_entry_attach(pm, conn, IOKIT_PLANE_POWER);
+
+	darwin_netif_init(pe);
 }
 
 void
 darwin_iokit_fini(void)
 {
 
+	darwin_netif_fini();
 	iokit_registry_reset();
 }

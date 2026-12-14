@@ -6,15 +6,24 @@
  * classes, properties in libkern's binary serialization and as raw bytes,
  * matching (by class, by property, all services) with the _bin routines,
  * child and recursive registry iterators and reset, a user client
- * (IOServiceOpen of IOPMrootDomain) and an interest notification, and a
- * request on a port that isn't the main port.  The registry is darwin.ko's
+ * (IOServiceOpen of IOPMrootDomain) and an interest notification, a
+ * request on a port that isn't the main port, and the network entries
+ * (IONetworkStack; an IOEthernetInterface under its controller for each of
+ * getifaddrs' Ethernet interfaces, with its BSD name, unit and the
+ * controller's MAC address).  The registry is darwin.ko's
  * (darwin_iokit.c).  Darling's own IOKit.framework talks to its iokitd,
  * so this uses client stubs generated from xnu's device.defs (iokit_user.c).
  * Build: semtest.sh iokittest.
  */
 #define	IOKIT	1		/* device_types.h's io_* types */
+#include <sys/socket.h>
+#include <net/if.h>
+#include <net/if_dl.h>
+#include <net/if_types.h>
+#include <ifaddrs.h>
 #include <mach/mach.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "iokit_user.c"		/* migcom's client stubs (device.defs) */
@@ -96,6 +105,31 @@ entry_id(io_object_t o)
 	return (id);
 }
 
+/* The Ethernet interfaces getifaddrs lists; the first one's name and MAC. */
+static int
+ether_interfaces(char *first, size_t len, unsigned char mac[6])
+{
+	struct ifaddrs *ifa, *list;
+	struct sockaddr_dl *sdl;
+	int n = 0;
+
+	if (getifaddrs(&list) != 0)
+		return (-1);
+	for (ifa = list; ifa != NULL; ifa = ifa->ifa_next) {
+		if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_LINK)
+			continue;
+		sdl = (struct sockaddr_dl *)ifa->ifa_addr;
+		if (sdl->sdl_type != IFT_ETHER || sdl->sdl_alen != 6)
+			continue;
+		if (n++ == 0) {
+			strlcpy(first, ifa->ifa_name, len);
+			memcpy(mac, LLADDR(sdl), 6);
+		}
+	}
+	freeifaddrs(list);
+	return (n);
+}
+
 static int
 memmem_ok(const char *h, size_t hl, const char *n, size_t nl)
 {
@@ -124,6 +158,9 @@ main(void)
 	boolean_t b;
 	uint64_t v;
 	NDR_record_t ndr = NDR_record;
+	int nether, nservices;
+	char ifname[IFNAMSIZ];
+	unsigned char mac[6];
 
 	setvbuf(stdout, NULL, _IONBF, 0);
 	kr = host_get_io_master(mach_host_self(), &main_port);
@@ -191,16 +228,70 @@ main(void)
 	cnt = match1(m, "IOProviderClass", "IONoSuchClass", NULL, 0);
 	expect(io_service_get_matching_service_bin(main_port, m, cnt, &o) ==
 	    kIOReturnNotFound, "no match: kIOReturnNotFound");
+	/*
+	 * The platform expert, IOResources, IONetworkStack, IOPMrootDomain,
+	 * and a controller and interface for each Ethernet interface.
+	 */
+	nether = ether_interfaces(ifname, sizeof(ifname), mac);
+	nservices = 4 + 2 * nether;
+	printf("  %d Ethernet interfaces, %d services\n", nether, nservices);
 	cnt = match1(m, "IOProviderClass", "IOService", NULL, 0);
 	expect(io_service_get_matching_services_bin(main_port, m, cnt, &it) ==
-	    KERN_SUCCESS && count(it) == 3, "every service: 3");
-	expect(io_iterator_reset(it) == KERN_SUCCESS && count(it) == 3,
-	    "and 3 again after a reset");
+	    KERN_SUCCESS && count(it) == nservices, "every service");
+	expect(io_iterator_reset(it) == KERN_SUCCESS &&
+	    count(it) == nservices, "and the same again after a reset");
 
 	expect(io_registry_entry_get_child_iterator(root, "IOService", &it) ==
 	    KERN_SUCCESS && count(it) == 2, "the root's IOService children: 2");
 	expect(io_registry_entry_create_iterator(root, "IOService", 1, &it) ==
-	    KERN_SUCCESS && count(it) == 3, "a recursive iterator: 3");
+	    KERN_SUCCESS && count(it) == nservices,
+	    "a recursive iterator: every service");
+
+	cnt = match1(m, "IOProviderClass", "IONetworkInterface", NULL, 0);
+	expect(io_service_get_matching_services_bin(main_port, m, cnt, &it) ==
+	    KERN_SUCCESS && count(it) == nether,
+	    "an IONetworkInterface per Ethernet interface");
+	cnt = match1(m, "IOProviderClass", "IONetworkStack", NULL, 0);
+	expect(io_service_get_matching_service_bin(main_port, m, cnt, &o) ==
+	    KERN_SUCCESS && io_registry_entry_get_path(o, "IOService", path) ==
+	    KERN_SUCCESS && strcmp(path, "IOService:/IOResources/IONetworkStack")
+	    == 0 && io_service_open_extended(o, mach_task_self(), 0, ndr,
+	    NULL, 0, &result, &conn) == KERN_SUCCESS && result == KERN_SUCCESS &&
+	    io_service_close(conn) == KERN_SUCCESS,
+	    "IONetworkStack under IOResources, and IOServiceOpen of it");
+	if (nether > 0) {
+		io_object_t ctl;
+		uint32_t unit = ~0u;
+		size_t i;
+
+		/* a key matching doesn't know compares the property */
+		cnt = match1(m, "BSD Name", ifname, NULL, 0);
+		expect(io_service_get_matching_service_bin(main_port, m, cnt,
+		    &o) == KERN_SUCCESS && io_object_get_class(o, name) ==
+		    KERN_SUCCESS && strcmp(name, "IOEthernetInterface") == 0 &&
+		    io_registry_entry_get_name(o, name) == KERN_SUCCESS &&
+		    strcmp(name, ifname) == 0,
+		    "the first one's IOEthernetInterface, by BSD Name");
+		/* the name's trailing digits ("n1w0": 0) */
+		for (i = strlen(ifname); i > 0 && ifname[i - 1] >= '0' &&
+		    ifname[i - 1] <= '9'; i--)
+			;
+		cnt = sizeof(unit);
+		expect(io_registry_entry_get_property_bytes(o,
+		    "IOInterfaceUnit", (char *)&unit, &cnt) == KERN_SUCCESS &&
+		    cnt == 4 && unit == strtoul(ifname + i, NULL, 10),
+		    "its IOInterfaceUnit");
+		cnt = sizeof(bytes);
+		/* IORegistryEntryGetParentEntry */
+		expect(io_registry_entry_get_parent_iterator(o, "IOService",
+		    &it) == KERN_SUCCESS && io_iterator_next(it, &ctl) ==
+		    KERN_SUCCESS && io_object_conforms_to(ctl,
+		    "IONetworkController", &b) == KERN_SUCCESS && b &&
+		    io_registry_entry_get_property_bytes(ctl, "IOMACAddress",
+		    bytes, &cnt) == KERN_SUCCESS && cnt == 6 &&
+		    memcmp(bytes, mac, 6) == 0,
+		    "its controller, with the interface's MAC address");
+	}
 	expect(io_registry_entry_get_parent_iterator(pm, "IOPower", &it) ==
 	    KERN_SUCCESS && io_iterator_next(it, &o) == KERN_SUCCESS &&
 	    io_registry_entry_get_name(o, name) == KERN_SUCCESS &&
