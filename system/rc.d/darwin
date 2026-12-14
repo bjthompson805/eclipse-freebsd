@@ -30,6 +30,14 @@
 # the machine's memory). apple_start and apple_stop start and stop the
 # Apple jail alone.
 #
+# While the service runs, mach_watch (a daemon(8) loop) watches mach.ko's
+# mach.ipc_entry_stale_links: a reverse-hash walk that met a freed port
+# entry, which used to panic the machine (ipc_right_reverse, 2026-12-13
+# and 14) and which mach.ko now reports and survives.  When it goes up,
+# the watcher logs it (daemon.crit, /var/log/messages) and shows darwin_user
+# a desktop notification; the kernel's own report, with the stack that
+# freed the entry, is in dmesg ("is not live").
+#
 # The Apple jail shares the host's network stack (ip4/ip6=inherit) and
 # can neither run DHCP nor set addresses, so the host's network is
 # mirrored into it: apple_net (another daemon(8) loop) turns IPv4 and
@@ -56,7 +64,8 @@ apple_start_cmd="apple_start"
 apple_stop_cmd="apple_stop"
 apple_guard_cmd="apple_guard"
 apple_net_cmd="apple_net"
-extra_commands="status apple_start apple_stop apple_guard apple_net"
+mach_watch_cmd="mach_watch"
+extra_commands="status apple_start apple_stop apple_guard apple_net mach_watch"
 
 load_rc_config $name
 
@@ -76,6 +85,7 @@ pidfile="/var/run/darling-launchd.pid"
 apple_pidfile="/var/run/apple-launchd.pid"
 apple_guard_pidfile="/var/run/apple-guard.pid"
 apple_net_pidfile="/var/run/apple-net.pid"
+mach_watch_pidfile="/var/run/mach-watch.pid"
 
 # launchd's pid, from the pidfile when it is still launchd
 darling_launchd_pid()
@@ -106,6 +116,11 @@ darwin_start()
 	local pid
 
 	darwin_modules || return 1
+	if [ ! -f "$mach_watch_pidfile" ] ||
+	    ! pgrep -qF "$mach_watch_pidfile" 2> /dev/null; then
+		# "one": run whatever darwin_enable says
+		daemon -f -p "$mach_watch_pidfile" /bin/sh "$0" onemach_watch
+	fi
 	if [ -z "$darwin_user" ]; then
 		warn "darwin_user is not set: Darling's launchd not started"
 	elif pid=$(darling_launchd_pid); then
@@ -157,6 +172,10 @@ darwin_stop()
 	if jls -j apple > /dev/null 2>&1; then
 		apple_stop
 	fi
+	if [ -f "$mach_watch_pidfile" ]; then
+		pkill -F "$mach_watch_pidfile" 2> /dev/null
+		rm -f "$mach_watch_pidfile"
+	fi
 	pid=$(darling_launchd_pid) || { echo "Darling launchd is not running."; return 0; }
 	# launchd's jobs are its children; SIGTERM lets it stop them. Jobs still
 	# there after launchd has gone would hold Mach state (mach.ko could not
@@ -168,6 +187,54 @@ darwin_stop()
 	kill -KILL "$pid" 2> /dev/null
 	[ -z "$kids" ] || kill -KILL $kids 2> /dev/null
 	rm -f "$pidfile"
+}
+
+# A desktop notification for darwin_user ($1 title, $2 body), on their
+# session bus, found in the environment of one of their processes (its
+# path is made up per login); nothing if they have no session.
+darwin_notify()
+{
+	local pid bus rt
+
+	[ -n "$darwin_user" ] || return 0
+	# -a: also the caller's ancestors (a desktop session started it)
+	for pid in $(pgrep -a -u "$darwin_user" 2> /dev/null); do
+		bus=$(procstat -e "$pid" 2> /dev/null | tr ' ' '\n' |
+		    grep -m 1 '^DBUS_SESSION_BUS_ADDRESS=')
+		[ -n "$bus" ] || continue
+		rt=$(procstat -e "$pid" 2> /dev/null | tr ' ' '\n' |
+		    grep -m 1 '^XDG_RUNTIME_DIR=')
+		env -i PATH=/usr/local/bin:/usr/bin:/bin SHELL=/bin/sh "$bus" \
+		    ${rt:+"$rt"} timeout 10 su -m "$darwin_user" -c \
+		    'notify-send -u critical -a darwin "$0" "$1"' "$1" "$2" \
+		    > /dev/null 2>&1
+		return 0
+	done
+}
+
+# The watcher (daemon(8) runs it): reports each rise of
+# mach.ipc_entry_stale_links, and ends when mach.ko is gone.
+mach_watch()
+{
+	local n last
+
+	last=$(sysctl -n mach.ipc_entry_stale_links 2> /dev/null) || {
+		rm -f "$mach_watch_pidfile"
+		return 0
+	}
+	while n=$(sysctl -n mach.ipc_entry_stale_links 2> /dev/null); do
+		if [ "$n" -gt "$last" ]; then
+			logger -p daemon.crit -t darwin "mach.ko met $((n - last))" \
+			    "freed port entries in reverse-hash chains" \
+			    "(mach.ipc_entry_stale_links $n); dmesg" \
+			    "\"is not live\" has the stack that freed them"
+			darwin_notify "mach.ko: stale port entry" \
+			    "A reverse-hash chain led to a freed port entry ($n so far). This used to panic the machine. Who freed it: dmesg | grep -A2 'is not live'"
+		fi
+		last=$n
+		sleep 5
+	done
+	rm -f "$mach_watch_pidfile"
 }
 
 # ---- the Apple root ----
@@ -485,6 +552,15 @@ darwin_status()
 	else
 		echo "Darling launchd is not running."
 		rc=1
+	fi
+	m=$(sysctl -n mach.ipc_entry_stale_links 2> /dev/null)
+	if [ -f "$mach_watch_pidfile" ] &&
+	    pgrep -qF "$mach_watch_pidfile" 2> /dev/null; then
+		echo "The stale port entry watcher is running" \
+		    "(mach.ipc_entry_stale_links ${m:-?})."
+	elif [ -n "$m" ]; then
+		echo "The stale port entry watcher is not running" \
+		    "(mach.ipc_entry_stale_links $m)."
 	fi
 	if jls -j apple > /dev/null 2>&1; then
 		m=$(ps -J apple -o pid= 2> /dev/null | wc -l | tr -d ' ')
