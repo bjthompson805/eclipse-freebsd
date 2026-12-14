@@ -505,10 +505,16 @@ struct darwin_pvgpu_accel_conn {
  * whose user client (one at a time, unjailed root only) is the helper
  * that runs the guests' GPU work, on the Darling side.  Its methods:
  *
- *   0	wait: scalar (timeout, ms, at most 1000); struct out (96 bytes)
- *	{u64 sequence, u32 guest, u32 its pid, u32 queue, u32 notification
- *	queue, u32 arguments' size, u32 0, the submit's arguments (64)};
- *	kIOReturnTimeout when none came.
+ *   0	wait: scalar (timeout, ms, at most 1000); struct out (at most
+ *	4096 bytes) {u64 sequence, u32 guest, u32 its pid, u32 kind, u32 a,
+ *	u32 b, u32 payload size, payload}; kIOReturnTimeout when none came.
+ *	Kind 1, a submission: a queue, b its notification queue, the
+ *	submit's arguments; it waits for method 1.  Kind 2, one of the
+ *	driver's object methods (0x100-0x10d: textures, states, pipelines,
+ *	functions made and released; their struct input is the serialized
+ *	operation): a the selector, the struct input (at most 4064 bytes).
+ *	The guest had its answer (success, 0) already; nothing to complete.
+ *	Both come in the order the guests made them.
  *   1	complete: scalars (sequence, status): the guest's blocks are
  *	posted with that status now.
  *   2	select: scalars (guest, shared memory ID); scalar out its size:
@@ -529,19 +535,33 @@ struct pvgpu_submission {
 	uint64_t	seq;
 	uint32_t	gid;
 	pid_t		pid;
-	uint32_t	queue;
-	uint32_t	nq;
+	uint32_t	kind;		/* PVGPU_MSG_* */
+	uint32_t	queue;		/* submit: queue; method: selector */
+	uint32_t	nq;		/* submit: its notification queue */
 	uint32_t	argsize;
-	uint8_t		args[64];
 	uint64_t	blocks[2];
+	uint8_t		*args;		/* argsize bytes, M_TEMP */
 };
+
+/* what a host message is: a submission (to complete) or a method's input */
+#define	PVGPU_MSG_SUBMIT	1
+#define	PVGPU_MSG_METHOD	2
+#define	PVGPU_HOST_HEADER	32
+#define	PVGPU_HOST_PAYLOAD_MAX	(4096 - PVGPU_HOST_HEADER)
 TAILQ_HEAD(pvgpu_submissions, pvgpu_submission);
+
+static void
+pvgpu_msg_free(struct pvgpu_submission *s)
+{
+
+	free(s->args, M_TEMP);
+	free(s, M_TEMP);
+}
 
 #define	PVGPU_HOST_WAIT		0
 #define	PVGPU_HOST_COMPLETE	1
 #define	PVGPU_HOST_SELECT	2
 #define	PVGPU_HOST_SELECT_RES	3
-#define	PVGPU_HOST_RECORD_SIZE	96
 #define	PVGPU_HOST_WAIT_MAX	1000	/* ms */
 
 static struct sx pvgpu_sx;		/* the guest list; before ac->lock */
@@ -618,7 +638,7 @@ pvgpu_finish(struct pvgpu_submission *s, uint32_t status)
 		sx_xunlock(&ac->lock);
 	}
 	sx_sunlock(&pvgpu_sx);
-	free(s, M_TEMP);
+	pvgpu_msg_free(s);
 }
 
 static struct pvgpu_shm *
@@ -756,7 +776,7 @@ darwin_pvgpu_accel_close(void *priv)
 	mtx_unlock(&pvgpu_host_mtx);
 	while ((s = TAILQ_FIRST(&gone)) != NULL) {
 		TAILQ_REMOVE(&gone, s, link);
-		free(s, M_TEMP);
+		pvgpu_msg_free(s);
 	}
 
 	if (ac->dirty != NULL)
@@ -1047,13 +1067,14 @@ darwin_pvgpu_submit(struct darwin_pvgpu_accel_conn *ac, const uint64_t *args)
 	blocks[0] = *(uint64_t *)(sub + PVGPU_SUBMIT_SCHEDULED);
 	blocks[1] = *(uint64_t *)(sub + PVGPU_SUBMIT_COMPLETED);
 	s = malloc(sizeof(*s), M_TEMP, M_WAITOK | M_ZERO);
+	s->args = malloc(args[1], M_TEMP, M_WAITOK);
 	sx_xlock(&ac->lock);
 	LIST_FOREACH(q, &ac->cqs, link)
 		if (q->id == args[0])
 			break;
 	if (q == NULL || q->nq == 0) {
 		sx_xunlock(&ac->lock);
-		free(s, M_TEMP);
+		pvgpu_msg_free(s);
 		return (0xe00002c2);
 	}
 	nq = q->nq;
@@ -1064,6 +1085,7 @@ darwin_pvgpu_submit(struct darwin_pvgpu_accel_conn *ac, const uint64_t *args)
 		s->seq = ++pvgpu_host_seq;
 		s->gid = ac->gid;
 		s->pid = ac->pid;
+		s->kind = PVGPU_MSG_SUBMIT;
 		s->queue = (uint32_t)args[0];
 		s->nq = nq;
 		s->argsize = (uint32_t)args[1];
@@ -1076,13 +1098,63 @@ darwin_pvgpu_submit(struct darwin_pvgpu_accel_conn *ac, const uint64_t *args)
 	mtx_unlock(&pvgpu_host_mtx);
 	if (s != NULL) {
 		(void)pvgpu_post(ac, nq, blocks, 0);
-		free(s, M_TEMP);
+		pvgpu_msg_free(s);
 	}
 	sx_xunlock(&ac->lock);
 	if (args[3] != 0)
 		(void)copyout(&stamp, (void *)(uintptr_t)args[3],
 		    sizeof(stamp));
 	return (0);
+}
+
+/*
+ * The driver's own methods that make and release objects (selectors from
+ * its IOConnectCallMethod calls): 0x100 a texture, 0x101 a state object
+ * (sampler, depth-stencil, render or compute pipeline, fence,
+ * rasterization rate map), 0x102 a texture released, 0x103 another
+ * object released, 0x104 a function variant, 0x105 a texture view (of a
+ * texture, buffer or heap), 0x106 its release, 0x10a a compute pipeline's
+ * second part, 0x10c a heap texture's size and alignment, 0x10d a
+ * rasterization rate map reset.  0x109 is the device info (above).  The
+ * struct input is the operation the driver serialized; the scalar out
+ * (stored by the driver, not checked) is 0 here.
+ */
+#define	PVGPU_UC_OBJ_FIRST	0x100
+#define	PVGPU_UC_OBJ_LAST	0x10d
+
+/* A copy of c's struct input to the host, if one is attached. */
+static void
+pvgpu_forward_method(struct darwin_pvgpu_accel_conn *ac,
+    struct iokit_call *c)
+{
+	struct pvgpu_submission *s;
+	uint32_t len;
+
+	if (!atomic_load_bool(&pvgpu_host_attached))
+		return;
+	len = MIN(c->struct_in_size, PVGPU_HOST_PAYLOAD_MAX);
+	if (len < c->struct_in_size)
+		printf("darwin: AppleParavirtGPU: pid %d: method %#x's input "
+		    "(%u bytes) cut to %u for the host\n", ac->pid,
+		    c->selector, c->struct_in_size, len);
+	s = malloc(sizeof(*s), M_TEMP, M_WAITOK | M_ZERO);
+	s->args = malloc(MAX(len, 1), M_TEMP, M_WAITOK);
+	memcpy(s->args, c->struct_in, len);
+	s->argsize = len;
+	s->kind = PVGPU_MSG_METHOD;
+	s->queue = c->selector;
+	s->gid = ac->gid;
+	s->pid = ac->pid;
+	mtx_lock(&pvgpu_host_mtx);
+	if (pvgpu_host_attached) {
+		s->seq = ++pvgpu_host_seq;
+		TAILQ_INSERT_TAIL(&pvgpu_pending, s, link);
+		wakeup(&pvgpu_pending);
+		s = NULL;
+	}
+	mtx_unlock(&pvgpu_host_mtx);
+	if (s != NULL)
+		pvgpu_msg_free(s);
 }
 
 /* Anonymous zero-filled memory in the opener (the caller), read-write. */
@@ -1283,6 +1355,10 @@ darwin_pvgpu_accel_method(void *priv, struct iokit_call *c)
 		c->scalar_out_cnt = 0;
 		return (0);
 	}
+	/* the driver's object methods: the host sees them, in order */
+	if (c->selector >= PVGPU_UC_OBJ_FIRST &&
+	    c->selector <= PVGPU_UC_OBJ_LAST)
+		pvgpu_forward_method(ac, c);
 	return (darwin_iokit_stub_method(&darwin_pvgpu_accel, ac->type, c));
 }
 
@@ -1359,8 +1435,9 @@ pvgpu_host_wait(struct iokit_call *c)
 	uint8_t *out;
 	int timo, error = 0;
 
-	if (c->scalar_in_cnt < 1 ||
-	    c->struct_out_size < PVGPU_HOST_RECORD_SIZE)
+	/* room for any message: the header and the largest payload */
+	if (c->scalar_in_cnt < 1 || c->struct_out_size <
+	    PVGPU_HOST_HEADER + PVGPU_HOST_PAYLOAD_MAX)
 		return (0xe00002c2);
 	timo = MAX(1, MIN(c->scalar_in[0], PVGPU_HOST_WAIT_MAX) * hz / 1000);
 	mtx_lock(&pvgpu_host_mtx);
@@ -1369,23 +1446,28 @@ pvgpu_host_wait(struct iokit_call *c)
 		    "pvgpuw", timo);
 	if (s != NULL) {
 		TAILQ_REMOVE(&pvgpu_pending, s, link);
-		TAILQ_INSERT_TAIL(&pvgpu_inflight, s, link);
+		/* only a submission waits for the host's answer */
+		if (s->kind == PVGPU_MSG_SUBMIT)
+			TAILQ_INSERT_TAIL(&pvgpu_inflight, s, link);
 	}
 	mtx_unlock(&pvgpu_host_mtx);
 	if (s == NULL)
 		return (error == EWOULDBLOCK ? 0xe00002d6 :	/* Timeout */
 		    0xe00002eb);			/* kIOReturnAborted */
 	out = c->struct_out;
-	memset(out, 0, PVGPU_HOST_RECORD_SIZE);
+	memset(out, 0, PVGPU_HOST_HEADER);
 	*(uint64_t *)out = s->seq;
 	*(uint32_t *)(out + 8) = s->gid;
 	*(uint32_t *)(out + 12) = s->pid;
-	*(uint32_t *)(out + 16) = s->queue;
-	*(uint32_t *)(out + 20) = s->nq;
-	*(uint32_t *)(out + 24) = s->argsize;
-	memcpy(out + 32, s->args, sizeof(s->args));
-	c->struct_out_size = PVGPU_HOST_RECORD_SIZE;
+	*(uint32_t *)(out + 16) = s->kind;
+	*(uint32_t *)(out + 20) = s->queue;
+	*(uint32_t *)(out + 24) = s->nq;
+	*(uint32_t *)(out + 28) = s->argsize;
+	memcpy(out + PVGPU_HOST_HEADER, s->args, s->argsize);
+	c->struct_out_size = PVGPU_HOST_HEADER + s->argsize;
 	c->scalar_out_cnt = 0;
+	if (s->kind != PVGPU_MSG_SUBMIT)
+		pvgpu_msg_free(s);
 	return (0);
 }
 

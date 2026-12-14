@@ -126,7 +126,7 @@ main(void)
 {
 	mach_port_t main_port, guest, host, host2, np;
 	io_object_t gpu, hsvc;
-	uint8_t sub[48], rec[96], blk[16];
+	uint8_t sub[48], rec[4096], blk[16];
 	uint64_t in[2], out[2], cq, gid, seq, size;
 	uint32_t nout, soutlen, nq, stamp;
 	volatile uint32_t *dq;
@@ -193,12 +193,14 @@ main(void)
 	kr = call(host, 0, in, 1, NULL, 0, NULL, NULL, rec, &soutlen);
 	seq = *(uint64_t *)rec;
 	gid = *(uint32_t *)(rec + 8);
-	expect(kr == KERN_SUCCESS && soutlen == 96 && seq != 0 && gid != 0 &&
-	    *(uint32_t *)(rec + 12) == (uint32_t)getpid() &&
-	    *(uint32_t *)(rec + 16) == cq && *(uint32_t *)(rec + 20) == nq &&
-	    *(uint32_t *)(rec + 24) == 48 &&
+	expect(kr == KERN_SUCCESS && soutlen == 32 + 48 && seq != 0 &&
+	    gid != 0 && *(uint32_t *)(rec + 12) == (uint32_t)getpid() &&
+	    *(uint32_t *)(rec + 16) == 1 &&
+	    *(uint32_t *)(rec + 20) == cq && *(uint32_t *)(rec + 24) == nq &&
+	    *(uint32_t *)(rec + 28) == 48 &&
 	    memcmp(rec + 32, sub, sizeof(sub)) == 0,
-	    "host method 0: the submission (guest, pid, queues, arguments)");
+	    "host method 0: the submission (guest, pid, kind 1, queues, "
+	    "arguments)");
 	in[0] = 50;
 	soutlen = sizeof(rec);
 	expect(call(host, 0, in, 1, NULL, 0, NULL, NULL, rec, &soutlen) ==
@@ -216,6 +218,28 @@ main(void)
 	expect(kr == KERN_SUCCESS && size >= 4096 && msize == size &&
 	    *(volatile uint32_t *)addr == dq[0],
 	    "host method 2 and IOConnectMapMemory: the guest's queue, shared");
+
+	/* the driver's object methods reach the host, in order */
+	{
+		uint8_t op[40];
+		uint64_t o = 0;
+		uint32_t no = 1;
+
+		memset(op, 0x5a, sizeof(op));
+		op[0] = 0x42;
+		kr = call(guest, 0x101, NULL, 0, op, sizeof(op), &o, &no, NULL,
+		    NULL);
+		in[0] = 500;
+		soutlen = sizeof(rec);
+		expect(kr == KERN_SUCCESS && call(host, 0, in, 1, NULL, 0,
+		    NULL, NULL, rec, &soutlen) == KERN_SUCCESS &&
+		    soutlen == 32 + 40 && *(uint32_t *)(rec + 16) == 2 &&
+		    *(uint32_t *)(rec + 20) == 0x101 &&
+		    *(uint32_t *)(rec + 8) == gid &&
+		    memcmp(rec + 32, op, sizeof(op)) == 0,
+		    "method 0x101: answered at once, its input to the host "
+		    "(kind 2)");
+	}
 
 	/* a guest buffer (method 9), shared with the host (method 3) */
 	{

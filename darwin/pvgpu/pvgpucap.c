@@ -1,15 +1,16 @@
 /*
  * pvgpucap OUTDIR [COUNT]: attaches to the paravirtual GPU as its host
  * (darwin.ko's AppleParavirtGPUHost; root, outside the Apple jail) and
- * saves the guests' submissions to OUTDIR: for each, NNNN.rec (the
- * 96-byte record: sequence, guest, pid, queue, notification queue,
- * arguments' size, the submit's arguments) and NNNN-ID.bin for each
- * device shmem the arguments name (the u32s at 0 and 4), as it is when
+ * saves what the guests send to OUTDIR, in order.  A submission: NNNN.rec
+ * (the record: sequence, guest, pid, kind 1, queue, notification queue,
+ * arguments' size, the submit's arguments), NNNN-ID.bin for each device
+ * shmem the arguments name (the u32s at 0 and 4), as it is when
  * submitted, and NNNN-rID.pg, the PG command bytes of each resource the
- * kernel command buffer's exec commands name.  Each is completed (status
- * 0) once saved.  Stops after COUNT
- * submissions (default 50) or 60 s.  For working out the PG command
- * stream; the host helper will grow from it.
+ * kernel command buffer's exec commands name; then it is completed
+ * (status 0).  An object operation (kind 2, the driver's methods
+ * 0x100-0x10d): NNNN-mSEL.op, its record.  Stops after COUNT messages
+ * (default 50) or 60 s.  For working out the PG protocol; the host
+ * helper will grow from it.
  */
 #define	IOKIT	1
 #include <mach/mach.h>
@@ -30,6 +31,7 @@ extern kern_return_t host_get_io_master(host_t, mach_port_t *);
 #define	HOST_COMPLETE	1
 #define	HOST_SELECT	2
 #define	HOST_SELECT_RES	3
+#define	MSG_METHOD	2	/* a record's kind: an object operation */
 
 static mach_msg_type_number_t
 match1(char *buf, const char *key, const char *str)
@@ -171,7 +173,7 @@ main(int argc, char **argv)
 	mach_port_t main_port, host = MACH_PORT_NULL;
 	NDR_record_t ndr = NDR_record;
 	io_object_t svc = MACH_PORT_NULL;
-	uint8_t rec[96];
+	static uint8_t rec[4096];
 	uint64_t in[2];
 	uint32_t len, gid, a, b;
 	kern_return_t kr, result = 0;
@@ -206,10 +208,18 @@ main(int argc, char **argv)
 			break;
 		}
 		gid = *(uint32_t *)(rec + 8);
+		if (*(uint32_t *)(rec + 16) == MSG_METHOD) {
+			/* an object operation: its record, nothing to answer */
+			snprintf(name, sizeof(name), "%04d-m%x.op", n,
+			    *(uint32_t *)(rec + 20));
+			save(argv[1], name, rec, len);
+			n++;
+			continue;
+		}
 		a = *(uint32_t *)(rec + 32);
 		b = *(uint32_t *)(rec + 36);
 		snprintf(name, sizeof(name), "%04d.rec", n);
-		save(argv[1], name, rec, sizeof(rec));
+		save(argv[1], name, rec, len);
 		/* a: the kernel command buffer; b: IOGPU's segment list */
 		if (a != 0) {
 			size_t kclen = 0;
