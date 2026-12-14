@@ -38,11 +38,18 @@
  *    to.  Interest notifications likewise never fire.
  *  - User clients: IOServiceOpen on an entry with an IOUserClientClass
  *    property (xnu's default IOService::newUserClient) makes a connection of
- *    that class; its methods are kIOReturnUnsupported unless darwin.ko
- *    gives the class a handler.
- *  - Routines for memory mapping, catalogue changes, async methods and
- *    property setting are kIOReturnUnsupported, as xnu's for a service or
- *    user client that doesn't implement them.
+ *    that class.  If darwin.ko gave the entry a user client
+ *    (iokit_entry_set_userclient), its open makes the connection, and
+ *    io_connect_method and io_connect_map_memory_into_task go to it;
+ *    otherwise those are kIOReturnUnsupported.  A mapping (an object of
+ *    darwin.ko's, mapped shared into the task's map) stays until the task
+ *    unmaps it or exits, where xnu's would go with the connection.  When
+ *    darwin.ko unloads, its connections are closed and later calls on them
+ *    are kIOReturnNotOpen.
+ *    Async methods go to it too, with the wake port and reference.
+ *  - Routines for catalogue changes and property setting are
+ *    kIOReturnUnsupported, as xnu's for a service or user client that
+ *    doesn't implement them.
  */
 
 #include <sys/param.h>
@@ -51,14 +58,22 @@
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mutex.h>
+#include <sys/proc.h>
 #include <sys/refcount.h>
 #include <sys/sx.h>
 
 #include <vm/vm.h>
 #include <vm/vm_param.h>
+#include <vm/pmap.h>
 #include <vm/vm_kern.h>
+#include <vm/vm_map.h>
+#include <vm/vm_object.h>
 
 #include <sys/mach/mach_types.h>
+#include <sys/mach/mach_vm.h>
+#include <sys/mach/ipc/ipc_kmsg.h>
+#include <sys/mach/thread.h>
+#include <sys/mach/vm_statistics.h>
 #include <sys/mach/kern_return.h>
 #include <sys/mach/notify.h>
 #include <sys/mach/mig_errors.h>
@@ -128,6 +143,8 @@ struct iokit_object {
 			TAILQ_ENTRY(iokit_object) sibling[IOKIT_NPLANES];
 			TAILQ_ENTRY(iokit_object) all;
 			bool		live;	/* in the registry */
+			const struct iokit_uc_ops *ucops;
+			void		*ucarg;
 		} e;
 		struct {			/* IOK_ITERATOR */
 			struct mtx	mtx;
@@ -147,6 +164,11 @@ struct iokit_object {
 			struct iokit_object *service;	/* held */
 			uint32_t	ctype;
 			ipc_port_t	notify;
+			/* darwin.ko's user client, under iokit_uc_sx */
+			const struct iokit_uc_ops *ops;
+			void		*priv;
+			LIST_ENTRY(iokit_object) uclink;
+			bool		hadops;	/* ops until closed */
 		} c;
 	};
 };
@@ -156,10 +178,21 @@ SX_SYSINIT(iokit_registry, &iokit_sx, "iokit registry");
 static TAILQ_HEAD(, iokit_object) iokit_entries =
     TAILQ_HEAD_INITIALIZER(iokit_entries);
 static struct iokit_object *iokit_root;
+/*
+ * darwin.ko's open connections: an open or a call holds this shared,
+ * closing one (its last right, or every one at darwin.ko's unload)
+ * exclusive.  Opens add to the list under iokit_uc_mtx too.
+ */
+static struct sx iokit_uc_sx;
+SX_SYSINIT(iokit_uc, &iokit_uc_sx, "iokit user clients");
+static struct mtx iokit_uc_mtx;
+MTX_SYSINIT(iokit_uc_list, &iokit_uc_mtx, "iokit user client list", MTX_DEF);
+static LIST_HEAD(, iokit_object) iokit_ucs = LIST_HEAD_INITIALIZER(iokit_ucs);
 static uint64_t iokit_next_id = 0x100000100ULL;
 static ipc_port_t iokit_main_port;
 
 static void iokit_obj_free(struct iokit_object *o);
+static void iok_uc_close(struct iokit_object *c);
 
 /* ---- objects and their ports ---- */
 
@@ -260,6 +293,7 @@ iokit_obj_free(struct iokit_object *o)
 			ipc_port_release_send(o->n.wake);
 		break;
 	case IOK_CONNECT:
+		iok_uc_close(o);
 		iok_rele(o->c.service);
 		if (o->c.notify != IP_NULL)
 			ipc_port_release_send(o->c.notify);
@@ -550,6 +584,37 @@ iok_entry_unlink(struct iokit_object *e, void *gonep)
 			iok_entry_unlink(c, gone);
 }
 
+void
+iokit_entry_set_userclient(struct iokit_object *e, const char *cls,
+    const struct iokit_uc_ops *ops, void *arg)
+{
+
+	KASSERT(!e->e.live, ("iokit_entry_set_userclient: %s is live",
+	    e->e.name));
+	e->e.ucops = ops;
+	e->e.ucarg = arg;
+	iokit_entry_set_property(e, "IOUserClientClass",
+	    iokit_value_string(cls));
+}
+
+/* c's user client is gone: darwin.ko's close, once. */
+static void
+iok_uc_close(struct iokit_object *c)
+{
+
+	if (c->c.ops == NULL)	/* only iokit_registry_reset clears it */
+		return;
+	sx_xlock(&iokit_uc_sx);
+	if (c->c.ops != NULL) {
+		LIST_REMOVE(c, c.uclink);
+		if (c->c.ops->close != NULL)
+			c->c.ops->close(c->c.priv);
+		c->c.ops = NULL;
+		c->c.priv = NULL;
+	}
+	sx_xunlock(&iokit_uc_sx);
+}
+
 /*
  * e and the entries below it, in every plane, leave the registry as
  * iokit_registry_reset's do (xnu's terminate of a service and its
@@ -582,10 +647,23 @@ iokit_registry_reset(void)
 	struct iokit_object *e, *n;
 	int p;
 
+	/* darwin.ko's user clients go first: their code is leaving */
+	sx_xlock(&iokit_uc_sx);
+	while ((e = LIST_FIRST(&iokit_ucs)) != NULL) {
+		LIST_REMOVE(e, c.uclink);
+		if (e->c.ops->close != NULL)
+			e->c.ops->close(e->c.priv);
+		e->c.ops = NULL;
+		e->c.priv = NULL;
+	}
+	sx_xunlock(&iokit_uc_sx);
+
 	sx_xlock(&iokit_sx);
 	TAILQ_FOREACH_SAFE(e, &iokit_entries, e.all, n) {
 		if (e == iokit_root)
 			continue;
+		e->e.ucops = NULL;
+		e->e.ucarg = NULL;
 		TAILQ_REMOVE(&iokit_entries, e, e.all);
 		TAILQ_INSERT_TAIL(&gone, e, e.all);
 		e->e.live = false;
@@ -2090,14 +2168,20 @@ is_io_service_open_extended(io_object_t service, task_t owningTask,
     io_connect_t *connection)
 {
 	struct iokit_object *c;
+	const struct iokit_uc_ops *ops;
 	const char *cls;
 	char *chain;
+	void *arg, *priv;
 	size_t len;
+	int kr;
 
 	iok_ool_done(properties);
 	*connection = NULL;
 	CHECK_ENTRY(service);
+	sx_slock(&iokit_uc_sx);
 	sx_slock(&iokit_sx);
+	ops = service->e.ucops;
+	arg = service->e.ucarg;
 	cls = iokit_value_cstr(iokit_value_dict_get(service->e.props,
 	    "IOUserClientClass"));
 	chain = NULL;
@@ -2113,15 +2197,51 @@ is_io_service_open_extended(io_object_t service, task_t owningTask,
 	}
 	sx_sunlock(&iokit_sx);
 	if (chain == NULL) {
+		sx_sunlock(&iokit_uc_sx);
 		*result = kIOReturnUnsupported;	/* no newUserClient */
+		return (kIOReturnSuccess);
+	}
+	priv = NULL;
+	if (ops != NULL &&
+	    (kr = ops->open(arg, connect_type, curproc, &priv)) != 0) {
+		sx_sunlock(&iokit_uc_sx);
+		free(chain, M_IOKIT);
+		*result = kr;
 		return (kIOReturnSuccess);
 	}
 	c = iok_alloc(IOK_CONNECT, chain);
 	c->c.service = iok_hold(service);
 	c->c.ctype = connect_type;
+	if (ops != NULL) {
+		c->c.ops = ops;
+		c->c.priv = priv;
+		c->c.hadops = true;
+		mtx_lock(&iokit_uc_mtx);
+		LIST_INSERT_HEAD(&iokit_ucs, c, c.uclink);
+		mtx_unlock(&iokit_uc_mtx);
+	}
+	sx_sunlock(&iokit_uc_sx);
 	*connection = c;
 	*result = kIOReturnSuccess;
 	return (kIOReturnSuccess);
+}
+
+/*
+ * Holds iokit_uc_sx shared for a call to c's user client.  If it has
+ * none, no lock is held and the result is kIOReturnUnsupported if it
+ * never had one, kIOReturnNotOpen if darwin.ko closed it.
+ */
+static kern_return_t
+iok_uc_enter(io_connect_t c)
+{
+
+	if (c == NULL || c->type != IOK_CONNECT)
+		return (kIOReturnBadArgument);
+	sx_slock(&iokit_uc_sx);
+	if (c->c.ops != NULL)
+		return (kIOReturnSuccess);
+	sx_sunlock(&iokit_uc_sx);
+	return (c->c.hadops ? kIOReturnNotOpen : kIOReturnUnsupported);
 }
 
 kern_return_t
@@ -2177,6 +2297,55 @@ is_io_connect_set_notification_port_64(io_connect_t connection,
 	return (iok_set_notification_port(connection, port));
 }
 
+/*
+ * A method of darwin.ko's user client, synchronous (wake IP_NULL) or
+ * async; consumes the wake right unless the method keeps it.
+ */
+static kern_return_t
+iok_uc_method(io_connect_t connection, ipc_port_t wake,
+    const uint64_t *ref, mach_msg_type_number_t refcnt, uint32_t selector,
+    const uint64_t *scalar_input, mach_msg_type_number_t scalar_inputCnt,
+    const void *inband_input, mach_msg_type_number_t inband_inputCnt,
+    mach_vm_address_t ool_input, mach_vm_size_t ool_input_size,
+    void *inband_output, mach_msg_type_number_t *inband_outputCnt,
+    uint64_t *scalar_output, mach_msg_type_number_t *scalar_outputCnt,
+    mach_vm_address_t ool_output, mach_vm_size_t *ool_output_size)
+{
+	struct iokit_call call;
+	kern_return_t kr;
+
+	if ((kr = iok_uc_enter(connection)) != kIOReturnSuccess) {
+		if (IP_VALID(wake))
+			ipc_port_release_send(wake);
+		return (kr);
+	}
+	call.selector = selector;
+	call.scalar_in = scalar_input;
+	call.scalar_in_cnt = scalar_inputCnt;
+	call.struct_in = inband_input;
+	call.struct_in_size = inband_inputCnt;
+	call.ool_in = ool_input;
+	call.ool_in_size = ool_input_size;
+	call.scalar_out = scalar_output;
+	call.scalar_out_cnt = *scalar_outputCnt;
+	call.struct_out = inband_output;
+	call.struct_out_size = *inband_outputCnt;
+	call.ool_out = ool_output;
+	call.ool_out_size = ool_output_size != NULL ? *ool_output_size : 0;
+	call.wake = IP_VALID(wake) ? wake : NULL;
+	call.ref = ref;
+	call.ref_cnt = refcnt;
+	kr = connection->c.ops->method(connection->c.priv, &call);
+	sx_sunlock(&iokit_uc_sx);
+	if (call.wake != NULL)
+		ipc_port_release_send((ipc_port_t)call.wake);
+	*scalar_outputCnt = MIN(call.scalar_out_cnt, *scalar_outputCnt);
+	*inband_outputCnt = MIN(call.struct_out_size, *inband_outputCnt);
+	if (ool_output_size != NULL)
+		*ool_output_size = MIN(call.ool_out_size, *ool_output_size);
+	return (kr);
+}
+
 kern_return_t
 is_io_connect_method(io_connect_t connection, uint32_t selector,
     io_scalar_inband64_t scalar_input, mach_msg_type_number_t scalar_inputCnt,
@@ -2188,9 +2357,10 @@ is_io_connect_method(io_connect_t connection, uint32_t selector,
     mach_vm_size_t *ool_output_size)
 {
 
-	if (connection == NULL || connection->type != IOK_CONNECT)
-		return (kIOReturnBadArgument);
-	return (kIOReturnUnsupported);
+	return (iok_uc_method(connection, IP_NULL, NULL, 0, selector,
+	    scalar_input, scalar_inputCnt, inband_input, inband_inputCnt,
+	    ool_input, ool_input_size, inband_output, inband_outputCnt,
+	    scalar_output, scalar_outputCnt, ool_output, ool_output_size));
 }
 
 kern_return_t
@@ -2206,11 +2376,11 @@ is_io_connect_async_method(io_connect_t connection, mach_port_t wake_port,
     mach_vm_size_t *ool_output_size)
 {
 
-	if (IP_VALID((ipc_port_t)wake_port))
-		ipc_port_release_send((ipc_port_t)wake_port);
-	if (connection == NULL || connection->type != IOK_CONNECT)
-		return (kIOReturnBadArgument);
-	return (kIOReturnUnsupported);
+	return (iok_uc_method(connection, (ipc_port_t)wake_port, reference,
+	    referenceCnt, selector, scalar_input, scalar_inputCnt,
+	    inband_input, inband_inputCnt, ool_input, ool_input_size,
+	    inband_output, inband_outputCnt, scalar_output, scalar_outputCnt,
+	    ool_output, ool_output_size));
 }
 
 kern_return_t
@@ -2251,13 +2421,46 @@ is_io_connect_map_memory(io_connect_t connection, uint32_t memory_type,
 	return (kIOReturnUnsupported);
 }
 
+/* IOMapTypes.h */
+#define	kIOMapAnywhere		0x00000001
+#define	kIOMapReadOnly		0x00001000
+
+/*
+ * clientMemoryForType's memory, shared into the caller's map (another
+ * task's isn't supported), not inherited, as an IOMemoryMap's.
+ */
 kern_return_t
 is_io_connect_map_memory_into_task(io_connect_t connection,
     uint32_t memory_type, task_t into_task, mach_vm_address_t *address,
     mach_vm_size_t *size, uint32_t flags)
 {
+	struct vm_object *obj;
+	uint64_t len;
+	int prot;
+	kern_return_t kr;
 
-	return (kIOReturnUnsupported);
+	if (into_task == TASK_NULL || into_task != current_task())
+		return (kIOReturnBadArgument);
+	if ((kr = iok_uc_enter(connection)) != kIOReturnSuccess)
+		return (kr);
+	obj = NULL;
+	prot = VM_PROT_READ | VM_PROT_WRITE;
+	kr = connection->c.ops->memory == NULL ? kIOReturnBadArgument :
+	    connection->c.ops->memory(connection->c.priv, memory_type, &obj,
+	    &len, &prot);
+	sx_sunlock(&iokit_uc_sx);
+	if (kr != kIOReturnSuccess)
+		return (kr);
+	if (flags & kIOMapReadOnly)
+		prot &= ~VM_PROT_WRITE;
+	if (mach_vm_map_object(current_map(), address, len, 0,
+	    (flags & kIOMapAnywhere) ? VM_FLAGS_ANYWHERE : 0, obj, 0, 0,
+	    prot, prot, VM_INHERIT_NONE) != 0) {
+		vm_object_deallocate(obj);
+		return (kIOReturnVMError);
+	}
+	*size = round_page(len);
+	return (kIOReturnSuccess);
 }
 
 kern_return_t
@@ -2268,12 +2471,44 @@ is_io_connect_unmap_memory(io_connect_t connection, uint32_t memory_type,
 	return (kIOReturnUnsupported);
 }
 
+/* The caller's mapping of memory_type at address goes. */
 kern_return_t
 is_io_connect_unmap_memory_from_task(io_connect_t connection,
     uint32_t memory_type, task_t from_task, mach_vm_address_t address)
 {
+	struct vm_object *obj;
+	vm_map_entry_t entry;
+	vm_map_t map;
+	vm_offset_t end;
+	uint64_t len;
+	int prot;
+	kern_return_t kr;
 
-	return (kIOReturnUnsupported);
+	if (from_task == TASK_NULL || from_task != current_task())
+		return (kIOReturnBadArgument);
+	if ((kr = iok_uc_enter(connection)) != kIOReturnSuccess)
+		return (kr);
+	obj = NULL;
+	kr = connection->c.ops->memory == NULL ? kIOReturnBadArgument :
+	    connection->c.ops->memory(connection->c.priv, memory_type, &obj,
+	    &len, &prot);
+	sx_sunlock(&iokit_uc_sx);
+	if (kr != kIOReturnSuccess)
+		return (kr);
+	map = current_map();
+	end = 0;
+	vm_map_lock_read(map);
+	if (vm_map_lookup_entry(map, address, &entry) &&
+	    entry->start == address &&
+	    (entry->eflags & MAP_ENTRY_IS_SUB_MAP) == 0 &&
+	    entry->object.vm_object == obj)
+		end = entry->end;
+	vm_map_unlock_read(map);
+	vm_object_deallocate(obj);
+	if (end == 0)
+		return (kIOReturnBadArgument);
+	(void)vm_map_remove(map, address, end);
+	return (kIOReturnSuccess);
 }
 
 kern_return_t

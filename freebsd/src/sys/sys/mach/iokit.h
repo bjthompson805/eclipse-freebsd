@@ -101,7 +101,74 @@ void	iokit_entry_set_property(struct iokit_object *e, const char *key,
  * pointers to them are no longer good.
  */
 void	iokit_entry_detach(struct iokit_object *e);
-/* Drops every entry but the root (darwin.ko's unload). */
+/*
+ * Drops every entry but the root (darwin.ko's unload), and closes every
+ * connection to a user client darwin.ko provides.
+ */
 void	iokit_registry_reset(void);
+
+/* ---- user clients, for darwin.ko ---- */
+
+struct proc;
+struct vm_object;
+
+/*
+ * One IOConnectCallMethod (io_connect_method), run in the caller's thread.
+ * Inband structures are kernel copies; out-of-line ones are the caller's
+ * addresses (IOKitLib passes structures over 4096 bytes that way), for
+ * copyin and copyout.  The output counts come in as the room the caller
+ * gave and go back as what the method wrote.
+ */
+struct iokit_call {
+	uint32_t	selector;
+	const uint64_t	*scalar_in;
+	uint32_t	scalar_in_cnt;
+	const void	*struct_in;
+	uint32_t	struct_in_size;
+	uint64_t	ool_in;
+	uint64_t	ool_in_size;
+	uint64_t	*scalar_out;
+	uint32_t	scalar_out_cnt;
+	void		*struct_out;
+	uint32_t	struct_out_size;
+	uint64_t	ool_out;
+	uint64_t	ool_out_size;
+	/*
+	 * io_connect_async_method: the wake port's send right (an
+	 * ipc_port_t; NULL for a synchronous call) and the reference
+	 * (asyncRef) to send completions with.  The method may keep the
+	 * right by setting wake to NULL; otherwise it is released after.
+	 */
+	void		*wake;
+	const uint64_t	*ref;
+	uint32_t	ref_cnt;
+};
+
+/*
+ * A service's user client (IOService::newUserClient and the
+ * IOUserClient it makes).  Each returns an IOReturn.
+ */
+struct iokit_uc_ops {
+	/* IOServiceOpen: arg is iokit_entry_set_userclient's; *privp is
+	   the new connection's */
+	int	(*open)(void *arg, uint32_t type, struct proc *p,
+		    void **privp);
+	/* the connection is gone (its last right, or darwin.ko's unload) */
+	void	(*close)(void *priv);
+	int	(*method)(void *priv, struct iokit_call *call);
+	/*
+	 * clientMemoryForType: an object (with a reference for the caller)
+	 * and the size to map; *protp may drop VM_PROT_WRITE.
+	 */
+	int	(*memory)(void *priv, uint32_t type, struct vm_object **objp,
+		    uint64_t *sizep, int *protp);
+};
+
+/*
+ * e's user client: IOServiceOpen of e calls ops->open.  cls is its
+ * IOUserClientClass (copied).  The entry must not be in the registry yet.
+ */
+void	iokit_entry_set_userclient(struct iokit_object *e, const char *cls,
+	    const struct iokit_uc_ops *ops, void *arg);
 
 #endif /* !_SYS_MACH_IOKIT_H_ */

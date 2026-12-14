@@ -534,6 +534,7 @@ boolean_t	ipc_voucher_notify_kobject(mach_msg_header_t *);	/* mach_voucher.c */
 boolean_t	mach_memory_entry_notify(mach_msg_header_t *);	/* mach_memory_entry.c */
 boolean_t	mach_fileport_notify(mach_msg_header_t *);	/* mach_fileport.c */
 boolean_t	iokit_notify(mach_msg_header_t *);	/* iokit.c */
+boolean_t	mach_work_interval_notify(mach_msg_header_t *);	/* mach_work_interval.c */
 
 boolean_t
 ipc_kobject_notify(
@@ -582,6 +583,9 @@ ipc_kobject_notify(
 		case IKOT_IOKIT_OBJECT:		/* iokit.c */
 		case IKOT_IOKIT_CONNECT:
 		return iokit_notify(request_header);
+
+		case IKOT_WORK_INTERVAL:	/* mach_work_interval.c */
+		return mach_work_interval_notify(request_header);
 
 		default:
                 return FALSE;
