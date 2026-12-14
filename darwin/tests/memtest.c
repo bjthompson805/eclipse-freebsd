@@ -35,6 +35,9 @@ expect_kr(kern_return_t kr, kern_return_t want, const char *what)
 	expect(kr == want, buf);
 }
 
+/* xnu's VM_PROT_IS_MASK: at most what the entry allows */
+#define	D_VM_PROT_IS_MASK	0x40
+
 static mach_vm_address_t
 map_entry(mach_port_t entry, mach_vm_size_t size, memory_object_offset_t off,
     boolean_t copy, vm_prot_t prot, kern_return_t *krp)
@@ -79,6 +82,16 @@ main(void)
 	(void)map_entry(entry, 3 * pg, 0, FALSE, VM_PROT_READ | VM_PROT_WRITE,
 	    &kr);
 	expect_kr(kr, KERN_INVALID_RIGHT, "mapping it writable: refused");
+	/* libxpc's mapping of a large xpc_data: a copy, read-write | IS_MASK */
+	m2 = map_entry(entry, 3 * pg, 0, TRUE,
+	    VM_PROT_READ | VM_PROT_WRITE | D_VM_PROT_IS_MASK, &kr);
+	expect_kr(kr, KERN_SUCCESS,
+	    "a copy, read-write | VM_PROT_IS_MASK: masked to read, mapped");
+	expect(kr == KERN_SUCCESS && strcmp((char *)m2 + pg, "page one") == 0 &&
+	    mach_vm_protect(self, m2, pg, FALSE, VM_PROT_READ | VM_PROT_WRITE) !=
+	    KERN_SUCCESS, "with the copy's contents, and read-only at most");
+	if (kr == KERN_SUCCESS)
+		mach_vm_deallocate(self, m2, 3 * pg);
 	(void)map_entry(entry, 4 * pg, 0, FALSE, VM_PROT_READ, &kr);
 	expect(kr != KERN_SUCCESS, "mapping past its end: refused");
 	m2 = map_entry(entry, pg, pg, FALSE, VM_PROT_READ, &kr);

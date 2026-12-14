@@ -386,7 +386,18 @@ mach_memory_entry_make(vm_map_t map, memory_object_size_t *sizep,
 /*
  * mach_vm_map() of a named entry (a send right): xnu's
  * vm_map_enter_mem_object() for an entry backed by an object.
+ *
+ * Protections are Darwin's: VM_PROT_IS_MASK (0x40) in cur or max asks
+ * for at most what the entry allows instead of exactly that, and on
+ * arm64 execute implies read.  libxpc maps a large xpc_data it receives
+ * (a read-only entry) as a copy with read-write | IS_MASK; refusing it
+ * (KERN_INVALID_RIGHT) made every such message undecodable, and the
+ * receiver dropped it (MTLCompilerService, WindowServer's shaders).
+ * Only read, write and execute go on to FreeBSD's map, whose other
+ * vm_prot_t bits mean something else.
  */
+#define	D_VM_PROT_IS_MASK	0x40
+
 kern_return_t
 mach_memory_entry_map(vm_map_t map, mach_vm_address_t *address,
     mach_vm_size_t size, mach_vm_offset_t mask, int flags, ipc_port_t port,
@@ -396,10 +407,21 @@ mach_memory_entry_map(vm_map_t map, mach_vm_address_t *address,
 	struct mach_mem_entry *me;
 	vm_object_t obj;
 	vm_ooffset_t objoff;
+	bool mask_cur, mask_max;
 	int error;
 
 	if ((me = mementry_from_port(port)) == NULL)
 		return (KERN_INVALID_ARGUMENT);
+	mask_cur = (cur & D_VM_PROT_IS_MASK) != 0;
+	mask_max = (max & D_VM_PROT_IS_MASK) != 0;
+	cur &= VM_PROT_ALL;
+	max &= VM_PROT_ALL;
+	if (cur & VM_PROT_EXECUTE)
+		cur |= VM_PROT_READ;
+	if (mask_max)
+		max &= me->prot;
+	if (mask_cur)
+		cur &= me->prot;
 	if ((me->prot & max) != max || (me->prot & cur) != cur) {
 		mementry_release(me);
 		return (KERN_INVALID_RIGHT);
