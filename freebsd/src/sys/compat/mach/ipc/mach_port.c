@@ -380,14 +380,22 @@ mach_port_type(
 	if (space == IS_NULL)
 		return KERN_INVALID_TASK;
 
-	kr = ipc_right_lookup_read(space, name, &entry);
+	/*
+	 * Write-locked, as xnu's: ipc_right_info converts a send right to a
+	 * dead port into a dead name (ipc_right_check), taking it out of the
+	 * reverse hash.  Under the read lock two threads did that at once
+	 * on one chain, one unlink lost, and an entry was freed still
+	 * chained (the ipc_right_reverse panics of 2026-12-13/14, caught by
+	 * ipc_entry_check on 2026-12-14 10:31: opendirectoryd).
+	 */
+	kr = ipc_right_lookup_write(space, name, &entry);
 	if (kr != KERN_SUCCESS)
 		return kr;
 	/* space is write-locked and active */
 
 	kr = ipc_right_info(space, name, entry, typep, &urefs);
 	if (kr == KERN_SUCCESS)
-		is_read_unlock(space);
+		is_write_unlock(space);
 	/* space is unlocked */
 	return kr;
 }
@@ -731,15 +739,16 @@ mach_port_get_refs(
 	if (right >= MACH_PORT_RIGHT_NUMBER)
 		return KERN_INVALID_VALUE;
 
-	kr = ipc_right_lookup_read(space, name, &entry);
+	/* write-locked, as mach_port_type (ipc_right_info may change it) */
+	kr = ipc_right_lookup_write(space, name, &entry);
 	if (kr != KERN_SUCCESS)
 		return kr;
-	/* space is read-locked and active */
+	/* space is write-locked and active */
 
-	kr = ipc_right_info(space, name, entry, &type, &urefs);	/* unlocks */
+	kr = ipc_right_info(space, name, entry, &type, &urefs);
 	if (kr != KERN_SUCCESS)
 		return kr;	/* space is unlocked */
-	is_read_unlock(space);
+	is_write_unlock(space);
 
 	if (type & MACH_PORT_TYPE(right))
 		switch (right) {
@@ -1717,8 +1726,12 @@ thread_activation_create(task_t task, mach_port_name_t name,
  *		MPO_IMMOVABLE_RECEIVE is accepted and not enforced (the
  *		receive right can still move), MPO_FILTER_MSG is accepted
  *		with no message filter, and MPO_TG_BLOCK_TRACKING is
- *		KERN_DENIED, as xnu answers any task that isn't the
- *		window server (there is no TASK_GRAPHICS_SERVER role).
+ *		accepted from the window server (the task whose
+ *		TASK_CATEGORY_POLICY role is TASK_GRAPHICS_SERVER) and not
+ *		enforced (its work interval port isn't checked), and
+ *		KERN_DENIED to any other, as xnu.  SkyLight's server
+ *		connection needs it: without it the connection's setup
+ *		failed and left a freed object in its global state.
  *	Conditions:
  *		Nothing locked.
  *	Returns:
@@ -1726,7 +1739,8 @@ thread_activation_create(task_t task, mach_port_name_t name,
  *		KERN_INVALID_TASK	The space is null or dead.
  *		KERN_RESOURCE_SHORTAGE	Couldn't allocate memory.
  *		KERN_NO_SPACE		No room in space for another right.
- *		KERN_DENIED		MPO_TG_BLOCK_TRACKING.
+ *		KERN_DENIED		MPO_TG_BLOCK_TRACKING, not the
+ *					window server.
  *		(an attribute's error)
  */
 
@@ -1749,7 +1763,9 @@ mach_port_construct(
 	if (space == IS_NULL)
 		return KERN_INVALID_TASK;
 
-	if (options->flags & MPO_TG_BLOCK_TRACKING)
+	/* xnu: the window server's only (TASK_CATEGORY_POLICY's role) */
+	if ((options->flags & MPO_TG_BLOCK_TRACKING) &&
+	    current_task()->task_imp_role != TASK_GRAPHICS_SERVER)
 		return KERN_DENIED;
 
 	kr = mach_port_allocate(space, MACH_PORT_RIGHT_RECEIVE, name);

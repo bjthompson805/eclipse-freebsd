@@ -1325,6 +1325,8 @@ ipc_right_delta(
  *	Conditions:
  *		The space is write-locked, and is unlocked upon return
  *		if the call is unsuccessful.  The space must be active.
+ *		Write-locked, not read-locked: a dead port's send right
+ *		becomes a dead name here, out of the reverse hash.
  *	Returns:
  *		KERN_SUCCESS		Retrieved info; space still locked.
  */

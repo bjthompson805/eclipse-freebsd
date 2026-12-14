@@ -109,8 +109,12 @@ task_policy_get(
 		if (*policy_infoCnt < TASK_CATEGORY_POLICY_COUNT)
 			return (KERN_INVALID_ARGUMENT);
 		cat = (task_category_policy_t)policy_info;
-		cat->role = TASK_UNSPECIFIED;
+		cat->role = task->task_imp_role;
 		*policy_infoCnt = TASK_CATEGORY_POLICY_COUNT;
+		if (task->task_imp_role != TASK_UNSPECIFIED) {
+			*get_default = FALSE;
+			return (KERN_SUCCESS);
+		}
 		break;
 
 	case TASK_BASE_QOS_POLICY:
@@ -149,7 +153,35 @@ task_policy_set(
 	case TASK_CATEGORY_POLICY:
 		if (policy_infoCnt < TASK_CATEGORY_POLICY_COUNT)
 			return (KERN_INVALID_ARGUMENT);
-		break;
+		/*
+		 * The role is kept (task_imp_role), as xnu's task policy
+		 * keeps it, with xnu's rule for the two privileged ones: the
+		 * caller's own task, as root (task_is_privileged).
+		 * WindowServer makes itself TASK_GRAPHICS_SERVER, which
+		 * mach_port_construct's MPO_TG_BLOCK_TRACKING requires; its
+		 * other effects (QoS, timer latency) aren't applied.
+		 */
+		switch (((task_category_policy_t)policy_info)->role) {
+		case TASK_CONTROL_APPLICATION:
+		case TASK_GRAPHICS_SERVER:
+			/* current_task() (thread.h, not includable here) */
+			if (task != (task_t)curthread->td_proc->p_machdata ||
+			    curthread->td_ucred->cr_uid != 0)
+				return (KERN_INVALID_ARGUMENT);
+			break;
+		case TASK_UNSPECIFIED:
+		case TASK_FOREGROUND_APPLICATION:
+		case TASK_BACKGROUND_APPLICATION:
+		case TASK_THROTTLE_APPLICATION:
+		case TASK_NONUI_APPLICATION:
+		case TASK_DEFAULT_APPLICATION:
+			break;
+		default:
+			return (KERN_INVALID_ARGUMENT);
+		}
+		task->task_imp_role =
+		    ((task_category_policy_t)policy_info)->role;
+		return (KERN_SUCCESS);
 
 	case TASK_BASE_QOS_POLICY:
 	case TASK_OVERRIDE_QOS_POLICY:
