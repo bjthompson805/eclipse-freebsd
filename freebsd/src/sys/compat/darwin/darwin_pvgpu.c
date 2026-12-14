@@ -45,15 +45,32 @@
  *
  * The GPU's personality (AppleParavirtGPUIOGPUFamily's Info.plist) gives
  * it MetalPluginName and MetalPluginClassName, which Metal uses to load
- * AppleParavirtGPUMetalIOGPUFamily.bundle.  For now both the GPU and the
- * framebuffer have darwin_iokit.c's stub user clients: every call succeeds
- * with nothing in it and is logged once, to learn what they need.
+ * AppleParavirtGPUMetalIOGPUFamily.bundle.  The GPU's user client
+ * (AppleParavirtDeviceUserClient, which Metal opens as type 5) answers the
+ * device info (265), the dirty ring's traps (0x101, 0x102) and IOGPU's
+ * command and notification queues (7, 16, 28); the framebuffer's, the
+ * methods above.  Every other call goes to darwin_iokit.c's stub: it
+ * succeeds with nothing in it and is logged once, to learn what's needed.
  */
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/proc.h>
+#include <sys/rwlock.h>
+#include <sys/sx.h>
+
+#include <vm/vm.h>
+#include <vm/vm_param.h>
+#include <vm/pmap.h>
+#include <vm/vm_extern.h>
+#include <vm/vm_map.h>
+#include <vm/vm_object.h>
+#include <vm/vm_page.h>
+#include <vm/vm_pager.h>
+
+#include <machine/atomic.h>
 
 #include <sys/mach/iokit.h>
 
@@ -289,18 +306,158 @@ darwin_pvgpu_modes(struct iokit_object *fb)
 #define	PVGPU_DEVINFO_SHADER_MAJOR 0xe4
 #define	PVGPU_DEVINFO_SHADER_MINOR 0xe8
 
-struct darwin_pvgpu_accel_conn {
-	uint32_t	type;
+/*
+ * The dirty ring (-[AppleParavirtDevice setupDirtyRing] and
+ * addDirtyResource:command:arg0:arg1:): how the guest tells the host which
+ * resources the CPU wrote.  Trap 0x101 (IOConnectTrap3) maps it into the
+ * caller and copies out three pointers: _dirtyRO {u32 tail, u32 capacity},
+ * read-only, the host's; _dirtyRW {u32 head}, the guest's; and _dirtyRing,
+ * capacity entries of {u32 resource, u32 command, u64 arg0, u64 arg1}.
+ * The guest writes entry head % capacity, then adds 1 to head; when
+ * head - tail == capacity it calls trap 0x102 (IOConnectTrap0), and the
+ * host must have room again when it returns, or the guest traps.  With no
+ * host GPU yet, 0x102 consumes everything: tail = head.
+ *
+ * One object per connection: page 0 the RO part (mapped read-only), then
+ * the RW head and, a cache line on, the ring.
+ */
+#define	PVGPU_T_DIRTY_SETUP	0x101
+#define	PVGPU_T_DIRTY_DRAIN	0x102
+#define	PVGPU_DIRTY_ENTRIES	1024
+#define	PVGPU_DIRTY_ENTRY_SIZE	24
+#define	PVGPU_DIRTY_RO_TAIL	0
+#define	PVGPU_DIRTY_RO_CAP	4
+#define	PVGPU_DIRTY_RW		PAGE_SIZE	/* head */
+#define	PVGPU_DIRTY_RING	(PAGE_SIZE + 64)
+#define	PVGPU_DIRTY_SIZE	(PAGE_SIZE + round_page(64 + \
+				    PVGPU_DIRTY_ENTRIES * PVGPU_DIRTY_ENTRY_SIZE))
+
+/*
+ * IOGPU.framework's device methods (the same connection, IOGPUDevice's):
+ *
+ *   7	IOGPUCommandQueueCreate: struct in (1032 bytes of arguments), out
+ *	{u64 queue ID, u64 global trace object ID}; a zero ID is fatal.
+ *   16	IOGPUNotificationQueueCreate: scalars (entries, entry size: 256,
+ *	40), out {u64 the queue's address in the caller, u32 its ID}; the
+ *	caller then sets the connection's notification port with the ID
+ *	as the reference, and IODataQueueDequeues completions from it.
+ *	Each is 40 bytes: the user's completion block, two GPU times, a
+ *	status, one more u64.
+ *   28	the command queue's notification queue: scalars (queue ID,
+ *	notification queue ID).
+ *
+ * The notification queue is an IODataQueue (IODataQueueShared.h):
+ * {u32 queueSize, u32 head, u32 tail}, then queueSize bytes of entries
+ * ({u32 size, data}), then the IODataQueueAppendix the kernel's
+ * notifications use.  Nothing completes yet, so it stays empty.
+ */
+#define	PVGPU_UC_CREATE_CQ	7
+#define	PVGPU_UC_CREATE_NQ	16
+#define	PVGPU_UC_SET_CQ_NQ	28
+#define	DQ_HEADER		12
+#define	DQ_ENTRY_HEADER		4
+#define	DQ_APPENDIX		(4 + 24)	/* version, mach_msg_header_t */
+#define	DQ_MAX_SIZE		(1024 * 1024)
+
+/*
+ * Memory shared with the caller: OBJT_PHYS pages, also mapped in the
+ * kernel.  The caller's mapping stays when the connection goes (as
+ * IOSurface's) and holds its own object reference.
+ */
+struct pvgpu_shm {
+	LIST_ENTRY(pvgpu_shm) link;
+	vm_object_t	obj;
+	char		*kva;
+	vm_size_t	size;
+	vm_offset_t	uaddr;		/* in the opener's map */
+	uint32_t	id;
 };
 
+struct darwin_pvgpu_accel_conn {
+	uint32_t	type;
+	struct vmspace	*vm;		/* the opener's */
+	struct sx	lock;
+	struct pvgpu_shm *dirty;	/* trap 0x102 reads it unlocked */
+	LIST_HEAD(, pvgpu_shm) nqs;	/* notification queues */
+	uint32_t	next_id;	/* queue IDs */
+};
+
+static struct pvgpu_shm *
+pvgpu_shm_alloc(vm_size_t size)
+{
+	struct pvgpu_shm *m;
+	vm_page_t *ma;
+	u_int i, n;
+
+	size = round_page(size);
+	n = atop(size);
+	m = malloc(sizeof(*m), M_TEMP, M_WAITOK | M_ZERO);
+	m->size = size;
+	m->obj = vm_pager_allocate(OBJT_PHYS, 0, size, VM_PROT_DEFAULT, 0,
+	    NULL);
+	ma = malloc(n * sizeof(*ma), M_TEMP, M_WAITOK);
+	VM_OBJECT_WLOCK(m->obj);
+	for (i = 0; i < n; i++)
+		ma[i] = vm_page_grab(m->obj, i, VM_ALLOC_ZERO);
+	VM_OBJECT_WUNLOCK(m->obj);
+	for (i = 0; i < n; i++) {
+		vm_page_valid(ma[i]);
+		vm_page_xunbusy(ma[i]);
+	}
+	m->kva = (char *)kva_alloc(size);
+	pmap_qenter((vm_offset_t)m->kva, ma, n);
+	free(ma, M_TEMP);
+	return (m);
+}
+
+static void
+pvgpu_shm_free(struct pvgpu_shm *m)
+{
+
+	pmap_qremove((vm_offset_t)m->kva, atop(m->size));
+	kva_free((vm_offset_t)m->kva, m->size);
+	vm_object_deallocate(m->obj);
+	free(m, M_TEMP);
+}
+
+/* Map m into the opener (the caller): its first ro bytes read-only. */
 static int
-darwin_pvgpu_accel_open(void *arg __unused, uint32_t type,
-    struct proc *p __unused, void **privp)
+pvgpu_shm_map(struct darwin_pvgpu_accel_conn *ac, struct pvgpu_shm *m,
+    vm_size_t ro)
+{
+	vm_map_t map = &ac->vm->vm_map;
+	vm_offset_t addr = 0;
+	int rv;
+
+	if (curproc->p_vmspace != ac->vm)
+		return (0xe00002c2);		/* kIOReturnBadArgument */
+	vm_object_reference(m->obj);
+	rv = vm_map_find(map, m->obj, 0, &addr, m->size, 0, VMFS_ANY_SPACE,
+	    VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, 0);
+	if (rv != KERN_SUCCESS) {
+		vm_object_deallocate(m->obj);
+		return (0xe00002bd);		/* kIOReturnNoMemory */
+	}
+	if (ro != 0)
+		(void)vm_map_protect(map, addr, addr + round_page(ro),
+		    VM_PROT_READ, VM_PROT_READ, VM_MAP_PROTECT_SET_PROT |
+		    VM_MAP_PROTECT_SET_MAXPROT);
+	(void)vm_map_inherit(map, addr, addr + m->size, VM_INHERIT_NONE);
+	m->uaddr = addr;
+	return (0);
+}
+
+static int
+darwin_pvgpu_accel_open(void *arg __unused, uint32_t type, struct proc *p,
+    void **privp)
 {
 	struct darwin_pvgpu_accel_conn *ac;
 
 	ac = malloc(sizeof(*ac), M_TEMP, M_WAITOK | M_ZERO);
 	ac->type = type;
+	ac->vm = p->p_vmspace;
+	sx_init(&ac->lock, "darwin pvgpu conn");
+	LIST_INIT(&ac->nqs);
 	*privp = ac;
 	return (0);
 }
@@ -308,8 +465,109 @@ darwin_pvgpu_accel_open(void *arg __unused, uint32_t type,
 static void
 darwin_pvgpu_accel_close(void *priv)
 {
+	struct darwin_pvgpu_accel_conn *ac = priv;
+	struct pvgpu_shm *m;
 
-	free(priv, M_TEMP);
+	if (ac->dirty != NULL)
+		pvgpu_shm_free(ac->dirty);
+	while ((m = LIST_FIRST(&ac->nqs)) != NULL) {
+		LIST_REMOVE(m, link);
+		pvgpu_shm_free(m);
+	}
+	sx_destroy(&ac->lock);
+	free(ac, M_TEMP);
+}
+
+static int
+darwin_pvgpu_dirty_setup(struct darwin_pvgpu_accel_conn *ac,
+    const uint64_t *args)
+{
+	struct pvgpu_shm *m;
+	uint64_t out[3];
+	int i, kr;
+
+	sx_xlock(&ac->lock);
+	if ((m = ac->dirty) == NULL) {
+		m = pvgpu_shm_alloc(PVGPU_DIRTY_SIZE);
+		*(volatile uint32_t *)(m->kva + PVGPU_DIRTY_RO_CAP) =
+		    PVGPU_DIRTY_ENTRIES;
+		if ((kr = pvgpu_shm_map(ac, m, PAGE_SIZE)) != 0) {
+			sx_xunlock(&ac->lock);
+			pvgpu_shm_free(m);
+			return (kr);
+		}
+		atomic_store_rel_ptr((volatile uintptr_t *)&ac->dirty,
+		    (uintptr_t)m);
+	}
+	sx_xunlock(&ac->lock);
+	out[0] = m->uaddr;
+	out[1] = m->uaddr + PVGPU_DIRTY_RW;
+	out[2] = m->uaddr + PVGPU_DIRTY_RING;
+	for (i = 0; i < 3; i++)
+		if (copyout(&out[i], (void *)(uintptr_t)args[i],
+		    sizeof(out[i])) != 0)
+			return (0xe00002c2);	/* kIOReturnBadArgument */
+	return (0);
+}
+
+static int
+darwin_pvgpu_accel_trap(void *priv, uint32_t index, const uint64_t *args)
+{
+	struct darwin_pvgpu_accel_conn *ac = priv;
+	struct pvgpu_shm *m;
+
+	switch (index) {
+	case PVGPU_T_DIRTY_SETUP:
+		return (darwin_pvgpu_dirty_setup(ac, args));
+	case PVGPU_T_DIRTY_DRAIN:
+		m = (struct pvgpu_shm *)atomic_load_acq_ptr(
+		    (volatile uintptr_t *)&ac->dirty);
+		if (m == NULL)
+			return (0xe00002cd);		/* kIOReturnNotOpen */
+		atomic_store_rel_32((volatile uint32_t *)(m->kva +
+		    PVGPU_DIRTY_RO_TAIL),
+		    atomic_load_acq_32((volatile uint32_t *)(m->kva +
+		    PVGPU_DIRTY_RW)));
+		return (0);
+	}
+	printf("darwin: AppleParavirtDeviceUserClient: pid %d (%s) trap %#x "
+	    "not implemented\n", curproc->p_pid, curproc->p_comm, index);
+	return (0xe00002c7);			/* kIOReturnUnsupported */
+}
+
+/* Method 16: an IODataQueue of in[0] entries of in[1] bytes, mapped. */
+static int
+darwin_pvgpu_create_nq(struct darwin_pvgpu_accel_conn *ac,
+    struct iokit_call *c)
+{
+	struct pvgpu_shm *m;
+	uint64_t qsize;
+	uint8_t *out;
+	int kr;
+
+	if (c->scalar_in_cnt < 2 || c->struct_out_size < 16)
+		return (0xe00002c2);		/* kIOReturnBadArgument */
+	qsize = c->scalar_in[0] * (c->scalar_in[1] + DQ_ENTRY_HEADER);
+	if (c->scalar_in[0] == 0 || c->scalar_in[1] > DQ_MAX_SIZE ||
+	    qsize > DQ_MAX_SIZE)
+		return (0xe00002c2);
+	m = pvgpu_shm_alloc(DQ_HEADER + qsize + DQ_APPENDIX);
+	*(volatile uint32_t *)m->kva = (uint32_t)qsize;
+	if ((kr = pvgpu_shm_map(ac, m, 0)) != 0) {
+		pvgpu_shm_free(m);
+		return (kr);
+	}
+	sx_xlock(&ac->lock);
+	m->id = ++ac->next_id;
+	LIST_INSERT_HEAD(&ac->nqs, m, link);
+	sx_xunlock(&ac->lock);
+	out = c->struct_out;
+	memset(out, 0, 16);
+	*(uint64_t *)out = m->uaddr;
+	*(uint32_t *)(out + 8) = m->id;
+	c->struct_out_size = 16;
+	c->scalar_out_cnt = 0;
+	return (0);
 }
 
 static int
@@ -317,8 +575,29 @@ darwin_pvgpu_accel_method(void *priv, struct iokit_call *c)
 {
 	struct darwin_pvgpu_accel_conn *ac = priv;
 	uint8_t *out;
+	uint32_t id;
 
 	switch (c->selector) {
+	case PVGPU_UC_CREATE_CQ:
+		if (c->struct_out_size < 16)
+			break;
+		sx_xlock(&ac->lock);
+		id = ++ac->next_id;
+		sx_xunlock(&ac->lock);
+		out = c->struct_out;
+		*(uint64_t *)out = id;
+		*(uint64_t *)(out + 8) = id;	/* the trace object ID */
+		c->struct_out_size = 16;
+		c->scalar_out_cnt = 0;
+		return (0);
+	case PVGPU_UC_CREATE_NQ:
+		return (darwin_pvgpu_create_nq(ac, c));
+	case PVGPU_UC_SET_CQ_NQ:
+		if (c->scalar_in_cnt < 2)
+			break;
+		c->scalar_out_cnt = 0;
+		c->struct_out_size = 0;
+		return (0);
 	case PVGPU_UC_DEVICE_INFO:
 		if (c->struct_out_size < PVGPU_DEVINFO_SIZE +
 		    PVGPU_FEATURES_SIZE)
@@ -339,6 +618,7 @@ static const struct iokit_uc_ops darwin_pvgpu_accel_ops = {
 	.open = darwin_pvgpu_accel_open,
 	.close = darwin_pvgpu_accel_close,
 	.method = darwin_pvgpu_accel_method,
+	.trap = darwin_pvgpu_accel_trap,
 };
 
 static const struct iokit_uc_ops darwin_pvgpu_fb_ops = {

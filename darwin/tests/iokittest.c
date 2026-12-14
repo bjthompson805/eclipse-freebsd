@@ -22,6 +22,8 @@
 #include <net/if_types.h>
 #include <ifaddrs.h>
 #include <mach/mach.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -323,6 +325,125 @@ iosurface(mach_port_t main_port)
 		usleep(10000);
 	}
 	expect(kr != KERN_SUCCESS, "and gone once its port's last right went");
+	io_service_close(conn);
+}
+
+static sigjmp_buf fault_jmp;
+
+static void
+fault_handler(int sig __unused)
+{
+
+	siglongjmp(fault_jmp, 1);
+}
+
+/* Whether a 32-bit store to p faults. */
+static int
+store_faults(volatile uint32_t *p)
+{
+	struct sigaction sa, osegv, obus;
+	volatile int faulted = 0;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = fault_handler;
+	sigaction(SIGSEGV, &sa, &osegv);
+	sigaction(SIGBUS, &sa, &obus);
+	if (sigsetjmp(fault_jmp, 1) == 0)
+		*p = 0;
+	else
+		faulted = 1;
+	sigaction(SIGSEGV, &osegv, NULL);
+	sigaction(SIGBUS, &obus, NULL);
+	return (faulted);
+}
+
+/*
+ * The paravirtual GPU's dirty ring (darwin_pvgpu.c), as Metal's
+ * -[AppleParavirtDevice setupDirtyRing] and addDirtyResource use it: trap
+ * 0x101 maps it and copies out three pointers (RO {tail, capacity}, RW
+ * {head}, the ring of 24-byte entries); the RO part is read-only; the guest
+ * writes an entry and adds 1 to head; trap 0x102 drains (tail = head).
+ */
+static void
+dirtyring(mach_port_t main_port)
+{
+	NDR_record_t ndr = NDR_record;
+	mach_port_t gpu, conn = MACH_PORT_NULL;
+	kern_return_t result;
+	uint64_t ro = 0, rw = 0, ring = 0, ro2 = 0, rw2 = 0, ring2 = 0;
+	volatile uint32_t *r, *w, *e;
+	mach_msg_type_number_t cnt;
+	char m[256];
+
+	cnt = match1(m, "IOProviderClass", "AppleParavirtGPU", NULL, 0);
+	expect(io_service_get_matching_service_bin(main_port, m, cnt, &gpu) ==
+	    KERN_SUCCESS && io_service_open_extended(gpu, mach_task_self(), 5,
+	    ndr, NULL, 0, &result, &conn) == KERN_SUCCESS && result == 0,
+	    "AppleParavirtGPU: opens (type 5, Metal's)");
+	expect(connect_trap(conn, 0x102, 0, 0, 0) != KERN_SUCCESS,
+	    "trap 0x102 before the ring exists: refused");
+	expect(connect_trap(conn, 0x101, (uint64_t)&ro, (uint64_t)&rw,
+	    (uint64_t)&ring) == KERN_SUCCESS && ro != 0 && rw != 0 &&
+	    ring != 0, "trap 0x101: the dirty ring's three pointers");
+	if (ro == 0 || rw == 0 || ring == 0)
+		return;
+	r = (volatile uint32_t *)ro;
+	w = (volatile uint32_t *)rw;
+	e = (volatile uint32_t *)ring;
+	expect(r[0] == 0 && r[1] == 1024 && w[0] == 0,
+	    "an empty ring of 1024 entries");
+	expect(store_faults(r) && !store_faults(e + 1023 * 6 + 5),
+	    "the RO part is read-only, the ring's last entry writable");
+	e[0] = 7;
+	e[1] = 3;
+	*(volatile uint64_t *)(e + 2) = 0x1122334455667788ULL;
+	*(volatile uint64_t *)(e + 4) = 42;
+	__atomic_fetch_add(w, 1, __ATOMIC_ACQ_REL);
+	expect(connect_trap(conn, 0x102, 0, 0, 0) == KERN_SUCCESS &&
+	    __atomic_load_n(r, __ATOMIC_ACQUIRE) == 1,
+	    "an entry, head 1, trap 0x102: drained, tail 1");
+	expect(connect_trap(conn, 0x101, (uint64_t)&ro2, (uint64_t)&rw2,
+	    (uint64_t)&ring2) == KERN_SUCCESS && ro2 == ro && rw2 == rw &&
+	    ring2 == ring, "trap 0x101 again: the same ring");
+	expect(connect_trap(conn, 0x1ff, 0, 0, 0) != KERN_SUCCESS,
+	    "a trap it doesn't have: refused");
+
+	/* IOGPU.framework's command and notification queues */
+	{
+		io_struct_inband_t sin, sout;
+		mach_msg_type_number_t soutcnt = 16, scnt = 0;
+		mach_vm_size_t oolsize = 0;
+		uint64_t in[2], out[2], cq;
+		volatile uint32_t *dq;
+		uint32_t nq;
+		kern_return_t kr;
+
+		memset(sin, 0, 1032);
+		kr = io_connect_method(conn, 7, NULL, 0, sin, 1032, 0, 0, sout,
+		    &soutcnt, out, &scnt, 0, &oolsize);
+		cq = *(uint64_t *)sout;
+		expect(kr == KERN_SUCCESS && soutcnt == 16 && cq != 0,
+		    "method 7: a command queue, its ID not 0");
+		in[0] = 256;
+		in[1] = 40;
+		soutcnt = 16;
+		scnt = 0;
+		kr = io_connect_method(conn, 16, in, 2, NULL, 0, 0, 0, sout,
+		    &soutcnt, out, &scnt, 0, &oolsize);
+		dq = (volatile uint32_t *)*(uint64_t *)sout;
+		nq = *(uint32_t *)(sout + 8);
+		expect(kr == KERN_SUCCESS && soutcnt == 16 && dq != NULL &&
+		    nq != 0 && nq != cq && dq[0] == 256 * 44 && dq[1] == 0 &&
+		    dq[2] == 0, "method 16: an empty IODataQueue of 256 x 40, "
+		    "mapped");
+		in[0] = cq;
+		in[1] = nq;
+		scnt = 0;
+		soutcnt = 0;
+		expect(io_connect_method(conn, 28, in, 2, NULL, 0, 0, 0, sout,
+		    &soutcnt, out, &scnt, 0, &oolsize) == KERN_SUCCESS,
+		    "method 28: the command queue's notification queue");
+	}
 	io_service_close(conn);
 }
 
@@ -675,6 +796,7 @@ main(void)
 		    *(uint32_t *)bytes == 0,
 		    "an IOMobileFramebuffer, AppleParavirtFramebuffer, primary 0");
 	}
+	dirtyring(main_port);
 
 	printf("iokittest: %d/%d passed\n", passed, passed + failed);
 	return (failed != 0);
