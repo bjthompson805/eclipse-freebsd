@@ -102,12 +102,48 @@ kevent_cb(void **events, int *nevents)
 	kev_calls++;
 }
 
+/*
+ * A Mach receive knote on a workloop, as an XPC listener's (EV_DISPATCH):
+ * each event takes one message off the port and re-enables the knote.
+ */
+#define	EVFILT_MACHPORT_D	(-8)
+#define	D_EV_DISPATCH		0x0080
+static _Atomic int mp_calls, mp_msgs;
+
+static void
+machport_event(struct kevq *ev, struct kevq *change)
+{
+	struct {
+		mach_msg_header_t h;
+		char body[64];
+		mach_msg_trailer_t t;
+	} m;
+
+	memset(&m, 0, sizeof(m));
+	if (mach_msg(&m.h, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof(m),
+	    (mach_port_t)ev->ident, 0, MACH_PORT_NULL) == MACH_MSG_SUCCESS)
+		mp_msgs++;
+	*change = *ev;
+	change->flags = D_EV_ENABLE;
+	mp_calls++;
+}
+
 static void
 workloop_cb(uint64_t *id, void **events, int *nevents)
 {
 	struct kevq *ev = *events;
 	int i, n = *nevents, out = 0;
 
+	for (i = 0; i < n; i++)
+		if (ev[i].filter == EVFILT_MACHPORT_D) {
+			struct kevq c;
+
+			machport_event(&ev[i], &c);
+			ev[0] = c;
+			*nevents = 1;
+			wl_calls++;
+			return;
+		}
 	if (n > 0)
 		memcpy(&last_wl, ev, sizeof(last_wl));
 	last_wl_id = *id;
@@ -382,6 +418,55 @@ main(void)
 		r += wl_exists(0x10000 + i * 16) != 0;
 	check(wl_calls == c + 32 && r == 0,
 	    "32 workloops at once: 32 servicers, all gone after");
+
+	/*
+	 * -- a burst of messages on a workloop's Mach receive knote
+	 * (EV_DISPATCH, re-enabled after each), as an XPC peer sees a burst
+	 * of events: every message gets its own servicer call --
+	 */
+	{
+		mach_port_t p;
+		struct {
+			mach_msg_header_t h;
+			char body[16];
+		} s;
+		struct kevq k;
+
+		mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE,
+		    &p);
+		mach_port_insert_right(mach_task_self(), p, p,
+		    MACH_MSG_TYPE_MAKE_SEND);
+		for (i = 0; i < 5; i++) {
+			memset(&s, 0, sizeof(s));
+			s.h.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
+			s.h.msgh_size = sizeof(s);
+			s.h.msgh_remote_port = p;
+			s.h.msgh_id = 100 + i;
+			mach_msg(&s.h, MACH_SEND_MSG | MACH_SEND_TIMEOUT,
+			    sizeof(s), 0, MACH_PORT_NULL, 0, MACH_PORT_NULL);
+		}
+		mp_calls = mp_msgs = 0;
+		k = (struct kevq){ .ident = p, .filter = EVFILT_MACHPORT_D,
+		    .flags = D_EV_ADD | D_EV_ENABLE | D_EV_DISPATCH,
+		    .udata = 0x8100 };
+		r = wl_change(0x8100, &k, 1, 0);
+		wait_for(&mp_msgs, 5);
+		check(r == 0 && mp_msgs == 5,
+		    "5 messages queued on a workloop's receive knote: all 5 "
+		    "taken, one servicer call each (EV_DISPATCH, re-enabled)");
+		printf("  (%d calls, %d messages)\n", (int)mp_calls,
+		    (int)mp_msgs);
+		/* and one sent while the knote is enabled and idle */
+		s.h.msgh_id = 200;
+		mach_msg(&s.h, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(s), 0,
+		    MACH_PORT_NULL, 0, MACH_PORT_NULL);
+		check(wait_for(&mp_msgs, 6), "a later message wakes it again");
+		k.flags = D_EV_DELETE;
+		(void)wl_change(0x8100, &k, 1, 0);
+		mach_port_mod_refs(mach_task_self(), p, MACH_PORT_RIGHT_RECEIVE,
+		    -1);
+		mach_port_deallocate(mach_task_self(), p);
+	}
 
 	/* -- kqueue_workloop_ctl: a workloop made up front, held -- */
 	{

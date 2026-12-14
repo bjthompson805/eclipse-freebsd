@@ -435,6 +435,50 @@ extern "C" {
 #endif /* !__Reply__thread_act_subsystem__defined */
 
 
+/*
+ * thread_policy_set (3617) and thread_policy_get (3618), written by hand
+ * from xnu's thread_act.defs (as MIG generates them; 3616, the obsolete
+ * thread_policy, stays MIG_BAD_ID).
+ */
+#ifdef  __MigPackStructs
+#pragma pack(push, 4)
+#endif
+typedef struct {
+	mach_msg_header_t Head;
+	NDR_record_t NDR;
+	int flavor;
+	mach_msg_type_number_t policy_infoCnt;
+	integer_t policy_info[16];
+} __Request__thread_policy_set_t __attribute__((unused));
+typedef struct {
+	mach_msg_header_t Head;
+	NDR_record_t NDR;
+	kern_return_t RetCode;
+} __Reply__thread_policy_set_t __attribute__((unused));
+typedef struct {
+	mach_msg_header_t Head;
+	NDR_record_t NDR;
+	int flavor;
+	mach_msg_type_number_t policy_infoCnt;
+	boolean_t get_default;
+} __Request__thread_policy_get_t __attribute__((unused));
+typedef struct {
+	mach_msg_header_t Head;
+	NDR_record_t NDR;
+	kern_return_t RetCode;
+	mach_msg_type_number_t policy_infoCnt;
+	integer_t policy_info[16];
+	boolean_t get_default;
+} __Reply__thread_policy_get_t __attribute__((unused));
+#ifdef  __MigPackStructs
+#pragma pack(pop)
+#endif
+
+kern_return_t thread_policy_set(thread_act_t act, int flavor,
+    integer_t *info, mach_msg_type_number_t count);
+kern_return_t thread_policy_get(thread_act_t act, int flavor,
+    integer_t *info, mach_msg_type_number_t *countp, boolean_t *get_default);
+
 /* union of all replies */
 
 #ifndef __ReplyUnion__thread_act_subsystem__defined
@@ -450,6 +494,8 @@ union __ReplyUnion__thread_act_subsystem {
 	__Reply__thread_set_exception_ports_t Reply_thread_set_exception_ports;
 	__Reply__thread_get_exception_ports_t Reply_thread_get_exception_ports;
 	__Reply__thread_swap_exception_ports_t Reply_thread_swap_exception_ports;
+	__Reply__thread_policy_set_t Reply_thread_policy_set;
+	__Reply__thread_policy_get_t Reply_thread_policy_get;
 };
 #endif /* __ReplyUnion__thread_act_subsystem__defined */
 /* Forward Declarations */
@@ -1729,6 +1775,75 @@ mig_internal novalue _Xthread_swap_exception_ports
 	__AfterRcvRpc(3615, "thread_swap_exception_ports")
 }
 
+/* Routine thread_policy_set */
+mig_internal novalue _Xthread_policy_set
+	(mach_msg_header_t *InHeadP, mach_msg_header_t *OutHeadP)
+{
+	typedef __Request__thread_policy_set_t Request;
+	typedef __Reply__thread_policy_set_t Reply;
+	Request *In0P = (Request *) InHeadP;
+	Reply *OutP = (Reply *) OutHeadP;
+	mach_msg_size_t msgh_size = In0P->Head.msgh_size;
+	thread_act_t thread;
+
+	__DeclareRcvRpc(3617, "thread_policy_set")
+	__BeforeRcvRpc(3617, "thread_policy_set")
+
+	if ((In0P->Head.msgh_bits & MACH_MSGH_BITS_COMPLEX) ||
+	    msgh_size < (mach_msg_size_t)(sizeof(Request) - 64) ||
+	    msgh_size > (mach_msg_size_t)sizeof(Request) ||
+	    In0P->policy_infoCnt > 16 ||
+	    msgh_size != (mach_msg_size_t)(sizeof(Request) - 64) +
+	    4 * In0P->policy_infoCnt)
+		{ MIG_RETURN_ERROR(OutP, MIG_BAD_ARGUMENTS); }
+
+	thread = convert_port_to_thread(In0P->Head.msgh_request_port);
+	OutP->RetCode = thread_policy_set(thread, In0P->flavor,
+	    In0P->policy_info, In0P->policy_infoCnt);
+	thread_deallocate(thread);
+	OutP->NDR = NDR_record;
+	__AfterRcvRpc(3617, "thread_policy_set")
+}
+
+/* Routine thread_policy_get */
+mig_internal novalue _Xthread_policy_get
+	(mach_msg_header_t *InHeadP, mach_msg_header_t *OutHeadP)
+{
+	typedef __Request__thread_policy_get_t Request;
+	typedef __Reply__thread_policy_get_t Reply;
+	Request *In0P = (Request *) InHeadP;
+	Reply *OutP = (Reply *) OutHeadP;
+	mach_msg_size_t msgh_size_delta;
+	boolean_t get_default;
+	thread_act_t thread;
+
+	__DeclareRcvRpc(3618, "thread_policy_get")
+	__BeforeRcvRpc(3618, "thread_policy_get")
+
+	if ((In0P->Head.msgh_bits & MACH_MSGH_BITS_COMPLEX) ||
+	    In0P->Head.msgh_size != (mach_msg_size_t)sizeof(Request))
+		{ MIG_RETURN_ERROR(OutP, MIG_BAD_ARGUMENTS); }
+
+	OutP->policy_infoCnt = 16;
+	if (In0P->policy_infoCnt < OutP->policy_infoCnt)
+		OutP->policy_infoCnt = In0P->policy_infoCnt;
+	get_default = In0P->get_default;
+	thread = convert_port_to_thread(In0P->Head.msgh_request_port);
+	OutP->RetCode = thread_policy_get(thread, In0P->flavor,
+	    OutP->policy_info, &OutP->policy_infoCnt, &get_default);
+	thread_deallocate(thread);
+	if (OutP->RetCode != KERN_SUCCESS)
+		{ MIG_RETURN_ERROR(OutP, OutP->RetCode); }
+	OutP->NDR = NDR_record;
+	/* get_default follows the variable-length array */
+	msgh_size_delta = 4 * OutP->policy_infoCnt;
+	OutP->Head.msgh_size = (mach_msg_size_t)(sizeof(Reply) - 64) +
+	    msgh_size_delta;
+	OutP = (Reply *) ((pointer_t) OutP + msgh_size_delta - 64);
+	OutP->get_default = get_default;
+	__AfterRcvRpc(3618, "thread_policy_get")
+}
+
 
 #ifdef	mig_external
 mig_external
@@ -1756,11 +1871,11 @@ const struct thread_act_subsystem {
 	unsigned int	maxsize;	/* Max msg size */
 	vm_address_t	reserved;	/* Reserved */
 	struct routine_descriptor	/* Array of routine descriptors */
-		routine[16];
+		routine[19];
 } thread_act_subsystem = {
 	thread_act_server_routine,
 	3600,
-	3616,
+	3619,
 	(mach_msg_size_t)sizeof(union __ReplyUnion__thread_act_subsystem),
 	(vm_address_t)0,
 	{
@@ -1790,6 +1905,11 @@ const struct thread_act_subsystem {
           (mig_stub_routine_t) _Xthread_get_exception_ports, 7, 0, (routine_arg_descriptor_t)0, (mach_msg_size_t)sizeof(__Reply__thread_get_exception_ports_t)},
           { (mig_impl_routine_t) 0,
           (mig_stub_routine_t) _Xthread_swap_exception_ports, 10, 0, (routine_arg_descriptor_t)0, (mach_msg_size_t)sizeof(__Reply__thread_swap_exception_ports_t)},
+		{0, 0, 0, 0, 0, 0},
+          { (mig_impl_routine_t) 0,
+          (mig_stub_routine_t) _Xthread_policy_set, 19, 0, (routine_arg_descriptor_t)0, (mach_msg_size_t)sizeof(__Reply__thread_policy_set_t)},
+          { (mig_impl_routine_t) 0,
+          (mig_stub_routine_t) _Xthread_policy_get, 5, 0, (routine_arg_descriptor_t)0, (mach_msg_size_t)sizeof(__Reply__thread_policy_get_t)},
 	}
 };
 
@@ -1814,7 +1934,7 @@ mig_external boolean_t thread_act_server
 	OutHeadP->msgh_id = InHeadP->msgh_id + 100;
 	OutHeadP->msgh_reserved = 0;
 
-	if ((InHeadP->msgh_id > 3615) || (InHeadP->msgh_id < 3600) ||
+	if ((InHeadP->msgh_id > 3618) || (InHeadP->msgh_id < 3600) ||
 	    ((routine = thread_act_subsystem.routine[InHeadP->msgh_id - 3600].stub_routine) == 0)) {
 		((mig_reply_error_t *)OutHeadP)->NDR = NDR_record;
 		((mig_reply_error_t *)OutHeadP)->RetCode = MIG_BAD_ID;
@@ -1831,7 +1951,7 @@ mig_external mig_routine_t thread_act_server_routine
 
 	msgh_id = InHeadP->msgh_id - 3600;
 
-	if ((msgh_id > 15) || (msgh_id < 0))
+	if ((msgh_id > 18) || (msgh_id < 0))
 		return 0;
 
 	return thread_act_subsystem.routine[msgh_id].stub_routine;

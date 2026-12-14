@@ -49,6 +49,7 @@
 #include <sys/signalvar.h>
 #include <sys/ucontext.h>
 
+#include <machine/armreg.h>
 #include <machine/frame.h>
 #include <machine/pcb.h>
 #ifdef VFP
@@ -604,6 +605,188 @@ thread_info(thread_act_t act, thread_flavor_t flavor, thread_info_t out,
 	mtx_unlock(&mach_susp_mtx);
 	memcpy(out, &bi, sizeof(bi));
 	*countp = D_COUNT(bi);
+	return (KERN_SUCCESS);
+}
+
+/*
+ * ---- thread_policy_set / thread_policy_get (SDK mach/thread_policy.h) ----
+ *
+ * As xnu-7195 osfmk/kern/thread_policy.c, for the flavors a process can
+ * set: the values are checked and kept, and get gives back what was set
+ * or xnu's default (setting *get_default where xnu does). Nothing changes
+ * FreeBSD's scheduling (my choice: a time constraint would mean realtime
+ * priority, and a spinning realtime thread takes a CPU for good).
+ * coreaudiod asks for THREAD_EXTENDED_POLICY in a loop until it gets it.
+ */
+
+#define	D_THREAD_EXTENDED_POLICY		1
+#define	D_THREAD_TIME_CONSTRAINT_POLICY		2
+#define	D_THREAD_PRECEDENCE_POLICY		3
+#define	D_THREAD_AFFINITY_POLICY		4
+#define	D_THREAD_BACKGROUND_POLICY		5
+#define	D_THREAD_LATENCY_QOS_POLICY		7
+#define	D_THREAD_THROUGHPUT_QOS_POLICY		8
+#define	D_THREAD_QOS_POLICY			9
+#define	D_THREAD_TIME_CONSTRAINT_WITH_PRIORITY_POLICY 10
+#define	D_THREAD_QOS_LAST			7
+#define	D_THREAD_QOS_MIN_TIER_IMPORTANCE	(-15)
+#define	D_BASEPRI_RTQUEUES			97	/* BASEPRI_REALTIME + 1 */
+#define	D_MAXPRI				127
+
+/* Counts (integer_t) of each flavor's structure; 0: not settable here. */
+static const mach_msg_type_number_t d_thread_policy_count[11] = {
+	[D_THREAD_EXTENDED_POLICY] = 1,			/* timeshare */
+	[D_THREAD_TIME_CONSTRAINT_POLICY] = 4,		/* period, computation,
+							   constraint, preemptible */
+	[D_THREAD_PRECEDENCE_POLICY] = 1,		/* importance */
+	[D_THREAD_AFFINITY_POLICY] = 1,			/* affinity_tag */
+	[D_THREAD_BACKGROUND_POLICY] = 1,		/* priority */
+	[D_THREAD_LATENCY_QOS_POLICY] = 1,		/* latency tier */
+	[D_THREAD_THROUGHPUT_QOS_POLICY] = 1,		/* throughput tier */
+	[D_THREAD_QOS_POLICY] = 2,			/* qos_tier,
+							   tier_importance */
+	[D_THREAD_TIME_CONSTRAINT_WITH_PRIORITY_POLICY] = 5, /* and priority */
+};
+
+/*
+ * xnu's sched_timebase_init values, in mach_absolute_time units (the
+ * counter darwin.ko gives user space): the timeshare quantum's defaults
+ * (std_quantum 10 ms; computation half of it) and the bounds of a
+ * realtime computation (10 us to 50 ms).
+ */
+static uint32_t
+d_abs_us(uint32_t us)
+{
+
+	return ((uint32_t)((uint64_t)READ_SPECIALREG(cntfrq_el0) * us /
+	    1000000));
+}
+
+kern_return_t
+thread_policy_set(thread_act_t act, int flavor, integer_t *info,
+    mach_msg_type_number_t count)
+{
+	mach_msg_type_number_t need;
+
+	if (act == THREAD_NULL || flavor < 1 || flavor > 10 ||
+	    (need = d_thread_policy_count[flavor]) == 0)
+		return (KERN_INVALID_ARGUMENT);
+	switch (flavor) {
+	case D_THREAD_EXTENDED_POLICY:
+		/* a short count means timeshare, as xnu */
+		break;
+	case D_THREAD_TIME_CONSTRAINT_POLICY:
+	case D_THREAD_TIME_CONSTRAINT_WITH_PRIORITY_POLICY:
+		if (count < need)
+			return (KERN_INVALID_ARGUMENT);
+		if ((uint32_t)info[2] < (uint32_t)info[1] ||
+		    (uint32_t)info[1] > d_abs_us(50000) ||
+		    (uint32_t)info[1] < d_abs_us(10))
+			return (KERN_INVALID_ARGUMENT);
+		if (flavor == D_THREAD_TIME_CONSTRAINT_WITH_PRIORITY_POLICY &&
+		    (info[4] < D_BASEPRI_RTQUEUES || info[4] > D_MAXPRI))
+			return (KERN_INVALID_ARGUMENT);
+		break;
+	case D_THREAD_AFFINITY_POLICY:
+		/* thread_affinity_is_supported() is false on arm64 */
+		if (count < need)
+			return (KERN_INVALID_ARGUMENT);
+		return (KERN_NOT_SUPPORTED);
+	case D_THREAD_QOS_POLICY:
+		if (count < need || info[0] < 0 ||
+		    info[0] >= D_THREAD_QOS_LAST || info[1] > 0 ||
+		    info[1] < D_THREAD_QOS_MIN_TIER_IMPORTANCE)
+			return (KERN_INVALID_ARGUMENT);
+		break;
+	default:
+		if (count < need)
+			return (KERN_INVALID_ARGUMENT);
+		break;
+	}
+
+	mtx_lock(&mach_susp_mtx);
+	memset(act->ith_policy[flavor], 0, sizeof(act->ith_policy[flavor]));
+	if (flavor == D_THREAD_EXTENDED_POLICY)
+		act->ith_policy[flavor][0] = count >= need ? info[0] : 1;
+	else
+		memcpy(act->ith_policy[flavor], info, need * sizeof(integer_t));
+	act->ith_policy_set |= 1u << flavor;
+	/* a time constraint makes it realtime; an extended policy undoes it */
+	if (flavor == D_THREAD_TIME_CONSTRAINT_POLICY ||
+	    flavor == D_THREAD_TIME_CONSTRAINT_WITH_PRIORITY_POLICY) {
+		/* both flavors are read from flavor 2's slot, priority last */
+		act->ith_policy_rt = 1;
+		if (flavor == D_THREAD_TIME_CONSTRAINT_POLICY)
+			act->ith_policy[flavor][4] = D_BASEPRI_RTQUEUES;
+		else
+			memcpy(act->ith_policy[D_THREAD_TIME_CONSTRAINT_POLICY],
+			    act->ith_policy[flavor],
+			    sizeof(act->ith_policy[flavor]));
+	} else if (flavor == D_THREAD_EXTENDED_POLICY)
+		act->ith_policy_rt = 0;
+	mtx_unlock(&mach_susp_mtx);
+	return (KERN_SUCCESS);
+}
+
+kern_return_t
+thread_policy_get(thread_act_t act, int flavor, integer_t *info,
+    mach_msg_type_number_t *countp, boolean_t *get_default)
+{
+	mach_msg_type_number_t need;
+	int set, rt;
+
+	if (act == THREAD_NULL || flavor < 1 || flavor > 10 ||
+	    (need = d_thread_policy_count[flavor]) == 0)
+		return (KERN_INVALID_ARGUMENT);
+	/* xnu fills an extended policy only when there is room */
+	if (flavor == D_THREAD_EXTENDED_POLICY && *countp < need)
+		return (KERN_SUCCESS);
+	if (*countp < need)
+		return (KERN_INVALID_ARGUMENT);
+
+	mtx_lock(&mach_susp_mtx);
+	set = (act->ith_policy_set & (1u << flavor)) != 0;
+	rt = act->ith_policy_rt;
+	switch (flavor) {
+	case D_THREAD_EXTENDED_POLICY:
+		info[0] = 1;			/* timeshare */
+		if (*get_default)
+			break;
+		if (rt)
+			*get_default = TRUE;
+		else if (set)
+			info[0] = act->ith_policy[flavor][0];
+		break;
+	case D_THREAD_TIME_CONSTRAINT_POLICY:
+	case D_THREAD_TIME_CONSTRAINT_WITH_PRIORITY_POLICY:
+		if (!*get_default && !rt)
+			*get_default = TRUE;
+		if (*get_default) {
+			info[0] = 0;
+			info[1] = (integer_t)d_abs_us(5000);
+			info[2] = (integer_t)d_abs_us(10000);
+			info[3] = 1;		/* preemptible */
+			if (need == 5)
+				info[4] = D_BASEPRI_RTQUEUES;
+		} else
+			memcpy(info,
+			    act->ith_policy[D_THREAD_TIME_CONSTRAINT_POLICY],
+			    need * sizeof(integer_t));
+		break;
+	case D_THREAD_AFFINITY_POLICY:
+		info[0] = 0;			/* THREAD_AFFINITY_TAG_NULL */
+		break;
+	default:
+		/* precedence, background, latency, throughput, QoS: 0 */
+		if (!*get_default && set)
+			memcpy(info, act->ith_policy[flavor],
+			    need * sizeof(integer_t));
+		else
+			memset(info, 0, need * sizeof(integer_t));
+		break;
+	}
+	mtx_unlock(&mach_susp_mtx);
+	*countp = need;
 	return (KERN_SUCCESS);
 }
 

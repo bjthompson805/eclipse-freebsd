@@ -81,6 +81,16 @@ struct thread_shuttle {
 	int		ith_suspend;
 	int		ith_parked;
 	/*
+	 * thread_policy_set/get (mach_thread_act.c): the values last set,
+	 * by flavor (xnu thread_policy.h's 1 to 10, as integer_t arrays),
+	 * a bit per flavor set, and whether a time constraint makes the
+	 * thread "realtime" as xnu reports it. Kept only: FreeBSD's
+	 * scheduling isn't changed. Under mach_thread_act.c's mutex.
+	 */
+	int		ith_policy[11][5];
+	uint32_t	ith_policy_set;
+	int		ith_policy_rt;
+	/*
 	 * The data_out buffer of the kevent_qos call this thread is in
 	 * (darwin.ko; xnu's kec_data_out and kec_data_resid): EVFILT_MACHPORT
 	 * knotes that receive directly but name no buffer of their own take

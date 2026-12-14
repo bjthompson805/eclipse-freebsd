@@ -58,6 +58,7 @@ mactest
 memtest
 iopoltest
 fsidtest
+tpoltest
 kauthtest
 fileporttest
 fseventstest
