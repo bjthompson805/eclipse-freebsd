@@ -50,6 +50,7 @@ int	darwin_kev_ioctl(struct thread *td, int fd, u_long com, void *uaddr);
 int	darwin_socketpair(struct thread *, void *);
 int	darwin_bind(struct thread *, void *);
 int	darwin_connect(struct thread *, void *);
+int	darwin_connectx(struct thread *, void *);
 int	darwin_accept(struct thread *, void *);
 int	darwin_getsockname(struct thread *, void *);
 int	darwin_getpeername(struct thread *, void *);

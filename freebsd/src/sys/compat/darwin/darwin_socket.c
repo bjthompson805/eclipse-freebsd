@@ -54,6 +54,11 @@
 
 #define	D_SO_EXECPATH		0x1085	/* xnu sys/socket.h, private */
 #define	D_SO_RANDOMPORT		0x1082	/* xnu sys/socket.h */
+/* xnu sys/socket_private.h */
+#define	D_SO_NECP_ATTRIBUTES	0x1109
+#define	D_SO_NECP_CLIENTUUID	0x1111
+#define	D_SO_NECP_LISTENUUID	0x1120
+#define	D_SO_NOAPNFALLBK	0x20000
 
 /* xnu uipc_socket.c: SO_LINGER is in ticks of hz (100, kern_time.c HZ). */
 #define	D_HZ			100
@@ -317,6 +322,26 @@ darwin_setsockopt(struct thread *td, void *argp)
 	 * is checked and kept by no one.  mDNSResponder sets it on each DNS
 	 * query socket.
 	 */
+	/*
+	 * Network.framework's per-socket options, checked and kept by no
+	 * one: SO_NECP_CLIENTUUID and SO_NECP_LISTENUUID tie the socket to an
+	 * NECP client or flow (darwin_necp.c tracks no sockets), and
+	 * SO_NECP_ATTRIBUTES gives it NECP attributes (TLVs) for policies
+	 * there are none of; SO_NOAPNFALLBK turns off cellular APN fallback.
+	 */
+	if (level == SOL_SOCKET && (name == D_SO_NECP_CLIENTUUID ||
+	    name == D_SO_NECP_LISTENUUID || name == D_SO_NECP_ATTRIBUTES ||
+	    name == D_SO_NOAPNFALLBK)) {
+		if ((error = getsock(td, s, &cap_setsockopt_rights, &fp)) != 0)
+			return (error);
+		fdrop(fp, td);
+		if (uval == NULL || valsize == 0)
+			return (EINVAL);
+		if ((name == D_SO_NECP_CLIENTUUID ||
+		    name == D_SO_NECP_LISTENUUID) && valsize != 16)
+			return (EINVAL);
+		return (0);
+	}
 	if (level == SOL_SOCKET && name == D_SO_RANDOMPORT) {
 		if ((error = getsock(td, s, &cap_setsockopt_rights, &fp)) != 0)
 			return (error);
@@ -763,6 +788,103 @@ darwin_connect(struct thread *td, void *argp)
 	if (error != 0)
 		return (error);
 	return (kern_connectat(td, AT_FDCWD, (int)a[0], &sab.sa));
+}
+
+/* Is a (FreeBSD) address the wildcard address with port 0? */
+static bool
+darwin_sa_wildcard(const struct sockaddr *sa)
+{
+	const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
+	const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
+
+	if (sa->sa_family == AF_INET)
+		return (sin->sin_addr.s_addr == INADDR_ANY &&
+		    sin->sin_port == 0);
+	if (sa->sa_family == AF_INET6)
+		return (IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr) &&
+		    sin6->sin6_port == 0);
+	return (sa->sa_family == AF_UNSPEC);
+}
+
+/*
+ * connectx(s, endpoints, associd, flags, iov, iovcnt, len, connid) (447),
+ * connectx_nocancel's (xnu uipc_syscalls.c; Network.framework connects
+ * its sockets with it): endpoints is sa_endpoints_t { srcif; srcaddr,
+ * srcaddrlen; dstaddr, dstaddrlen } (LP64: 40 bytes).  Only association
+ * SAE_ASSOCID_ANY (no MPTCP).  A source address is bound unless it is the
+ * wildcard with port 0, then the destination connected, as
+ * tcp_usr_connectx does; a nonblocking socket answers EINPROGRESS.
+ * srcif (bind to an interface) isn't kept: FreeBSD has no IP_BOUND_IF.
+ * Data in iov goes out once the connect has completed; while it is in
+ * progress nothing is sent and *len says 0 (xnu would hold it for the
+ * connection: CONNECT_RESUME_ON_READ_WRITE, TFO).  *connid is 1, a TCP or
+ * UDP socket's only connection.
+ */
+#define	D_SAE_CONNID_TCP	1
+
+int
+darwin_connectx(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	struct {
+		uint32_t	srcif;
+		uint64_t	srcaddr;
+		uint32_t	srcaddrlen;
+		uint64_t	dstaddr;
+		uint32_t	dstaddrlen;
+	} ep;
+	union darwin_sabuf sab;
+	struct uio *auio = NULL;
+	uint32_t cid = D_SAE_CONNID_TCP;
+	uint64_t written = 0;
+	int s = (int)a[0], error, error1;
+
+	if (a[1] == 0)
+		return (EINVAL);
+	if ((error = copyin((void *)a[1], &ep, sizeof(ep))) != 0)
+		return (error);
+	if ((uint32_t)a[2] != 0)		/* SAE_ASSOCID_ANY */
+		return (EINVAL);
+	if (ep.dstaddr == 0)
+		return (EINVAL);
+	if (a[4] != 0) {
+		if (a[5] == 0 || a[5] > UIO_MAXIOV || a[6] == 0)
+			return (EINVAL);
+		error = copyinuio((struct iovec *)a[4], (u_int)a[5], &auio);
+		if (error != 0)
+			return (error);
+	}
+	if (ep.srcaddr != 0) {
+		error = darwin_sockaddr_in(td, (void *)(uintptr_t)ep.srcaddr,
+		    ep.srcaddrlen, &sab);
+		if (error == 0 && !darwin_sa_wildcard(&sab.sa))
+			error = kern_bindat(td, AT_FDCWD, s, &sab.sa);
+		if (error != 0)
+			goto out;
+	}
+	error = darwin_sockaddr_in(td, (void *)(uintptr_t)ep.dstaddr,
+	    ep.dstaddrlen, &sab);
+	if (error == 0)
+		error = kern_connectat(td, AT_FDCWD, s, &sab.sa);
+	if (error == 0 && auio != NULL) {
+		error = kern_writev(td, s, auio);
+		if (error == 0)
+			written = td->td_retval[0];
+	}
+	td->td_retval[0] = 0;
+	if (a[6] != 0) {
+		error1 = copyout(&written, (void *)a[6], sizeof(written));
+		if (error == 0)
+			error = error1;
+	}
+	if (a[7] != 0) {
+		error1 = copyout(&cid, (void *)a[7], sizeof(cid));
+		if (error == 0)
+			error = error1;
+	}
+out:
+	free(auio, M_IOV);
+	return (error);
 }
 
 /* accept(s, name, anamelen), accept_nocancel: FreeBSD's accept1() */

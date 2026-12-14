@@ -1054,6 +1054,7 @@ darwin_sysvec_init(void)
 	darwin_sysent_set(135, darwin_socketpair, 4, "socketpair");
 	darwin_sysent_set(104, darwin_bind, 3, "bind");
 	darwin_sysent_set(98, darwin_connect, 3, "connect");
+	darwin_sysent_set(447, darwin_connectx, 8, "connectx");
 	darwin_sysent_set(409, darwin_connect, 3, "connect_nocancel");
 	darwin_sysent_set(30, darwin_accept, 3, "accept");
 	darwin_sysent_set(404, darwin_accept, 3, "accept_nocancel");

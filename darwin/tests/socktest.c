@@ -291,6 +291,58 @@ main(int argc, char **argv)
 	    "refused connect: SO_ERROR %d (ECONNREFUSED %d)", v, ECONNREFUSED);
 	close(a);
 
+	/* connectx (447), as Network.framework connects */
+	{
+		sa_endpoints_t ep;
+		struct sockaddr_in any;
+		struct iovec dv = { "hello", 5 };
+		size_t sent = 99;
+		sae_connid_t cid = 0;
+
+		c = socket(AF_INET, SOCK_STREAM, 0);
+		memset(&s4, 0, sizeof(s4));
+		s4.sin_len = sizeof(s4);
+		s4.sin_family = AF_INET;
+		s4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		len = sizeof(s4);
+		bind(c, (struct sockaddr *)&s4, len);
+		listen(c, 4);
+		getsockname(c, (struct sockaddr *)&s4, &len);
+		memset(&any, 0, sizeof(any));
+		any.sin_len = sizeof(any);
+		any.sin_family = AF_INET;
+		memset(&ep, 0, sizeof(ep));
+		ep.sae_srcaddr = (struct sockaddr *)&any;
+		ep.sae_srcaddrlen = sizeof(any);
+		ep.sae_dstaddr = (struct sockaddr *)&s4;
+		ep.sae_dstaddrlen = sizeof(s4);
+		a = socket(AF_INET, SOCK_STREAM, 0);
+		n = connectx(a, &ep, 0, 0, &dv, 1, &sent, &cid);
+		b = accept(c, NULL, NULL);
+		memset(buf, 0, sizeof(buf));
+		CHECK(n == 0 && sent == 5 && cid == 1 && b >= 0 &&
+		    recv(b, buf, 5, MSG_WAITALL) == 5 &&
+		    memcmp(buf, "hello", 5) == 0,
+		    "connectx with data: connected, 5 bytes sent, connid 1 "
+		    "(%d, errno %d, sent %zu, cid %u)", n, errno, sent, cid);
+		close(a);
+		close(b);
+		a = socket(AF_INET, SOCK_STREAM, 0);
+		errno = 0;
+		CHECK(connectx(a, &ep, 7, 0, NULL, 0, NULL, NULL) == -1 &&
+		    errno == EINVAL, "connectx with an association: EINVAL (%d)",
+		    errno);
+		fcntl(a, F_SETFL, O_NONBLOCK);
+		sent = 99;
+		n = connectx(a, &ep, 0, 0, &dv, 1, &sent, NULL);
+		CHECK((n == 0 && sent == 5) || (n == -1 &&
+		    errno == EINPROGRESS && sent == 0),
+		    "nonblocking connectx: done, or EINPROGRESS with nothing "
+		    "sent (%d, errno %d, sent %zu)", n, errno, sent);
+		close(a);
+		close(c);
+	}
+
 	/* TCP over IPv6 */
 	tcp_pair(AF_INET6, &a, &b, &c);
 	CHECK(send(b, "six", 3, 0) == 3 && recv(a, buf, 3, MSG_WAITALL) == 3,

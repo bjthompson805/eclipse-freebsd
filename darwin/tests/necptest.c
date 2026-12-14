@@ -234,6 +234,28 @@ main(void)
 	    u32(res, n, R_INTERFACE_INDEX) == 0,
 	    "bound to lo0, wired required: not satisfied");
 
+	{
+		/* struct necp_client_add_flow: agent, registration, flags, n */
+		uint8_t req[36], fid[16];
+		int rlen;
+
+		memset(req, 0, sizeof(req));
+		rlen = action(fd, COPY_RESULT, id, 16, res, sizeof(res));
+		expect(action(fd, 17, id, 16, req, sizeof(req)) == 0 &&
+		    memcmp(req + 16, zero, 16) != 0 && (req[16 + 9] & 1) != 0,
+		    "ADD_FLOW: a registration ID (a flow's)");
+		memcpy(fid, req + 16, 16);
+		expect(action(fd, COPY_RESULT, fid, 16, res, sizeof(res)) ==
+		    rlen, "the flow's ID copies its client's result");
+		req[32] = 0x04;		/* a browse agent: none here */
+		expect(action(fd, 17, id, 16, req, sizeof(req)) == -1 &&
+		    errno == ENOENT, "ADD_FLOW with an agent: ENOENT");
+		expect(action(fd, REMOVE, fid, 16, NULL, 0) == -1 &&
+		    errno == ENOENT, "REMOVE of a flow's ID: ENOENT");
+		expect(action(fd, 18, fid, 16, NULL, 0) == 0 &&
+		    action(fd, 18, fid, 16, NULL, 0) == -1 && errno == ENOENT,
+		    "REMOVE_FLOW, then it is gone");
+	}
 	expect(action(fd, REMOVE, id, 16, NULL, 0) == 0 &&
 	    action(fd, REMOVE, id, 16, NULL, 0) == -1 && errno == ENOENT &&
 	    action(fd, COPY_RESULT, id, 16, res, sizeof(res)) == -1 &&
