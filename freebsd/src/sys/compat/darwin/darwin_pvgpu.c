@@ -297,10 +297,36 @@ darwin_pvgpu_modes(struct iokit_object *fb)
  *     maxFIFOCount and s8ByteCountForD32S8 (u32 at 12 and 16), then 35
  *     flags.
  *
- * For now nothing is defined but the shader version (3.2) and the
- * features' valid bit: the plugin's defaults and the plainest protocol.
- * Every other method is the stub's.
+ * The plugin copies the device info as it comes: an undefined value is
+ * read as 0 (supportsSampleCount: is n <= MSAASamples, so with 0 no
+ * render pipeline could be built: "rasterSampleCount (1) is not
+ * supported by device").  Defined here: the basic limits, as an Apple
+ * GPU has them (pvgpu_devinfo[]), the shader version (3.2) and the
+ * features' valid bit.  The optional features stay off.  With a host GPU
+ * these will come from the host.  Every other method is the stub's.
  */
+#define	PVGPU_DEVINFO_DEFINED	180	/* 45 "Defined" bytes, one a value */
+
+static const struct {
+	int	index;		/* of the 45 values */
+	uint32_t value;
+} pvgpu_devinfo[] = {
+	{ 0, 4 },		/* MSAASamples: 1, 2 and 4 */
+	{ 1, 0 },		/* D24S8Supported: no, as Apple GPUs */
+	{ 2, 1024 },		/* MaxThreadsPerThreadgroupW */
+	{ 3, 1024 },		/* MaxThreadsPerThreadgroupH */
+	{ 4, 1024 },		/* MaxThreadsPerThreadgroupD */
+	{ 5, 32768 },		/* MaxThreadgroupMemoryLength */
+	{ 8, 1 },		/* SupportsNativeHardwareFP16 */
+	{ 12, 16 },		/* LinearTextureAlignment */
+	{ 28, 1024 },		/* MaxTotalComputeThreadsPerThreadgroup */
+	{ 30, 32768 },		/* MaxComputeThreadgroupMemory */
+	{ 31, 16 },		/* MaxComputeThreadgroupMemoryAlignmentBytes */
+	{ 33, 8 },		/* GpuCoreCount */
+	{ 34, 2048 },		/* MaxTextureLayers */
+	{ 38, 16 },		/* ArgumentBuffersMaxSamplerCount */
+	{ 39, 16 },		/* MinimumLinearTextureAlignment */
+};
 #define	PVGPU_UC_DEVICE_INFO	265
 #define	PVGPU_DEVINFO_SIZE	236
 #define	PVGPU_FEATURES_SIZE	56
@@ -591,11 +617,14 @@ darwin_pvgpu_dirty_setup(struct darwin_pvgpu_accel_conn *ac,
 	return (0);
 }
 
+static uint64_t pvgpu_traps_seen;
+
 static int
 darwin_pvgpu_accel_trap(void *priv, uint32_t index, const uint64_t *args)
 {
 	struct darwin_pvgpu_accel_conn *ac = priv;
 	struct pvgpu_shm *m;
+	uint64_t bit;
 
 	switch (index) {
 	case PVGPU_T_DIRTY_SETUP:
@@ -611,8 +640,15 @@ darwin_pvgpu_accel_trap(void *priv, uint32_t index, const uint64_t *args)
 		    PVGPU_DIRTY_RW)));
 		return (0);
 	}
-	printf("darwin: AppleParavirtDeviceUserClient: pid %d (%s) trap %#x "
-	    "not implemented\n", curproc->p_pid, curproc->p_comm, index);
+	/* logged once per trap below 64 */
+	bit = index < 64 ? 1ULL << index : 0;
+	if (bit == 0 ||
+	    (atomic_fetchadd_64(&pvgpu_traps_seen, 0) & bit) == 0) {
+		atomic_set_64(&pvgpu_traps_seen, bit);
+		printf("darwin: AppleParavirtDeviceUserClient: pid %d (%s) "
+		    "trap %#x not implemented\n", curproc->p_pid,
+		    curproc->p_comm, index);
+	}
 	return (0xe00002c7);			/* kIOReturnUnsupported */
 }
 
@@ -797,6 +833,7 @@ darwin_pvgpu_accel_method(void *priv, struct iokit_call *c)
 	struct darwin_pvgpu_accel_conn *ac = priv;
 	uint8_t *out;
 	uint32_t id;
+	u_int i;
 
 	switch (c->selector) {
 	case PVGPU_UC_GID_GROUP:
@@ -842,6 +879,11 @@ darwin_pvgpu_accel_method(void *priv, struct iokit_call *c)
 			break;
 		out = c->struct_out;
 		memset(out, 0, c->struct_out_size);
+		for (i = 0; i < nitems(pvgpu_devinfo); i++) {
+			*(uint32_t *)(out + 4 * pvgpu_devinfo[i].index) =
+			    pvgpu_devinfo[i].value;
+			out[PVGPU_DEVINFO_DEFINED + pvgpu_devinfo[i].index] = 1;
+		}
 		*(uint32_t *)(out + PVGPU_DEVINFO_SHADER_MAJOR) = 3;
 		*(uint32_t *)(out + PVGPU_DEVINFO_SHADER_MINOR) = 2;
 		out[PVGPU_DEVINFO_SIZE + 0] = 1;	/* features: valid */
