@@ -1,0 +1,197 @@
+# opcode payload-size method (pgops.py; payload sizes as the driver asks, the command adds 8)
+0x0    ?      PGSerializerCommandEncoder setBuffers:offsets:attributeStrides:withRange:withCommand:bindings:
+0x0    ?      PGSerializerCommandEncoder setBuffers:offsets:withRange:withCommand:bindings:
+0x0    ?      PGSerializerCommandEncoder setTextures:withRange:withCommand:bindings:
+0x0    0x14   PGSerializerRenderCommandEncoder drawPrimitives:vertexStart:vertexCount:
+0x1    0x8    PGSerializerBlitCommandEncoder optimize:slice:level:withCommand:
+0x1    0x4    PGSerializerBlitCommandEncoder optimize:withCommand:
+0x1    0x14   PGSerializerBlitCommandEncoder optimizeReset:withRange:withCommand:
+0x1    0x1c   PGSerializerInfoCommandEncoder mapCoordinateInternal:fromCoordinate:forLayer:toCoordinate:command:
+0x1    0x8    PGSerializerRenderCommandEncoder drawPrimitives:vertexStart:vertexCount:
+0x2    0x1c   PGSerializerRenderCommandEncoder drawPrimitives:vertexStart:vertexCount:instanceCount:
+0x3    0x8    PGSerializerRenderCommandEncoder drawPrimitives:vertexStart:vertexCount:instanceCount:
+0x4    0x24   PGSerializerRenderCommandEncoder drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:
+0x5    0xc    PGSerializerRenderCommandEncoder drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:
+0x6    0x18   PGSerializerRenderCommandEncoder drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:
+0x7    0xc    PGSerializerRenderCommandEncoder drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:
+0x8    0x20   PGSerializerRenderCommandEncoder drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:
+0x9    0x10   PGSerializerRenderCommandEncoder drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:
+0xa    0x30   PGSerializerRenderCommandEncoder drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:
+0xb    0x14   PGSerializerRenderCommandEncoder drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:
+0xc    0x3c   PGSerializerRenderCommandEncoder drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:
+0xc    0x30   PGSerializerRenderCommandEncoder drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:
+0xd    0x10   PGSerializerRenderCommandEncoder drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:
+0xf    0x18   PGSerializerRenderCommandEncoder drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:
+0x10   0x10   PGSerializerRenderCommandEncoder drawPrimitives:indirectBuffer:indirectBufferOffset:
+0x11   0x1c   PGSerializerRenderCommandEncoder drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:
+0x12   0x1c   PGSerializerRenderCommandEncoder drawPatches:patchIndexBuffer:patchIndexBufferOffset:indirectBuffer:indirectBufferOffset:
+0x13   0x28   PGSerializerRenderCommandEncoder drawIndexedPatches:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:indirectBuffer:indirectBufferOffset:
+0x14   0x10   PGSerializerRenderCommandEncoder executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:
+0x15   0x14   PGSerializerRenderCommandEncoder executeCommandsInBuffer:withRange:
+0x16   ?      PGSerializerRenderCommandEncoder memoryBarrierWithResources:count:afterStages:beforeStages:
+0x17   0x4    PGSerializerRenderCommandEncoder memoryBarrierWithScope:afterStages:beforeStages:
+0x18   0x8    PGSerializerRenderCommandEncoder updateFence:afterStages:
+0x19   0x8    PGSerializerRenderCommandEncoder waitForFence:beforeStages:
+0x1a   0x248  PGSerializerRenderCommandEncoder writeDescriptor
+0x1b   ?      PGSerializerRenderCommandEncoder useHeaps:count:stages:
+0x1e   0x4    PGSerializerRenderCommandEncoder writeDescriptor
+0x1f   0x4    PGSerializerRenderCommandEncoder writeDescriptor
+0x20   0x4    PGSerializerRenderCommandEncoder writeDescriptor
+0x21   0x4    PGSerializerRenderCommandEncoder writeDescriptor
+0x22   0x4    PGSerializerRenderCommandEncoder writeDescriptor
+0x23   0x4    PGSerializerRenderCommandEncoder writeDescriptor
+0x24   0x4    PGSerializerRenderCommandEncoder writeDescriptor
+0x65   0x10   PGSerializerRenderCommandEncoder setBlendColorRed:green:blue:alpha:
+0x66   0x8    PGSerializerRenderCommandEncoder setColorStoreAction:atIndex:
+0x67   0xc    PGSerializerRenderCommandEncoder setColorStoreActionOptions:atIndex:
+0x68   0x4    PGSerializerRenderCommandEncoder setDepthStencilState:
+0x69   0x8    PGSerializerRenderCommandEncoder setDepthStoreAction:
+0x6a   0x8    PGSerializerRenderCommandEncoder setDepthStoreActionOptions:
+0x6b   0x8    PGSerializerRenderCommandEncoder setCullMode:
+0x6c   0xc    PGSerializerRenderCommandEncoder setDepthBias:slopeScale:clamp:
+0x6d   0x8    PGSerializerRenderCommandEncoder setDepthClipMode:
+0x6e   ?      PGSerializerRenderCommandEncoder setFragmentBuffer:offset:atIndex: (via helper)
+0x6e   ?      PGSerializerRenderCommandEncoder setFragmentBuffers:offsets:withRange: (via helper)
+0x6e   ?      PGSerializerRenderCommandEncoder setFragmentBytes:length:atIndex: (via helper)
+0x6f   0xc    PGSerializerRenderCommandEncoder setFragmentBufferOffset:atIndex:
+0x70   ?      PGSerializerRenderCommandEncoder setFragmentSamplerState:atIndex: (via helper)
+0x71   ?      PGSerializerRenderCommandEncoder setFragmentSamplerState:lodMinClamp:lodMaxClamp:atIndex: (via helper)
+0x71   ?      PGSerializerRenderCommandEncoder setFragmentSamplerStates:lodMinClamps:lodMaxClamps:withRange: (via helper)
+0x72   ?      PGSerializerRenderCommandEncoder setFragmentTexture:atIndex: (via helper)
+0x72   ?      PGSerializerRenderCommandEncoder setFragmentTextures:withRange: (via helper)
+0x73   0x8    PGSerializerRenderCommandEncoder setFrontFacingWinding:
+0x74   0x4    PGSerializerRenderCommandEncoder setRenderPipelineState:
+0x75   0x20   PGSerializerRenderCommandEncoder setScissorRect:
+0x76   ?      PGSerializerRenderCommandEncoder setScissorRects:count:
+0x77   0x8    PGSerializerRenderCommandEncoder setStencilFrontReferenceValue:backReferenceValue:
+0x78   0x8    PGSerializerRenderCommandEncoder setStencilStoreAction:
+0x79   0x8    PGSerializerRenderCommandEncoder setStencilStoreActionOptions:
+0x7a   0x14   PGSerializerRenderCommandEncoder setTessellationFactorBuffer:offset:instanceStride:
+0x7b   0x4    PGSerializerRenderCommandEncoder setTessellationFactorScale:
+0x7c   0x8    PGSerializerRenderCommandEncoder setTriangleFillMode:
+0x7d   ?      PGSerializerRenderCommandEncoder setVertexBuffer:offset:atIndex: (via helper)
+0x7d   ?      PGSerializerRenderCommandEncoder setVertexBuffers:offsets:withRange: (via helper)
+0x7d   ?      PGSerializerRenderCommandEncoder setVertexBytes:length:atIndex: (via helper)
+0x7e   0xc    PGSerializerRenderCommandEncoder setVertexBufferOffset:atIndex:
+0x7f   ?      PGSerializerRenderCommandEncoder setVertexSamplerState:atIndex: (via helper)
+0x80   ?      PGSerializerRenderCommandEncoder setVertexSamplerState:lodMinClamp:lodMaxClamp:atIndex: (via helper)
+0x80   ?      PGSerializerRenderCommandEncoder setVertexSamplerStates:lodMinClamps:lodMaxClamps:withRange: (via helper)
+0x81   ?      PGSerializerRenderCommandEncoder setVertexTexture:atIndex: (via helper)
+0x81   ?      PGSerializerRenderCommandEncoder setVertexTextures:withRange: (via helper)
+0x82   0x30   PGSerializerRenderCommandEncoder setViewport:
+0x83   0x4    PGSerializerRenderCommandEncoder setViewports:count:
+0x84   0x10   PGSerializerRenderCommandEncoder setVisibilityResultMode:offset:
+0x86   ?      PGSerializerCommandEncoder useHeaps:count:
+0x87   ?      PGSerializerCommandEncoder useResources:count:usage:
+0x88   0x4    PGSerializerRenderCommandEncoder setLineWidth:
+0x89   ?      PGSerializerRenderCommandEncoder useResources:count:usage:stages:
+0x8a   0x4    PGSerializerRenderCommandEncoder setAlphaTestReferenceValue:
+0x8b   0x4    PGSerializerRenderCommandEncoder setPointSize:
+0x8c   0x14   PGSerializerRenderCommandEncoder setClipPlane:p2:p3:p4:atIndex:
+0x8d   0x14   PGSerializerRenderCommandEncoder setVertexSamplerState:lodMinClamp:lodMaxClamp:lodBias:atIndex:
+0x8e   0x14   PGSerializerRenderCommandEncoder setFragmentSamplerState:lodMinClamp:lodMaxClamp:lodBias:atIndex:
+0x8f   0x4    PGSerializerRenderCommandEncoder setViewportTransformEnabled:
+0x90   0x4    PGSerializerRenderCommandEncoder setProvokingVertexMode:
+0x91   0x8    PGSerializerRenderCommandEncoder setPrimitiveRestartEnabled:index:
+0x92   0x4    PGSerializerRenderCommandEncoder setTriangleFrontFillMode:backFillMode:
+0x93   0x4    PGSerializerRenderCommandEncoder setTransformFeedbackState:
+0x96   0x10   PGSerializerRenderCommandEncoder setColorResolveTexture:slice:depthPlane:level:yInvert:atIndex:
+0x97   0xc    PGSerializerRenderCommandEncoder setDepthResolveTexture:slice:depthPlane:level:yInvert:
+0x98   0xc    PGSerializerRenderCommandEncoder setStencilResolveTexture:slice:depthPlane:level:yInvert:
+0x99   0x8    PGSerializerRenderCommandEncoder setVertexAmplificationMode:value:
+0x9a   0x4    PGSerializerRenderCommandEncoder setVertexAmplificationCount:viewMappings:
+0x9b   0x18   PGSerializerRenderCommandEncoder dispatchThreadsPerTile:
+0x9c   0x14   PGSerializerRenderCommandEncoder setThreadgroupMemoryLength:offset:atIndex:
+0x9d   ?      PGSerializerRenderCommandEncoder setTileBuffer:offset:atIndex: (via helper)
+0x9d   ?      PGSerializerRenderCommandEncoder setTileBuffers:offsets:withRange: (via helper)
+0x9d   ?      PGSerializerRenderCommandEncoder setTileBytes:length:atIndex: (via helper)
+0x9e   0xc    PGSerializerRenderCommandEncoder setTileBufferOffset:atIndex:
+0x9f   ?      PGSerializerRenderCommandEncoder setTileSamplerState:atIndex: (via helper)
+0xa0   ?      PGSerializerRenderCommandEncoder setTileSamplerState:lodMinClamp:lodMaxClamp:atIndex: (via helper)
+0xa0   ?      PGSerializerRenderCommandEncoder setTileSamplerStates:lodMinClamps:lodMaxClamps:withRange: (via helper)
+0xa1   ?      PGSerializerRenderCommandEncoder setTileTexture:atIndex: (via helper)
+0xa1   ?      PGSerializerRenderCommandEncoder setTileTextures:withRange: (via helper)
+0xa2   0x4c   PGSerializerRenderCommandEncoder dispatchThreadsPerTile:inRegion:
+0xa3   0x4c   PGSerializerRenderCommandEncoder dispatchThreadsPerTile:inRegion:withRenderTargetArrayIndex:
+0xa4   0xc    PGSerializerRenderCommandEncoder getTileDimensions:
+0xa5   ?      PGSerializerRenderCommandEncoder setVertexBuffer:offset:attributeStride:atIndex: (via helper)
+0xa5   ?      PGSerializerRenderCommandEncoder setVertexBuffers:offsets:attributeStrides:withRange: (via helper)
+0xa6   0x14   PGSerializerRenderCommandEncoder setVertexBufferOffset:attributeStride:atIndex:
+0xc8   0x30   PGSerializerComputeCommandEncoder dispatchThreadgroups:threadsPerThreadgroup:
+0xc9   0x24   PGSerializerComputeCommandEncoder dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:
+0xca   0x30   PGSerializerComputeCommandEncoder dispatchThreads:threadsPerThreadgroup:
+0xcb   ?      PGSerializerComputeCommandEncoder setBuffer:offset:atIndex: (via helper)
+0xcb   ?      PGSerializerComputeCommandEncoder setBuffers:offsets:withRange: (via helper)
+0xcb   ?      PGSerializerComputeCommandEncoder setBytes:length:atIndex: (via helper)
+0xcc   ?      PGSerializerComputeCommandEncoder setSamplerState:atIndex: (via helper)
+0xcd   ?      PGSerializerComputeCommandEncoder setSamplerState:lodMinClamp:lodMaxClamp:atIndex: (via helper)
+0xcd   ?      PGSerializerComputeCommandEncoder setSamplerStates:lodMinClamps:lodMaxClamps:withRange: (via helper)
+0xce   ?      PGSerializerComputeCommandEncoder setTexture:atIndex: (via helper)
+0xce   ?      PGSerializerComputeCommandEncoder setTextures:withRange: (via helper)
+0xcf   0xc    PGSerializerComputeCommandEncoder setBufferOffset:atIndex:
+0xd0   0x4    PGSerializerComputeCommandEncoder setComputePipelineState:
+0xd1   0x30   PGSerializerComputeCommandEncoder setStageInRegion:
+0xd2   0xc    PGSerializerComputeCommandEncoder setStageInRegionWithIndirectBuffer:indirectBufferOffset:
+0xd3   0xc    PGSerializerComputeCommandEncoder setThreadgroupMemoryLength:atIndex:
+0xd4   0x4    PGSerializerComputeCommandEncoder updateFence:
+0xd5   0x4    PGSerializerComputeCommandEncoder waitForFence:
+0xd6   ?      PGSerializerComputeCommandEncoder memoryBarrierWithResources:count:
+0xd7   0x4    PGSerializerComputeCommandEncoder memoryBarrierWithScope:
+0xd8   0x8    PGSerializerComputeCommandEncoder setImageblockWidth:height:
+0xd9   ?      PGSerializerComputeCommandEncoder setBuffer:offset:attributeStride:atIndex: (via helper)
+0xd9   ?      PGSerializerComputeCommandEncoder setBuffers:offsets:attributeStrides:withRange: (via helper)
+0xda   0x14   PGSerializerComputeCommandEncoder setBufferOffset:attributeStride:atIndex:
+0xdb   0x4    PGSerializerComputeCommandEncoder writeDescriptor
+0xdc   ?      PGSerializerComputeCommandEncoder encodeStartDoWhile
+0xdd   0x14   PGSerializerComputeCommandEncoder encodeEndDoWhile:offset:comparison:referenceValue:
+0xde   0x14   PGSerializerComputeCommandEncoder encodeStartWhile:offset:comparison:referenceValue:
+0xdf   ?      PGSerializerComputeCommandEncoder encodeEndWhile
+0xe0   0x14   PGSerializerComputeCommandEncoder encodeStartIf:offset:comparison:referenceValue:
+0xe1   ?      PGSerializerComputeCommandEncoder encodeStartElse
+0xe2   ?      PGSerializerComputeCommandEncoder encodeEndIf
+0xe4   0x14   PGSerializerComputeCommandEncoder executeCommandsInBuffer:withRange:
+0xe5   0x10   PGSerializerComputeCommandEncoder executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:
+0xe6   0xc    PGSerializerComputeCommandEncoder dispatchThreadsWithIndirectBuffer:indirectBufferOffset:
+0x12c  0x58   PGSerializerBlitCommandEncoder copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options:
+0x12d  0x20   PGSerializerBlitCommandEncoder copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:
+0x12e  0x58   PGSerializerBlitCommandEncoder copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:
+0x12f  0x58   PGSerializerBlitCommandEncoder copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:
+0x130  0x5c   PGSerializerBlitCommandEncoder copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options:
+0x131  0x20   PGSerializerBlitCommandEncoder copyIndirectCommandBuffer:sourceRange:destination:destinationIndex:
+0x132  0x18   PGSerializerBlitCommandEncoder fillBuffer:range:value:
+0x133  0x4    PGSerializerBlitCommandEncoder generateMipmapsForTexture:
+0x13a  0x4    PGSerializerBlitCommandEncoder synchronizeResource:
+0x13b  0x8    PGSerializerBlitCommandEncoder synchronizeTexture:slice:level:
+0x13c  0x4    PGSerializerBlitCommandEncoder updateFence:
+0x13d  0x4    PGSerializerBlitCommandEncoder waitForFence:
+0x13e  0x14   PGSerializerBlitCommandEncoder copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:
+0x13f  0x18   PGSerializerBlitCommandEncoder fillBuffer:range:pattern4:
+0x140  0x4c   PGSerializerBlitCommandEncoder fillTexture:level:slice:region:bytes:length:
+0x141  0x5c   PGSerializerBlitCommandEncoder fillTexture:level:slice:region:color:pixelFormat:
+0x142  0x4    PGSerializerBlitCommandEncoder invalidateCompressedTexture:
+0x143  0x8    PGSerializerBlitCommandEncoder invalidateCompressedTexture:slice:level:
+0x1c2  0x10   PGSerializerInfoCommandEncoder computePipelineStateInfo:info:
+0x1c3  0x2c   PGSerializerInfoCommandEncoder heapTextureDescriptorSizeAndAlign:sizeAndAlign:
+0x1c4  0x18   PGSerializerInfoCommandEncoder getRasterizationRateMapInfo:layerCount:info:
+0x1c5  0x10   PGSerializerInfoCommandEncoder copyRasterizationRateParameterBuffer:buffer:bufferOffset:
+0x1c8  0x20   PGSerializerInfoCommandEncoder mapPhysicalToScreenCoordinateMultiple:forPhysicalCoordinates:forLayer:toScreenCoordinates:count:
+0x1c9  0x10   PGSerializerInfoCommandEncoder renderPipelineStateInfo:info:
+0x1ca  0x28   PGSerializerInfoCommandEncoder renderPipelineStateImageBlockMemoryLength:imageblockDimensions:info:
+0x1cb  0x28   PGSerializerInfoCommandEncoder computePipelineStateImageBlockMemoryLength:imageblockDimensions:info:
+0x1cd  0x10   PGSerializerInfoCommandEncoder bufferHostResourceInfo:info:
+0x1ce  0x10   PGSerializerInfoCommandEncoder textureHostResourceInfo:info:
+0x1cf  0x10   PGSerializerInfoCommandEncoder heapHostResourceInfo:info:
+0x1d0  0x10   PGSerializerInfoCommandEncoder samplerStateHostResourceInfo:info:
+0x1d1  0x10   PGSerializerInfoCommandEncoder icbHostResourceInfo:info:
+0x1d2  0x10   PGSerializerInfoCommandEncoder renderPipelineHostResourceInfo:info:
+0x1d3  0x10   PGSerializerInfoCommandEncoder computePipelineHostResourceInfo:info:
+0x1d4  0x10   PGSerializerInfoCommandEncoder depthStencilHostResourceInfo:info:
+0x1d5  0x34   PGSerializerInfoCommandEncoder heapTextureDescriptorSizeAndAlign:sizeAndAlign:
+?      ?      PGSerializerCommandEncoder getCommandBytesRetry:forCommand:
+?      ?      PGSerializerCommandEncoder setBuffers:offsets:attributeStrides:withRange:withCommand:bindings:
+?      ?      PGSerializerCommandEncoder setBuffers:offsets:withRange:withCommand:bindings:
+?      ?      PGSerializerCommandEncoder setBytes:length:atIndex:withCommand:bindings: (via helper)
+?      ?      PGSerializerCommandEncoder setBytes:length:attributeStride:atIndex:withCommand:bindings: (via helper)
+?      ?      PGSerializerCommandEncoder setSamplerStates:lodMinClamps:lodMaxClamps:withRange:withCommand:bindings:
+?      ?      PGSerializerCommandEncoder setSamplerStates:withRange:withCommand:bindings:
+?      ?      PGSerializerCommandEncoder setTextures:withRange:withCommand:bindings:

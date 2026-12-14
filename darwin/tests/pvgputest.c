@@ -217,6 +217,42 @@ main(void)
 	    *(volatile uint32_t *)addr == dq[0],
 	    "host method 2 and IOConnectMapMemory: the guest's queue, shared");
 
+	/* a guest buffer (method 9), shared with the host (method 3) */
+	{
+		uint8_t args[160], ro[88];
+		volatile uint32_t *buf;
+		mach_vm_address_t baddr = 0;
+		mach_vm_size_t bsize = 0;
+		uint32_t rid;
+
+		memset(args, 0, sizeof(args));
+		*(uint64_t *)(args + 72) = 8192;
+		soutlen = sizeof(ro);
+		kr = call(guest, 9, NULL, 0, args, sizeof(args), NULL, NULL,
+		    ro, &soutlen);
+		buf = (volatile uint32_t *)*(uint64_t *)(ro + 8);
+		rid = *(uint32_t *)(ro + 36);
+		if (kr == KERN_SUCCESS)
+			buf[0] = 0x12345678, buf[2047] = 0x9abcdef0;
+		in[0] = gid;
+		in[1] = rid;
+		nout = 1;
+		if (kr == KERN_SUCCESS)
+			kr = call(host, 3, in, 2, NULL, 0, out, &nout, NULL,
+			    NULL);
+		if (kr == KERN_SUCCESS)
+			kr = io_connect_map_memory_into_task(host, 0,
+			    mach_task_self(), &baddr, &bsize, 1);
+		expect(kr == KERN_SUCCESS && out[0] == 8192 && bsize == 8192 &&
+		    ((volatile uint32_t *)baddr)[0] == 0x12345678 &&
+		    ((volatile uint32_t *)baddr)[2047] == 0x9abcdef0,
+		    "host method 3: a guest buffer, with the guest's writes");
+		if (kr == KERN_SUCCESS)
+			((volatile uint32_t *)baddr)[1] = 0x55aa55aa;
+		expect(kr == KERN_SUCCESS && buf[1] == 0x55aa55aa,
+		    "and the host's writes show in the guest's mapping");
+	}
+
 	/* completed with status 7 */
 	in[0] = seq;
 	in[1] = 7;

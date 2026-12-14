@@ -462,6 +462,18 @@ struct pvgpu_shm {
 	void		*port;		/* its notification port, a send right */
 };
 
+/*
+ * A resource with memory (method 9): its object, which the caller maps
+ * and the host may too (method 3), by the resource's ID.
+ */
+struct pvgpu_res {
+	LIST_ENTRY(pvgpu_res) link;
+	uint32_t	id;
+	uint32_t	type;
+	vm_object_t	obj;
+	vm_size_t	size;
+};
+
 /* A command queue (7) and its notification queue (28), by ID. */
 struct pvgpu_cq {
 	LIST_ENTRY(pvgpu_cq) link;
@@ -479,6 +491,7 @@ struct darwin_pvgpu_accel_conn {
 	struct pvgpu_shm *dirty;	/* trap 0x102 reads it unlocked */
 	LIST_HEAD(, pvgpu_shm) shms;	/* notification queues, shmems */
 	LIST_HEAD(, pvgpu_cq) cqs;	/* command queues */
+	LIST_HEAD(, pvgpu_res) res;	/* resources with memory */
 	uint32_t	next_id;	/* queue IDs */
 	uint32_t	submits;	/* trap 0's count, its answer */
 	uint32_t	next_res;	/* resource IDs */
@@ -500,6 +513,11 @@ struct darwin_pvgpu_accel_conn {
  *	posted with that status now.
  *   2	select: scalars (guest, shared memory ID); scalar out its size:
  *	what IOConnectMapMemory (type 0) maps next, read-write.
+ *   3	select a resource: scalars (guest, resource ID, from method 9),
+ *	the same way.  The PG command stream is in the guests' buffers:
+ *	the kernel command buffer (device shmem) holds "exec" commands
+ *	{u32 0x10000, u32 size, u32 count, then {u32 resource ID, u32
+ *	length} each} naming them.
  *
  * While a host is attached, trap 0 queues the submission for it instead
  * of completing it; when the host goes, what it hadn't completed is
@@ -522,6 +540,7 @@ TAILQ_HEAD(pvgpu_submissions, pvgpu_submission);
 #define	PVGPU_HOST_WAIT		0
 #define	PVGPU_HOST_COMPLETE	1
 #define	PVGPU_HOST_SELECT	2
+#define	PVGPU_HOST_SELECT_RES	3
 #define	PVGPU_HOST_RECORD_SIZE	96
 #define	PVGPU_HOST_WAIT_MAX	1000	/* ms */
 
@@ -700,6 +719,7 @@ darwin_pvgpu_accel_open(void *arg __unused, uint32_t type, struct proc *p,
 	sx_init(&ac->lock, "darwin pvgpu conn");
 	LIST_INIT(&ac->shms);
 	LIST_INIT(&ac->cqs);
+	LIST_INIT(&ac->res);
 	sx_xlock(&pvgpu_sx);
 	ac->gid = ++pvgpu_next_gid;
 	LIST_INSERT_HEAD(&pvgpu_guests, ac, link);
@@ -716,6 +736,7 @@ darwin_pvgpu_accel_close(void *priv)
 	struct pvgpu_submission *s, *ns;
 	struct pvgpu_shm *m;
 	struct pvgpu_cq *q;
+	struct pvgpu_res *r;
 
 	sx_xlock(&pvgpu_sx);
 	LIST_REMOVE(ac, link);
@@ -747,6 +768,11 @@ darwin_pvgpu_accel_close(void *priv)
 	while ((q = LIST_FIRST(&ac->cqs)) != NULL) {
 		LIST_REMOVE(q, link);
 		free(q, M_TEMP);
+	}
+	while ((r = LIST_FIRST(&ac->res)) != NULL) {
+		LIST_REMOVE(r, link);
+		vm_object_deallocate(r->obj);
+		free(r, M_TEMP);
 	}
 	sx_destroy(&ac->lock);
 	free(ac, M_TEMP);
@@ -1079,12 +1105,35 @@ pvgpu_anon_map(struct darwin_pvgpu_accel_conn *ac, vm_size_t size,
 	return (0);
 }
 
+/* obj (size bytes) mapped into the opener, read-write; its own reference. */
+static int
+pvgpu_obj_map(struct darwin_pvgpu_accel_conn *ac, vm_object_t obj,
+    vm_size_t size, vm_offset_t *addrp)
+{
+	vm_map_t map = &ac->vm->vm_map;
+	vm_offset_t addr = 0;
+
+	if (curproc->p_vmspace != ac->vm)
+		return (0xe00002c2);		/* kIOReturnBadArgument */
+	vm_object_reference(obj);
+	if (vm_map_find(map, obj, 0, &addr, size, 0, VMFS_ANY_SPACE,
+	    VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, 0) !=
+	    KERN_SUCCESS) {
+		vm_object_deallocate(obj);
+		return (0xe00002bd);		/* kIOReturnNoMemory */
+	}
+	(void)vm_map_inherit(map, addr, addr + size, VM_INHERIT_NONE);
+	*addrp = addr;
+	return (0);
+}
+
 static int
 darwin_pvgpu_create_resource(struct darwin_pvgpu_accel_conn *ac,
     struct iokit_call *c)
 {
 	static struct timeval lastlog;
 	static int curlog;
+	struct pvgpu_res *r = NULL;
 	vm_offset_t data = 0, shared;
 	uint64_t size, gpu_va;
 	uint32_t type, id;
@@ -1113,11 +1162,29 @@ darwin_pvgpu_create_resource(struct darwin_pvgpu_accel_conn *ac,
 	shared = ac->shared + ac->shared_used;
 	ac->shared_used += RES_SHARED_SLOT;
 	/* a failure past here wastes the slot, nothing else */
-	if (size != 0 && (kr = pvgpu_anon_map(ac, size, &data)) != 0) {
-		sx_xunlock(&ac->lock);
-		return (kr);
+	if (size != 0) {
+		r = malloc(sizeof(*r), M_TEMP, M_WAITOK | M_ZERO);
+		r->size = round_page(size);
+		r->type = type;
+		r->obj = vm_pager_allocate(OBJT_SWAP, NULL, r->size,
+		    VM_PROT_DEFAULT, 0, curthread->td_ucred);
+		if (r->obj == NULL) {
+			sx_xunlock(&ac->lock);
+			free(r, M_TEMP);
+			return (0xe00002bd);	/* kIOReturnNoMemory */
+		}
+		if ((kr = pvgpu_obj_map(ac, r->obj, r->size, &data)) != 0) {
+			sx_xunlock(&ac->lock);
+			vm_object_deallocate(r->obj);
+			free(r, M_TEMP);
+			return (kr);
+		}
 	}
 	id = ++ac->next_res;
+	if (r != NULL) {
+		r->id = id;
+		LIST_INSERT_HEAD(&ac->res, r, link);
+	}
 	if (data != 0)
 		gpu_va = data;
 	else {
@@ -1349,6 +1416,7 @@ pvgpu_host_select(struct pvgpu_host_conn *hc, struct iokit_call *c)
 {
 	struct darwin_pvgpu_accel_conn *ac;
 	struct pvgpu_shm *m = NULL;
+	struct pvgpu_res *r = NULL;
 	vm_object_t obj = NULL;
 	vm_size_t size = 0;
 
@@ -1358,7 +1426,7 @@ pvgpu_host_select(struct pvgpu_host_conn *hc, struct iokit_call *c)
 	LIST_FOREACH(ac, &pvgpu_guests, link)
 		if (ac->gid == c->scalar_in[0])
 			break;
-	if (ac != NULL) {
+	if (ac != NULL && c->selector == PVGPU_HOST_SELECT) {
 		sx_slock(&ac->lock);
 		LIST_FOREACH(m, &ac->shms, link)
 			if (m->id == c->scalar_in[1])
@@ -1366,6 +1434,17 @@ pvgpu_host_select(struct pvgpu_host_conn *hc, struct iokit_call *c)
 		if (m != NULL) {
 			obj = m->obj;
 			size = m->size;
+			vm_object_reference(obj);
+		}
+		sx_sunlock(&ac->lock);
+	} else if (ac != NULL) {
+		sx_slock(&ac->lock);
+		LIST_FOREACH(r, &ac->res, link)
+			if (r->id == c->scalar_in[1])
+				break;
+		if (r != NULL) {
+			obj = r->obj;
+			size = r->size;
 			vm_object_reference(obj);
 		}
 		sx_sunlock(&ac->lock);
@@ -1393,6 +1472,7 @@ pvgpu_host_method(void *priv, struct iokit_call *c)
 	case PVGPU_HOST_COMPLETE:
 		return (pvgpu_host_complete(c));
 	case PVGPU_HOST_SELECT:
+	case PVGPU_HOST_SELECT_RES:
 		return (pvgpu_host_select(priv, c));
 	}
 	return (0xe00002c7);			/* kIOReturnUnsupported */

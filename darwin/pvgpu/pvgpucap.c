@@ -5,7 +5,9 @@
  * 96-byte record: sequence, guest, pid, queue, notification queue,
  * arguments' size, the submit's arguments) and NNNN-ID.bin for each
  * device shmem the arguments name (the u32s at 0 and 4), as it is when
- * submitted.  Each is completed (status 0) once saved.  Stops after COUNT
+ * submitted, and NNNN-rID.pg, the PG command bytes of each resource the
+ * kernel command buffer's exec commands name.  Each is completed (status
+ * 0) once saved.  Stops after COUNT
  * submissions (default 50) or 60 s.  For working out the PG command
  * stream; the host helper will grow from it.
  */
@@ -13,6 +15,7 @@
 #include <mach/mach.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +29,7 @@ extern kern_return_t host_get_io_master(host_t, mach_port_t *);
 #define	HOST_WAIT	0
 #define	HOST_COMPLETE	1
 #define	HOST_SELECT	2
+#define	HOST_SELECT_RES	3
 
 static mach_msg_type_number_t
 match1(char *buf, const char *key, const char *str)
@@ -83,29 +87,82 @@ save(const char *dir, const char *name, const void *p, size_t len)
 	return (0);
 }
 
-/* Map the guest's shmem id (method 2, then type 0) and save it. */
-static void
-save_shmem(mach_port_t host, const char *dir, int n, uint32_t gid,
-    uint32_t id)
+/*
+ * Map the guest's shmem (sel HOST_SELECT) or resource (HOST_SELECT_RES)
+ * id, then save at most max bytes of it (0: all) as name; returns a copy
+ * (malloc'd, *lenp bytes) when keep, else NULL.
+ */
+static uint8_t *
+save_mem(mach_port_t host, uint32_t sel, const char *dir, const char *name,
+    uint32_t gid, uint32_t id, size_t max, bool keep, size_t *lenp)
 {
 	uint64_t in[2] = { gid, id }, size = 0;
 	mach_vm_address_t addr = 0;
 	mach_vm_size_t msize = 0;
-	char name[64];
+	uint8_t *copy = NULL;
 	kern_return_t kr;
+	size_t len;
 
-	kr = scalars(host, HOST_SELECT, in, 2, &size, 1, NULL, NULL);
+	kr = scalars(host, sel, in, 2, &size, 1, NULL, NULL);
 	if (kr == KERN_SUCCESS)
 		kr = io_connect_map_memory_into_task(host, 0, mach_task_self(),
 		    &addr, &msize, 1 /* kIOMapAnywhere */);
 	if (kr != KERN_SUCCESS) {
-		fprintf(stderr, "pvgpucap: %04d: guest %u shmem %u: 0x%x\n",
-		    n, gid, id, kr);
-		return;
+		fprintf(stderr, "pvgpucap: %s: guest %u %s %u: 0x%x\n", name,
+		    gid, sel == HOST_SELECT ? "shmem" : "resource", id, kr);
+		return (NULL);
 	}
-	snprintf(name, sizeof(name), "%04d-%u.bin", n, id);
-	save(dir, name, (void *)addr, msize);
+	len = max != 0 && max < msize ? max : msize;
+	save(dir, name, (void *)addr, len);
+	if (keep && (copy = malloc(len)) != NULL) {
+		memcpy(copy, (void *)addr, len);
+		*lenp = len;
+	}
 	io_connect_unmap_memory_from_task(host, 0, mach_task_self(), addr);
+	return (copy);
+}
+
+/*
+ * The kernel command buffer kc (len bytes): {u32 ?, u32 first command's
+ * offset}, then commands {u32 type, u32 size, ...}.  Type 0x10000 is an
+ * exec: {u32 count}, then {u32 resource ID, u32 length} each: PG command
+ * bytes in that resource.  Each is saved as NNNN-rID.pg.
+ */
+#define	KC_EXEC		0x10000
+
+static int
+save_execs(mach_port_t host, const char *dir, int n, uint32_t gid,
+    const uint8_t *kc, size_t len)
+{
+	uint32_t off, type, size, count, i, rid, rlen;
+	char name[64];
+	int saved = 0;
+
+	if (len < 8)
+		return (0);
+	off = *(const uint32_t *)(kc + 4);
+	while (off + 8 <= len) {
+		type = *(const uint32_t *)(kc + off);
+		size = *(const uint32_t *)(kc + off + 4);
+		if (type == 0 || size < 8 || off + size > len)
+			break;
+		if (type == KC_EXEC && size >= 12) {
+			count = *(const uint32_t *)(kc + off + 8);
+			for (i = 0; i < count && 12 + 8 * (i + 1) <= size;
+			    i++) {
+				rid = *(const uint32_t *)(kc + off + 12 + 8 * i);
+				rlen = *(const uint32_t *)(kc + off + 16 + 8 *
+				    i);
+				snprintf(name, sizeof(name), "%04d-r%u.pg", n,
+				    rid);
+				(void)save_mem(host, HOST_SELECT_RES, dir, name,
+				    gid, rid, rlen, false, NULL);
+				saved++;
+			}
+		}
+		off += size;
+	}
+	return (saved);
 }
 
 int
@@ -153,10 +210,24 @@ main(int argc, char **argv)
 		b = *(uint32_t *)(rec + 36);
 		snprintf(name, sizeof(name), "%04d.rec", n);
 		save(argv[1], name, rec, sizeof(rec));
-		if (a != 0)
-			save_shmem(host, argv[1], n, gid, a);
-		if (b != 0 && b != a)
-			save_shmem(host, argv[1], n, gid, b);
+		/* a: the kernel command buffer; b: IOGPU's segment list */
+		if (a != 0) {
+			size_t kclen = 0;
+			uint8_t *kc;
+
+			snprintf(name, sizeof(name), "%04d-%u.bin", n, a);
+			kc = save_mem(host, HOST_SELECT, argv[1], name, gid, a,
+			    0, true, &kclen);
+			if (kc != NULL) {
+				save_execs(host, argv[1], n, gid, kc, kclen);
+				free(kc);
+			}
+		}
+		if (b != 0 && b != a) {
+			snprintf(name, sizeof(name), "%04d-%u.bin", n, b);
+			(void)save_mem(host, HOST_SELECT, argv[1], name, gid, b,
+			    0, false, NULL);
+		}
 		in[0] = *(uint64_t *)rec;
 		in[1] = 0;
 		(void)scalars(host, HOST_COMPLETE, in, 2, NULL, 0, NULL, NULL);
