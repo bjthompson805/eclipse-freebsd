@@ -20,7 +20,14 @@
  *  - KEVENT_FLAG_IMMEDIATE is a zero timeout; KEVENT_FLAG_ERROR_EVENTS
  *    (only change errors come back, nothing is dequeued) is done with
  *    EV_RECEIPT on every change and only as many output slots, then the
- *    successful receipts are dropped.
+ *    successful receipts are dropped;
+ *  - a change's error (or receipt) is the change as given with EV_ERROR
+ *    added, as xnu's kevent_register returns it; FreeBSD's kqueue_kevent
+ *    replaces its flags with EV_ERROR alone, so the change's flags,
+ *    fflags and filter are put back.  libdispatch needs EV_DELETE there:
+ *    an error for a delete it doesn't touch the udata of, which it may
+ *    have freed already (configd crashed on the EBADF of a delete for an
+ *    fd it had closed).
  *
  * kevent_qos's data buffer takes EVFILT_MACHPORT's direct receives
  * (darwin_kevent_qos()). KEVENT_FLAG_WORKQ calls go to the process's
@@ -101,6 +108,20 @@ struct dk_args {
 	bool		receipts;	/* ERROR_EVENTS: drop good receipts */
 	int		limit;		/* the caller's nevents */
 	int		copied;		/* events handed out */
+	/*
+	 * The batch of changes last copied in, as kqueue_kevent holds them
+	 * (kevp) and as the caller gave them: an error for one is copied out
+	 * from its slot in kevp.
+	 */
+	struct kevent	*batch;
+	int		nbatch;
+	struct dk_change {
+		uint64_t	ident;
+		void		*udata;
+		int16_t		filter;		/* Darwin's */
+		uint16_t	flags;		/* Darwin's */
+		uint32_t	fflags;
+	} change[KQ_NEVENTS];
 };
 
 static size_t
@@ -255,23 +276,38 @@ dk_copyin(void *arg, struct kevent *kevp, int count)
 	if (error != 0)
 		return (error);
 	da->changes += count * sz;
+	da->batch = kevp;
+	da->nbatch = count;
 	for (i = 0; i < count; i++) {
+		struct dk_change *c = &da->change[i];
+
 		switch (da->kind) {
 		case DK_KEVENT:
 			dk_in(&kevp[i], dk[i].ident, dk[i].filter, dk[i].flags,
 			    dk[i].fflags, dk[i].data, dk[i].udata, NULL, 0);
+			c->filter = dk[i].filter;
+			c->flags = dk[i].flags;
+			c->fflags = dk[i].fflags;
 			break;
 		case DK_KEVENT64:
 			dk_in(&kevp[i], dk64[i].ident, dk64[i].filter,
 			    dk64[i].flags, dk64[i].fflags, dk64[i].data,
 			    dk64[i].udata, dk64[i].ext, 2);
+			c->filter = dk64[i].filter;
+			c->flags = dk64[i].flags;
+			c->fflags = dk64[i].fflags;
 			break;
 		default:
 			dk_in(&kevp[i], dkq[i].ident, dkq[i].filter,
 			    dkq[i].flags, dkq[i].fflags, dkq[i].data,
 			    dkq[i].udata, dkq[i].ext, 4);
+			c->filter = dkq[i].filter;
+			c->flags = dkq[i].flags;
+			c->fflags = dkq[i].fflags;
 			break;
 		}
+		c->ident = kevp[i].ident;
+		c->udata = kevp[i].udata;
 		if (da->receipts)
 			kevp[i].flags |= EV_RECEIPT;
 		DARWIN_DPRINTF("kevent in: ident %#jx filter %d flags %#x "
@@ -293,6 +329,25 @@ dk_filter_out(int16_t filter)
 	return (filter);
 }
 
+/*
+ * The change k was copied in as, if k is that change coming back as its
+ * error or receipt: kqueue_kevent copies it out from its own slot with
+ * the flags EV_ERROR alone.  (kqueue_scan's events use the same array.)
+ */
+static const struct dk_change *
+dk_change_of(const struct dk_args *da, const struct kevent *k)
+{
+	const struct dk_change *c;
+
+	if (k->flags != EV_ERROR || da->batch == NULL || k < da->batch ||
+	    k >= da->batch + da->nbatch)
+		return (NULL);
+	c = &da->change[k - da->batch];
+	if (c->ident != k->ident || c->udata != k->udata)
+		return (NULL);
+	return (c);
+}
+
 static int
 dk_copyout(void *arg, struct kevent *kevp, int count)
 {
@@ -300,9 +355,11 @@ dk_copyout(void *arg, struct kevent *kevp, int count)
 	struct darwin_kevent dk[KQ_NEVENTS];
 	struct darwin_kevent64 dk64[KQ_NEVENTS];
 	struct darwin_kevent_qos dkq[KQ_NEVENTS];
+	const struct dk_change *c;
 	size_t sz = dk_size(da->kind);
 	uint16_t flags;
 	uint32_t fflags;
+	int16_t filter;
 	int i, n = 0, error;
 
 	KASSERT(count <= KQ_NEVENTS, ("dk_copyout: count %d", count));
@@ -334,10 +391,17 @@ dk_copyout(void *arg, struct kevent *kevp, int count)
 		if (k->flags & EV_ERROR)
 			k->data = darwin_errno((int)k->data);	/* an errno */
 		fflags = k->filter == EVFILT_TIMER ? 0 : k->fflags;
+		filter = dk_filter_out(k->filter);
+		if ((c = dk_change_of(da, k)) != NULL) {
+			/* xnu: the change as given, EV_ERROR added */
+			flags = c->flags | EV_ERROR;
+			fflags = c->fflags;
+			filter = c->filter;
+		}
 		switch (da->kind) {
 		case DK_KEVENT:
 			dk[n].ident = k->ident;
-			dk[n].filter = dk_filter_out(k->filter);
+			dk[n].filter = filter;
 			dk[n].flags = flags;
 			dk[n].fflags = fflags;
 			dk[n].data = k->data;
@@ -345,7 +409,7 @@ dk_copyout(void *arg, struct kevent *kevp, int count)
 			break;
 		case DK_KEVENT64:
 			dk64[n].ident = k->ident;
-			dk64[n].filter = dk_filter_out(k->filter);
+			dk64[n].filter = filter;
 			dk64[n].flags = flags;
 			dk64[n].fflags = fflags;
 			dk64[n].data = k->data;
@@ -355,7 +419,7 @@ dk_copyout(void *arg, struct kevent *kevp, int count)
 			break;
 		default:
 			dkq[n].ident = k->ident;
-			dkq[n].filter = dk_filter_out(k->filter);
+			dkq[n].filter = filter;
 			dkq[n].flags = flags;
 			dkq[n].fflags = fflags;
 			dkq[n].data = k->data;

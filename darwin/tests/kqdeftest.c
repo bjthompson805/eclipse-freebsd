@@ -2,7 +2,11 @@
  * kqdeftest: xnu's EV_DISPATCH2 defer-delete, which libdispatch relies on
  * to free a source only after the thread handling its event is done:
  * deleting a delivered (disabled) EV_DISPATCH2 knote answers EINPROGRESS;
- * enabling it then delivers EV_DELETE|EV_ONESHOT and drops it.
+ * enabling it then delivers EV_DELETE|EV_ONESHOT and drops it.  And a
+ * change's error or receipt is the change as given plus EV_ERROR (xnu's
+ * kevent_register): libdispatch leaves the udata of a failed EV_DELETE
+ * alone, since it may have freed it (configd crashed when the flags came
+ * back as EV_ERROR alone).
  */
 #include <errno.h>
 #include <stdio.h>
@@ -104,6 +108,40 @@ main(void)
 	ch.flags = EV_DELETE;
 	expect(kevent64(kq, &ch, 1, NULL, 0, 0, NULL) == 0,
 	    "plain EV_DISPATCH delete while disabled: immediate");
+
+	/* change errors and receipts: the change, plus EV_ERROR */
+	int closed = dup(q[0]);
+	close(closed);
+	memset(&ch, 0, sizeof(ch));
+	ch.ident = closed;
+	ch.filter = EVFILT_READ;
+	ch.flags = EV_DELETE | EV_UDATA_SPECIFIC;
+	ch.fflags = 0x1;
+	ch.udata = A;
+	expect(kevent64(kq, &ch, 1, &out, 1, KEVENT_FLAG_ERROR_EVENTS, NULL) ==
+	    1 && out.data == EBADF && out.flags == (EV_DELETE |
+	    EV_UDATA_SPECIFIC | EV_ERROR) && out.filter == EVFILT_READ &&
+	    out.fflags == 0x1 && out.udata == A && out.ident == (uint64_t)closed,
+	    "delete on a closed fd: EBADF, flags EV_DELETE|EV_UDATA_SPECIFIC|"
+	    "EV_ERROR");
+	ch.ident = q[0];
+	expect(kevent64(kq, &ch, 1, &out, 1, 0, NULL) == 1 &&
+	    out.data == ENOENT && out.flags == (EV_DELETE | EV_UDATA_SPECIFIC |
+	    EV_ERROR), "delete of nothing: ENOENT, the delete's flags");
+	ch.flags = EV_ADD | EV_RECEIPT | EV_CLEAR;
+	ch.fflags = 0;
+	expect(kevent64(kq, &ch, 1, &out, 1, 0, NULL) == 1 && out.data == 0 &&
+	    out.flags == (EV_ADD | EV_RECEIPT | EV_CLEAR | EV_ERROR) &&
+	    out.udata == A, "EV_RECEIPT: EV_ADD|EV_RECEIPT|EV_CLEAR|EV_ERROR, 0");
+	ch.flags = EV_DELETE;
+	(void)kevent64(kq, &ch, 1, NULL, 0, 0, NULL);
+	struct kevent k = { .ident = 1, .filter = EVFILT_VM, .flags = EV_ADD,
+	    .udata = (void *)B };
+	struct kevent ko;
+	expect(kevent(kq, &k, 1, &ko, 1, NULL) == 1 && (ko.flags & EV_ERROR) &&
+	    ko.filter == EVFILT_VM && ko.flags == (EV_ADD | EV_ERROR) &&
+	    ko.udata == (void *)B, "a filter not here (EVFILT_VM): its own "
+	    "filter and flags back with the error");
 
 	printf("kqdeftest: %d/%d passed\n", passed, passed + failed);
 	return (failed != 0);
