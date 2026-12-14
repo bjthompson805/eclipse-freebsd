@@ -29,6 +29,15 @@
 # launchd starts a hundred services at once (on 2026-12-12 that used up
 # the machine's memory). apple_start and apple_stop start and stop the
 # Apple jail alone.
+#
+# The Apple jail shares the host's network stack (ip4/ip6=inherit) and
+# can neither run DHCP nor set addresses, so the host's network is
+# mirrored into it: apple_net (another daemon(8) loop) turns IPv4 and
+# IPv6 off on each of configd's network services (Apple's networksetup,
+# so ipconfigd leaves the interfaces alone) and publishes the host's
+# addresses, default router and resolv.conf as the services' state
+# (Apple's scutil), whenever they change or configd starts again.  IPv6
+# isn't mirrored yet.
 
 # PROVIDE: darwin
 # REQUIRE: LOGIN
@@ -46,7 +55,8 @@ status_cmd="darwin_status"
 apple_start_cmd="apple_start"
 apple_stop_cmd="apple_stop"
 apple_guard_cmd="apple_guard"
-extra_commands="status apple_start apple_stop apple_guard"
+apple_net_cmd="apple_net"
+extra_commands="status apple_start apple_stop apple_guard apple_net"
 
 load_rc_config $name
 
@@ -65,6 +75,7 @@ launchd="${darling_root}/sbin/launchd"
 pidfile="/var/run/darling-launchd.pid"
 apple_pidfile="/var/run/apple-launchd.pid"
 apple_guard_pidfile="/var/run/apple-guard.pid"
+apple_net_pidfile="/var/run/apple-net.pid"
 
 # launchd's pid, from the pidfile when it is still launchd
 darling_launchd_pid()
@@ -274,6 +285,7 @@ apple_start()
 	    env -i jexec apple /sbin/launchd
 	# "one": run whatever darwin_enable says
 	daemon -f -p "$apple_guard_pidfile" /bin/sh "$0" oneapple_guard
+	daemon -f -p "$apple_net_pidfile" /bin/sh "$0" oneapple_net
 }
 
 # The guard (daemon(8) runs it): stops the jail when it passes the limits,
@@ -298,11 +310,162 @@ apple_guard()
 	rm -f "$apple_guard_pidfile"
 }
 
+# Apple's scutil in the jail, its commands on stdin (bounded: configd may
+# be down or stuck).
+apple_scutil()
+{
+	timeout 20 env -i jexec apple /usr/sbin/scutil 2> /dev/null
+}
+
+# The host's network as the Apple root gets it, one fact a line:
+# "addr IF ADDR MASK" for each IPv4 address of an Ethernet interface (the
+# ones darwin.ko's I/O Registry has), "default IF ROUTER", and "ns ADDR",
+# "search DOMAIN", "domain DOMAIN" from resolv.conf.
+apple_net_host()
+{
+	local i r
+
+	for i in $(ifconfig -l ether); do
+		# "inet ADDR netmask 0xffffff00 broadcast ..."
+		ifconfig "$i" inet 2> /dev/null | while read -r w a x m rest; do
+			[ "$w" = inet ] && [ "$x" = netmask ] || continue
+			m=$(printf '%d.%d.%d.%d' $((m >> 24 & 255)) \
+			    $((m >> 16 & 255)) $((m >> 8 & 255)) $((m & 255)))
+			echo "addr $i $a $m"
+		done
+	done
+	r=$(route -n get -inet default 2> /dev/null)
+	echo "$r" | awk '$1 == "interface:" { i = $2 } $1 == "gateway:" { g = $2 }
+	    END { if (i != "" && g != "") print "default", i, g }'
+	[ -r /etc/resolv.conf ] && awk '
+	    $1 == "nameserver" { print "ns", $2 }
+	    $1 == "search" { for (i = 2; i <= NF; i++) print "search", $i }
+	    $1 == "domain" { print "domain", $2 }' /etc/resolv.conf
+}
+
+# configd's network services, one a line: "ID DEVICE V4 V6 NAME", V4 and
+# V6 the IPv4 and IPv6 ConfigMethod, or "-" when off.
+apple_net_services()
+{
+	local id
+
+	for id in $(echo 'list Setup:/Network/Service/[^/]+/Interface' |
+	    apple_scutil | awk '{ split($4, p, "/"); print p[4] }'); do
+		printf 'show Setup:/Network/Service/%s%s\n' "$id" "" \
+		    "$id" /Interface "$id" /IPv4 "$id" /IPv6 | apple_scutil |
+		    awk -v id="$id" '
+		    /^<dictionary>/ || /^  No such key/ { s++ }
+		    s == 1 && $1 == "UserDefinedName" {
+			sub(/^[^:]*: /, ""); name = $0
+		    }
+		    s == 2 && $1 == "DeviceName" { dev = $3 }
+		    s == 3 && $1 == "ConfigMethod" { v4 = $3 }
+		    s == 4 && $1 == "ConfigMethod" { v6 = $3 }
+		    END {
+			if (dev != "")
+				print id, dev, (v4 == "" ? "-" : v4),
+				    (v6 == "" ? "-" : v6), name
+		    }'
+	done
+}
+
+# The host's network ($1, apple_net_host's lines) into configd: IPv4 and
+# IPv6 off on each service, then its IPv4 state (addresses; the router
+# on the default route's interface) and, on the default route's
+# service, the DNS state.  Fails when configd has no services yet.
+apple_net_sync()
+{
+	local host="$1" services dif gw ns search dom
+
+	services=$(apple_net_services)
+	[ -n "$services" ] || return 1
+	echo "$services" | while read -r id dev v4 v6 name; do
+		[ "$v4" = - ] || timeout 20 env -i jexec apple \
+		    /usr/sbin/networksetup -setv4off "$name" > /dev/null 2>&1
+		[ "$v6" = - ] || timeout 20 env -i jexec apple \
+		    /usr/sbin/networksetup -setv6off "$name" > /dev/null 2>&1
+	done
+	# ipconfigd lets go of a service it ran (and unpublishes its state)
+	# a moment after: publish after that
+	echo "$services" | grep -qv '^[^ ]* [^ ]* - - ' && sleep 2
+
+	dif=$(echo "$host" | awk '$1 == "default" { print $2 }')
+	gw=$(echo "$host" | awk '$1 == "default" { print $3 }')
+	ns=$(echo "$host" | awk '$1 == "ns" { printf " %s", $2 }')
+	search=$(echo "$host" | awk '$1 == "search" { printf " %s", $2 }')
+	dom=$(echo "$host" | awk '$1 == "domain" { print $2; exit }')
+	echo "$services" | while read -r id dev v4 v6 name; do
+		k="State:/Network/Service/$id"
+		addrs=$(echo "$host" |
+		    awk -v d="$dev" '$1 == "addr" && $2 == d { printf " %s", $3 }')
+		masks=$(echo "$host" |
+		    awk -v d="$dev" '$1 == "addr" && $2 == d { printf " %s", $4 }')
+		if [ -z "$addrs" ]; then
+			echo "remove $k/IPv4"
+			echo "remove $k/DNS"
+			continue
+		fi
+		echo "d.init"
+		echo "d.add Addresses *$addrs"
+		echo "d.add SubnetMasks *$masks"
+		[ "$dev" = "$dif" ] && echo "d.add Router $gw"
+		echo "d.add InterfaceName $dev"
+		echo "set $k/IPv4"
+		if [ "$dev" = "$dif" ] && [ -n "$ns" ]; then
+			echo "d.init"
+			echo "d.add ServerAddresses *$ns"
+			[ -n "$search" ] && echo "d.add SearchDomains *$search"
+			[ -n "$dom" ] && echo "d.add DomainName $dom"
+			echo "set $k/DNS"
+		else
+			echo "remove $k/DNS"
+		fi
+	done | apple_scutil > /dev/null
+	logger -t darwin "Apple root network: $(echo "$host" |
+	    awk '$1 != "configd" { printf "%s%s", s, $0; s = ", " }')"
+}
+
+# The mirror (daemon(8) runs it): apple_net_sync when the host's network
+# or configd's process changes (configd's store starts empty), and again
+# if configd has lost the primary service (checked every minute); ends
+# when the jail is gone.
+apple_net()
+{
+	local host last="" pid n=0
+
+	while jls -j apple > /dev/null 2>&1; do
+		pid=$(pgrep -j apple -x configd 2> /dev/null | head -1)
+		if [ -z "$pid" ]; then
+			last=""
+			sleep 2
+			continue
+		fi
+		host="configd $pid
+$(apple_net_host)"
+		n=$((n + 1))
+		if [ "$host" = "$last" ] && [ $n -ge 30 ]; then
+			n=0
+			echo 'show State:/Network/Global/IPv4' | apple_scutil |
+			    grep -q PrimaryService || last=""
+		fi
+		if [ "$host" != "$last" ]; then
+			n=0
+			apple_net_sync "$host" && last=$host
+		fi
+		sleep 2
+	done
+	rm -f "$apple_net_pidfile"
+}
+
 apple_stop()
 {
 	if [ -f "$apple_guard_pidfile" ]; then
 		pkill -F "$apple_guard_pidfile" 2> /dev/null
 		rm -f "$apple_guard_pidfile"
+	fi
+	if [ -f "$apple_net_pidfile" ]; then
+		pkill -F "$apple_net_pidfile" 2> /dev/null
+		rm -f "$apple_net_pidfile"
 	fi
 	if jls -j apple > /dev/null 2>&1; then
 		echo "Stopping the Apple jail."
