@@ -22,7 +22,7 @@ SRCS=	clock_server.c compat_stubs.c host_priv_server.c iokit_kextd.c \
 	task_server.c vm_map_server.c thread_act_server.c mach_thread_act.c \
 	exc_user.c mach_exc_user.c mach_exception.c mach_audit.c \
 	mach_task_ident.c mach_voucher.c mach_memory_entry.c mach_fileport.c \
-	mach_work_interval.c \
+	mach_work_interval.c mach_dobj.c \
 	iokit.c iokit_server.c iokit_value.c \
 	opt_compat_mach.h vnode_if.h
 
@@ -51,6 +51,9 @@ EXPORT_SYMS=	mach_darwin_thread_port mach_darwin_port_to_thread \
 		iokit_value_symbol iokit_value_data iokit_value_number \
 		iokit_value_bool iokit_value_hold iokit_value_rele \
 		iokit_value_dict_set iokit_value_array_add \
-		iokit_value_dict_get iokit_value_cstr
+		iokit_value_dict_get iokit_value_cstr \
+		mach_dobj_port_alloc mach_dobj_copyout_send mach_dobj_lookup \
+		mach_dobj_senders mach_dobj_port_destroy mach_dobj_drain \
+		iokit_connect_trap
 
 .include <bsd.kmod.mk>

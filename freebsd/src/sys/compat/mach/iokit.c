@@ -2269,6 +2269,37 @@ iok_uc_enter(io_connect_t c)
 	return (c->c.hadops ? kIOReturnNotOpen : kIOReturnUnsupported);
 }
 
+int
+iokit_connect_trap(uint32_t connect, uint32_t index, const uint64_t *args)
+{
+	ipc_object_t object = IO_NULL;
+	struct iokit_object *c = NULL;
+	ipc_space_t space;
+	ipc_port_t port;
+	kern_return_t kr;
+
+	if ((space = current_space()) == IS_NULL ||
+	    ipc_object_translate(space, connect, MACH_PORT_RIGHT_SEND,
+	    &object) != KERN_SUCCESS)
+		return (kIOReturnBadArgument);
+	/* object is locked */
+	port = (ipc_port_t)object;
+	if (ip_active(port) && ip_kotype(port) == IKOT_IOKIT_CONNECT &&
+	    (c = (struct iokit_object *)port->ip_kobject) != NULL)
+		iok_hold(c);
+	ip_unlock(port);
+	if (c == NULL)
+		return (kIOReturnBadArgument);
+	if ((kr = iok_uc_enter(c)) == kIOReturnSuccess) {
+		kr = c->c.ops->trap != NULL ?
+		    c->c.ops->trap(c->c.priv, index, args) :
+		    kIOReturnUnsupported;
+		sx_sunlock(&iokit_uc_sx);
+	}
+	iok_rele(c);
+	return (kr);
+}
+
 kern_return_t
 is_io_service_close(io_connect_t connection)
 {

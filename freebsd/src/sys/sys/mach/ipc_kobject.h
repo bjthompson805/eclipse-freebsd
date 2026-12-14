@@ -163,7 +163,8 @@ typedef natural_t ipc_kobject_type_t;
 #define IKOT_IOKIT_OBJECT	35	/* IOKit object (iokit.c); xnu's is 30 */
 #define IKOT_IOKIT_CONNECT	36	/* IOKit connection (iokit.c); xnu's is 29 */
 #define IKOT_WORK_INTERVAL	37	/* work interval (mach_work_interval.c) */
-#define	IKOT_MAX_TYPE		38	/* # of IKOT_ types	*/
+#define IKOT_DARWIN_OBJECT	38	/* darwin.ko's objects (mach_dobj.c) */
+#define	IKOT_MAX_TYPE		39	/* # of IKOT_ types	*/
  /* Please keep ipc/ipc_object.c:ikot_print_array up to date	*/
 
 #define is_ipc_kobject(ikot)	(ikot != IKOT_NONE)

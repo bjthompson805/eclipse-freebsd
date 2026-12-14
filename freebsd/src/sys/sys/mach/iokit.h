@@ -162,7 +162,19 @@ struct iokit_uc_ops {
 	 */
 	int	(*memory)(void *priv, uint32_t type, struct vm_object **objp,
 		    uint64_t *sizep, int *protp);
+	/*
+	 * IOConnectTrap0-6 (getTargetAndTrapForIndex and the call): index
+	 * and its six arguments, in the caller's thread; returns an IOReturn.
+	 */
+	int	(*trap)(void *priv, uint32_t index, const uint64_t *args);
 };
+
+/*
+ * iokit_user_client_trap (Mach trap 100, darwin.ko's table): the trap on
+ * the connection connect names in the current task's space.
+ */
+int	iokit_connect_trap(uint32_t connect, uint32_t index,
+	    const uint64_t *args);
 
 /*
  * e's user client: IOServiceOpen of e calls ops->open.  cls is its

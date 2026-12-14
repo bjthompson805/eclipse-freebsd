@@ -983,6 +983,7 @@ char *ikot_print_array[IKOT_MAX_TYPE] = {
 	"(IOKIT_OBJECT)     ",	/* 35 */
 	"(IOKIT_CONNECT)    ",	/* 36 */
 	"(WORK_INTERVAL)    ",	/* 37 */
+	"(DARWIN_OBJECT)    ",	/* 38 */
 };	/* Please keep in sync with kern/ipc_kobject.h	*/
 
 void
