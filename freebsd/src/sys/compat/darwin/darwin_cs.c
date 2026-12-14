@@ -893,8 +893,12 @@ darwin_csops_audittoken(struct thread *td, void *argp)
  * on: everything is allowed but writing to a protected file
  * (darwin_sip_protected()).  rootless_check_trusted_fd() asks exactly
  * that, as pid 1, "file-write-data", filter 0xf0 (a descriptor, or a path
- * pointer), and calls a file trusted when the write is denied: Apple's
- * launchd checks each LaunchDaemons plist with it.  ENOPOLICY made every
+ * pointer), or filter 1 (a path) when given a path (rootless_check_
+ * trusted_class(), a storage class in the arguments: any SIP path counts),
+ * and calls a file trusted when the write is denied: Apple's launchd
+ * checks each LaunchDaemons plist with it, and Metal its GPU driver
+ * bundle (gpu_bundle_find_trusted, class KernelExtensionManagement;
+ * without filter 1 no Metal device was ever made).  ENOPOLICY made every
  * check -1, "denied": launchd refused its services' lookups (error 159,
  * "Sandbox restriction") and their plists weren't trusted.
  *
@@ -955,6 +959,7 @@ darwin_csops_audittoken(struct thread *td, void *argp)
 #define	SANDBOX_BUILTIN_QUERY		22
 #define	SANDBOX_ROOTLESS_PROTECT_DIR	261
 #define	SANDBOX_ROOTLESS_CHECK_DIR	264
+#define	SANDBOX_FILTER_PATH		1	/* a path string */
 #define	SANDBOX_FILTER_VNODE		0xf0	/* a descriptor or a path */
 #define	SANDBOX_PROFILE_MAX		(64 * 1024 * 1024)
 #define	QTN_PROC_GET_SELF		84
@@ -1033,7 +1038,7 @@ darwin_sandbox_check(struct thread *td, void *uarg)
 		return (error);
 	if (a[2] != 0 && copyinstr((void *)(uintptr_t)a[2], op, sizeof(op),
 	    NULL) == 0 && strncmp(op, "file-write", 10) == 0 &&
-	    a[3] == SANDBOX_FILTER_VNODE)
+	    (a[3] == SANDBOX_FILTER_VNODE || a[3] == SANDBOX_FILTER_PATH))
 		denied = darwin_sip_protected(td, a[4]);
 	return (copyout(&denied, (void *)(uintptr_t)a[0], sizeof(denied)));
 }

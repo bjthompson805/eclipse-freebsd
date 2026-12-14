@@ -24,8 +24,9 @@
  * needs first: the display size (8), the layer's default surface (83,
  * GetLayerDefaultSurface: a send right to an IOSurface darwin.ko owns,
  * 1920x1080 BGRA, which IOMFB then looks up with
- * IOSurfaceLookupFromMachPort) and the current mode (79, GetBlock's
- * block 0x41).  Every other method is the stub's.  The supported modes
+ * IOSurfaceLookupFromMachPort), the current mode (79, GetBlock's
+ * block 0x41) and the digital out state (25, on).  Every other method
+ * is the stub's.  The supported modes
  * are the entry's TimingElements and ColorElements (one each).
  *
  * IOMobileFramebuffer.framework's getDisplayListNumber counts the
@@ -77,6 +78,7 @@ static struct darwin_iokit_stub darwin_pvgpu_fb = {
 
 /* IOMobileFramebufferUserClient's methods (IOMobileFramebuffer.framework) */
 #define	IOMFB_M_DISPLAY_SIZE	8	/* -> width, height */
+#define	IOMFB_M_DIGITAL_OUT_STATE 25	/* -> state; 0 is off */
 #define	IOMFB_M_GET_BLOCK	79	/* type, ... -> the block */
 #define	IOMFB_M_LAYER_SURFACE	83	/* layer -> a port to its surface */
 
@@ -130,6 +132,18 @@ darwin_pvgpu_fb_method(void *priv, struct iokit_call *c)
 		c->scalar_out[0] = PVGPU_WIDTH;
 		c->scalar_out[1] = PVGPU_HEIGHT;
 		c->scalar_out_cnt = 2;
+		c->struct_out_size = 0;
+		return (0);
+	case IOMFB_M_DIGITAL_OUT_STATE:
+		/*
+		 * On.  QuartzCore polls it every 50 us, up to a second at a
+		 * time, until it isn't 0 (16,000 calls in 25 s with the stub's
+		 * 0).
+		 */
+		if (c->scalar_out_cnt < 1)
+			break;
+		c->scalar_out[0] = 1;
+		c->scalar_out_cnt = 1;
 		c->struct_out_size = 0;
 		return (0);
 	case IOMFB_M_GET_BLOCK:

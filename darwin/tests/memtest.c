@@ -243,6 +243,56 @@ main(void)
 	    VM_PROT_READ | MAP_MEM_VM_COPY, &entry, MACH_PORT_NULL);
 	expect(kr != KERN_SUCCESS, "a copy of unmapped memory: refused");
 
+	/*
+	 * libdispatch's firehose buffer (os_log), as logd sees it: a
+	 * purgeable anonymous region, its first page written, a read-only
+	 * MAP_MEM_VM_SHARE entry for it, mapped read-only elsewhere; what
+	 * the owner writes afterwards, to pages touched before and after
+	 * the entry was made, shows in that mapping.
+	 */
+	{
+		mach_vm_address_t fb = 0, view = 0;
+		mach_vm_size_t fbsize = 64 * pg;
+		volatile char *w;
+		const volatile char *r;
+		int i, seen;
+
+		kr = mach_vm_map(self, &fb, fbsize, 0, VM_FLAGS_ANYWHERE |
+		    VM_FLAGS_PURGABLE | VM_MAKE_TAG(VM_MEMORY_GENEALOGY),
+		    MACH_PORT_NULL, 0, FALSE, VM_PROT_DEFAULT, VM_PROT_ALL,
+		    VM_INHERIT_NONE);
+		w = (volatile char *)fb;
+		if (kr == KERN_SUCCESS)
+			w[0] = 1;		/* the header, before the entry */
+		size = fbsize;
+		if (kr == KERN_SUCCESS)
+			kr = mach_make_memory_entry_64(self, &size, fb,
+			    VM_PROT_READ | MAP_MEM_VM_SHARE, &entry,
+			    MACH_PORT_NULL);
+		if (kr == KERN_SUCCESS)
+			kr = mach_vm_map(self, &view, fbsize, 0,
+			    VM_FLAGS_ANYWHERE, entry, 0, FALSE, VM_PROT_READ,
+			    VM_PROT_READ, VM_INHERIT_NONE);
+		expect(kr == KERN_SUCCESS,
+		    "firehose's buffer: purgeable region, shared read-only "
+		    "entry, mapped");
+		if (kr == KERN_SUCCESS) {
+			r = (const volatile char *)view;
+			for (i = 0; i < 64; i++)
+				w[i * pg + 7] = (char)(i + 2);
+			w[0] = 99;
+			for (seen = 0, i = 0; i < 64; i++)
+				seen += r[i * pg + 7] == (char)(i + 2);
+			expect(seen == 64 && r[0] == 99,
+			    "writes after the entry, to touched and untouched "
+			    "pages, show in its mapping");
+			mach_vm_deallocate(self, view, fbsize);
+			mach_port_deallocate(self, entry);
+		}
+		if (fb != 0)
+			mach_vm_deallocate(self, fb, fbsize);
+	}
+
 	printf("memtest: %d/%d passed\n", passed, passed + failed);
 	return (failed != 0);
 }
