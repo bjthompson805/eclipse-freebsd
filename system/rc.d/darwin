@@ -87,6 +87,28 @@ apple_guard_pidfile="/var/run/apple-guard.pid"
 apple_net_pidfile="/var/run/apple-net.pid"
 mach_watch_pidfile="/var/run/mach-watch.pid"
 
+# This script's own path, for the helpers it runs under daemon(8). At boot
+# /etc/rc sources rc.d scripts (rc.subr's run_rc_script: ". $_file" in a
+# subshell), so $0 is /etc/rc there, and "/bin/sh $0 onemach_watch" ran the
+# whole boot again, which started this service again: a fork bomb on the
+# first boot with the watcher (2026-12-14). rc.subr sets rc_service to the
+# script's path; service(8) and daemon(8) run it directly, $0 then.
+darwin_script="${rc_service:-$0}"
+
+# daemon(8) with pidfile PIDFILE runs this script's "one" COMMAND (whatever
+# darwin_enable says); refused unless the path is an rc.d script.
+darwin_helper()
+{
+	case "$darwin_script" in
+	*/rc.d/darwin) ;;
+	*)
+		warn "not starting $2: $darwin_script is not the darwin rc.d script"
+		return 1
+		;;
+	esac
+	daemon -f -p "$1" /bin/sh "$darwin_script" "$2"
+}
+
 # launchd's pid, from the pidfile when it is still launchd
 darling_launchd_pid()
 {
@@ -118,8 +140,7 @@ darwin_start()
 	darwin_modules || return 1
 	if [ ! -f "$mach_watch_pidfile" ] ||
 	    ! pgrep -qF "$mach_watch_pidfile" 2> /dev/null; then
-		# "one": run whatever darwin_enable says
-		daemon -f -p "$mach_watch_pidfile" /bin/sh "$0" onemach_watch
+		darwin_helper "$mach_watch_pidfile" onemach_watch
 	fi
 	if [ -z "$darwin_user" ]; then
 		warn "darwin_user is not set: Darling's launchd not started"
@@ -350,9 +371,12 @@ apple_start()
 	# setsid() must work); env -i: launchd builds its jobs' environment
 	daemon -f -p "$apple_pidfile" -o "$darwin_apple_log" \
 	    env -i jexec apple /sbin/launchd
-	# "one": run whatever darwin_enable says
-	daemon -f -p "$apple_guard_pidfile" /bin/sh "$0" oneapple_guard
-	daemon -f -p "$apple_net_pidfile" /bin/sh "$0" oneapple_net
+	# no jail without its guard
+	if ! darwin_helper "$apple_guard_pidfile" oneapple_guard; then
+		apple_stop
+		return 1
+	fi
+	darwin_helper "$apple_net_pidfile" oneapple_net
 }
 
 # The guard (daemon(8) runs it): stops the jail when it passes the limits,
