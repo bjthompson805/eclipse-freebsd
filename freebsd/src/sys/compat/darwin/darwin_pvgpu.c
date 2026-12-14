@@ -263,6 +263,84 @@ darwin_pvgpu_modes(struct iokit_object *fb)
 	iokit_entry_set_property(fb, "ColorElements", colors);
 }
 
+/*
+ * The GPU's user client (AppleParavirtDeviceUserClient; the Metal plugin
+ * opens connect type 5).  Method 265 is -[AppleParavirtDevice
+ * setupDeviceInfo]'s: 292 bytes, the host GPU's device info (236 bytes)
+ * and the protocol features (56), laid out as the plugin's ivar types
+ * give them:
+ *
+ *   device info: 45 four-byte values (u32 or float: MSAASamples,
+ *     D24S8Supported, ... HostGPUFamilies, HostChipID), then a "Defined"
+ *     byte for each (0: the plugin's default), then at 0xe4 and 0xe8
+ *     MaxMetalShaderVersionMajor and Minor, which setupCompiler needs
+ *     at least 2.
+ *   features (APVFeatures): valid, unsupported, nine more flags, then
+ *     maxFIFOCount and s8ByteCountForD32S8 (u32 at 12 and 16), then 35
+ *     flags.
+ *
+ * For now nothing is defined but the shader version (3.2) and the
+ * features' valid bit: the plugin's defaults and the plainest protocol.
+ * Every other method is the stub's.
+ */
+#define	PVGPU_UC_DEVICE_INFO	265
+#define	PVGPU_DEVINFO_SIZE	236
+#define	PVGPU_FEATURES_SIZE	56
+#define	PVGPU_DEVINFO_SHADER_MAJOR 0xe4
+#define	PVGPU_DEVINFO_SHADER_MINOR 0xe8
+
+struct darwin_pvgpu_accel_conn {
+	uint32_t	type;
+};
+
+static int
+darwin_pvgpu_accel_open(void *arg __unused, uint32_t type,
+    struct proc *p __unused, void **privp)
+{
+	struct darwin_pvgpu_accel_conn *ac;
+
+	ac = malloc(sizeof(*ac), M_TEMP, M_WAITOK | M_ZERO);
+	ac->type = type;
+	*privp = ac;
+	return (0);
+}
+
+static void
+darwin_pvgpu_accel_close(void *priv)
+{
+
+	free(priv, M_TEMP);
+}
+
+static int
+darwin_pvgpu_accel_method(void *priv, struct iokit_call *c)
+{
+	struct darwin_pvgpu_accel_conn *ac = priv;
+	uint8_t *out;
+
+	switch (c->selector) {
+	case PVGPU_UC_DEVICE_INFO:
+		if (c->struct_out_size < PVGPU_DEVINFO_SIZE +
+		    PVGPU_FEATURES_SIZE)
+			break;
+		out = c->struct_out;
+		memset(out, 0, c->struct_out_size);
+		*(uint32_t *)(out + PVGPU_DEVINFO_SHADER_MAJOR) = 3;
+		*(uint32_t *)(out + PVGPU_DEVINFO_SHADER_MINOR) = 2;
+		out[PVGPU_DEVINFO_SIZE + 0] = 1;	/* features: valid */
+		c->struct_out_size = PVGPU_DEVINFO_SIZE + PVGPU_FEATURES_SIZE;
+		c->scalar_out_cnt = 0;
+		return (0);
+	}
+	return (darwin_iokit_stub_method(&darwin_pvgpu_accel, ac->type, c));
+}
+
+static const struct iokit_uc_ops darwin_pvgpu_accel_ops = {
+	.open = darwin_pvgpu_accel_open,
+	.close = darwin_pvgpu_accel_close,
+	.method = darwin_pvgpu_accel_method,
+};
+
 static const struct iokit_uc_ops darwin_pvgpu_fb_ops = {
 	.open = darwin_pvgpu_fb_open,
 	.close = darwin_pvgpu_fb_close,
@@ -316,7 +394,8 @@ darwin_pvgpu_init(struct iokit_object *pe)
 	    iokit_value_string("AppleParavirtDevice"));
 	iokit_entry_set_property(gpu, "DisplayPortCount",
 	    iokit_value_number(1, 32));
-	darwin_iokit_stub_userclient(gpu, &darwin_pvgpu_accel);
+	iokit_entry_set_userclient(gpu, darwin_pvgpu_accel.cls,
+	    &darwin_pvgpu_accel_ops, NULL);
 	iokit_entry_attach(gpu, dev, IOKIT_PLANE_SERVICE);
 
 	fb = iokit_entry_create(ENTRY_CLASSES("AppleParavirtFramebuffer\0"
