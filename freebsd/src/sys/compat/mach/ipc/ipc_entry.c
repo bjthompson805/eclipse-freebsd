@@ -146,16 +146,22 @@ __FBSDID("$FreeBSD$");
 #include <sys/eventhandler.h>
 #include <sys/counter.h>
 #include <sys/imgact.h>
+#include <sys/kdb.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
+#include <sys/mutex.h>
 #include <sys/proc.h>
 #include <sys/rwlock.h>
+#include <sys/stack.h>
 #include <sys/sysctl.h>
 #include <sys/sysent.h>
 #include <sys/time.h>
 #include <sys/syslog.h>
 #include <sys/limits.h>
+
+#include <vm/vm.h>
+#include <machine/vmparam.h>
 
 #include <sys/mach/mach_types.h>
 #include <sys/mach/kern_return.h>
@@ -175,6 +181,130 @@ __FBSDID("$FreeBSD$");
 #include <sys/mach/task.h>
 #include <sys/mach/thread.h>
 #include <sys/mach/ipc_tt.h>
+
+/*
+ * Freed entries wait here before their memory goes back to malloc(9), each
+ * with a record of who freed it (name, bits, the reverse-hash bucket it
+ * thought it was in, process, kernel stack).  Three panics in
+ * ipc_right_reverse (2026-12-13 19:49, 2026-12-14 09:38 and one before) were
+ * a reverse-hash chain leading into an entry that had been freed and its
+ * memory reused (the last one followed a link made of string bytes).  With
+ * the quarantine such a chain meets an entry marked FREE, ipc_entry_check
+ * reports it with the record, and the walk stops there.  Entries freed
+ * before the last IE_QUARANTINE frees are already back in malloc; a chain
+ * to one of those is still caught by its magic, without a record.
+ */
+#define	IE_QUARANTINE	16384
+#define	IE_FREE_PCS	10
+
+struct ipc_entry_freed {
+	ipc_entry_t	entry;
+	ipc_space_t	space;
+	mach_port_name_t name;
+	ipc_entry_bits_t bits;
+	mach_port_index_t index;	/* ie_index as it was freed */
+	pid_t		pid;
+	int		ticks;
+	int		depth;
+	char		comm[MAXCOMLEN + 1];
+	vm_offset_t	pcs[IE_FREE_PCS];
+};
+
+static struct ipc_entry_freed *ipc_entry_freed_ring;
+static u_int ipc_entry_freed_next;
+static struct mtx ipc_entry_freed_mtx;
+MTX_SYSINIT(ipc_entry_freed, &ipc_entry_freed_mtx, "mach entry quarantine",
+    MTX_DEF);
+static COUNTER_U64_DEFINE_EARLY(ipc_entry_stale_links);
+SYSCTL_DECL(_mach);
+SYSCTL_COUNTER_U64(_mach, OID_AUTO, ipc_entry_stale_links, CTLFLAG_RD,
+    &ipc_entry_stale_links,
+    "Reverse-hash walks that met a freed entry (see dmesg)");
+
+/* The one way a published entry is freed (ipc_entry_teardown). */
+static void
+ipc_entry_free(ipc_entry_t entry)
+{
+	struct ipc_entry_freed *f;
+	struct stack st;
+	ipc_entry_t old;
+	int i;
+
+	entry->ie_magic = IE_MAGIC_FREE;
+	entry->ie_link = NULL;
+	entry->ie_object = NULL;
+	if (ipc_entry_freed_ring == NULL) {
+		free(entry, M_MACH_IPC_ENTRY);
+		return;
+	}
+	stack_save(&st);
+	mtx_lock(&ipc_entry_freed_mtx);
+	f = &ipc_entry_freed_ring[ipc_entry_freed_next];
+	ipc_entry_freed_next = (ipc_entry_freed_next + 1) % IE_QUARANTINE;
+	old = f->entry;
+	f->entry = entry;
+	f->space = entry->ie_space;
+	f->name = entry->ie_name;
+	f->bits = entry->ie_bits;
+	f->index = entry->ie_index;
+	f->pid = curproc->p_pid;
+	f->ticks = ticks;
+	strlcpy(f->comm, curproc->p_comm, sizeof(f->comm));
+	f->depth = MIN(st.depth, IE_FREE_PCS);
+	for (i = 0; i < f->depth; i++)
+		f->pcs[i] = st.pcs[i];
+	mtx_unlock(&ipc_entry_freed_mtx);
+	if (old != NULL)
+		free(old, M_MACH_IPC_ENTRY);
+}
+
+boolean_t
+ipc_entry_check(ipc_space_t space, mach_port_index_t bucket, ipc_entry_t e,
+    const char *where)
+{
+	static struct timeval last;
+	static int count;
+	struct ipc_entry_freed *f;
+	u_int i, n;
+	uint32_t magic;
+	int j;
+
+	if ((vm_offset_t)e >= VM_MIN_KERNEL_ADDRESS &&
+	    (magic = e->ie_magic) == IE_MAGIC_LIVE)
+		return (TRUE);
+	if ((vm_offset_t)e < VM_MIN_KERNEL_ADDRESS)
+		magic = 0;
+	counter_u64_add(ipc_entry_stale_links, 1);
+	if (!ppsratecheck(&last, &count, 1))
+		return (FALSE);
+	printf("mach: %s: pid %d (%s): space %p reverse-hash bucket %u leads "
+	    "to entry %p, which is not live (magic %#x)\n", where,
+	    curproc->p_pid, curproc->p_comm, space, bucket, e, magic);
+	mtx_lock(&ipc_entry_freed_mtx);
+	f = NULL;
+	for (n = 0; ipc_entry_freed_ring != NULL && n < IE_QUARANTINE; n++) {
+		i = (ipc_entry_freed_next + IE_QUARANTINE - 1 - n) %
+		    IE_QUARANTINE;
+		if (ipc_entry_freed_ring[i].entry == e) {
+			f = &ipc_entry_freed_ring[i];
+			break;
+		}
+	}
+	if (f != NULL) {
+		printf("mach:   freed %d ticks ago (%u frees back) by pid %d "
+		    "(%s): name %#x bits %#x space %p ie_index %#x; pcs",
+		    ticks - f->ticks, n, f->pid, f->comm, f->name, f->bits,
+		    f->space, f->index);
+		for (j = 0; j < f->depth; j++)
+			printf(" %#lx", (u_long)f->pcs[j]);
+		printf("\n");
+	} else
+		printf("mach:   not among the last %d entries freed\n",
+		    IE_QUARANTINE);
+	mtx_unlock(&ipc_entry_freed_mtx);
+	kdb_backtrace();
+	return (FALSE);
+}
 
 static void
 ipc_entry_hash_delete(
@@ -475,7 +605,7 @@ ipc_entry_teardown(ipc_space_t space, ipc_entry_t entry)
 		}
 		entry->ie_object = NULL;
 	}
-	free(entry, M_MACH_IPC_ENTRY);
+	ipc_entry_free(entry);
 }
 
 /*
@@ -566,6 +696,7 @@ ipc_entry_publish(
 	entry->ie_index = UINT_MAX;
 	entry->ie_link = NULL;
 	entry->ie_space = space;
+	entry->ie_magic = IE_MAGIC_LIVE;
 
 	if (pick_gen) {
 		/* Kernel-assigned: the low two generation bits set (m5). */
@@ -1003,6 +1134,9 @@ ipc_entry_sysinit(void *arg __unused)
 	    ipc_entry_exit_hook, NULL, EVENTHANDLER_PRI_ANY);
 	ipc_entry_exec_tag = EVENTHANDLER_REGISTER(process_exec,
 	    ipc_entry_exec_hook, NULL, EVENTHANDLER_PRI_ANY);
+
+	ipc_entry_freed_ring = malloc(IE_QUARANTINE *
+	    sizeof(*ipc_entry_freed_ring), M_MACH_IPC_ENTRY, M_WAITOK | M_ZERO);
 }
 
 SYSINIT(ipc_entry, SI_SUB_KLD, SI_ORDER_ANY, ipc_entry_sysinit, NULL);
@@ -1012,8 +1146,21 @@ static void
 ipc_entry_sysuninit(void *arg __unused)
 {
 
+	struct ipc_entry_freed *ring;
+	u_int i;
+
 	EVENTHANDLER_DEREGISTER(process_exit, ipc_entry_exit_tag);
 	EVENTHANDLER_DEREGISTER(process_exec, ipc_entry_exec_tag);
+
+	mtx_lock(&ipc_entry_freed_mtx);
+	ring = ipc_entry_freed_ring;
+	ipc_entry_freed_ring = NULL;
+	mtx_unlock(&ipc_entry_freed_mtx);
+	if (ring == NULL)
+		return;
+	for (i = 0; i < IE_QUARANTINE; i++)
+		free(ring[i].entry, M_MACH_IPC_ENTRY);
+	free(ring, M_MACH_IPC_ENTRY);
 }
 SYSUNINIT(ipc_entry, SI_SUB_KLD, SI_ORDER_ANY, ipc_entry_sysuninit, NULL);
 

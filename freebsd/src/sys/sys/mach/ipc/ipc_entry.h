@@ -127,9 +127,24 @@ typedef struct ipc_entry {
 		mach_port_index_t table;
 		struct ipc_tree_entry *tree;
 	} hash;
+	uint32_t ie_magic;		/* IE_MAGIC_LIVE from publish to free */
 } *ipc_entry_t;
 
 #define	IE_NULL		((ipc_entry_t) 0)
+
+/*
+ * ie_magic: a published entry is LIVE; a freed one is FREE while it waits
+ * in ipc_entry.c's quarantine.  The reverse hash's walks check it before
+ * following an entry (ipc_entry_check), so a chain that still leads to a
+ * freed entry is reported, with who freed it, instead of being followed
+ * into reused memory (the ipc_right_reverse panics of 2026-12-13/14).
+ */
+#define	IE_MAGIC_LIVE	0x49454e54	/* "IENT" */
+#define	IE_MAGIC_FREE	0x46524545	/* "FREE" */
+
+/* TRUE if e is a live entry; otherwise reports it (no sleeping). */
+boolean_t ipc_entry_check(struct ipc_space *space, mach_port_index_t bucket,
+    ipc_entry_t e, const char *where);
 
 #define	ie_request	index.request
 #define	ie_next		index.next

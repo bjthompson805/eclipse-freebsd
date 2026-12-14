@@ -323,7 +323,12 @@ ipc_space_destroy(
 		if (entry == NULL)
 			continue;
 		while (entry != NULL) {
-			mach_port_type_t type = IE_BITS_TYPE(entry->ie_bits);
+			mach_port_type_t type;
+
+			if (!ipc_entry_check(space, index, entry,
+			    "space destroy"))
+				break;
+			type = IE_BITS_TYPE(entry->ie_bits);
 
 			if (type != MACH_PORT_TYPE_NONE)
 				ipc_right_clean(space, entry->ie_name, entry);

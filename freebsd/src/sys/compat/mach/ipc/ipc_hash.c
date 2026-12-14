@@ -252,7 +252,7 @@ ipc_hash_local_lookup(
 	mach_port_name_t	*namep,
 	ipc_entry_t	*entryp)
 {
-	ipc_entry_t *table, entry;
+	ipc_entry_t *table, *linkp, entry;
 	ipc_entry_num_t size;
 	mach_port_index_t hindex;
 
@@ -270,15 +270,25 @@ ipc_hash_local_lookup(
 		return (FALSE);
 	hindex = IH_LOCAL_HASH(obj, size);
 
-	entry = table[hindex];
-	while (entry != NULL) {
+	linkp = &table[hindex];
+	while ((entry = *linkp) != NULL) {
+		/*
+		 * A freed entry still chained: reported, and the chain cut
+		 * there rather than followed into reused memory.  What
+		 * followed it is no longer found (a later copyout may give
+		 * the port a second name), which beats a panic.
+		 */
+		if (!ipc_entry_check(space, hindex, entry, "reverse lookup")) {
+			*linkp = NULL;
+			return (FALSE);
+		}
 		if (entry->ie_object == obj) {
 			*namep = entry->ie_name;
 			*entryp = entry;
 			return TRUE;
 		}
 
-		entry = entry->ie_link;
+		linkp = &entry->ie_link;
 	}
 
 	return FALSE;
@@ -399,9 +409,20 @@ ipc_hash_local_unlink(
 	}
 	if ((entryp = table[idx]) == entry) {
 		table[idx] = entry->ie_link;
+	} else if (entryp != NULL &&
+	    !ipc_entry_check(space, idx, entryp, "reverse unlink")) {
+		table[idx] = NULL;	/* as in ipc_hash_local_lookup */
 	} else {
-		while (entryp != NULL && entryp->ie_link != entry)
+		while (entryp != NULL && entryp->ie_link != entry) {
+			if (entryp->ie_link != NULL &&
+			    !ipc_entry_check(space, idx, entryp->ie_link,
+			    "reverse unlink")) {
+				entryp->ie_link = NULL;
+				entryp = NULL;
+				break;
+			}
 			entryp = entryp->ie_link;
+		}
 		if (entryp != NULL)
 			entryp->ie_link = entry->ie_link;
 		else
