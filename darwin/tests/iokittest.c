@@ -790,9 +790,10 @@ main(void)
 	nether = ether_interfaces(ifname, sizeof(ifname), mac);
 	/*
 	 * and IOHIDSystem, IOTimeSyncRootService and its three, IORootParent,
-	 * arm-io, gpu, AppleParavirtGPU and its framebuffer, IOSurfaceRoot
+	 * arm-io, gpu, AppleParavirtGPU, its framebuffer and host,
+	 * IOSurfaceRoot
 	 */
-	nservices = 15 + 2 * nether;
+	nservices = 16 + 2 * nether;
 	printf("  %d Ethernet interfaces, %d services\n", nether, nservices);
 	cnt = match1(m, "IOProviderClass", "IOService", NULL, 0);
 	expect(io_service_get_matching_services_bin(main_port, m, cnt, &it) ==

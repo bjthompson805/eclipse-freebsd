@@ -68,6 +68,7 @@ guardtest
 iokittest
 necptest
 witest
+pvgputest
 iokitXtraceMig.c
 *.core
 *.o

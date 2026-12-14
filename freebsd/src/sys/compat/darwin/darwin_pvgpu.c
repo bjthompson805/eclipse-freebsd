@@ -57,7 +57,10 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/lock.h>
+#include <sys/jail.h>
+#include <sys/kernel.h>
 #include <sys/malloc.h>
+#include <sys/mutex.h>
 #include <sys/proc.h>
 #include <sys/rwlock.h>
 #include <sys/sx.h>
@@ -467,6 +470,9 @@ struct pvgpu_cq {
 };
 
 struct darwin_pvgpu_accel_conn {
+	LIST_ENTRY(darwin_pvgpu_accel_conn) link;	/* pvgpu_guests */
+	uint32_t	gid;		/* its ID for the host */
+	pid_t		pid;
 	uint32_t	type;
 	struct vmspace	*vm;		/* the opener's */
 	struct sx	lock;
@@ -480,6 +486,121 @@ struct darwin_pvgpu_accel_conn {
 	vm_offset_t	shared;		/* the client shared region in use */
 	vm_size_t	shared_used;
 };
+
+/*
+ * The host side: AppleParavirtGPUHost, a service under AppleParavirtGPU
+ * whose user client (one at a time, unjailed root only) is the helper
+ * that runs the guests' GPU work, on the Darling side.  Its methods:
+ *
+ *   0	wait: scalar (timeout, ms, at most 1000); struct out (96 bytes)
+ *	{u64 sequence, u32 guest, u32 its pid, u32 queue, u32 notification
+ *	queue, u32 arguments' size, u32 0, the submit's arguments (64)};
+ *	kIOReturnTimeout when none came.
+ *   1	complete: scalars (sequence, status): the guest's blocks are
+ *	posted with that status now.
+ *   2	select: scalars (guest, shared memory ID); scalar out its size:
+ *	what IOConnectMapMemory (type 0) maps next, read-write.
+ *
+ * While a host is attached, trap 0 queues the submission for it instead
+ * of completing it; when the host goes, what it hadn't completed is
+ * completed (status 0), so no guest waits forever.  Without a host,
+ * submissions complete at once.
+ */
+struct pvgpu_submission {
+	TAILQ_ENTRY(pvgpu_submission) link;
+	uint64_t	seq;
+	uint32_t	gid;
+	pid_t		pid;
+	uint32_t	queue;
+	uint32_t	nq;
+	uint32_t	argsize;
+	uint8_t		args[64];
+	uint64_t	blocks[2];
+};
+TAILQ_HEAD(pvgpu_submissions, pvgpu_submission);
+
+#define	PVGPU_HOST_WAIT		0
+#define	PVGPU_HOST_COMPLETE	1
+#define	PVGPU_HOST_SELECT	2
+#define	PVGPU_HOST_RECORD_SIZE	96
+#define	PVGPU_HOST_WAIT_MAX	1000	/* ms */
+
+static struct sx pvgpu_sx;		/* the guest list; before ac->lock */
+static LIST_HEAD(, darwin_pvgpu_accel_conn) pvgpu_guests =
+    LIST_HEAD_INITIALIZER(pvgpu_guests);
+static uint32_t pvgpu_next_gid;
+static struct mtx pvgpu_host_mtx;	/* the rest; a leaf */
+static bool pvgpu_host_attached;
+static uint64_t pvgpu_host_seq;
+static struct pvgpu_submissions pvgpu_pending =
+    TAILQ_HEAD_INITIALIZER(pvgpu_pending);	/* not taken by the host */
+static struct pvgpu_submissions pvgpu_inflight =
+    TAILQ_HEAD_INITIALIZER(pvgpu_inflight);	/* taken, not completed */
+
+static int pvgpu_dq_enqueue(struct pvgpu_shm *m, const void *data,
+    uint32_t len, bool *wakep);
+
+/*
+ * The scheduled and completed blocks (0: none) to ac's notification
+ * queue nq, with status, as IOGPU's 40-byte completions {block, GPU
+ * start, GPU end (mach_absolute_time), u32 status, u64 0}; its port is
+ * woken when the reader may be waiting.  ac->lock held.
+ */
+static int
+pvgpu_post(struct darwin_pvgpu_accel_conn *ac, uint32_t nq,
+    const uint64_t blocks[2], uint32_t status)
+{
+	uint8_t ent[40];
+	struct pvgpu_shm *m;
+	uint64_t now;
+	bool wake = false, w;
+	int i, error = 0;
+
+	sx_assert(&ac->lock, SA_XLOCKED);
+	LIST_FOREACH(m, &ac->shms, link)
+		if (m->dataqueue && m->id == nq)
+			break;
+	if (m == NULL)
+		return (ENOENT);
+	__asm __volatile("isb; mrs %0, cntvct_el0" : "=r" (now));
+	for (i = 0; i < 2 && error == 0; i++) {
+		if (blocks[i] == 0)
+			continue;
+		memset(ent, 0, sizeof(ent));
+		*(uint64_t *)ent = blocks[i];
+		*(uint64_t *)(ent + 8) = now;
+		*(uint64_t *)(ent + 16) = now;
+		*(uint32_t *)(ent + 24) = status;
+		w = false;
+		error = pvgpu_dq_enqueue(m, ent, sizeof(ent), &w);
+		wake |= w;
+	}
+	if (wake)
+		(void)iokit_port_notify(m->port, 0);
+	if (error != 0)
+		printf("darwin: AppleParavirtGPU: pid %d: notification queue "
+		    "%u: %d\n", ac->pid, nq, error);
+	return (error);
+}
+
+/* A submission done (by the host, or because it went): post its blocks. */
+static void
+pvgpu_finish(struct pvgpu_submission *s, uint32_t status)
+{
+	struct darwin_pvgpu_accel_conn *ac;
+
+	sx_slock(&pvgpu_sx);
+	LIST_FOREACH(ac, &pvgpu_guests, link)
+		if (ac->gid == s->gid)
+			break;
+	if (ac != NULL) {
+		sx_xlock(&ac->lock);
+		(void)pvgpu_post(ac, s->nq, s->blocks, status);
+		sx_xunlock(&ac->lock);
+	}
+	sx_sunlock(&pvgpu_sx);
+	free(s, M_TEMP);
+}
 
 static struct pvgpu_shm *
 pvgpu_shm_alloc(vm_size_t size)
@@ -575,9 +696,14 @@ darwin_pvgpu_accel_open(void *arg __unused, uint32_t type, struct proc *p,
 	ac = malloc(sizeof(*ac), M_TEMP, M_WAITOK | M_ZERO);
 	ac->type = type;
 	ac->vm = p->p_vmspace;
+	ac->pid = p->p_pid;
 	sx_init(&ac->lock, "darwin pvgpu conn");
 	LIST_INIT(&ac->shms);
 	LIST_INIT(&ac->cqs);
+	sx_xlock(&pvgpu_sx);
+	ac->gid = ++pvgpu_next_gid;
+	LIST_INSERT_HEAD(&pvgpu_guests, ac, link);
+	sx_xunlock(&pvgpu_sx);
 	*privp = ac;
 	return (0);
 }
@@ -586,8 +712,31 @@ static void
 darwin_pvgpu_accel_close(void *priv)
 {
 	struct darwin_pvgpu_accel_conn *ac = priv;
+	struct pvgpu_submissions gone = TAILQ_HEAD_INITIALIZER(gone);
+	struct pvgpu_submission *s, *ns;
 	struct pvgpu_shm *m;
 	struct pvgpu_cq *q;
+
+	sx_xlock(&pvgpu_sx);
+	LIST_REMOVE(ac, link);
+	sx_xunlock(&pvgpu_sx);
+	/* its submissions go unanswered: there is no one to answer */
+	mtx_lock(&pvgpu_host_mtx);
+	TAILQ_FOREACH_SAFE(s, &pvgpu_pending, link, ns)
+		if (s->gid == ac->gid) {
+			TAILQ_REMOVE(&pvgpu_pending, s, link);
+			TAILQ_INSERT_TAIL(&gone, s, link);
+		}
+	TAILQ_FOREACH_SAFE(s, &pvgpu_inflight, link, ns)
+		if (s->gid == ac->gid) {
+			TAILQ_REMOVE(&pvgpu_inflight, s, link);
+			TAILQ_INSERT_TAIL(&gone, s, link);
+		}
+	mtx_unlock(&pvgpu_host_mtx);
+	while ((s = TAILQ_FIRST(&gone)) != NULL) {
+		TAILQ_REMOVE(&gone, s, link);
+		free(s, M_TEMP);
+	}
 
 	if (ac->dirty != NULL)
 		pvgpu_shm_free(ac->dirty);
@@ -860,51 +1009,50 @@ darwin_pvgpu_accel_notify_port(void *priv, uint32_t type __unused,
 static int
 darwin_pvgpu_submit(struct darwin_pvgpu_accel_conn *ac, const uint64_t *args)
 {
-	uint8_t sub[PVGPU_SUBMIT_MAX], ent[PVGPU_COMPLETION_SIZE];
-	struct pvgpu_shm *m = NULL;
+	uint8_t sub[PVGPU_SUBMIT_MAX];
+	struct pvgpu_submission *s;
 	struct pvgpu_cq *q;
-	uint64_t blocks[2], now;
-	uint32_t stamp;
-	bool wake = false;
-	int i, error = 0;
+	uint64_t blocks[2];
+	uint32_t stamp, nq;
 
 	if (args[1] < PVGPU_SUBMIT_COMPLETED + 8 || args[1] > PVGPU_SUBMIT_MAX ||
 	    copyin((void *)(uintptr_t)args[2], sub, args[1]) != 0)
 		return (0xe00002c2);		/* kIOReturnBadArgument */
 	blocks[0] = *(uint64_t *)(sub + PVGPU_SUBMIT_SCHEDULED);
 	blocks[1] = *(uint64_t *)(sub + PVGPU_SUBMIT_COMPLETED);
-	__asm __volatile("isb; mrs %0, cntvct_el0" : "=r" (now));
+	s = malloc(sizeof(*s), M_TEMP, M_WAITOK | M_ZERO);
 	sx_xlock(&ac->lock);
 	LIST_FOREACH(q, &ac->cqs, link)
 		if (q->id == args[0])
 			break;
-	if (q != NULL)
-		LIST_FOREACH(m, &ac->shms, link)
-			if (m->dataqueue && m->id == q->nq)
-				break;
-	if (m == NULL) {
+	if (q == NULL || q->nq == 0) {
 		sx_xunlock(&ac->lock);
+		free(s, M_TEMP);
 		return (0xe00002c2);
 	}
-	for (i = 0; i < 2 && error == 0; i++) {
-		bool w = false;
-
-		if (blocks[i] == 0)
-			continue;
-		memset(ent, 0, sizeof(ent));
-		*(uint64_t *)ent = blocks[i];
-		*(uint64_t *)(ent + 8) = now;
-		*(uint64_t *)(ent + 16) = now;
-		error = pvgpu_dq_enqueue(m, ent, sizeof(ent), &w);
-		wake |= w;
-	}
+	nq = q->nq;
 	stamp = ++ac->submits;
-	if (wake)
-		(void)iokit_port_notify(m->port, 0);
+	/* a host runs it, or it completes now */
+	mtx_lock(&pvgpu_host_mtx);
+	if (pvgpu_host_attached) {
+		s->seq = ++pvgpu_host_seq;
+		s->gid = ac->gid;
+		s->pid = ac->pid;
+		s->queue = (uint32_t)args[0];
+		s->nq = nq;
+		s->argsize = (uint32_t)args[1];
+		memcpy(s->args, sub, args[1]);
+		memcpy(s->blocks, blocks, sizeof(blocks));
+		TAILQ_INSERT_TAIL(&pvgpu_pending, s, link);
+		wakeup(&pvgpu_pending);
+		s = NULL;
+	}
+	mtx_unlock(&pvgpu_host_mtx);
+	if (s != NULL) {
+		(void)pvgpu_post(ac, nq, blocks, 0);
+		free(s, M_TEMP);
+	}
 	sx_xunlock(&ac->lock);
-	if (error != 0)
-		printf("darwin: AppleParavirtGPU: pid %d: notification queue "
-		    "%u full\n", curproc->p_pid, m->id);
 	if (args[3] != 0)
 		(void)copyout(&stamp, (void *)(uintptr_t)args[3],
 		    sizeof(stamp));
@@ -1085,6 +1233,192 @@ static const struct iokit_uc_ops darwin_pvgpu_fb_ops = {
 	.method = darwin_pvgpu_fb_method,
 };
 
+/* ---- AppleParavirtGPUHost: see "The host side" above ---- */
+
+struct pvgpu_host_conn {
+	vm_object_t	sel;		/* method 2's choice, referenced */
+	vm_size_t	sel_size;
+};
+
+static int
+pvgpu_host_open(void *arg __unused, uint32_t type, struct proc *p,
+    void **privp)
+{
+	struct pvgpu_host_conn *hc;
+
+	if (type != 0)
+		return (0xe00002c2);		/* kIOReturnBadArgument */
+	if (p->p_ucred->cr_uid != 0 || jailed(p->p_ucred))
+		return (0xe00002c1);		/* kIOReturnNotPrivileged */
+	hc = malloc(sizeof(*hc), M_TEMP, M_WAITOK | M_ZERO);
+	mtx_lock(&pvgpu_host_mtx);
+	if (pvgpu_host_attached) {
+		mtx_unlock(&pvgpu_host_mtx);
+		free(hc, M_TEMP);
+		return (0xe00002c5);		/* kIOReturnExclusiveAccess */
+	}
+	pvgpu_host_attached = true;
+	mtx_unlock(&pvgpu_host_mtx);
+	*privp = hc;
+	return (0);
+}
+
+/* The host went: what it hadn't completed completes now (status 0). */
+static void
+pvgpu_host_close(void *priv)
+{
+	struct pvgpu_host_conn *hc = priv;
+	struct pvgpu_submissions left = TAILQ_HEAD_INITIALIZER(left);
+	struct pvgpu_submission *s;
+
+	mtx_lock(&pvgpu_host_mtx);
+	pvgpu_host_attached = false;
+	TAILQ_CONCAT(&left, &pvgpu_inflight, link);
+	TAILQ_CONCAT(&left, &pvgpu_pending, link);
+	mtx_unlock(&pvgpu_host_mtx);
+	while ((s = TAILQ_FIRST(&left)) != NULL) {
+		TAILQ_REMOVE(&left, s, link);
+		pvgpu_finish(s, 0);
+	}
+	if (hc->sel != NULL)
+		vm_object_deallocate(hc->sel);
+	free(hc, M_TEMP);
+}
+
+static int
+pvgpu_host_wait(struct iokit_call *c)
+{
+	struct pvgpu_submission *s;
+	uint8_t *out;
+	int timo, error = 0;
+
+	if (c->scalar_in_cnt < 1 ||
+	    c->struct_out_size < PVGPU_HOST_RECORD_SIZE)
+		return (0xe00002c2);
+	timo = MAX(1, MIN(c->scalar_in[0], PVGPU_HOST_WAIT_MAX) * hz / 1000);
+	mtx_lock(&pvgpu_host_mtx);
+	while ((s = TAILQ_FIRST(&pvgpu_pending)) == NULL && error == 0)
+		error = msleep(&pvgpu_pending, &pvgpu_host_mtx, PCATCH,
+		    "pvgpuw", timo);
+	if (s != NULL) {
+		TAILQ_REMOVE(&pvgpu_pending, s, link);
+		TAILQ_INSERT_TAIL(&pvgpu_inflight, s, link);
+	}
+	mtx_unlock(&pvgpu_host_mtx);
+	if (s == NULL)
+		return (error == EWOULDBLOCK ? 0xe00002d6 :	/* Timeout */
+		    0xe00002eb);			/* kIOReturnAborted */
+	out = c->struct_out;
+	memset(out, 0, PVGPU_HOST_RECORD_SIZE);
+	*(uint64_t *)out = s->seq;
+	*(uint32_t *)(out + 8) = s->gid;
+	*(uint32_t *)(out + 12) = s->pid;
+	*(uint32_t *)(out + 16) = s->queue;
+	*(uint32_t *)(out + 20) = s->nq;
+	*(uint32_t *)(out + 24) = s->argsize;
+	memcpy(out + 32, s->args, sizeof(s->args));
+	c->struct_out_size = PVGPU_HOST_RECORD_SIZE;
+	c->scalar_out_cnt = 0;
+	return (0);
+}
+
+static int
+pvgpu_host_complete(struct iokit_call *c)
+{
+	struct pvgpu_submission *s;
+
+	if (c->scalar_in_cnt < 2)
+		return (0xe00002c2);
+	mtx_lock(&pvgpu_host_mtx);
+	TAILQ_FOREACH(s, &pvgpu_inflight, link)
+		if (s->seq == c->scalar_in[0])
+			break;
+	if (s != NULL)
+		TAILQ_REMOVE(&pvgpu_inflight, s, link);
+	mtx_unlock(&pvgpu_host_mtx);
+	if (s == NULL)
+		return (0xe00002f0);		/* kIOReturnNotFound */
+	pvgpu_finish(s, (uint32_t)c->scalar_in[1]);
+	c->scalar_out_cnt = 0;
+	c->struct_out_size = 0;
+	return (0);
+}
+
+static int
+pvgpu_host_select(struct pvgpu_host_conn *hc, struct iokit_call *c)
+{
+	struct darwin_pvgpu_accel_conn *ac;
+	struct pvgpu_shm *m = NULL;
+	vm_object_t obj = NULL;
+	vm_size_t size = 0;
+
+	if (c->scalar_in_cnt < 2 || c->scalar_out_cnt < 1)
+		return (0xe00002c2);
+	sx_slock(&pvgpu_sx);
+	LIST_FOREACH(ac, &pvgpu_guests, link)
+		if (ac->gid == c->scalar_in[0])
+			break;
+	if (ac != NULL) {
+		sx_slock(&ac->lock);
+		LIST_FOREACH(m, &ac->shms, link)
+			if (m->id == c->scalar_in[1])
+				break;
+		if (m != NULL) {
+			obj = m->obj;
+			size = m->size;
+			vm_object_reference(obj);
+		}
+		sx_sunlock(&ac->lock);
+	}
+	sx_sunlock(&pvgpu_sx);
+	if (obj == NULL)
+		return (0xe00002f0);		/* kIOReturnNotFound */
+	if (hc->sel != NULL)
+		vm_object_deallocate(hc->sel);
+	hc->sel = obj;
+	hc->sel_size = size;
+	c->scalar_out[0] = size;
+	c->scalar_out_cnt = 1;
+	c->struct_out_size = 0;
+	return (0);
+}
+
+static int
+pvgpu_host_method(void *priv, struct iokit_call *c)
+{
+
+	switch (c->selector) {
+	case PVGPU_HOST_WAIT:
+		return (pvgpu_host_wait(c));
+	case PVGPU_HOST_COMPLETE:
+		return (pvgpu_host_complete(c));
+	case PVGPU_HOST_SELECT:
+		return (pvgpu_host_select(priv, c));
+	}
+	return (0xe00002c7);			/* kIOReturnUnsupported */
+}
+
+static int
+pvgpu_host_memory(void *priv, uint32_t type, struct vm_object **objp,
+    uint64_t *sizep, int *protp __unused)
+{
+	struct pvgpu_host_conn *hc = priv;
+
+	if (type != 0 || hc->sel == NULL)
+		return (0xe00002c2);
+	vm_object_reference(hc->sel);
+	*objp = hc->sel;
+	*sizep = hc->sel_size;
+	return (0);
+}
+
+static const struct iokit_uc_ops pvgpu_host_ops = {
+	.open = pvgpu_host_open,
+	.close = pvgpu_host_close,
+	.method = pvgpu_host_method,
+	.memory = pvgpu_host_memory,
+};
+
 static void
 prop_cdata(struct iokit_object *e, const char *key, const char *s, size_t len)
 {
@@ -1098,7 +1432,7 @@ prop_cdata(struct iokit_object *e, const char *key, const char *s, size_t len)
 void
 darwin_pvgpu_init(struct iokit_object *pe)
 {
-	struct iokit_object *armio, *dev, *gpu, *fb;
+	struct iokit_object *armio, *dev, *gpu, *fb, *host;
 
 	armio = iokit_entry_create(ENTRY_CLASSES("AppleARMIO"), "arm-io");
 	PROP_CDATA(armio, "name", "arm-io");
@@ -1147,12 +1481,23 @@ darwin_pvgpu_init(struct iokit_object *pe)
 	iokit_entry_set_userclient(fb, darwin_pvgpu_fb.cls,
 	    &darwin_pvgpu_fb_ops, NULL);
 	iokit_entry_attach(fb, gpu, IOKIT_PLANE_SERVICE);
+
+	sx_init(&pvgpu_sx, "darwin pvgpu guests");
+	mtx_init(&pvgpu_host_mtx, "darwin pvgpu host", NULL, MTX_DEF);
+	host = iokit_entry_create(ENTRY_CLASSES("AppleParavirtGPUHost"),
+	    "AppleParavirtGPUHost");
+	iokit_entry_set_userclient(host, "AppleParavirtGPUHostUserClient",
+	    &pvgpu_host_ops, NULL);
+	iokit_entry_attach(host, gpu, IOKIT_PLANE_SERVICE);
 }
 
-/* After iokit_registry_reset: the framebuffer's surface goes. */
+/* After iokit_registry_reset (every connection closed): the rest goes. */
 void
 darwin_pvgpu_fini(void)
 {
+
+	sx_destroy(&pvgpu_sx);
+	mtx_destroy(&pvgpu_host_mtx);
 
 	if (darwin_pvgpu_surface != NULL) {
 		darwin_iosurface_release(darwin_pvgpu_surface);
