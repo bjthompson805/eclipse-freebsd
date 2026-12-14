@@ -3,8 +3,9 @@
  * (dyld's policy check) and Sandbox's call 2, the check behind
  * sandbox_check() and rootless_check_trusted_fd(): a process without a
  * sandbox profile on a Mac with System Integrity Protection, so everything
- * is allowed but writing to a protected file.  The argument blocks are
- * those macOS 27's dyld and libsystem_sandbox build.
+ * is allowed but writing to a protected file.  Sandbox extensions (5
+ * issue, 6 consume, 7 release) work and grant nothing.  The argument
+ * blocks are those macOS 27's dyld and libsystem_sandbox build.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -152,6 +153,54 @@ main(void)
 		errno = 0;
 		expect(__mac_syscall("Sandbox", 1, b) == -1 && errno == EINVAL,
 		    "Sandbox 1 without a name: EINVAL");
+	}
+	{
+		/* extensions: issue (5), consume (6), release (7) */
+		char tok[16368];
+		uint64_t is[7] = { (uintptr_t)"com.apple.app-sandbox.read", 0,
+		    (uintptr_t)"/private/tmp/x", 0, (uintptr_t)tok, 0, 0 };
+		int64_t h1 = 0, h2 = 0;
+		uint64_t cs[3] = { (uintptr_t)tok, 0, (uintptr_t)&h1 };
+		uint64_t rel[3] = { 0, 0, 0 };
+		size_t n;
+
+		memset(tok, 'z', sizeof(tok));
+		n = strnlen(tok, sizeof(tok));
+		expect(__mac_syscall("Sandbox", 5, is) == 0 &&
+		    (n = strlen(tok)) > 64 && tok[64] == ';' &&
+		    strstr(tok, ";com.apple.app-sandbox.read;") != NULL &&
+		    strcmp(tok + n - 15, ";/private/tmp/x") == 0,
+		    "Sandbox 5 issues a token (xnu's form, class, path)");
+		cs[1] = n + 1;
+		expect(__mac_syscall("Sandbox", 6, cs) == 0 && h1 > 0,
+		    "Sandbox 6 consumes it: a handle");
+		cs[2] = (uintptr_t)&h2;
+		expect(__mac_syscall("Sandbox", 6, cs) == 0 && h2 > 0 &&
+		    h2 != h1, "consumed again: another handle");
+		rel[0] = (uint64_t)h1;
+		expect(__mac_syscall("Sandbox", 7, rel) == 0,
+		    "Sandbox 7 releases it");
+		is[2] = 0;
+		expect(__mac_syscall("Sandbox", 5, is) == -1 && errno == EINVAL,
+		    "an extension without a value: EINVAL");
+	}
+	{
+		/* Quarantine 84/85: no process is quarantined (ENOATTR, 93) */
+		char id[257], meta[65], trk[64];
+		uint64_t q[8] = { 0, (uintptr_t)id, 0, (uintptr_t)meta, 0,
+		    (uintptr_t)trk, 0, 0 };
+
+		errno = 0;
+		expect(__mac_syscall("Quarantine", 84, q) == -1 && errno == 93,
+		    "Quarantine 84 (self): ENOATTR, not quarantined");
+		q[7] = (uint64_t)getpid();
+		errno = 0;
+		expect(__mac_syscall("Quarantine", 85, q) == -1 && errno == 93,
+		    "Quarantine 85 (by pid): ENOATTR");
+		q[7] = 999999;
+		errno = 0;
+		expect(__mac_syscall("Quarantine", 85, q) == -1 &&
+		    errno == ESRCH, "Quarantine 85, no such process: ESRCH");
 	}
 	errno = 0;
 	expect(__mac_syscall("Sandbox", 99, amfi) == -1 && errno == 103,

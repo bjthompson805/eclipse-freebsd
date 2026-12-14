@@ -915,6 +915,11 @@ darwin_csops_audittoken(struct thread *td, void *argp)
  * can't know the list, so every name is built in, and applying one is
  * accepted and not enforced, as call 0 is.
  *
+ * Calls 5, 6 and 7 issue, consume and release extensions (tokens one
+ * process hands another to widen its sandbox): issued in xnu's token
+ * form, consumed with a new handle, released; nothing is enforced, as for
+ * profiles.  nsurlsessiond exits when it can't issue one for its client.
+ *
  * Calls 261 and 264 are rootless_mkdir_nounlink()'s ("rootless_mkdir_
  * protected"): 261 protects a new directory, 264 checks it is protected;
  * arg points at { descriptor; storage class name or ""; }.  dirhelper makes
@@ -930,9 +935,10 @@ darwin_csops_audittoken(struct thread *td, void *argp)
  * a com.apple.quarantine attribute on a Mac.  Here the request is checked
  * (the process exists; another's needs root) and accepted with nothing
  * tagged (my choice, as for Sandbox profiles: cfprefsd exits -2 when
- * the call fails, libquarantine's answer to ENOPOLICY).  The other calls
- * (80-83 files, 180-187 responsibility) stay ENOPOLICY, which their
- * callers so far have taken.
+ * the call fails, libquarantine's answer to ENOPOLICY).  Calls 84 and 85
+ * (a process's quarantine information) answer ENOATTR, not quarantined.
+ * The other calls (80-83 files, 180-187 responsibility) stay ENOPOLICY,
+ * which their callers so far have taken.
  *
  * Any other policy or call: ENOPOLICY, xnu's answer when no policy of that
  * name is registered (mac_base.c); logged with compat.darwin.debug.
@@ -943,11 +949,16 @@ darwin_csops_audittoken(struct thread *td, void *argp)
 #define	SANDBOX_APPLY			0
 #define	SANDBOX_APPLY_BUILTIN		1
 #define	SANDBOX_CHECK			2
+#define	SANDBOX_EXT_ISSUE		5
+#define	SANDBOX_EXT_CONSUME		6
+#define	SANDBOX_EXT_RELEASE		7
 #define	SANDBOX_BUILTIN_QUERY		22
 #define	SANDBOX_ROOTLESS_PROTECT_DIR	261
 #define	SANDBOX_ROOTLESS_CHECK_DIR	264
 #define	SANDBOX_FILTER_VNODE		0xf0	/* a descriptor or a path */
 #define	SANDBOX_PROFILE_MAX		(64 * 1024 * 1024)
+#define	QTN_PROC_GET_SELF		84
+#define	QTN_PROC_GET_PID		85
 #define	QTN_PROC_APPLY			87
 
 /*
@@ -1067,6 +1078,78 @@ darwin_sandbox_builtin(struct thread *td, int call, void *uarg)
 	return (0);
 }
 
+/*
+ * __mac_syscall("Sandbox", 5, arg): issue an extension token.  arg points
+ * at { class; type (0 file, then mach, iokit, generic, ...); value (a path,
+ * a service name, ...); flags; out, the caller's buffer (libsandbox's is
+ * 16368 bytes); pid; a word }, read from macOS 27's libsystem_sandbox
+ * (sandbox_extension_issue_*).  The token, NUL-terminated in out, has
+ * xnu's form (semicolon-separated: an HMAC, flags, the class with its
+ * length, the file's device and inode, the type, the value), here with
+ * a random HMAC and no file identity: nothing checks it, as nothing
+ * enforces a profile.
+ */
+static int
+darwin_sandbox_ext_issue(struct thread *td __unused, void *uarg)
+{
+	uint64_t a[7];
+	uint8_t mac[32];
+	char class[128], *value, *tok, *p;
+	size_t len;
+	int error, i;
+
+	if ((error = copyin(uarg, a, sizeof(a))) != 0)
+		return (error);
+	if (a[0] == 0 || a[2] == 0 || a[4] == 0)
+		return (EINVAL);
+	error = copyinstr((void *)(uintptr_t)a[0], class, sizeof(class), NULL);
+	if (error != 0)
+		return (error == ENAMETOOLONG ? EINVAL : error);
+	value = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
+	tok = malloc(MAXPATHLEN + 256, M_TEMP, M_WAITOK);
+	error = copyinstr((void *)(uintptr_t)a[2], value, MAXPATHLEN, NULL);
+	if (error == 0) {
+		arc4random_buf(mac, sizeof(mac));
+		p = tok;
+		for (i = 0; i < (int)sizeof(mac); i++, p += 2)
+			snprintf(p, 3, "%02x", mac[i]);
+		snprintf(p, MAXPATHLEN + 256 - (p - tok),
+		    ";%02x;00000000;00000000;00000000;%016zx;%s;01;"
+		    "00000000;0000000000000000;%02x;%s",
+		    (u_int)(a[3] & 0xff), strlen(class), class,
+		    (u_int)(a[1] & 0xff), value);
+		len = strlen(tok) + 1;
+		error = copyout(tok, (void *)(uintptr_t)a[4], len);
+	} else if (error == ENAMETOOLONG)
+		error = EINVAL;
+	free(tok, M_TEMP);
+	free(value, M_TEMP);
+	return (error);
+}
+
+/*
+ * __mac_syscall("Sandbox", 6, arg): consume a token: arg points at
+ * { token; its length + 1; int64_t *handle }; a new handle comes back.
+ * Call 7 releases { handle }.  Nothing is granted or taken away (no
+ * profile is enforced); the handles only need to be distinct and
+ * positive, as xnu's.
+ */
+static int
+darwin_sandbox_ext_consume(struct thread *td __unused, void *uarg)
+{
+	static uint64_t next_handle;
+	uint64_t a[3];
+	int64_t handle;
+	int error;
+
+	if ((error = copyin(uarg, a, sizeof(a))) != 0)
+		return (error);
+	if (a[0] == 0 || a[1] == 0 || a[2] == 0)
+		return (EINVAL);
+	handle = (int64_t)atomic_fetchadd_64(&next_handle, 1) + 1;
+	return (copyout(&handle, (void *)(uintptr_t)a[2], sizeof(handle)));
+}
+
 /* __mac_syscall("Sandbox", 261 or 264, arg): see above. */
 static int
 darwin_rootless_dir(struct thread *td, void *uarg)
@@ -1108,6 +1191,35 @@ darwin_qtn_proc_apply(struct thread *td, void *uarg)
 	return (0);
 }
 
+/*
+ * __mac_syscall("Quarantine", 84 or 85, arg): a process's quarantine
+ * information (qtn_proc_init_with_pid(): 84 for the caller, 85 for the
+ * pid in arg, which points at { length out; identifier buffer; length
+ * out; metadata buffer; length out; tracking buffer; flags out; pid }).
+ * No process is quarantined here (call 87 tags nothing), so the answer
+ * is ENOATTR, which libquarantine takes as "not quarantined"; ENOPOLICY
+ * made nsurlsessiond_privileged exit ("Failed to enable quarantine").
+ */
+static int
+darwin_qtn_proc_get(struct thread *td, int call, void *uarg)
+{
+	uint64_t a[8];
+	struct proc *p;
+	pid_t pid;
+	int error;
+
+	if ((error = copyin(uarg, a, sizeof(a))) != 0)
+		return (error);
+	pid = (pid_t)a[7];
+	if (call == QTN_PROC_GET_PID && pid != 0 &&
+	    pid != darwin_apple_pid(td->td_proc)) {
+		if (pget(darwin_apple_pid_in(td, pid), PGET_CANSEE, &p) != 0)
+			return (ESRCH);
+		PROC_UNLOCK(p);
+	}
+	return (ENOATTR);
+}
+
 int
 darwin_mac_syscall(struct thread *td, void *argp)
 {
@@ -1134,11 +1246,20 @@ darwin_mac_syscall(struct thread *td, void *argp)
 	if (strcmp(policy, "Sandbox") == 0 && (call == SANDBOX_APPLY_BUILTIN ||
 	    call == SANDBOX_BUILTIN_QUERY))
 		return (darwin_sandbox_builtin(td, call, (void *)a[2]));
+	if (strcmp(policy, "Sandbox") == 0 && call == SANDBOX_EXT_ISSUE)
+		return (darwin_sandbox_ext_issue(td, (void *)a[2]));
+	if (strcmp(policy, "Sandbox") == 0 && call == SANDBOX_EXT_CONSUME)
+		return (darwin_sandbox_ext_consume(td, (void *)a[2]));
+	if (strcmp(policy, "Sandbox") == 0 && call == SANDBOX_EXT_RELEASE)
+		return (0);
 	if (strcmp(policy, "Sandbox") == 0 && (call ==
 	    SANDBOX_ROOTLESS_PROTECT_DIR || call == SANDBOX_ROOTLESS_CHECK_DIR))
 		return (darwin_rootless_dir(td, (void *)a[2]));
 	if (strcmp(policy, "Quarantine") == 0 && call == QTN_PROC_APPLY)
 		return (darwin_qtn_proc_apply(td, (void *)a[2]));
+	if (strcmp(policy, "Quarantine") == 0 && (call == QTN_PROC_GET_SELF ||
+	    call == QTN_PROC_GET_PID))
+		return (darwin_qtn_proc_get(td, call, (void *)a[2]));
 	DARWIN_DPRINTF("pid %d: __mac_syscall(\"%s\", %d) not supported\n",
 	    td->td_proc->p_pid, policy, call);
 	return (D_ENOPOLICY);
