@@ -51,7 +51,10 @@
 #define EVFILT_DARWINKQ		(-17)	/* kernel-only: a Darwin workqueue or
 					   workloop kqueue's pending events;
 					   registered by darwin.ko */
-#define EVFILT_SYSCOUNT		17
+#define EVFILT_DARWINSOCK	(-18)	/* Darwin's EVFILT_SOCK on a socket
+					   (connected, closed, reset);
+					   registered by darwin.ko */
+#define EVFILT_SYSCOUNT		18
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L
 #define	EV_SET(kevp_, a, b, c, d, e, f) do {	\

@@ -1963,7 +1963,11 @@ findkn:
 	if ((kev->flags & EV_KEEPUDATA) == 0 &&
 	    (kn->kn_flags & EV_UDATA_SPECIFIC) == 0)
 		kn->kn_kevent.udata = kev->udata;
-	if (!fops->f_isfd && fops->f_touch != NULL) {
+	/*
+	 * Any filter with f_touch (FreeBSD's are not on fds; darwin.ko's
+	 * EVFILT_DARWINSOCK is, and records what it delivered there).
+	 */
+	if (fops->f_touch != NULL) {
 		fops->f_touch(kn, kev, EVENT_REGISTER);
 	} else {
 		kn->kn_sfflags = kev->fflags;
@@ -2183,8 +2187,7 @@ kqueue_scan_oneshot_event(struct knote *kn, struct kevent *kevp)
 {
 	struct knlist *knl;
 
-	if (SV_CURPROC_ABI() != SV_ABI_DARWIN || kn->kn_fop->f_isfd ||
-	    kn->kn_fop->f_touch == NULL) {
+	if (SV_CURPROC_ABI() != SV_ABI_DARWIN || kn->kn_fop->f_touch == NULL) {
 		*kevp = kn->kn_kevent;
 		return;
 	}
@@ -2377,8 +2380,7 @@ retry:
 				influx = 1;
 				continue;
 			}
-			touch = (!kn->kn_fop->f_isfd &&
-			    kn->kn_fop->f_touch != NULL);
+			touch = (kn->kn_fop->f_touch != NULL);
 			if (touch)
 				kn->kn_fop->f_touch(kn, kevp, EVENT_PROCESS);
 			else
