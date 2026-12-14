@@ -181,9 +181,6 @@ ipc_entry_hash_delete(
 	ipc_space_t space,
 	ipc_entry_t entry)
 {
-	mach_port_index_t idx;
-	ipc_entry_t entryp;
-
 	/*
 	 * ie_index says whether the entry is in the reverse hash; its type
 	 * doesn't. An entry is put there as a pure send right and may change
@@ -193,7 +190,7 @@ ipc_entry_hash_delete(
 	 * memory (a panic in ipc_right_reverse, 2026-12-13). Such an entry
 	 * should have left the hash when its type changed: logged.
 	 */
-	if ((idx = entry->ie_index) == UINT_MAX)
+	if (entry->ie_index == UINT_MAX)
 		return;
 	if ((entry->ie_bits & (MACH_PORT_TYPE_DEAD_NAME | MACH_PORT_TYPE_SEND)) !=
 	    MACH_PORT_TYPE_SEND) {
@@ -204,30 +201,7 @@ ipc_entry_hash_delete(
 			printf("mach: name %#x (bits %#x) still in the reverse "
 			    "hash as it goes\n", entry->ie_name, entry->ie_bits);
 	}
-	if (space->is_reverse_hash == NULL || space->is_reverse_size == 0)
-		return;
-	if (idx >= space->is_reverse_size)
-		return;
-
-	entryp = space->is_reverse_hash[idx];
-	assert(entryp);
-
-	if (entryp == entry) {
-		space->is_reverse_hash[idx] = entry->ie_link;
-		entry->ie_link = NULL;
-		entry->ie_index = UINT_MAX;
-	} else {
-		while (entryp->ie_link != NULL) {
-			if (entryp->ie_link == entry) {
-				entryp->ie_link = entry->ie_link;
-				entry->ie_link = NULL;
-				entry->ie_index = UINT_MAX;
-				break;
-			}
-			entryp = entryp->ie_link;
-		}
-	}
-	/* assert that it was found */
+	ipc_hash_local_unlink(space, entry);
 	MPASS(entry->ie_index == UINT_MAX);
 }
 

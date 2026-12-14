@@ -116,6 +116,11 @@ extern void ipc_hash_delete(
 	mach_port_name_t		name,
 	ipc_entry_t		entry);
 
+/* Take an entry out of the bucket it is in (ie_index), if it is hashed */
+extern void ipc_hash_local_unlink(
+	ipc_space_t		space,
+	ipc_entry_t		entry);
+
 /* Initialize the reverse hash table implementation */
 extern void ipc_hash_init(void);
 

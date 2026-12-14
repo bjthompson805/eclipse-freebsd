@@ -82,6 +82,10 @@
  *
  *	Entry hash table operations.
  */
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/kdb.h>
+#include <sys/time.h>
 #include <sys/mach/mach_types.h>
 #include <sys/mach/port.h>
 #include <sys/mach/ipc/port.h>
@@ -125,6 +129,7 @@ void ipc_hash_local_delete(
 	ipc_object_t		obj,
 	mach_port_index_t	index,
 	ipc_entry_t		entry);
+
 
 /*
  *	Routine:	ipc_hash_lookup
@@ -314,6 +319,24 @@ ipc_hash_local_insert(
 
 	assert(entry->ie_object == obj);
 
+	/*
+	 * An entry already in the hash would be chained twice: at the head
+	 * here and still behind whatever linked to it, so once freed that
+	 * link would lead lookups into freed memory (the ipc_right_reverse
+	 * panics of 2026-12-13).  Take it out first, and say where from.
+	 */
+	if (entry->ie_index != UINT_MAX) {
+		static struct timeval last;
+		static int count;
+
+		if (ppsratecheck(&last, &count, 1)) {
+			printf("mach: name %#x (bits %#x) put in the reverse hash "
+			    "twice\n", entry->ie_name, entry->ie_bits);
+			kdb_backtrace();
+		}
+		ipc_hash_local_unlink(space, entry);
+	}
+
 	/* the bucket's chain, empty or not: no link left from before */
 	entry->ie_link = table[hindex];
 	table[hindex] = entry;
@@ -335,42 +358,58 @@ ipc_hash_local_delete(
 	mach_port_index_t	index __unused,
 	ipc_entry_t		entry)
 {
-	ipc_entry_t *table, entryp;
-	ipc_entry_num_t size;
-	mach_port_index_t hindex;
 
 	assert(index != MACH_PORT_NAME_NULL);
 	assert(space != IS_NULL);
 	assert(obj != IO_NULL);
-
-	table = space->is_reverse_hash;
-	size = space->is_reverse_size;
-	/*
-	 * Special spaces (ipc_space_create_special) never allocate a table and
-	 * are is_active == FALSE, so nothing should reach here with size 0 --
-	 * but IH_LOCAL_HASH divides by it, so do not rely on that.
-	 */
-	if (table == NULL || size == 0)
-		return;
-	hindex = IH_LOCAL_HASH(obj, size);
-
 	assert(entry->ie_object == obj);
 
-	if ((entryp = table[hindex]) == entry) {
-		table[hindex] = entry->ie_link;
+	/*
+	 * By the bucket it was put in (ie_index), not by obj: an entry whose
+	 * object changed while hashed was looked for in the wrong chain and
+	 * left in its own.  (A special space has no table; ie_index is
+	 * UINT_MAX there.)
+	 */
+	ipc_hash_local_unlink(space, entry);
+}
+
+/*
+ *	Routine:	ipc_hash_local_unlink
+ *	Purpose:
+ *		Takes an entry out of the bucket ie_index says it is in, if it
+ *		is in the hash at all.
+ *	Conditions:
+ *		The space must be write-locked.
+ */
+void
+ipc_hash_local_unlink(
+	ipc_space_t		space,
+	ipc_entry_t		entry)
+{
+	ipc_entry_t *table, entryp;
+	mach_port_index_t idx;
+
+	if ((idx = entry->ie_index) == UINT_MAX)
+		return;
+	table = space->is_reverse_hash;
+	if (table == NULL || idx >= space->is_reverse_size) {
 		entry->ie_link = NULL;
 		entry->ie_index = UINT_MAX;
 		return;
 	}
-	while (entryp->ie_link != NULL) {
-		if (entryp->ie_link == entry) {
+	if ((entryp = table[idx]) == entry) {
+		table[idx] = entry->ie_link;
+	} else {
+		while (entryp != NULL && entryp->ie_link != entry)
+			entryp = entryp->ie_link;
+		if (entryp != NULL)
 			entryp->ie_link = entry->ie_link;
-			entry->ie_link = NULL;
-			entry->ie_index = UINT_MAX;
-			break;
-		}
-		entryp = entryp->ie_link;
+		else
+			printf("mach: name %#x not in its reverse hash "
+			    "bucket %u\n", entry->ie_name, idx);
 	}
+	entry->ie_link = NULL;
+	entry->ie_index = UINT_MAX;
 }
 
 /*
