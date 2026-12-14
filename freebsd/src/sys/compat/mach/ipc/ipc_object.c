@@ -980,6 +980,8 @@ char *ikot_print_array[IKOT_MAX_TYPE] = {
 	"(VOUCHER)          ",	/* 32 */
 	"(NAMED_ENTRY)      ",	/* 33 */
 	"(FILEPORT)         ",	/* 34 */
+	"(IOKIT_OBJECT)     ",	/* 35 */
+	"(IOKIT_CONNECT)    ",	/* 36 */
 };	/* Please keep in sync with kern/ipc_kobject.h	*/
 
 void

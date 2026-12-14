@@ -160,7 +160,9 @@ typedef natural_t ipc_kobject_type_t;
 #define IKOT_VOUCHER		32	/* Mach voucher (mach_voucher.c); xnu-7195's is 37 */
 #define IKOT_NAMED_ENTRY	33	/* named memory entry (mach_memory_entry.c); xnu's is 28 */
 #define IKOT_FILEPORT		34	/* fileport (mach_fileport.c) */
-#define	IKOT_MAX_TYPE		35	/* # of IKOT_ types	*/
+#define IKOT_IOKIT_OBJECT	35	/* IOKit object (iokit.c); xnu's is 30 */
+#define IKOT_IOKIT_CONNECT	36	/* IOKit connection (iokit.c); xnu's is 29 */
+#define	IKOT_MAX_TYPE		37	/* # of IKOT_ types	*/
  /* Please keep ipc/ipc_object.c:ikot_print_array up to date	*/
 
 #define is_ipc_kobject(ikot)	(ikot != IKOT_NONE)

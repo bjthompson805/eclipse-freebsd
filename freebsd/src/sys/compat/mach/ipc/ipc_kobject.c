@@ -191,6 +191,9 @@ mach_msg_size_t mig_reply_size;
 extern const struct thread_act_subsystem thread_act_subsystem;
 /* mach_voucher.c (written by hand from xnu's mach_voucher.defs) */
 extern const struct mach_voucher_subsystem mach_voucher_subsystem;
+/* iokit_server.c (generated from xnu's device.defs) and iokit.c */
+extern const struct is_iokit_subsystem is_iokit_subsystem;
+extern const struct iokit_host_subsystem iokit_host_subsystem;
 #include <sys/mach/mk_timer.h>
 
 #if 0
@@ -220,6 +223,9 @@ rpc_subsystem_t mig_e[] = {
 	(rpc_subsystem_t)&vm_map_subsystem,
 	(rpc_subsystem_t)&thread_act_subsystem,
 	(rpc_subsystem_t)&mach_voucher_subsystem,
+	(rpc_subsystem_t)&is_iokit_subsystem,
+	/* host_get_io_main, the routine mach_host_subsystem skips */
+	(rpc_subsystem_t)&iokit_host_subsystem,
 #if 0
 	(rpc_subsystem_t)&clock_subsystem,
 	(rpc_subsystem_t)&do_bootstrap_subsystem,
@@ -527,6 +533,7 @@ boolean_t	task_id_token_notify(mach_msg_header_t *);	/* mach_task_ident.c */
 boolean_t	ipc_voucher_notify_kobject(mach_msg_header_t *);	/* mach_voucher.c */
 boolean_t	mach_memory_entry_notify(mach_msg_header_t *);	/* mach_memory_entry.c */
 boolean_t	mach_fileport_notify(mach_msg_header_t *);	/* mach_fileport.c */
+boolean_t	iokit_notify(mach_msg_header_t *);	/* iokit.c */
 
 boolean_t
 ipc_kobject_notify(
@@ -571,6 +578,10 @@ ipc_kobject_notify(
 
 		case IKOT_FILEPORT:		/* mach_fileport.c */
 		return mach_fileport_notify(request_header);
+
+		case IKOT_IOKIT_OBJECT:		/* iokit.c */
+		case IKOT_IOKIT_CONNECT:
+		return iokit_notify(request_header);
 
 		default:
                 return FALSE;

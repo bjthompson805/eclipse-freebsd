@@ -22,6 +22,7 @@ SRCS=	clock_server.c compat_stubs.c host_priv_server.c iokit_kextd.c \
 	task_server.c vm_map_server.c thread_act_server.c mach_thread_act.c \
 	exc_user.c mach_exc_user.c mach_exception.c mach_audit.c \
 	mach_task_ident.c mach_voucher.c mach_memory_entry.c mach_fileport.c \
+	iokit.c iokit_server.c iokit_value.c \
 	opt_compat_mach.h vnode_if.h
 
 # As COMPAT_MACH_C in conf/kern.pre.mk; the code isn't -Werror clean.
@@ -40,6 +41,14 @@ EXPORT_SYMS=	mach_darwin_thread_port mach_darwin_port_to_thread \
 		sys_semaphore_signal_trap sys_semaphore_signal_all_trap \
 		sys_semaphore_signal_thread_trap sys_semaphore_wait_trap \
 		sys_semaphore_wait_signal_trap sys_semaphore_timedwait_trap \
-		sys_semaphore_timedwait_signal_trap
+		sys_semaphore_timedwait_signal_trap \
+		iokit_registry_root iokit_entry_create iokit_entry_attach \
+		iokit_entry_set_location iokit_entry_set_plane_name \
+		iokit_entry_set_property iokit_registry_reset \
+		iokit_value_dict iokit_value_array iokit_value_string \
+		iokit_value_symbol iokit_value_data iokit_value_number \
+		iokit_value_bool iokit_value_hold iokit_value_rele \
+		iokit_value_dict_set iokit_value_array_add \
+		iokit_value_dict_get iokit_value_cstr
 
 .include <bsd.kmod.mk>
