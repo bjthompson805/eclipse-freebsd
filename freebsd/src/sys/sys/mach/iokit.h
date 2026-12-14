@@ -96,6 +96,11 @@ void	iokit_entry_set_plane_name(struct iokit_object *e, int plane,
 /* takes the reference on v */
 void	iokit_entry_set_property(struct iokit_object *e, const char *key,
 	    struct iokit_value *v);
+/*
+ * e and everything below it in any plane leave the registry; the caller's
+ * pointers to them are no longer good.
+ */
+void	iokit_entry_detach(struct iokit_object *e);
 /* Drops every entry but the root (darwin.ko's unload). */
 void	iokit_registry_reset(void);
 

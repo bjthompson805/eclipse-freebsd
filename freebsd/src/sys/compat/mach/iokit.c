@@ -11,7 +11,9 @@
  * There are no drivers here.  The registry is a tree of entries that
  * darwin.ko builds when it loads (this Mac's platform expert, IOResources,
  * the power plane's IOPMrootDomain, ...), with libkern-style properties
- * (iokit_value.c), and nothing is ever published or terminated after that.
+ * (iokit_value.c).  Later it only adds and removes network interfaces as
+ * FreeBSD's come and go (iokit_entry_detach), and no notification tells
+ * anyone.
  *
  *  - Objects: registry entries, iterators, notifications and user-client
  *    connections, each with a kernel port (IKOT_IOKIT_OBJECT,
@@ -521,6 +523,51 @@ iokit_entry_set_property(struct iokit_object *e, const char *key,
 	sx_xlock(&iokit_sx);
 	iokit_value_dict_set(e->e.props, key, v);
 	sx_xunlock(&iokit_sx);
+}
+
+/* e leaves its parents and goes on gone, then everything below it does. */
+static void
+iok_entry_unlink(struct iokit_object *e, void *gonep)
+{
+	TAILQ_HEAD(, iokit_object) *gone = gonep;
+	struct iokit_object *c;
+	int p;
+
+	sx_assert(&iokit_sx, SA_XLOCKED);
+	if (!e->e.live || e == iokit_root)
+		return;
+	e->e.live = false;
+	TAILQ_REMOVE(&iokit_entries, e, e.all);
+	TAILQ_INSERT_TAIL(gone, e, e.all);
+	for (p = 0; p < IOKIT_NPLANES; p++)
+		if (e->e.parent[p] != NULL) {
+			TAILQ_REMOVE(&e->e.parent[p]->e.children[p], e,
+			    e.sibling[p]);
+			e->e.parent[p] = NULL;
+		}
+	for (p = 0; p < IOKIT_NPLANES; p++)
+		while ((c = TAILQ_FIRST(&e->e.children[p])) != NULL)
+			iok_entry_unlink(c, gone);
+}
+
+/*
+ * e and the entries below it, in every plane, leave the registry as
+ * iokit_registry_reset's do (xnu's terminate of a service and its
+ * clients); the caller's pointer to e is no longer good.
+ */
+void
+iokit_entry_detach(struct iokit_object *e)
+{
+	TAILQ_HEAD(, iokit_object) gone = TAILQ_HEAD_INITIALIZER(gone);
+	struct iokit_object *n;
+
+	sx_xlock(&iokit_sx);
+	iok_entry_unlink(e, &gone);
+	sx_xunlock(&iokit_sx);
+	TAILQ_FOREACH_SAFE(e, &gone, e.all, n) {
+		iok_port_drop(e);
+		iok_rele(e);
+	}
 }
 
 /*
