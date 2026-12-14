@@ -338,11 +338,13 @@ hidsystem(mach_port_t main_port)
 	NDR_record_t ndr = NDR_record;
 	char m[4096];
 	mach_port_t conn, param;
-	io_object_t hid;
+	io_object_t hid, svc;
 	io_string_t path;
-	mach_msg_type_number_t cnt;
+	mach_msg_type_number_t cnt, ocnt;
 	mach_vm_address_t addr = 0;
 	mach_vm_size_t size = 0;
+	io_buf_ptr_t ool;
+	uint64_t clicktime;
 	kern_return_t kr, result;
 	uint64_t in[2], out[2];
 	uint32_t nout;
@@ -386,6 +388,23 @@ hidsystem(mach_port_t main_port)
 	    nout == 1 && scalar_call(param, 0, in, 1, NULL, NULL) ==
 	    kIOReturnUnsupported,
 	    "the param connection: its methods, not the server's 0-2");
+	/*
+	 * IOHIDGetParameter's path (IOHIDCopyCFTypeParameter): the param
+	 * connection's service, then its HIDParameters; without them it asks
+	 * WindowServer's own HID event system, which deadlocks WindowServer.
+	 */
+	clicktime = 500000000;
+	size = sizeof(m);
+	ool = NULL;
+	ocnt = 0;
+	expect(io_connect_get_service(param, &svc) == KERN_SUCCESS &&
+	    entry_id(svc) == entry_id(hid) &&
+	    io_registry_entry_get_properties_bin_buf(svc, (mach_vm_address_t)m,
+	    &size, &ool, &ocnt) == KERN_SUCCESS && ool == NULL &&
+	    memmem_ok(m, size, "HIDParameters", 14) &&
+	    memmem_ok(m, size, "HIDClickTime", 13) &&
+	    memmem_ok(m, size, (const char *)&clicktime, 8),
+	    "its service has HIDParameters, with HIDClickTime (500 ms)");
 	kr = io_service_open_extended(hid, mach_task_self(), 3, ndr, NULL, 0,
 	    &result, &param);
 	expect(kr == KERN_SUCCESS && result == kIOReturnUnsupported,

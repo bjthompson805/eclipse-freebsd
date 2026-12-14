@@ -296,6 +296,59 @@ static const struct iokit_uc_ops darwin_hid_uc_ops = {
 	.memory = darwin_hid_uc_memory,
 };
 
+static void
+hid_param(struct iokit_value *d, const char *key, uint64_t v, int bits)
+{
+
+	iokit_value_dict_set(d, key, iokit_value_number(v, bits));
+}
+
+/*
+ * The HIDParameters property, as IOHIDSystem::createParameters makes it
+ * (IOHIDFamily-2238; its clickSpaceThresh is never set, so 0, 0).
+ * IOHIDGetParameter (NXClickTime and the like) reads its keys from here
+ * through the param connection's service; only a key missing here and as
+ * a property of its own sends it to the HID event system client instead.
+ * That client's open goes to com.apple.iohideventsystem, which
+ * WindowServer serves itself once its event system is open, and
+ * SkyLight's server setup asks for NXClickTime before that: without these
+ * WindowServer deadlocks on its own service.
+ */
+static struct iokit_value *
+darwin_hid_params(void)
+{
+	struct iokit_value *d, *a;
+
+	d = iokit_value_dict();
+	iokit_value_dict_set(d, "HIDDefaultParameters", iokit_value_bool(true));
+	hid_param(d, "HIDClickTime", 500000000, 64);	/* EV_DCLICKTIME */
+	a = iokit_value_array();
+	iokit_value_array_add(a, iokit_value_number(0, 32));
+	iokit_value_array_add(a, iokit_value_number(0, 32));
+	iokit_value_dict_set(d, "HIDClickSpace", a);
+	hid_param(d, "HIDKeyRepeat", 83333333, 64);	/* EV_DEFAULTKEYREPEAT */
+	hid_param(d, "HIDInitialKeyRepeat", 500000000, 64);
+	/* EV_DEFAULTPOINTERACCELLEVEL, IOFixed */
+	hid_param(d, "HIDPointerAcceleration", 0xb000, 32);
+	hid_param(d, "HIDMouseAcceleration", 0xb000, 32);
+	hid_param(d, "HIDTrackpadAcceleration", 0xb000, 32);
+	/* EV_DEFAULTSCROLLACCELLEVEL */
+	hid_param(d, "HIDScrollAcceleration", 0x5000, 32);
+	hid_param(d, "HIDMouseScrollAcceleration", 0x5000, 32);
+	hid_param(d, "HIDTrackpadScrollAcceleration", 0x5000, 32);
+	/* kIOHIDButtonMode_EnableRightClick */
+	hid_param(d, "HIDPointerButtonMode", 2, 32);
+	hid_param(d, "HIDF12EjectDelay", 250, 32);	/* kEjectF12DelayMS */
+	hid_param(d, "EjectDelay", 0, 32);		/* kEjectKeyDelayMS */
+	hid_param(d, "HIDSlowKeysDelay", 0, 32);
+	hid_param(d, "HIDStickyKeysDisabled", 0, 32);
+	hid_param(d, "HIDStickyKeysOn", 0, 32);
+	hid_param(d, "HIDStickyKeysShiftToggles", 0, 32);
+	hid_param(d, "HIDMouseKeysOptionToggles", 0, 32);
+	hid_param(d, "HIDFKeyMode", 0, 32);
+	return (d);
+}
+
 /* IOHIDSystem under res (IOResources), with its shared memory. */
 void
 darwin_hid_init(struct iokit_object *res)
@@ -327,6 +380,7 @@ darwin_hid_init(struct iokit_object *res)
 	mtx_unlock(&darwin_hid_mtx);
 
 	hid = iokit_entry_create(ENTRY_CLASSES("IOHIDSystem"), "IOHIDSystem");
+	iokit_entry_set_property(hid, "HIDParameters", darwin_hid_params());
 	iokit_entry_set_userclient(hid, "IOHIDUserClient", &darwin_hid_uc_ops,
 	    NULL);
 	iokit_entry_attach(hid, res, IOKIT_PLANE_SERVICE);
