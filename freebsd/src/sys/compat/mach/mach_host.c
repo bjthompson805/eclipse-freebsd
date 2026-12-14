@@ -228,26 +228,83 @@ host_register_well_known_mach_voucher_attr_manager(
 UNSUPPORTED;
 
 /*
- * host_request_notification (nextbsd-userland#93, group 4).
+ * host_request_notification, as xnu's osfmk/kern/host_notify.c: for
+ * HOST_NOTIFY_CALENDAR_CHANGE and HOST_NOTIFY_CALENDAR_SET, every caller's
+ * send-once right is kept on that type's list (a port may be on it more
+ * than once).  When settime() steps the wall clock (settimeofday(2),
+ * clock_settime(2)), the time_set eventhandler (patches/0061) does what
+ * xnu's clock_set_calendar_microtime does: posts host_calendar_changed
+ * (950) to every CHANGE registration and host_calendar_set (951) to every
+ * SET one, emptying both lists; libdispatch registers again on receipt.
+ * The posts use MACH_SEND_ALWAYS on send-once rights, so they never
+ * block, and a dead port just drops the message.
  *
- * HOST_NOTIFY_CALENDAR_CHANGE only, as in XNU.  The caller's send-once
- * right is kept in realhost.calendar_notify, replacing (and releasing)
- * any earlier registration; one slot, not XNU's per-port list.  When
- * settime() steps the wall clock (settimeofday(2), clock_settime(2)) the
- * time_set eventhandler (patches/0061) posts host_calendar_changed,
- * msgid HOST_CALENDAR_CHANGED_REPLYID (950), to that right and clears
- * the slot; libdispatch re-registers on receipt.  The post uses
- * MACH_SEND_ALWAYS on a send-once right, so it never blocks, and a dead
- * port just drops the message.
+ * libdispatch registers HOST_NOTIFY_CALENDAR_SET.  This took only CHANGE
+ * once, and failing a request destroys its send-once right, which sends
+ * the registrant a send-once notification: the Apple root's
+ * UserEventAgent registers again on any message, ~28,000 times a second.
+ *
+ * xnu drops an entry when its port dies (a port request); here, a new
+ * registration first drops the type's entries whose ports are dead, so
+ * a list holds at most the live registrations plus the ones that died
+ * since the last.
  */
+struct host_notify_entry {
+	TAILQ_ENTRY(host_notify_entry) link;
+	ipc_port_t	port;			/* a send-once right */
+};
+TAILQ_HEAD(host_notify_list, host_notify_entry);
+
+static MALLOC_DEFINE(M_MACH_HOST_NOTIFY, "mach host notify",
+    "host_request_notification registrations");
 static struct mtx host_calendar_mtx;
 MTX_SYSINIT(host_calendar, &host_calendar_mtx, "mach host calendar notify",
     MTX_DEF);
+static struct host_notify_list host_notify_queue[HOST_NOTIFY_TYPE_MAX + 1] = {
+	TAILQ_HEAD_INITIALIZER(host_notify_queue[0]),
+	TAILQ_HEAD_INITIALIZER(host_notify_queue[1]),
+};
+static const mach_msg_id_t host_notify_replyid[HOST_NOTIFY_TYPE_MAX + 1] = {
+	HOST_CALENDAR_CHANGED_REPLYID,
+	HOST_CALENDAR_SET_REPLYID,
+};
 
 typedef struct {
 	mach_msg_header_t		hdr;
 	mach_msg_format_0_trailer_t	trailer;
 } host_calendar_changed_msg_t;
+
+/* Moves list's entries whose ports are dead to dead. */
+static void
+host_notify_prune(struct host_notify_list *list, struct host_notify_list *dead)
+{
+	struct host_notify_entry *e, *next;
+	boolean_t active;
+
+	mtx_assert(&host_calendar_mtx, MA_OWNED);
+	TAILQ_FOREACH_SAFE(e, list, link, next) {
+		ip_lock(e->port);
+		active = ip_active(e->port);
+		ip_unlock(e->port);
+		if (!active) {
+			TAILQ_REMOVE(list, e, link);
+			TAILQ_INSERT_TAIL(dead, e, link);
+		}
+	}
+}
+
+/* Releases the entries' rights and frees them. */
+static void
+host_notify_free(struct host_notify_list *list)
+{
+	struct host_notify_entry *e;
+
+	while ((e = TAILQ_FIRST(list)) != NULL) {
+		TAILQ_REMOVE(list, e, link);
+		ipc_port_release_sonce(e->port);
+		free(e, M_MACH_HOST_NOTIFY);
+	}
+}
 
 int
 host_request_notification(
@@ -256,16 +313,17 @@ host_request_notification(
 	mach_port_t notify_port
 )
 {
+	struct host_notify_list dead = TAILQ_HEAD_INITIALIZER(dead);
+	struct host_notify_entry *e;
 	ipc_port_t port = (ipc_port_t)notify_port;
-	ipc_port_t old;
 	boolean_t kernel_port;
 
 	if (host == HOST_NULL)
 		return (KERN_INVALID_ARGUMENT);
-	if (notify_type != HOST_NOTIFY_CALENDAR_CHANGE)
-		return (KERN_INVALID_ARGUMENT);
 	if (!IP_VALID(port))
 		return (KERN_INVALID_CAPABILITY);
+	if (notify_type < 0 || notify_type > HOST_NOTIFY_TYPE_MAX)
+		return (KERN_INVALID_ARGUMENT);
 	/* A kernel-owned port would be dispatched to a kobject server. */
 	ip_lock(port);
 	kernel_port = (port->ip_receiver == ipc_space_kernel);
@@ -274,63 +332,71 @@ host_request_notification(
 		return (KERN_INVALID_CAPABILITY);
 
 	/* Success consumes the send-once right (ipc_kobject_server). */
+	e = malloc(sizeof(*e), M_MACH_HOST_NOTIFY, M_WAITOK);
+	e->port = port;
 	mtx_lock(&host_calendar_mtx);
-	old = realhost.calendar_notify;
-	realhost.calendar_notify = port;
+	host_notify_prune(&host_notify_queue[notify_type], &dead);
+	TAILQ_INSERT_TAIL(&host_notify_queue[notify_type], e, link);
 	mtx_unlock(&host_calendar_mtx);
-
-	if (IP_VALID(old))
-		ipc_port_release_sonce(old);
+	host_notify_free(&dead);
 	return (KERN_SUCCESS);
 }
 
+/* Posts msgh_id to every entry of list, consuming them. */
 static void
-host_notify_calendar_change(void *arg __unused)
+host_notify_all(struct host_notify_list *list, mach_msg_id_t msgh_id)
 {
+	struct host_notify_entry *e;
 	ipc_port_t port;
 	ipc_kmsg_t kmsg;
 	host_calendar_changed_msg_t *m;
 	boolean_t kernel_port;
 
+	while ((e = TAILQ_FIRST(list)) != NULL) {
+		TAILQ_REMOVE(list, e, link);
+		port = e->port;
+		free(e, M_MACH_HOST_NOTIFY);
+
+		ip_lock(port);
+		kernel_port = (port->ip_receiver == ipc_space_kernel);
+		ip_unlock(port);
+		kmsg = IKM_NULL;
+		if (!kernel_port)
+			kmsg = ikm_alloc(sizeof *m);
+		if (kmsg == IKM_NULL) {
+			ipc_port_release_sonce(port);
+			continue;
+		}
+		ikm_init(kmsg, sizeof *m);
+		m = (host_calendar_changed_msg_t *)kmsg->ikm_header;
+
+		m->hdr.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_PORT_SEND_ONCE,
+		    0);
+		m->hdr.msgh_local_port = MACH_PORT_NULL;
+		m->hdr.msgh_remote_port = (mach_port_t)port; /* the send's */
+		m->hdr.msgh_voucher_port = 0;
+		m->hdr.msgh_id = msgh_id;
+		m->hdr.msgh_size = (mach_msg_size_t)
+		    (sizeof(*m) - sizeof(mach_msg_format_0_trailer_t));
+		/* the whole trailer: ipc_mqueue_send_always sets it */
+		ipc_mqueue_send_always(kmsg);
+	}
+}
+
+static void
+host_notify_calendar_change(void *arg __unused)
+{
+	struct host_notify_list lists[HOST_NOTIFY_TYPE_MAX + 1];
+	int i;
+
 	mtx_lock(&host_calendar_mtx);
-	port = realhost.calendar_notify;
-	realhost.calendar_notify = IP_NULL;
+	for (i = 0; i <= HOST_NOTIFY_TYPE_MAX; i++) {
+		TAILQ_INIT(&lists[i]);
+		TAILQ_CONCAT(&lists[i], &host_notify_queue[i], link);
+	}
 	mtx_unlock(&host_calendar_mtx);
-
-	if (!IP_VALID(port))
-		return;
-
-	ip_lock(port);
-	kernel_port = (port->ip_receiver == ipc_space_kernel);
-	ip_unlock(port);
-	if (kernel_port) {
-		ipc_port_release_sonce(port);
-		return;
-	}
-
-	kmsg = ikm_alloc(sizeof *m);
-	if (kmsg == IKM_NULL) {
-		ipc_port_release_sonce(port);
-		return;
-	}
-	ikm_init(kmsg, sizeof *m);
-	m = (host_calendar_changed_msg_t *)kmsg->ikm_header;
-
-	m->hdr.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_PORT_SEND_ONCE, 0);
-	m->hdr.msgh_local_port = MACH_PORT_NULL;
-	m->hdr.msgh_remote_port = (mach_port_t)port;	/* consumed by send */
-	m->hdr.msgh_voucher_port = 0;
-	m->hdr.msgh_id = HOST_CALENDAR_CHANGED_REPLYID;
-	m->hdr.msgh_size = (mach_msg_size_t)
-	    (sizeof(*m) - sizeof(mach_msg_format_0_trailer_t));
-
-	/* A sane minimum trailer, as iokit_kextd.c / ipc_notify.c do. */
-	m->trailer.msgh_seqno = 0;
-	m->trailer.msgh_sender = KERNEL_SECURITY_TOKEN;
-	m->trailer.msgh_trailer_type = MACH_MSG_TRAILER_FORMAT_0;
-	m->trailer.msgh_trailer_size = MACH_MSG_TRAILER_MINIMUM_SIZE;
-
-	ipc_mqueue_send_always(kmsg);
+	for (i = 0; i <= HOST_NOTIFY_TYPE_MAX; i++)
+		host_notify_all(&lists[i], host_notify_replyid[i]);
 }
 
 static eventhandler_tag host_calendar_tag;
@@ -345,12 +411,26 @@ host_calendar_sysinit(void *arg __unused)
 /* After SI_SUB_EVENTHANDLER; same slot as mach_busystate.c. */
 SYSINIT(host_calendar, SI_SUB_KLD, SI_ORDER_ANY, host_calendar_sysinit, NULL);
 
-/* m5: compat/mach is a loadable module (mach.ko) and can be unloaded. */
+/*
+ * m5: compat/mach is a loadable module (mach.ko) and can be unloaded.
+ * The entries go; their ports' references stay (ipc_init.c's
+ * SYSUNINIT, same subsystem and order, may already have destroyed the
+ * port zone; no process has Mach state by now).
+ */
 static void
 host_calendar_sysuninit(void *arg __unused)
 {
+	struct host_notify_entry *e;
+	int i;
 
 	EVENTHANDLER_DEREGISTER(time_set, host_calendar_tag);
+	mtx_lock(&host_calendar_mtx);
+	for (i = 0; i <= HOST_NOTIFY_TYPE_MAX; i++)
+		while ((e = TAILQ_FIRST(&host_notify_queue[i])) != NULL) {
+			TAILQ_REMOVE(&host_notify_queue[i], e, link);
+			free(e, M_MACH_HOST_NOTIFY);
+		}
+	mtx_unlock(&host_calendar_mtx);
 }
 SYSUNINIT(host_calendar, SI_SUB_KLD, SI_ORDER_ANY, host_calendar_sysuninit,
     NULL);

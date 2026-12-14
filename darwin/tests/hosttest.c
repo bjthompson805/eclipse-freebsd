@@ -52,12 +52,45 @@ main(int argc, char **argv)
 	kr = host_get_special_port(host, 0, HOST_PRIV_PORT, &priv);
 
 	if (!jail) {
+		struct {
+			mach_msg_header_t h;
+			char body[256];
+		} m;
+		int i, ok = 0;
+
 		expect(kr != KERN_SUCCESS,
 		    "a user's host port is not host_priv");
 		kr = task_get_special_port(mach_task_self(),
 		    TASK_BOOTSTRAP_PORT, &boot);
 		expect(kr == KERN_SUCCESS && MACH_PORT_VALID(boot),
 		    "the bootstrap port (realhost's) is found");
+
+		/*
+		 * Calendar notifications, as xnu's host_notify.c: both
+		 * flavors (libdispatch registers HOST_NOTIFY_CALENDAR_SET),
+		 * a port any number of times, nothing sent until the clock
+		 * is stepped; an unknown flavor refused (its send-once right
+		 * then comes back as a send-once notification).
+		 */
+		mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE,
+		    &port);
+		for (i = 0; i < 100; i++)
+			if (host_request_notification(host, i & 1, port) ==
+			    KERN_SUCCESS)
+				ok++;
+		kr = mach_msg(&m.h, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0,
+		    sizeof(m), port, 50, MACH_PORT_NULL);
+		expect(ok == 100 && kr == MACH_RCV_TIMED_OUT,
+		    "host_request_notification: CALENDAR_CHANGE and _SET, "
+		    "100 times on one port, no message yet");
+		kr = host_request_notification(host, 2, port);
+		expect(kr == KERN_INVALID_ARGUMENT &&
+		    mach_msg(&m.h, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0,
+		    sizeof(m), port, 1000, MACH_PORT_NULL) == KERN_SUCCESS &&
+		    m.h.msgh_id == MACH_NOTIFY_SEND_ONCE,
+		    "an unknown flavor: refused, a send-once notification");
+		mach_port_mod_refs(mach_task_self(), port,
+		    MACH_PORT_RIGHT_RECEIVE, -1);
 		goto out;
 	}
 
