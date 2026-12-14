@@ -1109,6 +1109,29 @@ linker_ddb_search_symbol_name(caddr_t value, char *buf, u_int buflen,
 }
 
 /*
+ * The loaded module (not the kernel) whose image value is in, and where it
+ * is loaded, so a backtrace can give module offsets (what kldstat and nm
+ * on the .ko agree on) without knowing where it was loaded.  Lock-free, as
+ * the helpers above: a panic may come with kld_sx held.
+ */
+int
+linker_ddb_search_file(caddr_t value, const char **filename, caddr_t *base)
+{
+	linker_file_t lf;
+
+	TAILQ_FOREACH(lf, &linker_files, link) {
+		if (lf == linker_kernel_file)
+			continue;
+		if (value >= lf->address && value < lf->address + lf->size) {
+			*filename = lf->filename;
+			*base = lf->address;
+			return (0);
+		}
+	}
+	return (ENOENT);
+}
+
+/*
  * stack(9) helper for non-debugging environemnts.  Unlike DDB helpers, we do
  * obey locking protocols, and offer a significantly less complex interface.
  */

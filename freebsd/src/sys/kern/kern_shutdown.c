@@ -950,10 +950,14 @@ vpanic(const char *fmt, va_list ap)
 		vprintf(fmt, ap);
 		printf("\n");
 	}
+	/* Which thread and process panicked: a panic screen's first question. */
+	printf("thread %d (%s), pid %d (%s)", curthread->td_tid,
+	    curthread->td_name, curthread->td_proc->p_pid,
+	    curthread->td_proc->p_comm);
 #ifdef SMP
-	printf("cpuid = %d\n", PCPU_GET(cpuid));
+	printf(", cpuid = %d", PCPU_GET(cpuid));
 #endif
-	printf("time = %jd\n", (intmax_t )time_second);
+	printf(", time = %jd\n", (intmax_t )time_second);
 #ifdef KDB
 	if ((newpanic || trace_all_panics) && trace_on_panic)
 		kdb_backtrace();

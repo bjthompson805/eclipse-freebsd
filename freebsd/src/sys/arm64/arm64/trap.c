@@ -32,6 +32,7 @@
 #include <sys/asan.h>
 #include <sys/kernel.h>
 #include <sys/ktr.h>
+#include <sys/linker.h>
 #include <sys/lock.h>
 #include <sys/msan.h>
 #include <sys/mutex.h>
@@ -453,21 +454,51 @@ print_gp_register(const char *name, uint64_t value)
 	printf("\n");
 }
 
+/*
+ * A kernel code address as function+offset and, in a module, module+offset
+ * (lock-free lookups, as a backtrace's: this runs on the way to a panic).
+ */
+static void
+print_code_address(uint64_t value)
+{
+	const char *file;
+	caddr_t base, pc;
+	char name[64];
+	long offset;
+
+	pc = (caddr_t)ADDR_MAKE_CANONICAL(value);
+	if ((vm_offset_t)pc < VM_MIN_KERNEL_ADDRESS ||
+	    linker_ddb_search_symbol_name(pc, name, sizeof(name), &offset) != 0)
+		return;
+	printf(" (%s+%#lx", name, offset);
+	if (linker_ddb_search_file(pc, &file, &base) == 0)
+		printf(", %s+%#lx", file, (u_long)(pc - base));
+	printf(")");
+}
+
+/*
+ * Four registers to a line, so a panic screen (or a photo of one) keeps
+ * room for the backtrace; lr and elr named.
+ */
 static void
 print_registers(struct trapframe *frame)
 {
-	char name[4];
 	u_int reg;
 
-	for (reg = 0; reg < nitems(frame->tf_x); reg++) {
-		snprintf(name, sizeof(name), "%sx%d", (reg < 10) ? " " : "",
-		    reg);
-		print_gp_register(name, frame->tf_x[reg]);
-	}
-	printf("  sp: 0x%.16lx\n", frame->tf_sp);
-	print_gp_register(" lr", frame->tf_lr);
-	print_gp_register("elr", frame->tf_elr);
-	printf("spsr: 0x%.16lx\n", frame->tf_spsr);
+	for (reg = 0; reg < nitems(frame->tf_x); reg++)
+		printf("%s%sx%d: 0x%.16lx%s", reg % 4 == 0 ? "" : "  ",
+		    reg < 10 ? " " : "", reg, frame->tf_x[reg],
+		    reg % 4 == 3 ? "\n" : "");
+	/* x28, x29 and these two share the last line */
+	printf("   sp: 0x%.16lx   lr: 0x%.16lx\n", frame->tf_sp,
+	    frame->tf_lr);
+	printf("  elr: 0x%.16lx  spsr: 0x%.16lx\n", frame->tf_elr,
+	    frame->tf_spsr);
+	printf("  elr");
+	print_code_address(frame->tf_elr);
+	printf("  lr");
+	print_code_address(frame->tf_lr);
+	printf("\n");
 }
 
 #ifdef VFP

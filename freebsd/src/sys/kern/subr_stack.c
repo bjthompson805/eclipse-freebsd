@@ -132,11 +132,21 @@ stack_print_ddb(const struct stack *st)
 	long offset;
 	int i;
 
+	const char *file;
+	caddr_t base;
+
 	KASSERT(st->depth <= STACK_MAX, ("bogus stack"));
 	for (i = 0; i < st->depth; i++) {
 		stack_symbol_ddb(st->pcs[i], &name, &offset);
-		printf("#%d %p at %s+%#lx\n", i, (void *)st->pcs[i],
-		    name, offset);
+		/* in a module: where in it, as nm on the .ko shows it */
+		if (linker_ddb_search_file((caddr_t)st->pcs[i], &file,
+		    &base) == 0)
+			printf("#%d %p at %s+%#lx (%s+%#lx)\n", i,
+			    (void *)st->pcs[i], name, offset, file,
+			    (u_long)((caddr_t)st->pcs[i] - base));
+		else
+			printf("#%d %p at %s+%#lx\n", i, (void *)st->pcs[i],
+			    name, offset);
 	}
 }
 

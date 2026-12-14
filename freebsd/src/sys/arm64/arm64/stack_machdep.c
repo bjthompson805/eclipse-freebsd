@@ -35,8 +35,39 @@
 #include <sys/stack.h>
 
 #include <machine/vmparam.h>
+#include <machine/frame.h>
 #include <machine/pcb.h>
 #include <machine/stack.h>
+
+/* exception.S: the handlers, back to back, then the vector table */
+extern char handle_el1h_sync[], exception_vectors[];
+
+/*
+ * A return address in an exception handler: its frame sits on the
+ * trapframe the exception saved (exception.S save_registers), as DDB's
+ * db_stack_trace_cmd reads it.  The trace goes on from where the
+ * exception was taken, so a panic from a kernel fault shows the faulting
+ * function and its callers, not just the trap handlers above them.
+ */
+static bool
+stack_trap_frame(struct thread *td, struct unwind_state *frame)
+{
+	struct trapframe *tf;
+
+	if (frame->pc < (uintptr_t)handle_el1h_sync ||
+	    frame->pc >= (uintptr_t)exception_vectors)
+		return (false);
+	tf = (struct trapframe *)frame->fp - 1;
+	if (!__is_aligned(tf, _Alignof(struct trapframe)) ||
+	    !kstack_contains(td, (vm_offset_t)tf, sizeof(*tf)))
+		return (false);
+	/* taken from user mode: the kernel part of the trace ends here */
+	if (!INKERNEL(tf->tf_elr) || !INKERNEL(tf->tf_x[29]))
+		return (false);
+	frame->fp = tf->tf_x[29];
+	frame->pc = ADDR_MAKE_CANONICAL(tf->tf_elr);
+	return (true);
+}
 
 static void
 stack_capture(struct thread *td, struct stack *st, struct unwind_state *frame)
@@ -49,6 +80,10 @@ stack_capture(struct thread *td, struct stack *st, struct unwind_state *frame)
 		if (!INKERNEL((vm_offset_t)frame->pc))
 			break;
 		if (stack_put(st, frame->pc) == -1)
+			break;
+		/* past a trap: the faulting pc itself, then on as usual */
+		if (stack_trap_frame(td, frame) &&
+		    stack_put(st, frame->pc) == -1)
 			break;
 	}
 }
