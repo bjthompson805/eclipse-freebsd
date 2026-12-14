@@ -141,6 +141,95 @@ memmem_ok(const char *h, size_t hl, const char *n, size_t nl)
 	return (0);
 }
 
+/* One method call with scalars only; *nout in: room, out: given. */
+static kern_return_t
+scalar_call(mach_port_t conn, uint32_t sel, uint64_t *in, uint32_t nin,
+    uint64_t *out, uint32_t *nout)
+{
+	io_struct_inband_t sout;
+	mach_msg_type_number_t soutcnt = 0, scnt = nout != NULL ? *nout : 0;
+	mach_vm_size_t oolsize = 0;
+	kern_return_t kr;
+	uint64_t dummy[16];
+
+	kr = io_connect_method(conn, sel, in, nin, NULL, 0, 0, 0, sout,
+	    &soutcnt, out != NULL ? out : dummy, &scnt, 0, &oolsize);
+	if (nout != NULL)
+		*nout = scnt;
+	return (kr);
+}
+
+/*
+ * IOHIDSystem as SkyLight sets it up (darwin_hid.c): the server
+ * connection, createShmem, setEventsEnable, the global memory (EvOffsets
+ * and EvGlobals, version 4, an empty event queue), a virtual display; the
+ * param connection once the memory exists; and what it won't do.
+ */
+static void
+hidsystem(mach_port_t main_port)
+{
+	NDR_record_t ndr = NDR_record;
+	char m[4096];
+	mach_port_t conn, param;
+	io_object_t hid;
+	io_string_t path;
+	mach_msg_type_number_t cnt;
+	mach_vm_address_t addr = 0;
+	mach_vm_size_t size = 0;
+	kern_return_t kr, result;
+	uint64_t in[2], out[2];
+	uint32_t nout;
+	volatile int32_t *evo, *evg;
+
+	cnt = match1(m, "IOProviderClass", "IOHIDSystem", NULL, 0);
+	expect(io_service_get_matching_service_bin(main_port, m, cnt, &hid) ==
+	    KERN_SUCCESS && io_registry_entry_get_path(hid, "IOService", path) ==
+	    KERN_SUCCESS && strcmp(path, "IOService:/IOResources/IOHIDSystem") ==
+	    0, "IOHIDSystem under IOResources");
+	kr = io_service_open_extended(hid, mach_task_self(), 0, ndr, NULL, 0,
+	    &result, &conn);
+	expect(kr == KERN_SUCCESS && result == KERN_SUCCESS,
+	    "IOServiceOpen of it, kIOHIDServerConnectType");
+	in[0] = 4;
+	expect(scalar_call(conn, 0, in, 1, NULL, NULL) == KERN_SUCCESS,
+	    "createShmem(kIOHIDCurrentShmemVersion)");
+	in[0] = 1;
+	expect(scalar_call(conn, 1, in, 1, NULL, NULL) == KERN_SUCCESS,
+	    "setEventsEnable(true)");
+	kr = io_connect_map_memory_into_task(conn, 0, mach_task_self(), &addr,
+	    &size, 1 /* kIOMapAnywhere */);
+	evo = (volatile int32_t *)addr;
+	evg = (volatile int32_t *)(addr + 8);
+	expect(kr == KERN_SUCCESS && addr != 0 && size >= 8 + 23264 &&
+	    evo[0] == 8 && evg[44 / 4] == 4 && evg[48 / 4] == 23264 &&
+	    evg[212 / 4] == 1 && evg[216 / 4] == 1 && evg[4 / 4] == 13,
+	    "its global memory: EvOffsets, EvGlobals version 4, an empty queue");
+	nout = 1;
+	out[0] = 0;
+	expect(scalar_call(conn, 7, NULL, 0, out, &nout) == KERN_SUCCESS &&
+	    nout == 1 && out[0] >= 256, "extRegisterVirtualDisplay: a token");
+	expect(scalar_call(conn, 99, NULL, 0, NULL, NULL) ==
+	    kIOReturnUnsupported, "a method it doesn't have: unsupported");
+	kr = io_service_open_extended(hid, mach_task_self(), 1, ndr, NULL, 0,
+	    &result, &param);
+	nout = 1;
+	in[0] = 1;
+	expect(kr == KERN_SUCCESS && result == KERN_SUCCESS &&
+	    scalar_call(param, 5, in, 1, out, &nout) == KERN_SUCCESS &&
+	    nout == 1 && scalar_call(param, 0, in, 1, NULL, NULL) ==
+	    kIOReturnUnsupported,
+	    "the param connection: its methods, not the server's 0-2");
+	kr = io_service_open_extended(hid, mach_task_self(), 3, ndr, NULL, 0,
+	    &result, &param);
+	expect(kr == KERN_SUCCESS && result == kIOReturnUnsupported,
+	    "kIOHIDEventSystemConnectType: unsupported");
+	expect(io_connect_unmap_memory_from_task(conn, 0, mach_task_self(),
+	    addr) == KERN_SUCCESS && io_connect_unmap_memory_from_task(conn, 0,
+	    mach_task_self(), addr) != KERN_SUCCESS,
+	    "unmapping it, once");
+	expect(io_service_close(conn) == KERN_SUCCESS, "close");
+}
+
 int
 main(void)
 {
@@ -233,7 +322,8 @@ main(void)
 	 * and a controller and interface for each Ethernet interface.
 	 */
 	nether = ether_interfaces(ifname, sizeof(ifname), mac);
-	nservices = 4 + 2 * nether;
+	/* and IOHIDSystem, IOTimeSyncRootService and its three */
+	nservices = 9 + 2 * nether;
 	printf("  %d Ethernet interfaces, %d services\n", nether, nservices);
 	cnt = match1(m, "IOProviderClass", "IOService", NULL, 0);
 	expect(io_service_get_matching_services_bin(main_port, m, cnt, &it) ==
@@ -327,6 +417,27 @@ main(void)
 	expect(io_registry_entry_from_path(mach_task_self(),
 	    "IOService:/J815AP", &o) == kIOReturnNotPrivileged,
 	    "the task port as the main port: kIOReturnNotPrivileged");
+
+	hidsystem(main_port);
+
+	/* clocksyncd's: a stub user client, every call succeeds, zeroed */
+	cnt = match1(m, "IOProviderClass", "IOTimeSyncDaemonService", NULL, 0);
+	{
+		uint64_t out[2] = { 7, 7 };
+		uint32_t nout = 2;
+
+		expect(io_service_get_matching_service_bin(main_port, m, cnt,
+		    &o) == KERN_SUCCESS && io_registry_entry_get_path(o,
+		    "IOService", path) == KERN_SUCCESS && strcmp(path,
+		    "IOService:/IOResources/IOTimeSyncRootService/"
+		    "IOTimeSyncDaemonService") == 0 &&
+		    io_service_open_extended(o, mach_task_self(), 0, ndr, NULL,
+		    0, &result, &conn) == KERN_SUCCESS && result ==
+		    KERN_SUCCESS && scalar_call(conn, 3, NULL, 0, out, &nout) ==
+		    KERN_SUCCESS && nout == 2 && out[0] == 0 && out[1] == 0 &&
+		    io_service_close(conn) == KERN_SUCCESS,
+		    "IOTimeSyncDaemonService: opens, a call gives zeros");
+	}
 
 	printf("iokittest: %d/%d passed\n", passed, passed + failed);
 	return (failed != 0);

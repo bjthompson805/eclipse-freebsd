@@ -979,6 +979,8 @@ darwin_sysvec_init(void)
 	    "audit_session_join");
 	darwin_sysent_set(432, mach_darwin_audit_session_port, 2,
 	    "audit_session_port");
+	darwin_sysent_set(499, mach_darwin_work_interval_ctl, 4,
+	    "work_interval_ctl");
 	darwin_sysent_set(483, darwin_csrctl, 3, "csrctl");
 	darwin_sysent_set(142, darwin_gethostuuid, 2, "gethostuuid");
 	darwin_sysent_set(266, darwin_shm_open, 3, "shm_open");

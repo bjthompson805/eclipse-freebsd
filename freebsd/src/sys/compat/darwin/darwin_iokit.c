@@ -13,6 +13,10 @@
  *	      n1w0		  IOEthernetInterface
  *	  IOResources		IOResources
  *	    IONetworkStack	IONetworkStack
+ *	    IOHIDSystem		IOHIDSystem (darwin_hid.c)
+ *	    IOTimeSyncRootService (darwin_timesync.c)
+ *	      IOTimeSyncDaemonService
+ *	      IOTimeSyncClockManager
  *	  IOPowerConnection	(IOPower plane)
  *	    IOPMrootDomain	(IOPower plane)
  *
@@ -99,6 +103,82 @@ prop_cdata(struct iokit_object *e, const char *key, const char *s, size_t len)
 
 /* NUL-terminated string data, as the device tree's string properties */
 #define	PROP_CDATA(e, key, lit)	prop_cdata(e, key, lit, sizeof(lit))
+
+/*
+ * A stub user client (darwin_iokit_stub_userclient): every open and every
+ * call succeeds, outputs zeroed at the size the caller gave, and each
+ * connect type and selector is logged the first time, with its counts.
+ * For services a daemon only has to get past; what it really needs
+ * shows up in the log.
+ */
+struct darwin_stub_conn {
+	struct darwin_iokit_stub *stub;
+	uint32_t	type;
+};
+
+static int
+darwin_stub_open(void *arg, uint32_t type, struct proc *p, void **privp)
+{
+	struct darwin_iokit_stub *stub = arg;
+	struct darwin_stub_conn *sc;
+
+	if (type < 64 && (atomic_fetchadd_64(&stub->types, 0) &
+	    (1ULL << type)) == 0) {
+		atomic_set_64(&stub->types, 1ULL << type);
+		printf("darwin: %s: pid %d (%s) opens connect type %u\n",
+		    stub->cls, p->p_pid, p->p_comm, type);
+	}
+	sc = malloc(sizeof(*sc), M_DARWIN_IOKIT, M_WAITOK | M_ZERO);
+	sc->stub = stub;
+	sc->type = type;
+	*privp = sc;
+	return (0);
+}
+
+static void
+darwin_stub_close(void *priv)
+{
+
+	free(priv, M_DARWIN_IOKIT);
+}
+
+static int
+darwin_stub_method(void *priv, struct iokit_call *c)
+{
+	struct darwin_stub_conn *sc = priv;
+	struct darwin_iokit_stub *stub = sc->stub;
+	uint64_t bit;
+
+	bit = c->selector < 64 ? 1ULL << c->selector : 0;
+	if (bit == 0 || (atomic_fetchadd_64(&stub->seen, 0) & bit) == 0) {
+		atomic_set_64(&stub->seen, bit);
+		printf("darwin: %s: pid %d (%s) type %u %smethod %u: scalars "
+		    "%u in %u out, struct %u in %u out, ool %ju in %ju out\n",
+		    stub->cls, curproc->p_pid, curproc->p_comm, sc->type,
+		    c->wake != NULL ? "async " : "", c->selector,
+		    c->scalar_in_cnt, c->scalar_out_cnt, c->struct_in_size,
+		    c->struct_out_size, (uintmax_t)c->ool_in_size,
+		    (uintmax_t)c->ool_out_size);
+	}
+	memset(c->scalar_out, 0, c->scalar_out_cnt * sizeof(uint64_t));
+	memset(c->struct_out, 0, c->struct_out_size);
+	c->ool_out_size = 0;
+	return (0);
+}
+
+static const struct iokit_uc_ops darwin_stub_ops = {
+	.open = darwin_stub_open,
+	.close = darwin_stub_close,
+	.method = darwin_stub_method,
+};
+
+void
+darwin_iokit_stub_userclient(struct iokit_object *e,
+    struct darwin_iokit_stub *stub)
+{
+
+	iokit_entry_set_userclient(e, stub->cls, &darwin_stub_ops, stub);
+}
 
 static bool
 darwin_netif_wanted(if_t ifp)
@@ -315,6 +395,8 @@ darwin_iokit_init(void)
 	iokit_entry_set_property(stack, "IOUserClientClass",
 	    iokit_value_string("IONetworkStackUserClient"));
 	iokit_entry_attach(stack, res, IOKIT_PLANE_SERVICE);
+	darwin_hid_init(res);
+	darwin_timesync_init(res);
 
 	conn = iokit_entry_create(ENTRY_CLASSES("IOPowerConnection"),
 	    "IOPowerConnection");
@@ -336,4 +418,5 @@ darwin_iokit_fini(void)
 
 	darwin_netif_fini();
 	iokit_registry_reset();
+	darwin_hid_fini();
 }

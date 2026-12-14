@@ -360,6 +360,18 @@ void	darwin_kqwl_init(void);
 /* darwin_iokit.c: this Mac's I/O Registry, in mach.ko's IOKit */
 void	darwin_iokit_init(void);
 void	darwin_iokit_fini(void);
+struct iokit_object;
+void	darwin_hid_init(struct iokit_object *res);
+void	darwin_hid_fini(void);
+void	darwin_timesync_init(struct iokit_object *res);
+/* darwin_iokit.c's stub user client; one per service, static */
+struct darwin_iokit_stub {
+	const char	*cls;		/* its IOUserClientClass */
+	uint64_t	types;		/* connect types logged */
+	uint64_t	seen;		/* selectors logged */
+};
+void	darwin_iokit_stub_userclient(struct iokit_object *e,
+	    struct darwin_iokit_stub *stub);
 /* darwin_necp.c: NECP clients, from FreeBSD's routing table */
 void	darwin_necp_init(void);
 void	darwin_necp_fini(void);
@@ -500,6 +512,8 @@ int	mach_darwin_setaudit_addr(struct thread *, void *);
 int	mach_darwin_audit_session_self(struct thread *, void *);
 int	mach_darwin_audit_session_join(struct thread *, void *);
 int	mach_darwin_audit_session_port(struct thread *, void *);
+/* mach_work_interval.c: work_interval_ctl (499) */
+int	mach_darwin_work_interval_ctl(struct thread *, void *);
 int	mach_audit_session_join_login(struct proc *);
 /* ipc_pset.c (mach.ko): kevent_qos's data_out buffer for EVFILT_MACHPORT */
 int	mach_kevent_data_begin(uint64_t out, uint64_t size);
