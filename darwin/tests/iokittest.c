@@ -418,6 +418,17 @@ dirtyring(mach_port_t main_port)
 		uint32_t nq;
 		kern_return_t kr;
 
+		kr = io_connect_method(conn, 6, NULL, 0, NULL, 0, 0, 0, sout,
+		    &soutcnt, out, &scnt, 0, &oolsize);
+		in[0] = *(uint64_t *)sout;
+		in[1] = *(uint64_t *)(sout + 8);
+		soutcnt = 16;
+		expect(kr == KERN_SUCCESS && in[0] != 0 && in[1] > in[0] &&
+		    io_connect_method(conn, 6, NULL, 0, NULL, 0, 0, 0, sout,
+		    &soutcnt, out, &scnt, 0, &oolsize) == KERN_SUCCESS &&
+		    *(uint64_t *)sout >= in[1],
+		    "method 6: a group of trace IDs, not 0; the next one after");
+		soutcnt = 16;
 		memset(sin, 0, 1032);
 		kr = io_connect_method(conn, 7, NULL, 0, sin, 1032, 0, 0, sout,
 		    &soutcnt, out, &scnt, 0, &oolsize);
@@ -443,6 +454,72 @@ dirtyring(mach_port_t main_port)
 		expect(io_connect_method(conn, 28, in, 2, NULL, 0, 0, 0, sout,
 		    &soutcnt, out, &scnt, 0, &oolsize) == KERN_SUCCESS,
 		    "method 28: the command queue's notification queue");
+
+		/* method 9: a 4 KB buffer (type 0), then an IOSurface's (0x82) */
+		memset(sin, 0, 160);
+		*(uint64_t *)(sin + 72) = 4096;
+		soutcnt = 88;
+		scnt = 0;
+		kr = io_connect_method(conn, 9, NULL, 0, sin, 160, 0, 0, sout,
+		    &soutcnt, out, &scnt, 0, &oolsize);
+		{
+			uint64_t va = *(uint64_t *)sout;
+			volatile uint32_t *cpu =
+			    (volatile uint32_t *)*(uint64_t *)(sout + 8);
+			volatile uint32_t *sh =
+			    (volatile uint32_t *)*(uint64_t *)(sout + 16);
+			uint32_t id = *(uint32_t *)(sout + 36);
+
+			expect(kr == KERN_SUCCESS && soutcnt == 88 && cpu != NULL &&
+			    va == (uint64_t)cpu && sh != NULL && id != 0 &&
+			    *(uint64_t *)(sout + 80) == 4096 && cpu[0] == 0 &&
+			    cpu[1023] == 0 && sh[63] == 0 && !store_faults(cpu) &&
+			    !store_faults(cpu + 1023) && !store_faults(sh),
+			    "method 9: a 4 KB buffer, mapped and zeroed, its GPU "
+			    "address, client shared memory, an ID");
+			memset(sin, 0, 160);
+			*(uint32_t *)sin = 0x82;
+			*(uint32_t *)(sin + 0x38) = 1;
+			soutcnt = 88;
+			kr = io_connect_method(conn, 9, NULL, 0, sin, 160, 0, 0,
+			    sout, &soutcnt, out, &scnt, 0, &oolsize);
+			expect(kr == KERN_SUCCESS && *(uint64_t *)sout != 0 &&
+			    *(uint64_t *)sout != va && *(uint64_t *)(sout + 8) ==
+			    0 && *(uint64_t *)(sout + 16) != (uint64_t)sh &&
+			    *(uint64_t *)(sout + 16) != 0 &&
+			    *(uint32_t *)(sout + 36) == id + 1,
+			    "method 9: an IOSurface texture: no memory, a GPU "
+			    "address and client shared slot of its own, the next "
+			    "ID");
+		}
+
+		/* methods 14, 15: device shmem, 16 KB, then gone */
+		in[0] = 0x4000;
+		in[1] = 0;
+		soutcnt = 16;
+		scnt = 0;
+		kr = io_connect_method(conn, 14, in, 2, NULL, 0, 0, 0, sout,
+		    &soutcnt, out, &scnt, 0, &oolsize);
+		{
+			volatile uint32_t *sh =
+			    (volatile uint32_t *)*(uint64_t *)sout;
+			uint32_t id = *(uint32_t *)(sout + 12);
+
+			expect(kr == KERN_SUCCESS && sh != NULL &&
+			    *(uint32_t *)(sout + 8) == 0x4000 && id != 0 &&
+			    !store_faults(sh) && !store_faults(sh + 0x4000 / 4 - 1),
+			    "method 14: 16 KB of device shmem, mapped, its ID");
+			in[0] = id;
+			scnt = 0;
+			soutcnt = 0;
+			kr = io_connect_method(conn, 15, in, 1, NULL, 0, 0, 0,
+			    sout, &soutcnt, out, &scnt, 0, &oolsize);
+			expect(kr == KERN_SUCCESS && store_faults(sh) &&
+			    io_connect_method(conn, 15, in, 1, NULL, 0, 0, 0,
+			    sout, &soutcnt, out, &scnt, 0, &oolsize) !=
+			    KERN_SUCCESS,
+			    "method 15: destroyed and unmapped; again: not found");
+		}
 	}
 	io_service_close(conn);
 }

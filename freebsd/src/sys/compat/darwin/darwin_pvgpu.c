@@ -47,8 +47,9 @@
  * it MetalPluginName and MetalPluginClassName, which Metal uses to load
  * AppleParavirtGPUMetalIOGPUFamily.bundle.  The GPU's user client
  * (AppleParavirtDeviceUserClient, which Metal opens as type 5) answers the
- * device info (265), the dirty ring's traps (0x101, 0x102) and IOGPU's
- * command and notification queues (7, 16, 28); the framebuffer's, the
+ * device info (265), the dirty ring's traps (0x101, 0x102), and IOGPU's
+ * trace ID groups (6), command and notification queues (7, 16, 28),
+ * resources (9) and device shmem (14, 15); the framebuffer's, the
  * methods above.  Every other call goes to darwin_iokit.c's stub: it
  * succeeds with nothing in it and is logged once, to learn what's needed.
  */
@@ -351,9 +352,66 @@ darwin_pvgpu_modes(struct iokit_object *fb)
  * ({u32 size, data}), then the IODataQueueAppendix the kernel's
  * notifications use.  Nothing completes yet, so it stays empty.
  */
+/*
+ * Method 6 (IOGPUDeviceRef.c's getNextGIDGroup): struct out {u64 min, u64
+ * max}, the next group of global trace IDs, which the client hands out
+ * from min until it reaches max; min must not be 0.  Groups are
+ * device-wide, as the IDs are.
+ */
+#define	PVGPU_UC_GID_GROUP	6
+#define	PVGPU_GID_GROUP_SIZE	4096
+static uint64_t darwin_pvgpu_next_gid = PVGPU_GID_GROUP_SIZE;
+
 #define	PVGPU_UC_CREATE_CQ	7
+#define	PVGPU_UC_CREATE_RESOURCE 9
 #define	PVGPU_UC_CREATE_NQ	16
 #define	PVGPU_UC_SET_CQ_NQ	28
+
+/*
+ * Methods 14 and 15, IOGPUDeviceCreateDeviceShmem and Destroy: memory the
+ * client writes command buffers into (IOGPUMetalDeviceShmemPool, 16 KB
+ * at a time).  14: scalars (size, kind), struct out {u64 its address in
+ * the caller, u32 size, u32 ID}; 15: scalar (ID).  Kept mapped in the
+ * kernel too, for the host side to read submissions from.
+ */
+#define	PVGPU_UC_CREATE_SHMEM	14
+#define	PVGPU_UC_DESTROY_SHMEM	15
+#define	PVGPU_SHMEM_MAX		(64 * 1024 * 1024)
+
+/*
+ * Method 9, IOGPUResourceCreate: struct in (160 bytes here), struct out of
+ * 88 bytes plus the device's client-shared private size, which
+ * IOGPUResource keeps as:
+ *
+ *   0	u64 GPU virtual address		8   u64 CPU address (data bytes)
+ *   16	u64 client shared (not NULL, or IOGPU's init fails)
+ *   24	u64 metadata bytes (type 0x40)	32  u32 flags (1: zero the data)
+ *   36	u32 the resource's ID		40  u64 resident size
+ *   48	u64 global trace object ID	56  16 bytes; 72 u64 protection
+ *   80	u64 GPU virtual address length	88  client shared private bytes
+ *
+ * The arguments: 0 u32 type (low nibble 0: a buffer; 0x82: a texture on
+ * an IOSurface, whose ID is at 0x38), 20 u32 flags, 72 u64 the data size.
+ * A resource with a size gets anonymous memory in the caller, whose
+ * address is its GPU address too; others get a GPU address of their own.
+ * Every one gets 256 bytes of client shared memory, zeroed.  Nothing is
+ * freed until the caller exits (the release method isn't known yet).
+ */
+#define	RES_ARG_TYPE		0
+#define	RES_ARG_SIZE		72
+#define	RES_OUT_GPU_VA		0
+#define	RES_OUT_CPU		8
+#define	RES_OUT_SHARED		16
+#define	RES_OUT_ID		36
+#define	RES_OUT_RESIDENT	40
+#define	RES_OUT_TRACE_ID	48
+#define	RES_OUT_GPU_VA_LEN	80
+#define	RES_OUT_MIN		88
+#define	RES_SHARED_SLOT		256
+#define	RES_SHARED_REGION	(16 * 1024 * 1024)
+#define	RES_MAX_SIZE		(1ULL << 32)
+#define	RES_GPU_VA_BASE		(1ULL << 40)	/* for resources without memory */
+#define	RES_GPU_VA_STRIDE	(64 * 1024 * 1024)
 #define	DQ_HEADER		12
 #define	DQ_ENTRY_HEADER		4
 #define	DQ_APPENDIX		(4 + 24)	/* version, mach_msg_header_t */
@@ -378,8 +436,12 @@ struct darwin_pvgpu_accel_conn {
 	struct vmspace	*vm;		/* the opener's */
 	struct sx	lock;
 	struct pvgpu_shm *dirty;	/* trap 0x102 reads it unlocked */
-	LIST_HEAD(, pvgpu_shm) nqs;	/* notification queues */
+	LIST_HEAD(, pvgpu_shm) shms;	/* notification queues, shmems */
 	uint32_t	next_id;	/* queue IDs */
+	uint32_t	next_res;	/* resource IDs */
+	uint64_t	next_gpu_va;	/* for resources without memory */
+	vm_offset_t	shared;		/* the client shared region in use */
+	vm_size_t	shared_used;
 };
 
 static struct pvgpu_shm *
@@ -447,6 +509,25 @@ pvgpu_shm_map(struct darwin_pvgpu_accel_conn *ac, struct pvgpu_shm *m,
 	return (0);
 }
 
+/* Take m's mapping out of the opener, if it is still all there. */
+static void
+pvgpu_shm_unmap(struct darwin_pvgpu_accel_conn *ac, struct pvgpu_shm *m)
+{
+	vm_map_t map = &ac->vm->vm_map;
+	vm_map_entry_t entry;
+
+	if (m->uaddr == 0 || curproc->p_vmspace != ac->vm)
+		return;
+	vm_map_lock(map);
+	if (vm_map_lookup_entry(map, m->uaddr, &entry) &&
+	    entry->start == m->uaddr && entry->end == m->uaddr + m->size &&
+	    (entry->eflags & MAP_ENTRY_IS_SUB_MAP) == 0 &&
+	    entry->object.vm_object == m->obj)
+		(void)vm_map_delete(map, m->uaddr, m->uaddr + m->size);
+	vm_map_unlock(map);
+	m->uaddr = 0;
+}
+
 static int
 darwin_pvgpu_accel_open(void *arg __unused, uint32_t type, struct proc *p,
     void **privp)
@@ -457,7 +538,7 @@ darwin_pvgpu_accel_open(void *arg __unused, uint32_t type, struct proc *p,
 	ac->type = type;
 	ac->vm = p->p_vmspace;
 	sx_init(&ac->lock, "darwin pvgpu conn");
-	LIST_INIT(&ac->nqs);
+	LIST_INIT(&ac->shms);
 	*privp = ac;
 	return (0);
 }
@@ -470,7 +551,7 @@ darwin_pvgpu_accel_close(void *priv)
 
 	if (ac->dirty != NULL)
 		pvgpu_shm_free(ac->dirty);
-	while ((m = LIST_FIRST(&ac->nqs)) != NULL) {
+	while ((m = LIST_FIRST(&ac->shms)) != NULL) {
 		LIST_REMOVE(m, link);
 		pvgpu_shm_free(m);
 	}
@@ -559,7 +640,7 @@ darwin_pvgpu_create_nq(struct darwin_pvgpu_accel_conn *ac,
 	}
 	sx_xlock(&ac->lock);
 	m->id = ++ac->next_id;
-	LIST_INSERT_HEAD(&ac->nqs, m, link);
+	LIST_INSERT_HEAD(&ac->shms, m, link);
 	sx_xunlock(&ac->lock);
 	out = c->struct_out;
 	memset(out, 0, 16);
@@ -567,6 +648,146 @@ darwin_pvgpu_create_nq(struct darwin_pvgpu_accel_conn *ac,
 	*(uint32_t *)(out + 8) = m->id;
 	c->struct_out_size = 16;
 	c->scalar_out_cnt = 0;
+	return (0);
+}
+
+/* Method 14: in[0] bytes of device shmem, mapped; out {addr, size, ID}. */
+static int
+darwin_pvgpu_create_shmem(struct darwin_pvgpu_accel_conn *ac,
+    struct iokit_call *c)
+{
+	struct pvgpu_shm *m;
+	uint8_t *out;
+	int kr;
+
+	if (c->scalar_in_cnt < 1 || c->struct_out_size < 16 ||
+	    c->scalar_in[0] == 0 || c->scalar_in[0] > PVGPU_SHMEM_MAX)
+		return (0xe00002c2);		/* kIOReturnBadArgument */
+	m = pvgpu_shm_alloc(c->scalar_in[0]);
+	if ((kr = pvgpu_shm_map(ac, m, 0)) != 0) {
+		pvgpu_shm_free(m);
+		return (kr);
+	}
+	sx_xlock(&ac->lock);
+	m->id = ++ac->next_id;
+	LIST_INSERT_HEAD(&ac->shms, m, link);
+	sx_xunlock(&ac->lock);
+	out = c->struct_out;
+	*(uint64_t *)out = m->uaddr;
+	*(uint32_t *)(out + 8) = (uint32_t)c->scalar_in[0];
+	*(uint32_t *)(out + 12) = m->id;
+	c->struct_out_size = 16;
+	c->scalar_out_cnt = 0;
+	return (0);
+}
+
+/* Method 15: shmem in[0] goes, and its mapping with it. */
+static int
+darwin_pvgpu_destroy_shmem(struct darwin_pvgpu_accel_conn *ac,
+    struct iokit_call *c)
+{
+	struct pvgpu_shm *m;
+
+	if (c->scalar_in_cnt < 1)
+		return (0xe00002c2);		/* kIOReturnBadArgument */
+	sx_xlock(&ac->lock);
+	LIST_FOREACH(m, &ac->shms, link)
+		if (m->id == c->scalar_in[0])
+			break;
+	if (m != NULL)
+		LIST_REMOVE(m, link);
+	sx_xunlock(&ac->lock);
+	if (m == NULL)
+		return (0xe00002f0);		/* kIOReturnNotFound */
+	pvgpu_shm_unmap(ac, m);
+	pvgpu_shm_free(m);
+	c->scalar_out_cnt = 0;
+	c->struct_out_size = 0;
+	return (0);
+}
+
+/* Anonymous zero-filled memory in the opener (the caller), read-write. */
+static int
+pvgpu_anon_map(struct darwin_pvgpu_accel_conn *ac, vm_size_t size,
+    vm_offset_t *addrp)
+{
+	vm_map_t map = &ac->vm->vm_map;
+	vm_offset_t addr = 0;
+
+	if (curproc->p_vmspace != ac->vm)
+		return (0xe00002c2);		/* kIOReturnBadArgument */
+	if (vm_map_find(map, NULL, 0, &addr, round_page(size), 0,
+	    VMFS_ANY_SPACE, VM_PROT_READ | VM_PROT_WRITE,
+	    VM_PROT_READ | VM_PROT_WRITE, 0) != KERN_SUCCESS)
+		return (0xe00002bd);		/* kIOReturnNoMemory */
+	(void)vm_map_inherit(map, addr, addr + round_page(size),
+	    VM_INHERIT_NONE);
+	*addrp = addr;
+	return (0);
+}
+
+static int
+darwin_pvgpu_create_resource(struct darwin_pvgpu_accel_conn *ac,
+    struct iokit_call *c)
+{
+	static struct timeval lastlog;
+	static int curlog;
+	vm_offset_t data = 0, shared;
+	uint64_t size, gpu_va;
+	uint32_t type, id;
+	uint8_t *out;
+	int kr;
+
+	if (c->struct_in_size < RES_ARG_SIZE + 8 ||
+	    c->struct_out_size < RES_OUT_MIN)
+		return (0xe00002c2);		/* kIOReturnBadArgument */
+	type = *(const uint32_t *)((const char *)c->struct_in + RES_ARG_TYPE);
+	size = *(const uint64_t *)((const char *)c->struct_in + RES_ARG_SIZE);
+	if (size > RES_MAX_SIZE)
+		return (0xe00002bd);		/* kIOReturnNoMemory */
+	sx_xlock(&ac->lock);
+	if (ac->shared == 0 ||
+	    ac->shared_used + RES_SHARED_SLOT > RES_SHARED_REGION) {
+		/* the old region stays mapped: its slots are in use */
+		if ((kr = pvgpu_anon_map(ac, RES_SHARED_REGION,
+		    &shared)) != 0) {
+			sx_xunlock(&ac->lock);
+			return (kr);
+		}
+		ac->shared = shared;
+		ac->shared_used = 0;
+	}
+	shared = ac->shared + ac->shared_used;
+	ac->shared_used += RES_SHARED_SLOT;
+	/* a failure past here wastes the slot, nothing else */
+	if (size != 0 && (kr = pvgpu_anon_map(ac, size, &data)) != 0) {
+		sx_xunlock(&ac->lock);
+		return (kr);
+	}
+	id = ++ac->next_res;
+	if (data != 0)
+		gpu_va = data;
+	else {
+		if (ac->next_gpu_va == 0)
+			ac->next_gpu_va = RES_GPU_VA_BASE;
+		gpu_va = ac->next_gpu_va;
+		ac->next_gpu_va += RES_GPU_VA_STRIDE;
+	}
+	sx_xunlock(&ac->lock);
+
+	out = c->struct_out;
+	memset(out, 0, c->struct_out_size);
+	*(uint64_t *)(out + RES_OUT_GPU_VA) = gpu_va;
+	*(uint64_t *)(out + RES_OUT_CPU) = data;
+	*(uint64_t *)(out + RES_OUT_SHARED) = shared;
+	*(uint32_t *)(out + RES_OUT_ID) = id;
+	*(uint64_t *)(out + RES_OUT_RESIDENT) = round_page(size);
+	*(uint64_t *)(out + RES_OUT_TRACE_ID) = id;
+	*(uint64_t *)(out + RES_OUT_GPU_VA_LEN) = round_page(size);
+	c->scalar_out_cnt = 0;
+	if (ppsratecheck(&lastlog, &curlog, 5))
+		printf("darwin: AppleParavirtGPU: pid %d resource %u type %#x "
+		    "size %ju\n", curproc->p_pid, id, type, (uintmax_t)size);
 	return (0);
 }
 
@@ -578,6 +799,23 @@ darwin_pvgpu_accel_method(void *priv, struct iokit_call *c)
 	uint32_t id;
 
 	switch (c->selector) {
+	case PVGPU_UC_GID_GROUP:
+		if (c->struct_out_size < 16)
+			break;
+		out = c->struct_out;
+		*(uint64_t *)out = atomic_fetchadd_64(&darwin_pvgpu_next_gid,
+		    PVGPU_GID_GROUP_SIZE);
+		*(uint64_t *)(out + 8) = *(uint64_t *)out +
+		    PVGPU_GID_GROUP_SIZE;
+		c->struct_out_size = 16;
+		c->scalar_out_cnt = 0;
+		return (0);
+	case PVGPU_UC_CREATE_RESOURCE:
+		return (darwin_pvgpu_create_resource(ac, c));
+	case PVGPU_UC_CREATE_SHMEM:
+		return (darwin_pvgpu_create_shmem(ac, c));
+	case PVGPU_UC_DESTROY_SHMEM:
+		return (darwin_pvgpu_destroy_shmem(ac, c));
 	case PVGPU_UC_CREATE_CQ:
 		if (c->struct_out_size < 16)
 			break;
