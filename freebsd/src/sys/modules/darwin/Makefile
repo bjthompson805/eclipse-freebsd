@@ -13,6 +13,7 @@ SRCS=	darwin_apple.c \
 	darwin_kevent.c \
 	darwin_kqwl.c \
 	darwin_memstat.c \
+	darwin_necp.c \
 	darwin_proc.c \
 	darwin_procinfo.c \
 	darwin_psem.c \

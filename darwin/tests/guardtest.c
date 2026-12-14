@@ -2,9 +2,10 @@
  * guardtest: the guarded descriptor calls darwin.ko accepts (darwin_file.c)
  * through the raw system calls: guarded_open_np (441) and its checks,
  * guarded_open_dprotected_np (484), guarded_write_np (485),
- * guarded_pwrite_np (486), guarded_writev_np (487) and guarded_close_np
- * (442).  Guards are read (EFAULT for a bad one) but not enforced.  SQLite
- * writes its databases through these on macOS.
+ * guarded_pwrite_np (486), guarded_writev_np (487), guarded_close_np
+ * (442) and change_fdguard_np (444) with its close-on-exec side effects.
+ * Guards are read (EFAULT for a bad one) but not enforced.  SQLite writes
+ * its databases through these on macOS.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -94,6 +95,43 @@ main(void)
 	    "a write after the close: EBADF");
 	sc(442, fd, (long)&guard, 0, 0, 0, 0, 0);
 	unlink(path);
+
+	/* change_fdguard_np (444), as Network.framework guards its NECP fd */
+	{
+		int p[2], ofl = -1, nfl = 0;
+		uint64_t g = 0x1234, zero = 0;
+
+		long r;
+		char msg[100];
+
+		pipe(p);
+		fcntl(p[0], F_SETFD, 0);
+		/* GUARD_CLOSE|GUARD_DUP; Darwin's FD_CLOFORK is 2 */
+		r = sc(444, p[0], 0, 0, (long)&g, 3, (long)&ofl, 0);
+		snprintf(msg, sizeof(msg), "change_fdguard_np guards: old flags "
+		    "0, now close-on-exec and -fork (%ld, %d, %d)", r, ofl,
+		    fcntl(p[0], F_GETFD));
+		expect(r == 0 && ofl == 0 &&
+		    fcntl(p[0], F_GETFD) == (FD_CLOEXEC | 2), msg);
+		expect(fcntl(p[0], F_SETFD, 2) == 0 &&
+		    fcntl(p[0], F_GETFD) == 2 && fcntl(p[0], F_SETFD, 0) == 0,
+		    "F_SETFD/F_GETFD take Darwin's FD_CLOFORK (2)");
+		fcntl(p[0], F_SETFD, FD_CLOEXEC | 2);
+		nfl = 0;
+		expect(sc(444, p[0], (long)&g, 3, 0, 0, (long)&nfl, 0) == 0 &&
+		    fcntl(p[0], F_GETFD) == 0,
+		    "and unguards, the flags back as given (0)");
+		expect(sc(444, p[0], 0, 0, (long)&zero, 3, 0, 0) == -EINVAL,
+		    "a new guard of 0: EINVAL");
+		expect(sc(444, p[0], 0, 0, (long)&g, 1, 0, 0) == -EINVAL,
+		    "without GUARD_DUP: EINVAL");
+		expect(sc(444, p[0], 0, 0, 0, 0, 0, 0) == -EINVAL,
+		    "no guard either way: EINVAL");
+		expect(sc(444, 999, 0, 0, (long)&g, 3, 0, 0) == -EBADF,
+		    "a bad descriptor: EBADF");
+		close(p[0]);
+		close(p[1]);
+	}
 
 	printf("guardtest: %d/%d passed\n", passed, passed + failed);
 	return (failed != 0);

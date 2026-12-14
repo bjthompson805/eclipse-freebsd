@@ -96,6 +96,7 @@ int	darwin_fsgetpath(struct thread *, void *);
 int	darwin_fsctl(struct thread *, void *);
 int	darwin_guarded_open_np(struct thread *, void *);
 int	darwin_guarded_close_np(struct thread *, void *);
+int	darwin_change_fdguard_np(struct thread *, void *);
 int	darwin_guarded_open_dprotected_np(struct thread *, void *);
 int	darwin_guarded_write_np(struct thread *, void *);
 int	darwin_guarded_pwrite_np(struct thread *, void *);
@@ -354,6 +355,12 @@ void	darwin_kqwl_init(void);
 /* darwin_iokit.c: this Mac's I/O Registry, in mach.ko's IOKit */
 void	darwin_iokit_init(void);
 void	darwin_iokit_fini(void);
+/* darwin_necp.c: NECP clients, from FreeBSD's routing table */
+void	darwin_necp_init(void);
+void	darwin_necp_fini(void);
+int	darwin_necp_open(struct thread *, void *);
+int	darwin_necp_client_action(struct thread *, void *);
+int	darwin_necp_match_policy(struct thread *, void *);
 int	darwin_kqwl_fini(void);
 int	darwin_kqwl_workq_fp(struct thread *td, struct file **fpp);
 int	darwin_kevent_id(struct thread *, void *);

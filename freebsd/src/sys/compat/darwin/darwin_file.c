@@ -191,6 +191,75 @@ darwin_guarded_close_np(struct thread *td, void *argp)
 	return (kern_close(td, (int)a[0]));
 }
 
+#define	D_GUARD_CLOSE		(1u << 0)
+#define	D_FD_CLOEXEC		1
+#define	D_FD_CLOFORK		2
+
+/*
+ * change_fdguard_np(fd, guard, guardflags, nguard, nguardflags, fdflagsp)
+ * (444): xnu's argument checks (the guards read, a new guard not 0, with
+ * GUARD_DUP among known flags; no new flags without a new guard), the
+ * descriptor's old FD_CLOEXEC/FD_CLOFORK copied out to *fdflagsp, and the
+ * flags a guard changes: guarding makes it close-on-exec, and close-on-
+ * fork with GUARD_CLOSE (or, replacing a guard, FD_CLOFORK in *fdflagsp);
+ * unguarding sets them from *fdflagsp.  Guards aren't kept (see
+ * guarded_open_np), so the old guard isn't matched, and a call can't
+ * tell guarding from replacing a guard.  Network.framework guards its
+ * NECP descriptor with it.
+ */
+int
+darwin_change_fdguard_np(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	struct filedesc *fdp = td->td_proc->p_fd;
+	struct filedescent *fde;
+	u_int nguardflags = (u_int)a[4];
+	uint64_t guard = 0, nguard = 0;
+	int fd = (int)a[0], nfdflags = 0, ofl = 0, error;
+
+	if (a[1] != 0 &&
+	    (error = copyin((void *)a[1], &guard, sizeof(guard))) != 0)
+		return (error);
+	if (a[3] != 0 &&
+	    (error = copyin((void *)a[3], &nguard, sizeof(nguard))) != 0)
+		return (error);
+	if (a[5] != 0 &&
+	    (error = copyin((void *)a[5], &nfdflags, sizeof(nfdflags))) != 0)
+		return (error);
+	if (a[3] != 0) {
+		if (nguard == 0 || (nguardflags & D_GUARD_DUP) == 0 ||
+		    (nguardflags & ~D_GUARD_ALL) != 0)
+			return (EINVAL);
+	} else if (nguardflags != 0 || a[1] == 0)
+		return (EINVAL);	/* unguarding needs the guard */
+
+	FILEDESC_XLOCK(fdp);
+	if ((fde = fdeget_noref(fdp, fd)) == NULL) {
+		FILEDESC_XUNLOCK(fdp);
+		return (EBADF);
+	}
+	if (fde->fde_flags & UF_EXCLOSE)
+		ofl |= D_FD_CLOEXEC;
+	if (fde->fde_flags & UF_FOCLOSE)
+		ofl |= D_FD_CLOFORK;
+	if (a[3] != 0) {
+		fde->fde_flags |= UF_EXCLOSE;
+		if ((nguardflags & D_GUARD_CLOSE) != 0 ||
+		    (a[1] != 0 && (nfdflags & D_FD_CLOFORK) != 0))
+			fde->fde_flags |= UF_FOCLOSE;
+	} else {
+		fde->fde_flags &= ~(UF_EXCLOSE | UF_FOCLOSE);
+		if (nfdflags & D_FD_CLOEXEC)
+			fde->fde_flags |= UF_EXCLOSE;
+		if (nfdflags & D_FD_CLOFORK)
+			fde->fde_flags |= UF_FOCLOSE;
+	}
+	FILEDESC_XUNLOCK(fdp);
+	if (a[5] != 0)
+		error = copyout(&ofl, (void *)a[5], sizeof(ofl));
+	return (error);
+}
+
 /*
  * guarded_open_dprotected_np(path, guard, guardflags, flags, dpclass,
  * dpflags, mode) (484): guarded_open_np's checks and open; there are no
@@ -755,9 +824,17 @@ darwin_fcntl(struct thread *td, void *argp)
 	case D_F_DUPFD_CLOEXEC:
 		return (kern_fcntl(td, fd, F_DUPFD_CLOEXEC, arg));
 	case D_F_GETFD:
-		return (kern_fcntl(td, fd, F_GETFD, arg));
+		/* Darwin's FD_CLOFORK (fcntl_private.h) is 2, FreeBSD's 4 */
+		error = kern_fcntl(td, fd, F_GETFD, arg);
+		if (error == 0)
+			td->td_retval[0] =
+			    (td->td_retval[0] & FD_CLOEXEC ? D_FD_CLOEXEC : 0) |
+			    (td->td_retval[0] & FD_CLOFORK ? D_FD_CLOFORK : 0);
+		return (error);
 	case D_F_SETFD:
-		return (kern_fcntl(td, fd, F_SETFD, arg & FD_CLOEXEC));
+		return (kern_fcntl(td, fd, F_SETFD,
+		    (arg & D_FD_CLOEXEC ? FD_CLOEXEC : 0) |
+		    (arg & D_FD_CLOFORK ? FD_CLOFORK : 0)));
 	case D_F_GETFL:
 		error = kern_fcntl(td, fd, F_GETFL, arg);
 		if (error == 0)

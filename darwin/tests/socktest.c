@@ -167,6 +167,12 @@ main(int argc, char **argv)
 	CHECK(geteuid() == 0 ? n == 0 : n == -1 && errno == EPERM,
 	    "SO_EXECPATH: root only (%d)", errno);
 
+	/* SO_RANDOMPORT (0x1082): FreeBSD randomizes ports already */
+	v = 1;
+	errno = 0;
+	CHECK(setsockopt(sv[0], SOL_SOCKET, 0x1082, &v, sizeof(v)) == 0,
+	    "SO_RANDOMPORT accepted (%d)", errno);
+
 	/* a kernel event socket: opens, takes its filter, delivers nothing */
 	{
 		struct kev_request req = { KEV_VENDOR_APPLE,

@@ -955,6 +955,11 @@ darwin_sysvec_init(void)
 	darwin_sysent_set(194, darwin_getrlimit, 2, "getrlimit");
 	darwin_sysent_set(195, darwin_setrlimit, 2, "setrlimit");
 	darwin_sysent_set(500, darwin_getentropy, 2, "getentropy");
+	darwin_sysent_set(460, darwin_necp_match_policy, 3,
+	    "necp_match_policy");
+	darwin_sysent_set(501, darwin_necp_open, 1, "necp_open");
+	darwin_sysent_set(502, darwin_necp_client_action, 6,
+	    "necp_client_action");
 	darwin_sysent_set(42, darwin_pipe, 0, "pipe");
 	darwin_sysent_set(169, darwin_csops, 4, "csops");
 	darwin_sysent_set(170, darwin_csops_audittoken, 5, "csops_audittoken");
@@ -1125,6 +1130,8 @@ darwin_sysvec_init(void)
 	darwin_sysent_set(443, darwin_kqueue, 2, "guarded_kqueue_np");
 	darwin_sysent_set(441, darwin_guarded_open_np, 5, "guarded_open_np");
 	darwin_sysent_set(442, darwin_guarded_close_np, 2, "guarded_close_np");
+	darwin_sysent_set(444, darwin_change_fdguard_np, 6,
+	    "change_fdguard_np");
 	darwin_sysent_set(484, darwin_guarded_open_dprotected_np, 7,
 	    "guarded_open_dprotected_np");
 	darwin_sysent_set(485, darwin_guarded_write_np, 4, "guarded_write_np");

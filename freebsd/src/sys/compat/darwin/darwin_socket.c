@@ -53,6 +53,7 @@
 #define	D_CMSG_SPACE(l)		(D_CMSG_HDRLEN + D_CMSG_ALIGN(l))
 
 #define	D_SO_EXECPATH		0x1085	/* xnu sys/socket.h, private */
+#define	D_SO_RANDOMPORT		0x1082	/* xnu sys/socket.h */
 
 /* xnu uipc_socket.c: SO_LINGER is in ticks of hz (100, kern_time.c HZ). */
 #define	D_HZ			100
@@ -308,6 +309,19 @@ darwin_setsockopt(struct thread *td, void *argp)
 		error = copyinstr(uval, path, valsize, NULL);
 		free(path, M_TEMP);
 		return (error == ENAMETOOLONG ? EINVAL : error);
+	}
+	/*
+	 * SO_RANDOMPORT (0x1082): bind to a random local port.  FreeBSD
+	 * picks random ephemeral ports for every socket already
+	 * (net.inet.ip.portrange.randomized, on by default), so the request
+	 * is checked and kept by no one.  mDNSResponder sets it on each DNS
+	 * query socket.
+	 */
+	if (level == SOL_SOCKET && name == D_SO_RANDOMPORT) {
+		if ((error = getsock(td, s, &cap_setsockopt_rights, &fp)) != 0)
+			return (error);
+		fdrop(fp, td);
+		return (uval == NULL || valsize < sizeof(int) ? EINVAL : 0);
 	}
 	if ((fname = darwin_opt_in(level, name)) < 0) {
 		darwin_sock_log(td, "setsockopt", level, name);
