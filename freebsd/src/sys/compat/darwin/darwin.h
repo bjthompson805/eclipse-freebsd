@@ -351,6 +351,9 @@ int	darwin_workq_kernreturn(struct thread *, void *);
 /* darwin_kqwl.c */
 extern bool darwin_kqwl_ready;	/* kevent workqueue and workloops work */
 void	darwin_kqwl_init(void);
+/* darwin_iokit.c: this Mac's I/O Registry, in mach.ko's IOKit */
+void	darwin_iokit_init(void);
+void	darwin_iokit_fini(void);
 int	darwin_kqwl_fini(void);
 int	darwin_kqwl_workq_fp(struct thread *td, struct file **fpp);
 int	darwin_kevent_id(struct thread *, void *);

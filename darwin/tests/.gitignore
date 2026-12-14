@@ -64,5 +64,7 @@ fseventstest
 madvtest
 mstest
 guardtest
+iokittest
+iokitXtraceMig.c
 *.core
 *.o
