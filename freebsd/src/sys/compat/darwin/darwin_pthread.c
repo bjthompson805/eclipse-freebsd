@@ -74,6 +74,13 @@ struct darwin_pdata {
 	bool		sr_mapped;
 	/* iopolicysys's process-wide policies, kept across fork as xnu's */
 	uint8_t		iopol[D_IOPOL_NSLOT];
+	/*
+	 * The process responsible for this one (darwin_cs.c, Quarantine's
+	 * responsibility calls): a FreeBSD pid and its unique ID, 0 for
+	 * itself; inherited across fork and exec, as xnu's p_responsible_pid.
+	 */
+	pid_t		responsible;
+	uint64_t	responsible_uid;
 	/* threads with any of xnu's uthread flags below set */
 	LIST_HEAD(, darwin_tdata) tdata;
 };
@@ -243,6 +250,32 @@ darwin_pdata_pcontrol(struct proc *p, int set, int value)
 	pd->pcontrol = value;
 	mtx_unlock(&darwin_pmtx);
 	return (value);
+}
+
+/*
+ * The responsible process (see struct darwin_pdata): set, or get into
+ * *pidp and *uidp (0 and 0: the process itself).
+ */
+void
+darwin_pdata_responsible(struct proc *p, int set, pid_t *pidp, uint64_t *uidp)
+{
+	struct darwin_pdata *pd;
+
+	if (!set) {
+		*pidp = 0;
+		*uidp = 0;
+		mtx_lock(&darwin_pmtx);
+		if ((pd = darwin_pdata_find(p)) != NULL) {
+			*pidp = pd->responsible;
+			*uidp = pd->responsible_uid;
+		}
+		mtx_unlock(&darwin_pmtx);
+		return;
+	}
+	pd = darwin_pdata_get(p);
+	pd->responsible = *pidp;
+	pd->responsible_uid = *uidp;
+	mtx_unlock(&darwin_pmtx);
 }
 
 /*

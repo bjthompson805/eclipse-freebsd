@@ -941,8 +941,21 @@ darwin_csops_audittoken(struct thread *td, void *argp)
  * tagged (my choice, as for Sandbox profiles: cfprefsd exits -2 when
  * the call fails, libquarantine's answer to ENOPOLICY).  Calls 84 and 85
  * (a process's quarantine information) answer ENOATTR, not quarantined.
- * The other calls (80-83 files, 180-187 responsibility) stay ENOPOLICY,
- * which their callers so far have taken.
+ *
+ * Calls 180-187 are libquarantine's responsibility_*(): which process is
+ * responsible for another (TCC attributes a helper's requests to it).
+ * 181 sets it: arg points at { pid (0: the caller); responsible pid },
+ * responsibility_init(pid) being { 0, pid }; xpcproxy does that for every
+ * XPC service it starts and exits 78 when it fails ("Failed to setup
+ * responsibility: 103"), so no XPC service ran.  180 reads it: { pid;
+ * u64 *pid out; u64 *unique ID out; ... }, the process itself when none
+ * was set.  It is kept in the process's darwin_pdata, inherited across
+ * fork and exec as xnu's.  183 (an audit token's process is responsible
+ * for the caller: { pid; pid version }) sets it too; 184, 185 (the
+ * caller's caller) and 186, 187 (hosted path, team ID) are accepted with
+ * nothing kept.  182 (by audit token, with an identity) stays ENOPOLICY.
+ * The other calls (80-83 files) stay ENOPOLICY, which their callers so
+ * far have taken.
  *
  * Any other policy or call: ENOPOLICY, xnu's answer when no policy of that
  * name is registered (mac_base.c); logged with compat.darwin.debug.
@@ -965,6 +978,13 @@ darwin_csops_audittoken(struct thread *td, void *argp)
 #define	QTN_PROC_GET_SELF		84
 #define	QTN_PROC_GET_PID		85
 #define	QTN_PROC_APPLY			87
+#define	QTN_RESP_GET_PID		180
+#define	QTN_RESP_SET_PID		181
+#define	QTN_RESP_SET_TOKEN_SELF		183
+#define	QTN_RESP_SET_TOKEN_CALLER	184
+#define	QTN_RESP_SET_CALLER_SELF	185
+#define	QTN_RESP_SET_HOSTED_PATH	186
+#define	QTN_RESP_SET_HOSTED_TEAM	187
 
 /*
  * Whether path (as the process sees it) is protected by SIP, after
@@ -1225,6 +1245,96 @@ darwin_qtn_proc_get(struct thread *td, int call, void *uarg)
 	return (ENOATTR);
 }
 
+/*
+ * The process pid names for td (0: td's own), held, or NULL; another
+ * process only as one td can see.
+ */
+static struct proc *
+darwin_resp_proc(struct thread *td, pid_t pid)
+{
+	struct proc *p;
+
+	if (pid == 0 || pid == darwin_apple_pid(td->td_proc)) {
+		PROC_LOCK(td->td_proc);
+		return (td->td_proc);
+	}
+	if (pget(darwin_apple_pid_in(td, pid), PGET_CANSEE, &p) != 0)
+		return (NULL);
+	return (p);
+}
+
+/* __mac_syscall("Quarantine", 180, 181 or 183, arg): see above. */
+static int
+darwin_responsibility(struct thread *td, int call, void *uarg)
+{
+	struct proc *p, *rp;
+	uint64_t a[3], uid, out;
+	pid_t rpid;
+	int error;
+
+	if ((error = copyin(uarg, a, call == QTN_RESP_GET_PID ? sizeof(a) :
+	    2 * sizeof(a[0]))) != 0)
+		return (error);
+	if (call == QTN_RESP_GET_PID) {
+		if ((p = darwin_resp_proc(td, (pid_t)a[0])) == NULL)
+			return (ESRCH);
+		_PHOLD(p);
+		PROC_UNLOCK(p);
+		darwin_pdata_responsible(p, 0, &rpid, &uid);
+		rp = NULL;
+		if (rpid != 0 && (rp = pfind(rpid)) != NULL) {
+			/* the same process, not a reused pid */
+			if (mach_proc_uniqueid(rp) != uid) {
+				PROC_UNLOCK(rp);
+				rp = NULL;
+			} else {
+				out = darwin_apple_pid(rp);
+				PROC_UNLOCK(rp);
+			}
+		}
+		if (rp == NULL) {
+			out = darwin_apple_pid(p);
+			uid = mach_proc_uniqueid(p);
+		}
+		PRELE(p);
+		if (a[1] != 0 && (error = copyout(&out,
+		    (void *)(uintptr_t)a[1], sizeof(out))) != 0)
+			return (error);
+		if (a[2] != 0)
+			error = copyout(&uid, (void *)(uintptr_t)a[2],
+			    sizeof(uid));
+		return (error);
+	}
+	/* 181: { pid, responsible }; 183: { responsible, its version } */
+	if (call == QTN_RESP_SET_PID) {
+		if ((p = darwin_resp_proc(td, (pid_t)a[0])) == NULL)
+			return (ESRCH);
+		if (p != td->td_proc && td->td_ucred->cr_uid != 0) {
+			PROC_UNLOCK(p);
+			return (EPERM);
+		}
+		rpid = (pid_t)a[1];
+	} else {
+		p = td->td_proc;
+		PROC_LOCK(p);
+		rpid = (pid_t)a[0];
+	}
+	_PHOLD(p);
+	PROC_UNLOCK(p);
+	if ((rp = darwin_resp_proc(td, rpid)) == NULL) {
+		PRELE(p);
+		return (ESRCH);
+	}
+	rpid = rp->p_pid;
+	uid = mach_proc_uniqueid(rp);
+	PROC_UNLOCK(rp);
+	if (rp == p)
+		rpid = 0, uid = 0;	/* itself */
+	darwin_pdata_responsible(p, 1, &rpid, &uid);
+	PRELE(p);
+	return (0);
+}
+
 int
 darwin_mac_syscall(struct thread *td, void *argp)
 {
@@ -1265,6 +1375,15 @@ darwin_mac_syscall(struct thread *td, void *argp)
 	if (strcmp(policy, "Quarantine") == 0 && (call == QTN_PROC_GET_SELF ||
 	    call == QTN_PROC_GET_PID))
 		return (darwin_qtn_proc_get(td, call, (void *)a[2]));
+	if (strcmp(policy, "Quarantine") == 0 && (call == QTN_RESP_GET_PID ||
+	    call == QTN_RESP_SET_PID || call == QTN_RESP_SET_TOKEN_SELF))
+		return (darwin_responsibility(td, call, (void *)a[2]));
+	if (strcmp(policy, "Quarantine") == 0 &&
+	    (call == QTN_RESP_SET_TOKEN_CALLER ||
+	    call == QTN_RESP_SET_CALLER_SELF ||
+	    call == QTN_RESP_SET_HOSTED_PATH ||
+	    call == QTN_RESP_SET_HOSTED_TEAM))
+		return (0);
 	DARWIN_DPRINTF("pid %d: __mac_syscall(\"%s\", %d) not supported\n",
 	    td->td_proc->p_pid, policy, call);
 	return (D_ENOPOLICY);

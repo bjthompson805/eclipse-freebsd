@@ -7,6 +7,7 @@
  * issue, 6 consume, 7 release) work and grant nothing.  The argument
  * blocks are those macOS 27's dyld and libsystem_sandbox build.
  */
+#include <sys/wait.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -140,6 +141,57 @@ main(void)
 		errno = 0;
 		expect(__mac_syscall("Quarantine", 80, q) == -1 &&
 		    errno == 103, "Quarantine 80: ENOPOLICY");
+	}
+	/*
+	 * Responsibility (libquarantine's responsibility_*): 180 gets,
+	 * 181 sets ({ pid, responsible }; responsibility_init is { 0, pid }),
+	 * kept across fork.
+	 */
+	{
+		uint64_t set[2], get[5], rpid = 0, ruid = 0, cpid = 0;
+		pid_t child;
+		int st;
+
+		memset(get, 0, sizeof(get));
+		get[0] = 0;
+		get[1] = (uint64_t)&rpid;
+		get[2] = (uint64_t)&ruid;
+		expect(__mac_syscall("Quarantine", 180, get) == 0 &&
+		    rpid == (uint64_t)getpid() && ruid != 0,
+		    "Quarantine 180: responsible for itself at first");
+		set[0] = 0;
+		set[1] = getppid();
+		rpid = 0;
+		expect(__mac_syscall("Quarantine", 181, set) == 0 &&
+		    __mac_syscall("Quarantine", 180, get) == 0 &&
+		    rpid == (uint64_t)getppid(),
+		    "Quarantine 181: its parent made responsible, 180 says so");
+		child = fork();
+		if (child == 0) {
+			/* set[1]: the test's parent, not the child's */
+			get[1] = (uint64_t)&cpid;
+			_exit(__mac_syscall("Quarantine", 180, get) == 0 &&
+			    cpid == set[1] ? 0 : 1);
+		}
+		expect(child > 0 && waitpid(child, &st, 0) == child &&
+		    WIFEXITED(st) && WEXITSTATUS(st) == 0,
+		    "a forked child keeps it (its parent's parent, not its own)");
+		set[1] = getpid();
+		rpid = 0;
+		expect(__mac_syscall("Quarantine", 181, set) == 0 &&
+		    __mac_syscall("Quarantine", 180, get) == 0 &&
+		    rpid == (uint64_t)getpid(),
+		    "Quarantine 181 with its own pid: itself again");
+		set[0] = 1;
+		set[1] = getpid();
+		errno = 0;
+		expect(getuid() == 0 || (__mac_syscall("Quarantine", 181, set) ==
+		    -1 && errno == EPERM),
+		    "Quarantine 181 for another process, not root: EPERM");
+		set[0] = 99999999;
+		errno = 0;
+		expect(__mac_syscall("Quarantine", 181, set) == -1 &&
+		    errno == ESRCH, "Quarantine 181, no such process: ESRCH");
 	}
 	/* built-in profiles: every name is one, applying it is accepted */
 	{
