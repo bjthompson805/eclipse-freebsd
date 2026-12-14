@@ -167,7 +167,24 @@ struct iokit_uc_ops {
 	 * and its six arguments, in the caller's thread; returns an IOReturn.
 	 */
 	int	(*trap)(void *priv, uint32_t index, const uint64_t *args);
+	/*
+	 * IOConnectSetNotificationPort: type, a send right of the user
+	 * client's own (an ipc_port_t, or NULL: the port was taken away),
+	 * which it releases with iokit_port_release(), and the reference.
+	 * Optional; mach.ko keeps the connection's last port as well.
+	 */
+	void	(*notify_port)(void *priv, uint32_t type, void *port,
+		    uint64_t reference);
 };
+
+/*
+ * A header-only message, msgh_id id, to port (a send right the caller
+ * keeps), as xnu's IODataQueue::sendDataAvailableNotification: not sent
+ * when the port's queue is full (the receiver has one waiting already).
+ * Returns 0, or a mach_msg_return_t.
+ */
+int	iokit_port_notify(void *port, int32_t id);
+void	iokit_port_release(void *port);
 
 /*
  * iokit_user_client_trap (Mach trap 100, darwin.ko's table): the trap on

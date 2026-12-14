@@ -185,6 +185,29 @@ connect_trap(mach_port_t conn, uint32_t index, uint64_t p1, uint64_t p2,
 	return ((kern_return_t)x0);
 }
 
+/* IOConnectTrap4 */
+static kern_return_t
+connect_trap4(mach_port_t conn, uint32_t index, uint64_t p1, uint64_t p2,
+    uint64_t p3, uint64_t p4)
+{
+	register uint64_t x0 __asm__("x0") = conn;
+	register uint64_t x1 __asm__("x1") = index;
+	register uint64_t x2 __asm__("x2") = p1;
+	register uint64_t x3 __asm__("x3") = p2;
+	register uint64_t x4 __asm__("x4") = p3;
+	register uint64_t x5 __asm__("x5") = p4;
+	register uint64_t x6 __asm__("x6") = 0;
+	register uint64_t x7 __asm__("x7") = 0;
+	register int64_t x16 __asm__("x16") = -100;
+
+	__asm__ volatile("svc #0x80"
+	    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5),
+	      "+r"(x6), "+r"(x7)
+	    : "r"(x16)
+	    : "memory", "cc");
+	return ((kern_return_t)x0);
+}
+
 /* libkern binary serialization: a dictionary of n numbers (32 bits) */
 static uint32_t
 numdict(char *buf, const char *const *keys, const uint32_t *vals, int n)
@@ -454,6 +477,46 @@ dirtyring(mach_port_t main_port)
 		expect(io_connect_method(conn, 28, in, 2, NULL, 0, 0, 0, sout,
 		    &soutcnt, out, &scnt, 0, &oolsize) == KERN_SUCCESS,
 		    "method 28: the command queue's notification queue");
+
+		/*
+		 * A submission (trap 0) completes at once: the notification
+		 * queue's port (reference: its ID) gets a wakeup, the queue
+		 * the scheduled and completed blocks, 40 bytes each.
+		 */
+		{
+			mach_port_t np;
+			uint8_t sub[48];
+			uint32_t stamp = 0;
+			struct {
+				mach_msg_header_t h;
+				char pad[64];
+			} msg;
+
+			mach_port_allocate(mach_task_self(),
+			    MACH_PORT_RIGHT_RECEIVE, &np);
+			mach_port_insert_right(mach_task_self(), np, np,
+			    MACH_MSG_TYPE_MAKE_SEND);
+			kr = io_connect_set_notification_port(conn, 0, np, nq);
+			memset(sub, 0, sizeof(sub));
+			*(uint64_t *)(sub + 0x10) = 0x1111;
+			*(uint64_t *)(sub + 0x18) = 0x2222;
+			expect(kr == KERN_SUCCESS && connect_trap4(conn, 0, cq,
+			    sizeof(sub), (uint64_t)sub, (uint64_t)&stamp) ==
+			    KERN_SUCCESS && stamp != 0,
+			    "trap 0: a command buffer submitted");
+			expect(mach_msg(&msg.h, MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+			    0, sizeof(msg), np, 1000, MACH_PORT_NULL) ==
+			    KERN_SUCCESS && msg.h.msgh_id == 0,
+			    "its notification queue's port is woken");
+			expect(dq[1] == 0 && dq[2] == 2 * 44 &&
+			    dq[3] == 40 && *(uint64_t *)(dq + 4) == 0x1111 &&
+			    dq[14] == 40 && *(uint64_t *)(dq + 15) == 0x2222 &&
+			    dq[3 + 7] == 0 && dq[14 + 7] == 0,
+			    "the queue: the scheduled, then the completed "
+			    "block, status 0");
+			mach_port_mod_refs(mach_task_self(), np,
+			    MACH_PORT_RIGHT_RECEIVE, -1);
+		}
 
 		/* method 9: a 4 KB buffer (type 0), then an IOSurface's (0x82) */
 		memset(sin, 0, 160);

@@ -455,6 +455,15 @@ struct pvgpu_shm {
 	vm_size_t	size;
 	vm_offset_t	uaddr;		/* in the opener's map */
 	uint32_t	id;
+	bool		dataqueue;	/* a notification queue (16) */
+	void		*port;		/* its notification port, a send right */
+};
+
+/* A command queue (7) and its notification queue (28), by ID. */
+struct pvgpu_cq {
+	LIST_ENTRY(pvgpu_cq) link;
+	uint32_t	id;
+	uint32_t	nq;
 };
 
 struct darwin_pvgpu_accel_conn {
@@ -463,7 +472,9 @@ struct darwin_pvgpu_accel_conn {
 	struct sx	lock;
 	struct pvgpu_shm *dirty;	/* trap 0x102 reads it unlocked */
 	LIST_HEAD(, pvgpu_shm) shms;	/* notification queues, shmems */
+	LIST_HEAD(, pvgpu_cq) cqs;	/* command queues */
 	uint32_t	next_id;	/* queue IDs */
+	uint32_t	submits;	/* trap 0's count, its answer */
 	uint32_t	next_res;	/* resource IDs */
 	uint64_t	next_gpu_va;	/* for resources without memory */
 	vm_offset_t	shared;		/* the client shared region in use */
@@ -502,6 +513,7 @@ static void
 pvgpu_shm_free(struct pvgpu_shm *m)
 {
 
+	iokit_port_release(m->port);
 	pmap_qremove((vm_offset_t)m->kva, atop(m->size));
 	kva_free((vm_offset_t)m->kva, m->size);
 	vm_object_deallocate(m->obj);
@@ -565,6 +577,7 @@ darwin_pvgpu_accel_open(void *arg __unused, uint32_t type, struct proc *p,
 	ac->vm = p->p_vmspace;
 	sx_init(&ac->lock, "darwin pvgpu conn");
 	LIST_INIT(&ac->shms);
+	LIST_INIT(&ac->cqs);
 	*privp = ac;
 	return (0);
 }
@@ -574,12 +587,17 @@ darwin_pvgpu_accel_close(void *priv)
 {
 	struct darwin_pvgpu_accel_conn *ac = priv;
 	struct pvgpu_shm *m;
+	struct pvgpu_cq *q;
 
 	if (ac->dirty != NULL)
 		pvgpu_shm_free(ac->dirty);
 	while ((m = LIST_FIRST(&ac->shms)) != NULL) {
 		LIST_REMOVE(m, link);
 		pvgpu_shm_free(m);
+	}
+	while ((q = LIST_FIRST(&ac->cqs)) != NULL) {
+		LIST_REMOVE(q, link);
+		free(q, M_TEMP);
 	}
 	sx_destroy(&ac->lock);
 	free(ac, M_TEMP);
@@ -618,6 +636,8 @@ darwin_pvgpu_dirty_setup(struct darwin_pvgpu_accel_conn *ac,
 }
 
 static uint64_t pvgpu_traps_seen;
+static int darwin_pvgpu_submit(struct darwin_pvgpu_accel_conn *ac,
+    const uint64_t *args);
 
 static int
 darwin_pvgpu_accel_trap(void *priv, uint32_t index, const uint64_t *args)
@@ -627,6 +647,8 @@ darwin_pvgpu_accel_trap(void *priv, uint32_t index, const uint64_t *args)
 	uint64_t bit;
 
 	switch (index) {
+	case 0:		/* PVGPU_T_SUBMIT, below */
+		return (darwin_pvgpu_submit(ac, args));
 	case PVGPU_T_DIRTY_SETUP:
 		return (darwin_pvgpu_dirty_setup(ac, args));
 	case PVGPU_T_DIRTY_DRAIN:
@@ -670,6 +692,7 @@ darwin_pvgpu_create_nq(struct darwin_pvgpu_accel_conn *ac,
 		return (0xe00002c2);
 	m = pvgpu_shm_alloc(DQ_HEADER + qsize + DQ_APPENDIX);
 	*(volatile uint32_t *)m->kva = (uint32_t)qsize;
+	m->dataqueue = true;
 	if ((kr = pvgpu_shm_map(ac, m, 0)) != 0) {
 		pvgpu_shm_free(m);
 		return (kr);
@@ -739,6 +762,152 @@ darwin_pvgpu_destroy_shmem(struct darwin_pvgpu_accel_conn *ac,
 	pvgpu_shm_free(m);
 	c->scalar_out_cnt = 0;
 	c->struct_out_size = 0;
+	return (0);
+}
+
+/*
+ * Enqueue len bytes in notification queue m, as xnu's
+ * IOSharedDataQueue::enqueue: entries {u32 size, data} at the tail, which
+ * wraps to 0 when an entry doesn't fit before the end (a size left at the
+ * old tail tells the reader).  0, or ENOSPC when full.  *wakep: whether
+ * the reader may be waiting (the queue was empty, or emptied meanwhile),
+ * so the notification port should be sent to.  ac->lock held.
+ */
+static int
+pvgpu_dq_enqueue(struct pvgpu_shm *m, const void *data, uint32_t len,
+    bool *wakep)
+{
+	volatile uint32_t *hdr = (volatile uint32_t *)m->kva;
+	char *q = m->kva + DQ_HEADER;
+	uint32_t qsize, head, tail, esize, ntail;
+
+	qsize = hdr[0];
+	head = atomic_load_acq_32(&hdr[1]);
+	tail = hdr[2];
+	esize = len + DQ_ENTRY_HEADER;
+	if (qsize > m->size - DQ_HEADER || tail > qsize || head > qsize)
+		return (EINVAL);		/* the caller broke it */
+	if (tail >= head) {
+		if (esize <= qsize - tail) {
+			*(uint32_t *)(q + tail) = len;
+			memcpy(q + tail + DQ_ENTRY_HEADER, data, len);
+			ntail = tail + esize;
+		} else if (head > esize) {
+			*(uint32_t *)q = len;
+			memcpy(q + DQ_ENTRY_HEADER, data, len);
+			if (qsize - tail >= DQ_ENTRY_HEADER)
+				*(uint32_t *)(q + tail) = len;
+			ntail = esize;
+		} else
+			return (ENOSPC);
+	} else {
+		if (head - tail > esize) {
+			*(uint32_t *)(q + tail) = len;
+			memcpy(q + tail + DQ_ENTRY_HEADER, data, len);
+			ntail = tail + esize;
+		} else
+			return (ENOSPC);
+	}
+	atomic_store_rel_32(&hdr[2], ntail);
+	*wakep = tail == head || atomic_load_acq_32(&hdr[1]) == ntail;
+	return (0);
+}
+
+/*
+ * IOConnectSetNotificationPort: IOGPUNotificationQueueCreate sets type 0
+ * with its queue's ID as the reference; the queue keeps the port.
+ */
+static void
+darwin_pvgpu_accel_notify_port(void *priv, uint32_t type __unused,
+    void *port, uint64_t reference)
+{
+	struct darwin_pvgpu_accel_conn *ac = priv;
+	struct pvgpu_shm *m;
+	void *old = port;
+
+	sx_xlock(&ac->lock);
+	LIST_FOREACH(m, &ac->shms, link)
+		if (m->dataqueue && m->id == reference) {
+			old = m->port;
+			m->port = port;
+			break;
+		}
+	sx_xunlock(&ac->lock);
+	iokit_port_release(old);	/* the old, or an unknown queue's */
+}
+
+/*
+ * Trap 0, IOGPUCommandQueueSubmitCommandBuffers for one command buffer
+ * (IOConnectTrap4: queue ID, the arguments' size (<= 64), their address,
+ * a u32 out).  The arguments (48 bytes from IOGPU here): u32 4 and u32 3
+ * (the command buffer's device shmem IDs, it seems), then at 0x10 and
+ * 0x18 the "scheduled" and "completed" blocks: IOGPU counts two
+ * notifications when the first isn't 0.  Each completion is a 40-byte
+ * notification queue entry, {block, GPU start, GPU end (both
+ * mach_absolute_time), u32 status, u64}, which
+ * IOGPUNotificationQueueDispatchAvailableCompletionNotifications invokes
+ * and releases.
+ *
+ * With no GPU yet, every command buffer completes at once, status 0;
+ * its commands are not run.
+ */
+#define	PVGPU_T_SUBMIT		0
+#define	PVGPU_SUBMIT_MAX	64
+#define	PVGPU_SUBMIT_SCHEDULED	0x10
+#define	PVGPU_SUBMIT_COMPLETED	0x18
+#define	PVGPU_COMPLETION_SIZE	40
+
+static int
+darwin_pvgpu_submit(struct darwin_pvgpu_accel_conn *ac, const uint64_t *args)
+{
+	uint8_t sub[PVGPU_SUBMIT_MAX], ent[PVGPU_COMPLETION_SIZE];
+	struct pvgpu_shm *m = NULL;
+	struct pvgpu_cq *q;
+	uint64_t blocks[2], now;
+	uint32_t stamp;
+	bool wake = false;
+	int i, error = 0;
+
+	if (args[1] < PVGPU_SUBMIT_COMPLETED + 8 || args[1] > PVGPU_SUBMIT_MAX ||
+	    copyin((void *)(uintptr_t)args[2], sub, args[1]) != 0)
+		return (0xe00002c2);		/* kIOReturnBadArgument */
+	blocks[0] = *(uint64_t *)(sub + PVGPU_SUBMIT_SCHEDULED);
+	blocks[1] = *(uint64_t *)(sub + PVGPU_SUBMIT_COMPLETED);
+	__asm __volatile("isb; mrs %0, cntvct_el0" : "=r" (now));
+	sx_xlock(&ac->lock);
+	LIST_FOREACH(q, &ac->cqs, link)
+		if (q->id == args[0])
+			break;
+	if (q != NULL)
+		LIST_FOREACH(m, &ac->shms, link)
+			if (m->dataqueue && m->id == q->nq)
+				break;
+	if (m == NULL) {
+		sx_xunlock(&ac->lock);
+		return (0xe00002c2);
+	}
+	for (i = 0; i < 2 && error == 0; i++) {
+		bool w = false;
+
+		if (blocks[i] == 0)
+			continue;
+		memset(ent, 0, sizeof(ent));
+		*(uint64_t *)ent = blocks[i];
+		*(uint64_t *)(ent + 8) = now;
+		*(uint64_t *)(ent + 16) = now;
+		error = pvgpu_dq_enqueue(m, ent, sizeof(ent), &w);
+		wake |= w;
+	}
+	stamp = ++ac->submits;
+	if (wake)
+		(void)iokit_port_notify(m->port, 0);
+	sx_xunlock(&ac->lock);
+	if (error != 0)
+		printf("darwin: AppleParavirtGPU: pid %d: notification queue "
+		    "%u full\n", curproc->p_pid, m->id);
+	if (args[3] != 0)
+		(void)copyout(&stamp, (void *)(uintptr_t)args[3],
+		    sizeof(stamp));
 	return (0);
 }
 
@@ -831,6 +1000,7 @@ static int
 darwin_pvgpu_accel_method(void *priv, struct iokit_call *c)
 {
 	struct darwin_pvgpu_accel_conn *ac = priv;
+	struct pvgpu_cq *q;
 	uint8_t *out;
 	uint32_t id;
 	u_int i;
@@ -856,8 +1026,10 @@ darwin_pvgpu_accel_method(void *priv, struct iokit_call *c)
 	case PVGPU_UC_CREATE_CQ:
 		if (c->struct_out_size < 16)
 			break;
+		q = malloc(sizeof(*q), M_TEMP, M_WAITOK | M_ZERO);
 		sx_xlock(&ac->lock);
-		id = ++ac->next_id;
+		id = q->id = ++ac->next_id;
+		LIST_INSERT_HEAD(&ac->cqs, q, link);
 		sx_xunlock(&ac->lock);
 		out = c->struct_out;
 		*(uint64_t *)out = id;
@@ -870,6 +1042,11 @@ darwin_pvgpu_accel_method(void *priv, struct iokit_call *c)
 	case PVGPU_UC_SET_CQ_NQ:
 		if (c->scalar_in_cnt < 2)
 			break;
+		sx_xlock(&ac->lock);
+		LIST_FOREACH(q, &ac->cqs, link)
+			if (q->id == c->scalar_in[0])
+				q->nq = (uint32_t)c->scalar_in[1];
+		sx_xunlock(&ac->lock);
 		c->scalar_out_cnt = 0;
 		c->struct_out_size = 0;
 		return (0);
@@ -899,6 +1076,7 @@ static const struct iokit_uc_ops darwin_pvgpu_accel_ops = {
 	.close = darwin_pvgpu_accel_close,
 	.method = darwin_pvgpu_accel_method,
 	.trap = darwin_pvgpu_accel_trap,
+	.notify_port = darwin_pvgpu_accel_notify_port,
 };
 
 static const struct iokit_uc_ops darwin_pvgpu_fb_ops = {

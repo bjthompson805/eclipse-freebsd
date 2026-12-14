@@ -74,6 +74,7 @@
 #include <sys/mach/mach_types.h>
 #include <sys/mach/mach_vm.h>
 #include <sys/mach/ipc/ipc_kmsg.h>
+#include <sys/mach/ipc/ipc_mqueue.h>
 #include <sys/mach/thread.h>
 #include <sys/mach/vm_statistics.h>
 #include <sys/mach/kern_return.h>
@@ -2319,15 +2320,29 @@ is_io_connect_get_service(io_connect_t connection, io_object_t *service)
 	return (kIOReturnSuccess);
 }
 
+/*
+ * The connection keeps its last port; a user client with a notify_port
+ * op gets a send right of its own too, with the type and reference.
+ */
 static kern_return_t
-iok_set_notification_port(io_connect_t connection, mach_port_t port)
+iok_set_notification_port(io_connect_t connection, uint32_t type,
+    mach_port_t port, uint64_t reference)
 {
-	ipc_port_t old;
+	ipc_port_t old, copy;
 
 	if (connection == NULL || connection->type != IOK_CONNECT) {
 		if (IP_VALID((ipc_port_t)port))
 			ipc_port_release_send((ipc_port_t)port);
 		return (kIOReturnBadArgument);
+	}
+	if (iok_uc_enter(connection) == kIOReturnSuccess) {
+		if (connection->c.ops->notify_port != NULL) {
+			copy = IP_VALID((ipc_port_t)port) ?
+			    ipc_port_copy_send((ipc_port_t)port) : IP_NULL;
+			connection->c.ops->notify_port(connection->c.priv,
+			    type, IP_VALID(copy) ? copy : NULL, reference);
+		}
+		sx_sunlock(&iokit_uc_sx);
 	}
 	old = connection->c.notify;
 	connection->c.notify = (ipc_port_t)port;
@@ -2341,7 +2356,8 @@ is_io_connect_set_notification_port(io_connect_t connection,
     uint32_t notification_type, mach_port_t port, uint32_t reference)
 {
 
-	return (iok_set_notification_port(connection, port));
+	return (iok_set_notification_port(connection, notification_type,
+	    port, reference));
 }
 
 kern_return_t
@@ -2350,7 +2366,48 @@ is_io_connect_set_notification_port_64(io_connect_t connection,
     io_user_reference_t reference)
 {
 
-	return (iok_set_notification_port(connection, port));
+	return (iok_set_notification_port(connection, notification_type,
+	    port, reference));
+}
+
+int
+iokit_port_notify(void *p, int32_t id)
+{
+	ipc_port_t port = p;
+	mach_msg_header_t *h;
+	ipc_kmsg_t kmsg;
+	mach_msg_return_t mr;
+
+	if (!IP_VALID(port))
+		return (MACH_SEND_INVALID_DEST);
+	kmsg = ipc_kmsg_alloc(sizeof(*h) + MAX_TRAILER_SIZE);
+	if (kmsg == IKM_NULL)
+		return (MACH_SEND_NO_BUFFER);
+	h = kmsg->ikm_header;
+	h->msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_PORT_SEND, 0);
+	h->msgh_size = sizeof(*h);
+	h->msgh_remote_port = (mach_port_t)ipc_port_copy_send(port);
+	h->msgh_local_port = MACH_PORT_NULL;
+	h->msgh_voucher_port = 0;
+	h->msgh_id = id;
+	if (!IP_VALID((ipc_port_t)h->msgh_remote_port)) {
+		ipc_kmsg_free(kmsg);
+		return (MACH_SEND_INVALID_DEST);
+	}
+	ipc_kmsg_init_kernel_trailer(kmsg);
+	/* timeout 0: a full queue already has the receiver's wakeup */
+	mr = ipc_mqueue_send(kmsg, MACH_SEND_TIMEOUT, 0);
+	if (mr != MACH_MSG_SUCCESS)
+		ipc_kmsg_destroy(kmsg);
+	return (mr);
+}
+
+void
+iokit_port_release(void *port)
+{
+
+	if (IP_VALID((ipc_port_t)port))
+		ipc_port_release_send((ipc_port_t)port);
 }
 
 /*
