@@ -667,6 +667,7 @@ darwin_modevent(module_t mod __unused, int type, void *data __unused)
 			darwin_kqwl_init();
 			darwin_iokit_init();
 			darwin_necp_init();
+			darwin_sockfilt_init();
 		}
 		if (error == 0)
 			error = exec_register(&macho_execsw);
@@ -683,6 +684,7 @@ darwin_modevent(module_t mod __unused, int type, void *data __unused)
 			return (EBUSY);
 		error = exec_unregister(&macho_execsw);
 		if (error == 0) {
+			darwin_sockfilt_fini();
 			darwin_necp_fini();
 			darwin_iokit_fini();
 			(void)darwin_kqwl_fini();

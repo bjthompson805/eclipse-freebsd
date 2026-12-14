@@ -28,12 +28,15 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/capsicum.h>
+#include <sys/domain.h>
+#include <sys/event.h>
 #include <sys/fcntl.h>
 #include <sys/file.h>
 #include <sys/filedesc.h>
 #include <sys/malloc.h>
 #include <sys/mbuf.h>
 #include <sys/proc.h>
+#include <sys/protosw.h>
 #include <sys/socket.h>
 #include <sys/socketvar.h>
 #include <sys/syscallsubr.h>
@@ -67,6 +70,9 @@ union darwin_sabuf {
 	struct sockaddr		sa;
 	char			buf[SOCK_MAXADDRLEN];
 };
+
+static void	darwin_connect_necp(struct thread *td, int s,
+		    const struct sockaddr *dst, int error);
 
 static void
 darwin_sock_log(struct thread *td, const char *what, int a, int b)
@@ -323,22 +329,40 @@ darwin_setsockopt(struct thread *td, void *argp)
 	 * query socket.
 	 */
 	/*
-	 * Network.framework's per-socket options, checked and kept by no
-	 * one: SO_NECP_CLIENTUUID and SO_NECP_LISTENUUID tie the socket to an
-	 * NECP client or flow (darwin_necp.c tracks no sockets), and
-	 * SO_NECP_ATTRIBUTES gives it NECP attributes (TLVs) for policies
-	 * there are none of; SO_NOAPNFALLBK turns off cellular APN fallback.
+	 * SO_NECP_CLIENTUUID ties an IP socket to an NECP client's flow
+	 * (darwin_necp.c), which is assigned when the socket connects;
+	 * Network.framework waits for that.  The others are checked and kept
+	 * by no one: SO_NECP_LISTENUUID (a listener's client), SO_NECP_
+	 * ATTRIBUTES (TLVs for policies there are none of), SO_NOAPNFALLBK
+	 * (cellular APN fallback).
 	 */
-	if (level == SOL_SOCKET && (name == D_SO_NECP_CLIENTUUID ||
-	    name == D_SO_NECP_LISTENUUID || name == D_SO_NECP_ATTRIBUTES ||
-	    name == D_SO_NOAPNFALLBK)) {
+	if (level == SOL_SOCKET && name == D_SO_NECP_CLIENTUUID) {
+		uint8_t id[16];
+		struct socket *so;
+
+		if (uval == NULL || valsize != sizeof(id))
+			return (EINVAL);
+		if ((error = copyin(uval, id, sizeof(id))) != 0)
+			return (error);
+		if ((error = getsock(td, s, &cap_setsockopt_rights, &fp)) != 0)
+			return (error);
+		so = fp->f_data;
+		if (so->so_proto->pr_domain->dom_family != AF_INET &&
+		    so->so_proto->pr_domain->dom_family != AF_INET6)
+			error = EINVAL;
+		else
+			error = darwin_necp_sock_register(td, so, id);
+		fdrop(fp, td);
+		return (error);
+	}
+	if (level == SOL_SOCKET && (name == D_SO_NECP_LISTENUUID ||
+	    name == D_SO_NECP_ATTRIBUTES || name == D_SO_NOAPNFALLBK)) {
 		if ((error = getsock(td, s, &cap_setsockopt_rights, &fp)) != 0)
 			return (error);
 		fdrop(fp, td);
 		if (uval == NULL || valsize == 0)
 			return (EINVAL);
-		if ((name == D_SO_NECP_CLIENTUUID ||
-		    name == D_SO_NECP_LISTENUUID) && valsize != 16)
+		if (name == D_SO_NECP_LISTENUUID && valsize != 16)
 			return (EINVAL);
 		return (0);
 	}
@@ -787,7 +811,29 @@ darwin_connect(struct thread *td, void *argp)
 	error = darwin_sockaddr_in(td, (void *)a[1], (socklen_t)a[2], &sab);
 	if (error != 0)
 		return (error);
-	return (kern_connectat(td, AT_FDCWD, (int)a[0], &sab.sa));
+	error = kern_connectat(td, AT_FDCWD, (int)a[0], &sab.sa);
+	darwin_connect_necp(td, (int)a[0], &sab.sa, error);
+	return (error);
+}
+
+/*
+ * A connect has started (or finished): an IP socket tied to an NECP flow
+ * gets its flow assigned, as xnu's tcp/udp connect do.
+ */
+static void
+darwin_connect_necp(struct thread *td, int s, const struct sockaddr *dst,
+    int error)
+{
+	struct file *fp;
+
+	if (error != 0 && error != EINPROGRESS)
+		return;
+	if (dst->sa_family != AF_INET && dst->sa_family != AF_INET6)
+		return;
+	if (getsock(td, s, &cap_no_rights, &fp) != 0)
+		return;
+	darwin_necp_sock_assign(td, fp->f_data, dst);
+	fdrop(fp, td);
 }
 
 /* Is a (FreeBSD) address the wildcard address with port 0? */
@@ -864,8 +910,10 @@ darwin_connectx(struct thread *td, void *argp)
 	}
 	error = darwin_sockaddr_in(td, (void *)(uintptr_t)ep.dstaddr,
 	    ep.dstaddrlen, &sab);
-	if (error == 0)
+	if (error == 0) {
 		error = kern_connectat(td, AT_FDCWD, s, &sab.sa);
+		darwin_connect_necp(td, s, &sab.sa, error);
+	}
 	if (error == 0 && auio != NULL) {
 		error = kern_writev(td, s, auio);
 		if (error == 0)
@@ -1098,4 +1146,159 @@ darwin_recvmsg(struct thread *td, void *argp)
 		m_freem(control);
 	}
 	return (error);
+}
+
+/*
+ * ---- Darwin's EVFILT_SOCK (-13), in the kernel's EVFILT_DARWINSOCK ----
+ *
+ * xnu's filt_sockev (uipc_socket.c): a socket's connection state as
+ * fflags, which Network.framework watches its sockets with (it learns a
+ * TCP connect has completed from NOTE_CONNECTED, not from writability).
+ * The state events (connected, disconnected, read and write closed,
+ * resumed) are level-triggered but delivered once each, as xnu keeps
+ * them (kn_hook32 there, kn_hookid here, set as an event goes out:
+ * f_touch EVENT_PROCESS); a pending socket error is delivered each time,
+ * with EV_EOF and the error as data, as NOTE_CONNRESET (ECONNRESET) or
+ * NOTE_TIMEOUT (ETIMEDOUT) when asked for.  Otherwise data is the state
+ * (SOCKEV_CONNECTED 1, SOCKEV_DISCONNECTED 2).  Not here: NOTE_NOSRCADDR,
+ * IFDENIED, KEEPALIVE, the adaptive timeouts, CONNINFO_UPDATED,
+ * NOTIFY_ACK, WAKE_PKT and SUSPEND (FreeBSD has none of those events).
+ * The knote is on the socket's receive knote list, which every state
+ * change wakes.
+ */
+#define	D_NOTE_CONNRESET	0x0001
+#define	D_NOTE_READCLOSED	0x0002
+#define	D_NOTE_WRITECLOSED	0x0004
+#define	D_NOTE_TIMEOUT		0x0008
+#define	D_NOTE_RESUME		0x0080
+#define	D_NOTE_CONNECTED	0x0800
+#define	D_NOTE_DISCONNECTED	0x1000
+#define	D_EVFILT_SOCK_LEVEL	(D_NOTE_READCLOSED | D_NOTE_WRITECLOSED | \
+	0x0040 | D_NOTE_RESUME | D_NOTE_CONNECTED | D_NOTE_DISCONNECTED)
+#define	D_EVFILT_SOCK_ALL	0xffffu
+#define	D_SOCKEV_CONNECTED	0x1
+#define	D_SOCKEV_DISCONNECTED	0x2
+
+bool darwin_sockfilt_ready;
+
+static int
+dsock_attach(struct knote *kn)
+{
+	struct socket *so;
+
+	if (kn->kn_fp->f_type != DTYPE_SOCKET)
+		return (EINVAL);
+	so = kn->kn_fp->f_data;
+	kn->kn_hookid = 0;		/* level events delivered */
+	SOCK_LOCK(so);
+	if (SOLISTENING(so))
+		knlist_add(&so->so_rdsel.si_note, kn, 1);
+	else {
+		SOCK_RECVBUF_LOCK(so);
+		knlist_add(&so->so_rdsel.si_note, kn, 1);
+		so->so_rcv.sb_flags |= SB_KNOTE;
+		SOCK_RECVBUF_UNLOCK(so);
+	}
+	SOCK_UNLOCK(so);
+	return (0);
+}
+
+static void
+dsock_detach(struct knote *kn)
+{
+	struct socket *so = kn->kn_fp->f_data;
+
+	/* SB_KNOTE stays: FreeBSD's own read knotes may share the list */
+	knlist_remove(&so->so_rdsel.si_note, kn, 0);
+}
+
+static int
+dsock_event(struct knote *kn, long hint __unused)
+{
+	struct socket *so = kn->kn_fp->f_data;
+	uint32_t ev = 0, data = 0;
+	int error;
+
+	if (so->so_state & SS_ISCONNECTED) {
+		ev |= D_NOTE_CONNECTED;
+		data |= D_SOCKEV_CONNECTED;
+	}
+	if (so->so_state & SS_ISDISCONNECTED) {
+		ev |= D_NOTE_DISCONNECTED;
+		data |= D_SOCKEV_DISCONNECTED;
+	}
+	if (!SOLISTENING(so)) {
+		if (so->so_rcv.sb_state & SBS_CANTRCVMORE)
+			ev |= D_NOTE_READCLOSED;
+		if (so->so_snd.sb_state & SBS_CANTSENDMORE)
+			ev |= D_NOTE_WRITECLOSED;
+	}
+	ev |= D_NOTE_RESUME;		/* never suspended */
+	if ((error = so->so_error) != 0) {
+		if (error == ECONNRESET)
+			ev |= D_NOTE_CONNRESET;
+		else if (error == ETIMEDOUT)
+			ev |= D_NOTE_TIMEOUT;
+	}
+	ev &= kn->kn_sfflags & D_EVFILT_SOCK_ALL;
+	kn->kn_fflags = ev;
+	if (error != 0) {
+		kn->kn_flags |= EV_EOF;
+		kn->kn_data = darwin_errno(error);
+		return (1);
+	}
+	kn->kn_data = data;
+	/* the level events not delivered yet, and any other */
+	return ((ev & ~(kn->kn_hookid & D_EVFILT_SOCK_LEVEL)) != 0);
+}
+
+static void
+dsock_touch(struct knote *kn, struct kevent *kev, u_long type)
+{
+
+	switch (type) {
+	case EVENT_REGISTER:
+		kn->kn_sfflags = kev->fflags;
+		kn->kn_sdata = kev->data;
+		break;
+	case EVENT_PROCESS:
+		*kev = kn->kn_kevent;
+		kn->kn_hookid |= kn->kn_fflags & D_EVFILT_SOCK_LEVEL;
+		if (kn->kn_flags & EV_CLEAR) {
+			kn->kn_data = 0;
+			kn->kn_fflags = 0;
+		}
+		break;
+	}
+}
+
+static const struct filterops dsock_filtops = {
+	.f_isfd = 1,
+	.f_attach = dsock_attach,
+	.f_detach = dsock_detach,
+	.f_event = dsock_event,
+	.f_touch = dsock_touch,
+};
+
+/* An older kernel has no EVFILT_DARWINSOCK slot: EVFILT_SOCK stays refused. */
+void
+darwin_sockfilt_init(void)
+{
+	int error;
+
+	error = kqueue_add_filteropts(EVFILT_DARWINSOCK, &dsock_filtops);
+	darwin_sockfilt_ready = error == 0;
+	if (error != 0)
+		printf("darwin: EVFILT_DARWINSOCK (%d) not registered (%d); "
+		    "Darwin's EVFILT_SOCK is refused\n", EVFILT_DARWINSOCK,
+		    error);
+}
+
+void
+darwin_sockfilt_fini(void)
+{
+
+	if (darwin_sockfilt_ready)
+		(void)kqueue_del_filteropts(EVFILT_DARWINSOCK);
+	darwin_sockfilt_ready = false;
 }

@@ -7,8 +7,10 @@
  * xnu bsd/sys/event.h) are translated by kern_kevent()'s copy operations:
  *
  *  - filters: Darwin's EVFILT_USER (-10) is FreeBSD's -11, EVFILT_MACHPORT
- *    (-8) mach.ko's -16; the others Darwin has and FreeBSD lacks (VM,
- *    SOCK, MEMORYSTATUS, EXCEPT, WORKLOOP) are refused with EINVAL;
+ *    (-8) mach.ko's -16, EVFILT_SOCK (-13) darwin_socket.c's in the
+ *    kernel's EVFILT_DARWINSOCK slot (-18); the others Darwin has and
+ *    FreeBSD lacks (VM, MEMORYSTATUS, EXCEPT, WORKLOOP) are refused with
+ *    EINVAL;
  *  - flags: EV_UDATA_SPECIFIC (0x100) is FreeBSD's 0x400 (kern_event.c
  *    keys such knotes by udata too, as xnu); EV_VANISHED and EV_FLAG0
  *    aren't passed (FreeBSD's EV_KEEPUDATA and EV_DROP are those bits);
@@ -57,6 +59,7 @@
 /* bsd/sys/event.h */
 #define	D_EVFILT_MACHPORT	(-8)
 #define	D_EVFILT_USER		(-10)
+#define	D_EVFILT_SOCK		(-13)
 #define	D_EV_UDATA_SPECIFIC	0x0100
 #define	D_EV_PASSED		(0x00ff | EV_FLAG1 | EV_ERROR | EV_EOF)
 #define	D_NOTE_SECONDS		0x00000001
@@ -240,6 +243,11 @@ dk_in(struct kevent *kev, uint64_t ident, int16_t filter, uint16_t flags,
 	case D_EVFILT_MACHPORT:
 		kev->filter = EVFILT_MACHPORT;
 		break;
+	case D_EVFILT_SOCK:
+		/* darwin_socket.c's, when the kernel has its slot */
+		kev->filter = darwin_sockfilt_ready ? EVFILT_DARWINSOCK :
+		    D_EVFILT_BAD;
+		break;
 	default:
 		kev->filter = D_EVFILT_BAD;
 		break;
@@ -326,6 +334,8 @@ dk_filter_out(int16_t filter)
 		return (D_EVFILT_USER);
 	if (filter == EVFILT_MACHPORT)
 		return (D_EVFILT_MACHPORT);
+	if (filter == EVFILT_DARWINSOCK)
+		return (D_EVFILT_SOCK);
 	return (filter);
 }
 

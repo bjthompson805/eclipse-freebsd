@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/event.h>
 #include <sys/ioctl.h>
 #include <sys/kern_event.h>
 #include <sys/socket.h>
@@ -341,6 +342,53 @@ main(int argc, char **argv)
 		    "sent (%d, errno %d, sent %zu)", n, errno, sent);
 		close(a);
 		close(c);
+	}
+
+	/*
+	 * EVFILT_SOCK (-13), as Network.framework watches its sockets:
+	 * NOTE_CONNECTED once when a connect completes, NOTE_READCLOSED when
+	 * the peer closes.
+	 */
+	{
+		struct kevent ke, ev;
+		struct timespec ts1 = { 1, 0 }, ts0 = { 0, 100000000 };
+		int kq, ls, cs, ss;
+		const int sockf = -13;
+		const unsigned conn = 0x800, rclosed = 0x2, all = 0x180f;
+
+		ls = socket(AF_INET, SOCK_STREAM, 0);
+		memset(&s4, 0, sizeof(s4));
+		s4.sin_len = sizeof(s4);
+		s4.sin_family = AF_INET;
+		s4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		len = sizeof(s4);
+		bind(ls, (struct sockaddr *)&s4, len);
+		listen(ls, 2);
+		getsockname(ls, (struct sockaddr *)&s4, &len);
+		cs = socket(AF_INET, SOCK_STREAM, 0);
+		fcntl(cs, F_SETFL, O_NONBLOCK);
+		kq = kqueue();
+		EV_SET(&ke, cs, sockf, EV_ADD | EV_CLEAR, all, 0, NULL);
+		errno = 0;
+		n = kevent(kq, &ke, 1, NULL, 0, NULL);
+		CHECK(n == 0, "EVFILT_SOCK registers on a socket (%d)", errno);
+		connect(cs, (struct sockaddr *)&s4, sizeof(s4));
+		ss = accept(ls, NULL, NULL);
+		memset(&ev, 0, sizeof(ev));
+		n = kevent(kq, NULL, 0, &ev, 1, &ts1);
+		CHECK(n == 1 && ev.filter == sockf && (ev.fflags & conn) &&
+		    (ev.data & 1), "EVFILT_SOCK: NOTE_CONNECTED on connect "
+		    "(%d, fflags %#x, data %ld)", n, ev.fflags, (long)ev.data);
+		n = kevent(kq, NULL, 0, &ev, 1, &ts0);
+		CHECK(n == 0, "and once only (%d, fflags %#x)", n, ev.fflags);
+		close(ss);
+		n = kevent(kq, NULL, 0, &ev, 1, &ts1);
+		CHECK(n == 1 && (ev.fflags & rclosed) && !(ev.fflags & conn),
+		    "the peer closes: NOTE_READCLOSED (%d, fflags %#x)", n,
+		    ev.fflags);
+		close(kq);
+		close(cs);
+		close(ls);
 	}
 
 	/* TCP over IPv6 */

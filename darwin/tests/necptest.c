@@ -256,6 +256,58 @@ main(void)
 		    action(fd, 18, fid, 16, NULL, 0) == -1 && errno == ENOENT,
 		    "REMOVE_FLOW, then it is gone");
 	}
+	{
+		/* a socket tied to a flow, assigned when it connects */
+		uint8_t req[36], fid[16], bogus[16];
+		struct sockaddr_in l, me;
+		socklen_t sl = sizeof(l);
+		const uint8_t *fl, *fv, *ep;
+		uint32_t fvl, ffl;
+		int ls, s, n2, flen;
+
+		ls = socket(AF_INET, SOCK_STREAM, 0);
+		memset(&l, 0, sizeof(l));
+		l.sin_len = sizeof(l);
+		l.sin_family = AF_INET;
+		l.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		bind(ls, (struct sockaddr *)&l, sizeof(l));
+		listen(ls, 2);
+		getsockname(ls, (struct sockaddr *)&l, &sl);
+		memset(req, 0, sizeof(req));
+		action(fd, 17, id, 16, req, sizeof(req));
+		memcpy(fid, req + 16, 16);
+		(void)action(fd, COPY_UPDATED_RESULT, zero, 16, res,
+		    sizeof(res));	/* read what ADD_FLOW left unread */
+		s = socket(AF_INET, SOCK_STREAM, 0);
+		memset(bogus, 0x5a, sizeof(bogus));
+		expect(setsockopt(s, SOL_SOCKET, 0x1111, bogus, 16) == -1 &&
+		    errno == ENOENT, "SO_NECP_CLIENTUUID of no flow: ENOENT");
+		expect(setsockopt(s, SOL_SOCKET, 0x1111, fid, 16) == 0 &&
+		    !readable(fd), "SO_NECP_CLIENTUUID ties a socket to the flow");
+		expect(connect(s, (struct sockaddr *)&l, sizeof(l)) == 0 &&
+		    readable(fd), "it connects: the fd is readable (assigned)");
+		n2 = action(fd, COPY_UPDATED_RESULT, fid, 16, res, sizeof(res));
+		fl = find(res, n2, 11, &fvl);	/* NECP_CLIENT_RESULT_FLOW */
+		flen = (int)fvl;
+		ffl = 0;
+		if (fl != NULL && (fv = find(fl, flen, 7, &vl)) != NULL &&
+		    vl == 4)
+			memcpy(&ffl, fv, 4);
+		sl = sizeof(me);
+		getsockname(s, (struct sockaddr *)&me, &sl);
+		snprintf(buf, sizeof(buf), "the flow's result: FLOW TLV, flow "
+		    "ID, flags %#x (assigned, viable), endpoints", ffl);
+		expect(fl != NULL &&
+		    (fv = find(fl, flen, 16, &vl)) != NULL && vl == 16 &&
+		    memcmp(fv, fid, 16) == 0 && (ffl & 0xc0) == 0xc0 &&
+		    (ep = find(fl, flen, 200, &vl)) != NULL && ep[1] == AF_INET &&
+		    memcmp(ep + 2, &me.sin_port, 2) == 0 &&
+		    (ep = find(fl, flen, 201, &vl)) != NULL &&
+		    memcmp(ep + 2, &l.sin_port, 2) == 0 && !readable(fd), buf);
+		close(s);
+		close(ls);
+		action(fd, 18, fid, 16, NULL, 0);
+	}
 	expect(action(fd, REMOVE, id, 16, NULL, 0) == 0 &&
 	    action(fd, REMOVE, id, 16, NULL, 0) == -1 && errno == ENOENT &&
 	    action(fd, COPY_RESULT, id, 16, res, sizeof(res)) == -1 &&

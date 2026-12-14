@@ -13,8 +13,12 @@
  *
  * Flows: ADD_FLOW registers a socket flow under a client (a new ID, a
  * flow's: bit 0 of byte 9 set), REMOVE_FLOW drops it, and a flow's ID
- * names its client for the COPY actions.  A flow's socket isn't tied to
- * it yet, so results carry no flow TLVs.
+ * names its client for the COPY actions.  SO_NECP_CLIENTUUID ties a
+ * socket to a flow (darwin_necp_sock_register), and when it connects the
+ * flow is assigned (darwin_necp_sock_assign): the result then carries a
+ * FLOW TLV with the flow's ID, flags (assigned, viable), interface and
+ * local and remote endpoints, and the fd is readable again.
+ * Network.framework waits for that before it calls a socket connected.
  *
  * There are no NECP policies here (necp_session_*, 522/523, aren't
  * implemented), no network agents or Skywalk nexuses.  A result is
@@ -60,6 +64,7 @@
 #include <sys/queue.h>
 #include <sys/selinfo.h>
 #include <sys/socket.h>
+#include <sys/socketvar.h>
 #include <sys/stat.h>
 #include <sys/taskqueue.h>
 #include <sys/user.h>
@@ -99,6 +104,7 @@ static MALLOC_DEFINE(M_DARWIN_NECP, "darwin_necp", "Darwin NECP clients");
 
 #define	NECP_MAX_CLIENT_PARAMETERS_SIZE	1024
 #define	NECP_BASE_CLIENT_RESULT_SIZE	1024
+#define	NECP_COPY_MAX			8192	/* result + flows */
 
 #define	NECP_CLIENT_PARAMETER_BOUND_INTERFACE	9	/* string */
 #define	NECP_CLIENT_PARAMETER_REMOTE_ADDRESS	13	/* policy_condition_addr */
@@ -230,11 +236,27 @@ struct necp_aggregate_result {
 	uint8_t		mss_recommended;
 };
 
+/*
+ * A socket tied to a flow (SO_NECP_CLIENTUUID): known by its address and
+ * generation (so_gencnt, never reused), never followed; assigned when it
+ * connects (xnu necp_client_assign_from_socket).
+ */
+struct necp_sockflow {
+	TAILQ_ENTRY(necp_sockflow) link;
+	const void	*so;
+	so_gen_t	gen;
+	bool		assigned;
+	uint32_t	ifindex;
+	struct necp_client_endpoint local, remote;	/* Darwin's form */
+};
+
 /* A flow registration (ADD_FLOW): an ID a socket flow is known by. */
 struct necp_flowreg {
 	TAILQ_ENTRY(necp_flowreg) link;
+	TAILQ_HEAD(, necp_sockflow) socks;
 	uint8_t		id[16];		/* bit 0 of byte 9 set: a flow's */
 	uint16_t	flags;
+	bool		read;		/* its flows' results copied out */
 };
 
 struct necp_client {
@@ -254,6 +276,7 @@ struct necp_fd {
 	struct selinfo	si;
 	struct vnet	*vnet;
 	int		fib;
+	pid_t		pid;		/* its process (a socket's must match) */
 	LIST_ENTRY(necp_fd) all;
 };
 
@@ -588,6 +611,20 @@ necp_client_update(struct necp_fd *f, struct necp_client *c)
 	return (true);
 }
 
+/* Its result, or one of its flows', not yet copied out (xnu: unread). */
+static bool
+necp_client_unread(const struct necp_client *c)
+{
+	const struct necp_flowreg *fr;
+
+	if (!c->read)
+		return (true);
+	TAILQ_FOREACH(fr, &c->flows, link)
+		if (!fr->read)
+			return (true);
+	return (false);
+}
+
 static bool
 necp_fd_unread(struct necp_fd *f)
 {
@@ -595,9 +632,64 @@ necp_fd_unread(struct necp_fd *f)
 
 	mtx_assert(&f->mtx, MA_OWNED);
 	TAILQ_FOREACH(c, &f->clients, link)
-		if (!c->read)
+		if (necp_client_unread(c))
 			return (true);
 	return (false);
+}
+
+/*
+ * A flow registration's assigned socket flows as xnu's
+ * necp_client_fillout_flow_tlvs writes them: per flow a FLOW TLV holding
+ * FLOW_ID, FLAGS (assigned, viable), INTERFACE (generation 0), then the
+ * assignment necp_client_assign_from_socket makes (flow index 0, local
+ * and remote endpoints).  Stops where end leaves no room for another.
+ */
+#define	NECP_CLIENT_RESULT_FLOW			11
+#define	NECP_CLIENT_RESULT_FLOW_ID		16
+#define	NECP_CLIENT_RESULT_NEXUS_PORT_FLOW_INDEX 103
+#define	NECP_CLIENT_RESULT_LOCAL_ENDPOINT	200
+#define	NECP_CLIENT_RESULT_REMOTE_ENDPOINT	201
+#define	NECP_CLIENT_RESULT_FLAG_FLOW_ASSIGNED	0x0040
+#define	NECP_CLIENT_RESULT_FLAG_FLOW_VIABLE	0x0080
+#define	NECP_FLOW_TLV_INNER	((5 + 16) + (5 + 4) + (5 + 8) + (5 + 4) + \
+	2 * (5 + sizeof(struct necp_client_endpoint)))
+
+static uint8_t *
+necp_flow_tlvs(uint8_t *cur, const uint8_t *end, const struct necp_flowreg *fr)
+{
+	struct necp_tlv_header h;
+	struct necp_client_result_interface ri;
+	const struct necp_sockflow *sf;
+	uint32_t flags, idx = 0;
+
+	TAILQ_FOREACH(sf, &fr->socks, link) {
+		if (!sf->assigned)
+			continue;
+		if ((size_t)(end - cur) < sizeof(h) + NECP_FLOW_TLV_INNER)
+			break;
+		h.type = NECP_CLIENT_RESULT_FLOW;
+		h.length = NECP_FLOW_TLV_INNER;
+		memcpy(cur, &h, sizeof(h));
+		cur += sizeof(h);
+		flags = NECP_CLIENT_RESULT_FLAG_FLOW_ASSIGNED;
+		if (sf->ifindex != 0)
+			flags |= NECP_CLIENT_RESULT_FLAG_FLOW_VIABLE;
+		ri.generation = 0;
+		ri.index = sf->ifindex;
+		cur = necp_tlv(cur, end, NECP_CLIENT_RESULT_FLOW_ID,
+		    sizeof(fr->id), fr->id);
+		cur = necp_tlv(cur, end, NECP_CLIENT_RESULT_FLAGS,
+		    sizeof(flags), &flags);
+		cur = necp_tlv(cur, end, NECP_CLIENT_RESULT_INTERFACE,
+		    sizeof(ri), &ri);
+		cur = necp_tlv(cur, end,
+		    NECP_CLIENT_RESULT_NEXUS_PORT_FLOW_INDEX, sizeof(idx), &idx);
+		cur = necp_tlv(cur, end, NECP_CLIENT_RESULT_LOCAL_ENDPOINT,
+		    sizeof(sf->local), &sf->local);
+		cur = necp_tlv(cur, end, NECP_CLIENT_RESULT_REMOTE_ENDPOINT,
+		    sizeof(sf->remote), &sf->remote);
+	}
+	return (cur);
 }
 
 static void
@@ -789,6 +881,34 @@ necp_fo_fill_kinfo(struct file *fp __unused, struct kinfo_file *kif,
 	return (0);
 }
 
+static u_int necp_nsockflows;	/* sockets tied to flows, anywhere */
+
+static struct necp_flowreg *
+necp_flowreg_alloc(void)
+{
+	struct necp_flowreg *fr;
+
+	fr = malloc(sizeof(*fr), M_DARWIN_NECP, M_WAITOK | M_ZERO);
+	TAILQ_INIT(&fr->socks);
+	/* xnu necp_generate_client_id: random, bit 0 of byte 9 a flow's */
+	arc4random_buf(fr->id, sizeof(fr->id));
+	fr->id[9] |= 0x01;
+	return (fr);
+}
+
+static void
+necp_flowreg_free(struct necp_flowreg *fr)
+{
+	struct necp_sockflow *sf;
+
+	while ((sf = TAILQ_FIRST(&fr->socks)) != NULL) {
+		TAILQ_REMOVE(&fr->socks, sf, link);
+		atomic_subtract_int(&necp_nsockflows, 1);
+		free(sf, M_DARWIN_NECP);
+	}
+	free(fr, M_DARWIN_NECP);
+}
+
 static void
 necp_client_free(struct necp_client *c)
 {
@@ -796,7 +916,7 @@ necp_client_free(struct necp_client *c)
 
 	while ((fr = TAILQ_FIRST(&c->flows)) != NULL) {
 		TAILQ_REMOVE(&c->flows, fr, link);
-		free(fr, M_DARWIN_NECP);
+		necp_flowreg_free(fr);
 	}
 	free(c->params, M_DARWIN_NECP);
 	free(c, M_DARWIN_NECP);
@@ -847,6 +967,7 @@ darwin_necp_open(struct thread *td, void *argp)
 	knlist_init_mtx(&f->si.si_note, &f->mtx);
 	f->vnet = TD_TO_VNET(td);
 	f->fib = td->td_proc->p_fibnum;
+	f->pid = td->td_proc->p_pid;
 	mtx_lock(&necp_all_mtx);
 	LIST_INSERT_HEAD(&necp_all, f, all);
 	mtx_unlock(&necp_all_mtx);
@@ -932,14 +1053,12 @@ necp_add_flow(struct necp_fd *f, register_t *a)
 		error = ENOENT;
 		goto out;
 	}
-	fr = malloc(sizeof(*fr), M_DARWIN_NECP, M_WAITOK | M_ZERO);
-	arc4random_buf(fr->id, sizeof(fr->id));
-	fr->id[9] |= 0x01;
+	fr = necp_flowreg_alloc();
 	fr->flags = flags;
 	mtx_lock(&f->mtx);
 	if (necp_id_is_flow(id) || (c = necp_find(f, id)) == NULL) {
 		mtx_unlock(&f->mtx);
-		free(fr, M_DARWIN_NECP);
+		necp_flowreg_free(fr);
 		error = ENOENT;
 		goto out;
 	}
@@ -951,7 +1070,7 @@ necp_add_flow(struct necp_fd *f, register_t *a)
 		mtx_lock(&f->mtx);
 		if (necp_find_flow(f, fr->id, &c) == fr) {
 			TAILQ_REMOVE(&c->flows, fr, link);
-			free(fr, M_DARWIN_NECP);
+			necp_flowreg_free(fr);
 		}
 		mtx_unlock(&f->mtx);
 	}
@@ -977,7 +1096,7 @@ necp_remove_flow(struct necp_fd *f, register_t *a)
 	mtx_unlock(&f->mtx);
 	if (fr == NULL)
 		return (ENOENT);
-	free(fr, M_DARWIN_NECP);
+	necp_flowreg_free(fr);
 	return (0);
 }
 
@@ -1061,7 +1180,8 @@ static int
 necp_copy(struct thread *td, struct necp_fd *f, u_int action, register_t *a)
 {
 	struct necp_client *c = NULL;
-	uint8_t id[16], *buf;
+	struct necp_flowreg *fr, *only = NULL;
+	uint8_t id[16], *buf, *cur, *end;
 	size_t size = (size_t)a[5];
 	uint32_t len = 0;
 	int error;
@@ -1076,14 +1196,17 @@ necp_copy(struct thread *td, struct necp_fd *f, u_int action, register_t *a)
 		if ((error = copyin((void *)a[2], id, 16)) != 0)
 			return (error);
 	}
-	buf = malloc(NECP_BASE_CLIENT_RESULT_SIZE, M_DARWIN_NECP, M_WAITOK);
+	buf = malloc(NECP_COPY_MAX, M_DARWIN_NECP, M_WAITOK);
+	end = buf + NECP_COPY_MAX;
 	mtx_lock(&f->mtx);
 	if (necp_id_null(id)) {
 		if (action != NECP_CLIENT_ACTION_COPY_PARAMETERS)
 			TAILQ_FOREACH(c, &f->clients, link)
-				if (!c->read)
+				if (necp_client_unread(c))
 					break;
-	} else
+	} else if (necp_id_is_flow(id))
+		only = necp_find_flow(f, id, &c);	/* that flow alone */
+	else
 		c = necp_find(f, id);
 	error = 0;
 	if (c == NULL) {
@@ -1096,15 +1219,28 @@ necp_copy(struct thread *td, struct necp_fd *f, u_int action, register_t *a)
 			error = EINVAL;
 		else
 			memcpy(buf, c->params, len = c->plen);
-	} else if (action != NECP_CLIENT_ACTION_COPY_RESULT && c->read) {
+	} else if (action != NECP_CLIENT_ACTION_COPY_RESULT &&
+	    !necp_client_unread(c)) {
 		/* updates only, and nothing new */
-	} else if (size < c->rlen) {
-		if (action == NECP_CLIENT_ACTION_COPY_UPDATED_RESULT_FINAL)
-			c->read = true;
-		error = EINVAL;
 	} else {
-		memcpy(buf, c->result, len = c->rlen);
-		c->read = true;
+		/* the client's result, then its flows' (or the one named) */
+		memcpy(buf, c->result, c->rlen);
+		cur = buf + c->rlen;
+		TAILQ_FOREACH(fr, &c->flows, link)
+			if (only == NULL || fr == only)
+				cur = necp_flow_tlvs(cur, end, fr);
+		len = cur - buf;
+		if (size < len) {
+			len = 0;
+			error = EINVAL;
+		}
+		if (error == 0 ||
+		    action == NECP_CLIENT_ACTION_COPY_UPDATED_RESULT_FINAL) {
+			c->read = true;
+			TAILQ_FOREACH(fr, &c->flows, link)
+				if (only == NULL || fr == only)
+					fr->read = true;
+		}
 	}
 	mtx_unlock(&f->mtx);
 	if (error == 0 && len > 0)
@@ -1269,6 +1405,150 @@ darwin_necp_client_action(struct thread *td, void *argp)
 	}
 	fdrop(fp, td);
 	return (error);
+}
+
+/* ---- sockets tied to flows ---- */
+
+/*
+ * SO_NECP_CLIENTUUID: tie so to the flow id names, or to a client with no
+ * flows yet (a new registration), as xnu's
+ * necp_client_register_socket_flow; only the caller's own clients.  A
+ * socket tied before is untied first.  ENOENT if there is no such flow.
+ */
+int
+darwin_necp_sock_register(struct thread *td, struct socket *so,
+    const uint8_t id[16])
+{
+	struct necp_fd *f;
+	struct necp_client *c;
+	struct necp_flowreg *fr, *nfr;
+	struct necp_sockflow *sf, *old, *tmp;
+	pid_t pid = td->td_proc->p_pid;
+	so_gen_t gen = so->so_gencnt;
+	bool found = false;
+
+	sf = malloc(sizeof(*sf), M_DARWIN_NECP, M_WAITOK | M_ZERO);
+	sf->so = so;
+	sf->gen = gen;
+	nfr = necp_flowreg_alloc();
+	mtx_lock(&necp_all_mtx);
+	LIST_FOREACH(f, &necp_all, all) {
+		if (f->pid != pid)
+			continue;
+		mtx_lock(&f->mtx);
+		/* untie it from any flow it had (xnu: necp_inpcb_remove_cb) */
+		TAILQ_FOREACH(c, &f->clients, link)
+			TAILQ_FOREACH(fr, &c->flows, link)
+				TAILQ_FOREACH_SAFE(old, &fr->socks, link, tmp) {
+					if (old->so != so || old->gen != gen)
+						continue;
+					TAILQ_REMOVE(&fr->socks, old, link);
+					atomic_subtract_int(&necp_nsockflows, 1);
+					free(old, M_DARWIN_NECP);
+				}
+		mtx_unlock(&f->mtx);
+	}
+	LIST_FOREACH(f, &necp_all, all) {
+		if (f->pid != pid || found)
+			continue;
+		mtx_lock(&f->mtx);
+		fr = NULL;
+		if (necp_id_is_flow(id))
+			fr = necp_find_flow(f, id, &c);
+		else if ((c = necp_find(f, id)) != NULL &&
+		    TAILQ_EMPTY(&c->flows)) {
+			fr = nfr;
+			nfr = NULL;
+			TAILQ_INSERT_TAIL(&c->flows, fr, link);
+		}
+		if (fr != NULL) {
+			TAILQ_INSERT_TAIL(&fr->socks, sf, link);
+			atomic_add_int(&necp_nsockflows, 1);
+			found = true;
+		}
+		mtx_unlock(&f->mtx);
+	}
+	mtx_unlock(&necp_all_mtx);
+	if (nfr != NULL)
+		necp_flowreg_free(nfr);
+	if (!found) {
+		free(sf, M_DARWIN_NECP);
+		return (ENOENT);
+	}
+	return (0);
+}
+
+/* A FreeBSD socket address as a Darwin necp_client_endpoint. */
+static void
+necp_endpoint_out(struct necp_client_endpoint *ep, const struct sockaddr *sa)
+{
+
+	memset(ep, 0, sizeof(*ep));
+	memcpy(&ep->u, sa, MIN(sa->sa_len, sizeof(ep->u)));
+	if (sa->sa_family == AF_INET6)
+		ep->u.sa.sa_family = D_AF_INET6;
+}
+
+/*
+ * so has started connecting to dst (connect, connectx): its flow, if it is
+ * tied to one, is assigned (local and remote address, the interface the
+ * route takes, viable when there is one) and its client is unread again,
+ * as xnu's necp_client_assign_from_socket after tcp_connect.
+ */
+void
+darwin_necp_sock_assign(struct thread *td, struct socket *so,
+    const struct sockaddr *dst)
+{
+	struct sockaddr_storage local = { .ss_len = sizeof(local) };
+	struct epoch_tracker et;
+	struct necp_parsed pp;
+	struct necp_route r;
+	struct necp_fd *f;
+	struct necp_client *c;
+	struct necp_flowreg *fr;
+	struct necp_sockflow *sf;
+	pid_t pid = td->td_proc->p_pid;
+	so_gen_t gen = so->so_gencnt;
+	bool updated;
+
+	if (atomic_load_int(&necp_nsockflows) == 0)
+		return;
+	if (dst->sa_family != AF_INET && dst->sa_family != AF_INET6)
+		return;
+	if (sosockaddr(so, (struct sockaddr *)&local) != 0)
+		return;
+	memset(&pp, 0, sizeof(pp));
+	memcpy(&pp.remote, dst, MIN(dst->sa_len, sizeof(pp.remote)));
+	CURVNET_SET(TD_TO_VNET(td));
+	NET_EPOCH_ENTER(et);
+	necp_route(td->td_proc->p_fibnum, &pp, &r);
+	NET_EPOCH_EXIT(et);
+	CURVNET_RESTORE();
+
+	mtx_lock(&necp_all_mtx);
+	LIST_FOREACH(f, &necp_all, all) {
+		if (f->pid != pid)
+			continue;
+		mtx_lock(&f->mtx);
+		updated = false;
+		TAILQ_FOREACH(c, &f->clients, link)
+			TAILQ_FOREACH(fr, &c->flows, link)
+				TAILQ_FOREACH(sf, &fr->socks, link) {
+					if (sf->so != so || sf->gen != gen)
+						continue;
+					necp_endpoint_out(&sf->local,
+					    (struct sockaddr *)&local);
+					necp_endpoint_out(&sf->remote, dst);
+					sf->ifindex = r.ifindex;
+					sf->assigned = true;
+					fr->read = false;
+					updated = true;
+				}
+		if (updated)
+			necp_fd_wakeup(f);
+		mtx_unlock(&f->mtx);
+	}
+	mtx_unlock(&necp_all_mtx);
 }
 
 /* necp_match_policy(parameters, size, returned_result) */

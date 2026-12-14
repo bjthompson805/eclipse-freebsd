@@ -51,6 +51,10 @@ int	darwin_socketpair(struct thread *, void *);
 int	darwin_bind(struct thread *, void *);
 int	darwin_connect(struct thread *, void *);
 int	darwin_connectx(struct thread *, void *);
+/* darwin_socket.c: Darwin's EVFILT_SOCK in the kernel's EVFILT_DARWINSOCK */
+extern bool darwin_sockfilt_ready;
+void	darwin_sockfilt_init(void);
+void	darwin_sockfilt_fini(void);
 int	darwin_accept(struct thread *, void *);
 int	darwin_getsockname(struct thread *, void *);
 int	darwin_getpeername(struct thread *, void *);
@@ -362,6 +366,12 @@ void	darwin_necp_fini(void);
 int	darwin_necp_open(struct thread *, void *);
 int	darwin_necp_client_action(struct thread *, void *);
 int	darwin_necp_match_policy(struct thread *, void *);
+struct socket;
+struct sockaddr;
+int	darwin_necp_sock_register(struct thread *, struct socket *,
+	    const uint8_t id[16]);
+void	darwin_necp_sock_assign(struct thread *, struct socket *,
+	    const struct sockaddr *);
 int	darwin_kqwl_fini(void);
 int	darwin_kqwl_workq_fp(struct thread *td, struct file **fpp);
 int	darwin_kevent_id(struct thread *, void *);
