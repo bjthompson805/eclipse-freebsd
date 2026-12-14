@@ -1,0 +1,743 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * IOSurface (IOSurface.kext): IOSurfaceRoot, the service on IOResources
+ * (its personality: IOClass IOSurfaceRoot, matched on IOBSD), its user
+ * client IOSurfaceRootUserClient for IOSurface.framework, and the
+ * surfaces: shared memory with an ID, that any process can look up by ID
+ * or by a Mach port and map.
+ *
+ * The framework's _ioSurfaceConnectInternal finds the service by name
+ * (IOServiceNameMatching "IOSurfaceRoot"), sleeping and retrying until it
+ * is there, opens connect type 0 (one connection a process), and calls
+ * method 13 for the root's limits, which must say version 1.
+ *
+ * A surface is an OBJT_PHYS object: its pixels (the allocation size, in
+ * whole pages) and one more page for the state the framework reads
+ * through pointers in the reply (registry ID, seed, flags; timestamps
+ * and the detach mode code from STATE_TS on).  Each connection keeps the
+ * surfaces it holds, a count and where each is mapped (shared, not
+ * inherited); one hold maps it, the last release unmaps it, if the
+ * mapping is still the surface's.  Holding one already held gives -1 as
+ * the address (the framework then uses the client object it has).
+ *
+ * The reply (methods 0, 4, 34; 3176 bytes) is the framework's client
+ * object without its 112-byte header (IOSurfaceClientCreate copies it in
+ * at 112): offsets below, from the framework's accessors.  Then 20 plane
+ * records of 152 bytes, none used here: planar surfaces aren't
+ * implemented (create refuses them, logged).
+ *
+ * Methods: 0 create (parent ID; properties in libkern's binary
+ * serialization, which IOCFSerialize makes), 4 lookup by ID, 9 set value
+ * (accepted, not kept yet), 13 limits, 34 lookup from a port (its name in
+ * the caller's space), 35 a port (a send right in the caller's space).
+ * Traps (IOConnectTrap, Mach trap 100): 0/1 use count (accepted), 2/3
+ * lock/unlock (an unlock that may have written bumps the seed), 4/5
+ * release.  The rest are logged the first time and kIOReturnUnsupported.
+ *
+ * darwin.ko's own surfaces (darwin_iosurface_create_kernel: a
+ * framebuffer's) are held by their owner until darwin_iosurface_release.
+ * Ports are mach.ko's darwin.ko object ports (mach_dobj.c): a surface
+ * has at most one, which holds it until its last send right goes.
+ */
+
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/kernel.h>
+#include <sys/lock.h>
+#include <sys/malloc.h>
+#include <sys/proc.h>
+#include <sys/queue.h>
+#include <sys/rwlock.h>
+#include <sys/sx.h>
+#include <sys/time.h>
+
+#include <vm/vm.h>
+#include <vm/vm_param.h>
+#include <vm/pmap.h>
+#include <vm/vm_extern.h>
+#include <vm/vm_map.h>
+#include <vm/vm_object.h>
+#include <vm/vm_page.h>
+#include <vm/vm_pager.h>
+
+#include <machine/vmparam.h>
+
+#include <sys/mach/iokit.h>
+
+#include <compat/darwin/darwin.h>
+
+#define	ENTRY_CLASSES(c)	c "\0IOService\0IORegistryEntry\0"
+
+static MALLOC_DEFINE(M_DARWIN_IOSURFACE, "darwin_iosurface",
+    "Darwin IOSurfaces");
+
+/* IOReturn.h */
+#define	kIOReturnSuccess	0
+#define	kIOReturnNoMemory	0xe00002bd
+#define	kIOReturnBadArgument	0xe00002c2
+#define	kIOReturnUnsupported	0xe00002c7
+#define	kIOReturnNotFound	0xe00002f0
+
+/* methods and traps */
+#define	IOS_M_CREATE		0
+#define	IOS_M_LOOKUP		4
+#define	IOS_M_SET_VALUE		9
+#define	IOS_M_LIMITS		13
+#define	IOS_M_LOOKUP_PORT	34
+#define	IOS_M_MAKE_PORT		35
+#define	IOS_T_USE_INC		0
+#define	IOS_T_USE_DEC		1
+#define	IOS_T_LOCK		2
+#define	IOS_T_UNLOCK		3
+#define	IOS_T_RELEASE		4
+#define	IOS_T_RELEASE2		5
+
+#define	kIOSurfaceLockReadOnly	0x00000001
+
+/* the reply */
+#define	IOS_REPLY_SIZE		3176
+#define	R_BASE			0	/* u64: mapping, or -1: held already */
+#define	R_STATE			8	/* u64: the state block */
+#define	R_TS			16	/* u64: timestamps, detach mode */
+#define	R_ID			24	/* u32 */
+#define	R_ALLOCSIZE		32	/* u64 */
+#define	R_WIDTH			40	/* u64 */
+#define	R_HEIGHT		48	/* u64 */
+#define	R_BPR			56	/* u64 */
+#define	R_OFFSET		64	/* u64: of the pixels in the mapping */
+#define	R_FORMAT		72	/* u32 */
+#define	R_PLANES		88	/* u32 */
+#define	R_BPE			96	/* u16 */
+#define	R_ELEMW			98	/* u8 */
+#define	R_ELEMH			99	/* u8 */
+#define	R_PARENT		112	/* u32 */
+#define	R_TRACEID		120	/* u64 */
+
+/* the state page */
+#define	STATE_REGID		0	/* u64 */
+#define	STATE_SEED		12	/* u32 */
+#define	STATE_TS		2048	/* R_TS points here */
+
+/* method 13's output */
+struct iosurface_limits {
+	uint32_t	offset_align;	/* IOSurface(Plane)Offset, PlaneBase */
+	uint32_t	bpr_align;	/* IOSurface(Plane)BytesPerRow */
+	uint64_t	max_bpr;
+	uint64_t	max_width;
+	uint64_t	max_height;
+	uint8_t		flags;		/* read by timestamps, detach mode */
+	uint8_t		pad;
+	uint16_t	version;	/* 1 */
+	uint32_t	pad2;
+};
+_Static_assert(sizeof(struct iosurface_limits) == 40, "40 bytes");
+
+#define	IOS_MAX_DIM		16384
+#define	IOS_BPR_ALIGN		64
+#define	IOS_MAX_ALLOC		(1024UL * 1024 * 1024)
+
+struct darwin_surface {
+	LIST_ENTRY(darwin_surface) link;
+	u_int		refs;		/* holders: connections, port, owner */
+	uint32_t	id;
+	uint32_t	parent;
+	uint32_t	format;
+	uint32_t	bpe;
+	uint32_t	elemw, elemh;
+	uint64_t	width, height, bpr, allocsize;
+	vm_size_t	datasize;	/* allocsize in pages */
+	vm_object_t	obj;		/* datasize + the state page */
+	char		*state;		/* the state page, through the DMAP */
+	void		*port;		/* mach_dobj port, or NULL */
+};
+
+/* a surface a connection holds */
+struct darwin_surface_hold {
+	LIST_ENTRY(darwin_surface_hold) link;
+	struct darwin_surface *s;
+	u_int		count;
+	vm_offset_t	addr;		/* where it is mapped, or 0 */
+};
+
+struct darwin_ios_conn {
+	struct vmspace	*vm;		/* the opener's; mappings go there */
+	LIST_HEAD(, darwin_surface_hold) holds;
+};
+
+static struct sx darwin_ios_sx;
+SX_SYSINIT(darwin_ios, &darwin_ios_sx, "darwin IOSurfaces");
+static LIST_HEAD(, darwin_surface) darwin_surfaces =
+    LIST_HEAD_INITIALIZER(darwin_surfaces);
+static uint32_t darwin_ios_next_id = 1;
+static uint64_t darwin_ios_seen;		/* selectors logged */
+static uint64_t darwin_ios_traps_seen;
+
+static void darwin_ios_no_senders(void *port);
+static const struct mach_dobj_ops darwin_ios_port_ops = {
+	.name = "IOSurface",
+	.no_senders = darwin_ios_no_senders,
+};
+
+static struct darwin_surface *
+darwin_ios_find(uint32_t id)
+{
+	struct darwin_surface *s;
+
+	sx_assert(&darwin_ios_sx, SA_XLOCKED);
+	LIST_FOREACH(s, &darwin_surfaces, link)
+		if (s->id == id)
+			return (s);
+	return (NULL);
+}
+
+static void
+darwin_ios_rele(struct darwin_surface *s)
+{
+
+	sx_assert(&darwin_ios_sx, SA_XLOCKED);
+	KASSERT(s->refs > 0, ("darwin_ios_rele: no refs"));
+	if (--s->refs > 0)
+		return;
+	KASSERT(s->port == NULL, ("darwin_ios_rele: a port holds it"));
+	LIST_REMOVE(s, link);
+	vm_object_deallocate(s->obj);	/* mappings keep their own */
+	free(s, M_DARWIN_IOSURFACE);
+}
+
+/* A new surface, held once (the caller's), in the table. */
+static struct darwin_surface *
+darwin_ios_alloc(uint64_t width, uint64_t height, uint32_t bpe,
+    uint64_t bpr, uint64_t allocsize, uint32_t format, uint32_t elemw,
+    uint32_t elemh, uint32_t parent)
+{
+	struct darwin_surface *s;
+	vm_page_t m;
+
+	sx_assert(&darwin_ios_sx, SA_XLOCKED);
+	s = malloc(sizeof(*s), M_DARWIN_IOSURFACE, M_WAITOK | M_ZERO);
+	s->refs = 1;
+	do {
+		s->id = darwin_ios_next_id++;
+	} while (s->id == 0 || darwin_ios_find(s->id) != NULL);
+	s->parent = parent;
+	s->format = format;
+	s->bpe = bpe;
+	s->elemw = elemw;
+	s->elemh = elemh;
+	s->width = width;
+	s->height = height;
+	s->bpr = bpr;
+	s->allocsize = allocsize;
+	s->datasize = round_page(allocsize);
+	s->obj = vm_pager_allocate(OBJT_PHYS, NULL, s->datasize + PAGE_SIZE,
+	    VM_PROT_DEFAULT, 0, NULL);
+	VM_OBJECT_WLOCK(s->obj);
+	m = vm_page_grab(s->obj, atop(s->datasize), VM_ALLOC_ZERO);
+	VM_OBJECT_WUNLOCK(s->obj);
+	s->state = (char *)PHYS_TO_DMAP(VM_PAGE_TO_PHYS(m));
+	memset(s->state, 0, PAGE_SIZE);
+	vm_page_valid(m);
+	vm_page_xunbusy(m);
+	*(uint64_t *)(s->state + STATE_REGID) = s->id;
+	LIST_INSERT_HEAD(&darwin_surfaces, s, link);
+	return (s);
+}
+
+static void
+darwin_ios_reply(struct darwin_surface *s, uint64_t base, uint8_t *r)
+{
+
+	memset(r, 0, IOS_REPLY_SIZE);
+	*(uint64_t *)(r + R_BASE) = base;
+	if (base != (uint64_t)-1) {
+		*(uint64_t *)(r + R_STATE) = base + s->datasize;
+		*(uint64_t *)(r + R_TS) = base + s->datasize + STATE_TS;
+	}
+	*(uint32_t *)(r + R_ID) = s->id;
+	*(uint64_t *)(r + R_ALLOCSIZE) = s->allocsize;
+	*(uint64_t *)(r + R_WIDTH) = s->width;
+	*(uint64_t *)(r + R_HEIGHT) = s->height;
+	*(uint64_t *)(r + R_BPR) = s->bpr;
+	*(uint64_t *)(r + R_OFFSET) = 0;
+	*(uint32_t *)(r + R_FORMAT) = s->format;
+	*(uint32_t *)(r + R_PLANES) = 0;
+	*(uint16_t *)(r + R_BPE) = s->bpe;
+	r[R_ELEMW] = s->elemw;
+	r[R_ELEMH] = s->elemh;
+	*(uint32_t *)(r + R_PARENT) = s->parent;
+	*(uint64_t *)(r + R_TRACEID) = s->id;
+}
+
+static struct darwin_surface_hold *
+darwin_ios_hold_find(struct darwin_ios_conn *ic, struct darwin_surface *s)
+{
+	struct darwin_surface_hold *h;
+
+	LIST_FOREACH(h, &ic->holds, link)
+		if (h->s == s)
+			return (h);
+	return (NULL);
+}
+
+/*
+ * The connection holds s once more; *basep: where it is mapped in the
+ * caller, or -1 if it held it already.
+ */
+static int
+darwin_ios_hold(struct darwin_ios_conn *ic, struct darwin_surface *s,
+    uint64_t *basep)
+{
+	struct darwin_surface_hold *h;
+	vm_map_t map;
+	vm_offset_t addr;
+	vm_size_t size;
+	int rv;
+
+	sx_assert(&darwin_ios_sx, SA_XLOCKED);
+	if ((h = darwin_ios_hold_find(ic, s)) != NULL) {
+		h->count++;
+		*basep = (uint64_t)-1;
+		return (kIOReturnSuccess);
+	}
+	if (curproc->p_vmspace != ic->vm)
+		return (kIOReturnBadArgument);
+	map = &ic->vm->vm_map;
+	size = s->datasize + PAGE_SIZE;
+	addr = 0;
+	vm_object_reference(s->obj);
+	rv = vm_map_find(map, s->obj, 0, &addr, size, 0, VMFS_ANY_SPACE,
+	    VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, 0);
+	if (rv != KERN_SUCCESS) {
+		vm_object_deallocate(s->obj);
+		return (kIOReturnNoMemory);
+	}
+	(void)vm_map_inherit(map, addr, addr + size, VM_INHERIT_NONE);
+	h = malloc(sizeof(*h), M_DARWIN_IOSURFACE, M_WAITOK | M_ZERO);
+	h->s = s;
+	h->count = 1;
+	h->addr = addr;
+	LIST_INSERT_HEAD(&ic->holds, h, link);
+	s->refs++;
+	*basep = addr;
+	return (kIOReturnSuccess);
+}
+
+/* The mapping at h->addr, if it is still the surface's whole one. */
+static void
+darwin_ios_unmap(struct darwin_ios_conn *ic, struct darwin_surface_hold *h)
+{
+	vm_map_entry_t entry;
+	vm_map_t map;
+	vm_size_t size;
+	bool ours;
+
+	if (h->addr == 0 || curproc->p_vmspace != ic->vm)
+		return;
+	map = &ic->vm->vm_map;
+	size = h->s->datasize + PAGE_SIZE;
+	vm_map_lock(map);
+	ours = vm_map_lookup_entry(map, h->addr, &entry) &&
+	    entry->start == h->addr && entry->end == h->addr + size &&
+	    (entry->eflags & MAP_ENTRY_IS_SUB_MAP) == 0 &&
+	    entry->object.vm_object == h->s->obj;
+	if (ours)
+		(void)vm_map_delete(map, h->addr, h->addr + size);
+	vm_map_unlock(map);
+	h->addr = 0;
+}
+
+static void
+darwin_ios_drop_hold(struct darwin_ios_conn *ic, struct darwin_surface_hold *h,
+    bool unmap)
+{
+
+	sx_assert(&darwin_ios_sx, SA_XLOCKED);
+	if (unmap)
+		darwin_ios_unmap(ic, h);
+	LIST_REMOVE(h, link);
+	darwin_ios_rele(h->s);
+	free(h, M_DARWIN_IOSURFACE);
+}
+
+/* ---- the user client ---- */
+
+static int
+darwin_ios_open(void *arg __unused, uint32_t type, struct proc *p,
+    void **privp)
+{
+	struct darwin_ios_conn *ic;
+
+	if (type != 0)
+		return (kIOReturnBadArgument);
+	ic = malloc(sizeof(*ic), M_DARWIN_IOSURFACE, M_WAITOK | M_ZERO);
+	ic->vm = p->p_vmspace;
+	LIST_INIT(&ic->holds);
+	*privp = ic;
+	return (kIOReturnSuccess);
+}
+
+/* Closed (the process went, or darwin.ko unloads): mappings stay. */
+static void
+darwin_ios_close(void *priv)
+{
+	struct darwin_ios_conn *ic = priv;
+	struct darwin_surface_hold *h;
+
+	sx_xlock(&darwin_ios_sx);
+	while ((h = LIST_FIRST(&ic->holds)) != NULL)
+		darwin_ios_drop_hold(ic, h, false);
+	sx_xunlock(&darwin_ios_sx);
+	free(ic, M_DARWIN_IOSURFACE);
+}
+
+static uint64_t
+dict_num(const struct iokit_value *d, const char *key, uint64_t dflt)
+{
+	const struct iokit_value *v;
+
+	v = iokit_value_dict_get(d, key);
+	if (v == NULL || v->type != IOV_NUMBER)
+		return (dflt);
+	return (v->num);
+}
+
+/* method 0: a surface from IOSurfaceCreate's properties */
+static int
+darwin_ios_create(struct darwin_ios_conn *ic, struct iokit_call *c)
+{
+	struct iokit_value *props;
+	const struct iokit_value *planes;
+	struct darwin_surface *s;
+	uint64_t width, height, bpe, bpr, alloc, elemw, elemh, base;
+	uint32_t format, parent;
+	int kr;
+
+	if (c->scalar_in_cnt < 1 || c->struct_out_size < IOS_REPLY_SIZE ||
+	    c->struct_in == NULL || c->struct_in_size == 0)
+		return (kIOReturnBadArgument);
+	props = iokit_value_unserialize(c->struct_in, c->struct_in_size);
+	if (props == NULL || props->type != IOV_DICT) {
+		if (props != NULL)
+			iokit_value_rele(props);
+		return (kIOReturnBadArgument);
+	}
+	parent = (uint32_t)c->scalar_in[0];
+	width = dict_num(props, "IOSurfaceWidth", 0);
+	height = dict_num(props, "IOSurfaceHeight", 0);
+	bpe = dict_num(props, "IOSurfaceBytesPerElement", 1);
+	elemw = dict_num(props, "IOSurfaceElementWidth", 1);
+	elemh = dict_num(props, "IOSurfaceElementHeight", 1);
+	format = (uint32_t)dict_num(props, "IOSurfacePixelFormat", 0);
+	planes = iokit_value_dict_get(props, "IOSurfacePlaneInfo");
+	if (planes != NULL && planes->type == IOV_ARRAY && planes->count > 0) {
+		iokit_value_rele(props);
+		printf("darwin: IOSurface: pid %d (%s): planar surface (%u "
+		    "planes, format %#x) not supported\n", curproc->p_pid,
+		    curproc->p_comm, planes->count, format);
+		return (kIOReturnUnsupported);
+	}
+	if (elemw == 0 || elemh == 0 || bpe == 0 || bpe > 64 ||
+	    elemw > 16 || elemh > 16) {
+		iokit_value_rele(props);
+		return (kIOReturnBadArgument);
+	}
+	bpr = dict_num(props, "IOSurfaceBytesPerRow",
+	    roundup2(howmany(width, elemw) * bpe, IOS_BPR_ALIGN));
+	alloc = dict_num(props, "IOSurfaceAllocSize",
+	    bpr * howmany(height, elemh));
+	iokit_value_rele(props);
+	if (width == 0 || height == 0 || width > IOS_MAX_DIM ||
+	    height > IOS_MAX_DIM || bpr > IOS_MAX_DIM * 64 ||
+	    bpr < howmany(width, elemw) * bpe ||
+	    alloc < bpr * howmany(height, elemh) || alloc > IOS_MAX_ALLOC)
+		return (kIOReturnBadArgument);
+
+	sx_xlock(&darwin_ios_sx);
+	s = darwin_ios_alloc(width, height, bpe, bpr, alloc, format, elemw,
+	    elemh, parent);
+	kr = darwin_ios_hold(ic, s, &base);
+	if (kr == kIOReturnSuccess)
+		darwin_ios_reply(s, base, c->struct_out);
+	darwin_ios_rele(s);		/* the hold has it now, or nobody */
+	sx_xunlock(&darwin_ios_sx);
+	if (kr != kIOReturnSuccess)
+		return (kr);
+	c->struct_out_size = IOS_REPLY_SIZE;
+	c->scalar_out_cnt = 0;
+	return (kIOReturnSuccess);
+}
+
+/* methods 4 and 34: s held by the caller, its reply */
+static int
+darwin_ios_lookup(struct darwin_ios_conn *ic, struct darwin_surface *s,
+    struct iokit_call *c)
+{
+	uint64_t base;
+	int kr;
+
+	sx_assert(&darwin_ios_sx, SA_XLOCKED);
+	if (s == NULL)
+		return (kIOReturnNotFound);
+	if ((kr = darwin_ios_hold(ic, s, &base)) != kIOReturnSuccess)
+		return (kr);
+	darwin_ios_reply(s, base, c->struct_out);
+	c->struct_out_size = IOS_REPLY_SIZE;
+	c->scalar_out_cnt = 0;
+	return (kIOReturnSuccess);
+}
+
+/* The send right's name for s's port, made if it has none. */
+static uint32_t
+darwin_ios_port_locked(struct darwin_surface *s)
+{
+
+	sx_assert(&darwin_ios_sx, SA_XLOCKED);
+	if (s->port == NULL) {
+		s->port = mach_dobj_port_alloc(s, &darwin_ios_port_ops);
+		if (s->port == NULL)
+			return (0);
+		s->refs++;		/* the port's */
+	}
+	return (mach_dobj_copyout_send(s->port));
+}
+
+static void
+darwin_ios_no_senders(void *port)
+{
+	struct darwin_surface *s;
+
+	sx_xlock(&darwin_ios_sx);
+	LIST_FOREACH(s, &darwin_surfaces, link)
+		if (s->port == port)
+			break;
+	if (s != NULL && mach_dobj_senders(port) == 0) {
+		mach_dobj_port_destroy(port);
+		s->port = NULL;
+		darwin_ios_rele(s);
+	}
+	sx_xunlock(&darwin_ios_sx);
+}
+
+static int
+darwin_ios_method(void *priv, struct iokit_call *c)
+{
+	struct darwin_ios_conn *ic = priv;
+	struct iosurface_limits lim;
+	struct darwin_surface *s;
+	uint32_t name;
+	uint64_t bit;
+	int kr;
+
+	switch (c->selector) {
+	case IOS_M_CREATE:
+		return (darwin_ios_create(ic, c));
+	case IOS_M_LOOKUP:
+		if (c->scalar_in_cnt < 1 || c->struct_out_size < IOS_REPLY_SIZE)
+			return (kIOReturnBadArgument);
+		sx_xlock(&darwin_ios_sx);
+		kr = darwin_ios_lookup(ic,
+		    darwin_ios_find((uint32_t)c->scalar_in[0]), c);
+		sx_xunlock(&darwin_ios_sx);
+		return (kr);
+	case IOS_M_LOOKUP_PORT:
+		if (c->scalar_in_cnt < 1 || c->struct_out_size < IOS_REPLY_SIZE)
+			return (kIOReturnBadArgument);
+		sx_xlock(&darwin_ios_sx);
+		s = mach_dobj_lookup((uint32_t)c->scalar_in[0],
+		    &darwin_ios_port_ops, NULL);
+		kr = darwin_ios_lookup(ic, s, c);
+		sx_xunlock(&darwin_ios_sx);
+		return (kr);
+	case IOS_M_MAKE_PORT:
+		if (c->scalar_in_cnt < 1 || c->scalar_out_cnt < 1)
+			return (kIOReturnBadArgument);
+		sx_xlock(&darwin_ios_sx);
+		s = darwin_ios_find((uint32_t)c->scalar_in[0]);
+		name = s != NULL ? darwin_ios_port_locked(s) : 0;
+		sx_xunlock(&darwin_ios_sx);
+		if (s == NULL)
+			return (kIOReturnNotFound);
+		if (name == 0)
+			return (kIOReturnNoMemory);
+		c->scalar_out[0] = name;
+		c->scalar_out_cnt = 1;
+		c->struct_out_size = 0;
+		return (kIOReturnSuccess);
+	case IOS_M_SET_VALUE:
+		c->scalar_out_cnt = 0;
+		c->struct_out_size = 0;
+		return (kIOReturnSuccess);
+	case IOS_M_LIMITS:
+		if (c->struct_out_size < sizeof(lim))
+			return (kIOReturnBadArgument);
+		memset(&lim, 0, sizeof(lim));
+		lim.offset_align = PAGE_SIZE;
+		lim.bpr_align = IOS_BPR_ALIGN;
+		lim.max_width = IOS_MAX_DIM;
+		lim.max_height = IOS_MAX_DIM;
+		lim.max_bpr = IOS_MAX_DIM * 64;
+		lim.version = 1;
+		memcpy(c->struct_out, &lim, sizeof(lim));
+		c->struct_out_size = sizeof(lim);
+		c->scalar_out_cnt = 0;
+		c->ool_out_size = 0;
+		return (kIOReturnSuccess);
+	}
+	bit = c->selector < 64 ? 1ULL << c->selector : 0;
+	if (bit == 0 || (atomic_fetchadd_64(&darwin_ios_seen, 0) & bit) == 0) {
+		atomic_set_64(&darwin_ios_seen, bit);
+		printf("darwin: IOSurfaceRootUserClient: pid %d (%s) method %u "
+		    "not implemented: scalars %u in %u out, struct %u in %u "
+		    "out, ool %ju in %ju out\n", curproc->p_pid,
+		    curproc->p_comm, c->selector, c->scalar_in_cnt,
+		    c->scalar_out_cnt, c->struct_in_size, c->struct_out_size,
+		    (uintmax_t)c->ool_in_size, (uintmax_t)c->ool_out_size);
+	}
+	return (kIOReturnUnsupported);
+}
+
+static int
+darwin_ios_trap(void *priv, uint32_t index, const uint64_t *args)
+{
+	struct darwin_ios_conn *ic = priv;
+	struct darwin_surface_hold *h;
+	struct darwin_surface *s;
+	uint32_t seed;
+	uint64_t bit;
+	int kr;
+
+	switch (index) {
+	case IOS_T_USE_INC:
+	case IOS_T_USE_DEC:
+		return (kIOReturnSuccess);
+	case IOS_T_LOCK:
+	case IOS_T_UNLOCK:
+		sx_xlock(&darwin_ios_sx);
+		s = darwin_ios_find((uint32_t)args[0]);
+		if (s == NULL) {
+			sx_xunlock(&darwin_ios_sx);
+			return (kIOReturnNotFound);
+		}
+		if (index == IOS_T_UNLOCK &&
+		    (args[1] & kIOSurfaceLockReadOnly) == 0)
+			atomic_add_32((uint32_t *)(s->state + STATE_SEED), 1);
+		seed = *(volatile uint32_t *)(s->state + STATE_SEED);
+		sx_xunlock(&darwin_ios_sx);
+		if (args[2] != 0 &&
+		    copyout(&seed, (void *)(uintptr_t)args[2], sizeof(seed)))
+			return (kIOReturnBadArgument);
+		return (kIOReturnSuccess);
+	case IOS_T_RELEASE:
+	case IOS_T_RELEASE2:
+		sx_xlock(&darwin_ios_sx);
+		kr = kIOReturnNotFound;
+		if ((s = darwin_ios_find((uint32_t)args[0])) != NULL &&
+		    (h = darwin_ios_hold_find(ic, s)) != NULL) {
+			if (--h->count == 0)
+				darwin_ios_drop_hold(ic, h, true);
+			kr = kIOReturnSuccess;
+		}
+		sx_xunlock(&darwin_ios_sx);
+		return (kr);
+	}
+	bit = index < 64 ? 1ULL << index : 0;
+	if (bit == 0 ||
+	    (atomic_fetchadd_64(&darwin_ios_traps_seen, 0) & bit) == 0) {
+		atomic_set_64(&darwin_ios_traps_seen, bit);
+		printf("darwin: IOSurfaceRootUserClient: pid %d (%s) trap %u "
+		    "not implemented\n", curproc->p_pid, curproc->p_comm,
+		    index);
+	}
+	return (kIOReturnUnsupported);
+}
+
+static const struct iokit_uc_ops darwin_ios_ops = {
+	.open = darwin_ios_open,
+	.close = darwin_ios_close,
+	.method = darwin_ios_method,
+	.trap = darwin_ios_trap,
+};
+
+/* ---- darwin.ko's own surfaces ---- */
+
+struct darwin_surface *
+darwin_iosurface_create_kernel(uint32_t width, uint32_t height, uint32_t bpe,
+    uint32_t format)
+{
+	struct darwin_surface *s;
+	uint64_t bpr;
+
+	bpr = roundup2((uint64_t)width * bpe, IOS_BPR_ALIGN);
+	sx_xlock(&darwin_ios_sx);
+	s = darwin_ios_alloc(width, height, bpe, bpr, bpr * height, format,
+	    1, 1, 0);
+	sx_xunlock(&darwin_ios_sx);
+	return (s);
+}
+
+void
+darwin_iosurface_release(struct darwin_surface *s)
+{
+
+	sx_xlock(&darwin_ios_sx);
+	darwin_ios_rele(s);
+	sx_xunlock(&darwin_ios_sx);
+}
+
+/* A send right to s's port in the caller's space: its name, or 0. */
+uint32_t
+darwin_iosurface_port(struct darwin_surface *s)
+{
+	uint32_t name;
+
+	sx_xlock(&darwin_ios_sx);
+	name = darwin_ios_port_locked(s);
+	sx_xunlock(&darwin_ios_sx);
+	return (name);
+}
+
+/* IOSurfaceRoot under res (IOResources). */
+void
+darwin_iosurface_init(struct iokit_object *res)
+{
+	struct iokit_object *root;
+
+	root = iokit_entry_create(ENTRY_CLASSES("IOSurfaceRoot"),
+	    "IOSurfaceRoot");
+	iokit_entry_set_property(root, "IOClass",
+	    iokit_value_string("IOSurfaceRoot"));
+	iokit_entry_set_property(root, "IOProviderClass",
+	    iokit_value_string("IOResources"));
+	iokit_entry_set_property(root, "IOMatchCategory",
+	    iokit_value_string("IOSurfaceRoot"));
+	iokit_entry_set_property(root, "CFBundleIdentifier",
+	    iokit_value_string("com.apple.iokit.IOSurface"));
+	iokit_entry_set_userclient(root, "IOSurfaceRootUserClient",
+	    &darwin_ios_ops, NULL);
+	iokit_entry_attach(root, res, IOKIT_PLANE_SERVICE);
+}
+
+/*
+ * After iokit_registry_reset has closed the connections and the owners
+ * have released theirs: the ports go (their rights dead), and with them
+ * the surfaces.
+ */
+void
+darwin_iosurface_fini(void)
+{
+	struct darwin_surface *s, *tmp;
+
+	sx_xlock(&darwin_ios_sx);
+	LIST_FOREACH_SAFE(s, &darwin_surfaces, link, tmp) {
+		if (s->port != NULL) {
+			mach_dobj_port_destroy(s->port);
+			s->port = NULL;
+			darwin_ios_rele(s);
+		}
+	}
+	if (!LIST_EMPTY(&darwin_surfaces))
+		printf("darwin: IOSurface: surfaces still held at unload\n");
+	sx_xunlock(&darwin_ios_sx);
+	mach_dobj_drain();	/* no no-senders handler of ours still runs */
+}

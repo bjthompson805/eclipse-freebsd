@@ -16,6 +16,7 @@
  *	      IOTimeSyncRootService (darwin_timesync.c)
  *	        IOTimeSyncDaemonService
  *	        IOTimeSyncClockManager
+ *	      IOSurfaceRoot	IOSurfaceRoot (darwin_iosurface.c)
  *	    arm-io		AppleARMIO (both planes; darwin_pvgpu.c)
  *	      gpu		  the paravirtual GPU and its display
  *	    n1w			IOEthernetController, one per interface
@@ -153,7 +154,18 @@ static int
 darwin_stub_method(void *priv, struct iokit_call *c)
 {
 	struct darwin_stub_conn *sc = priv;
-	struct darwin_iokit_stub *stub = sc->stub;
+
+	return (darwin_iokit_stub_method(sc->stub, sc->type, c));
+}
+
+/*
+ * The stub's handling of one call, for user clients that implement some
+ * methods and leave the rest to it: logged once, zeroed outputs, success.
+ */
+int
+darwin_iokit_stub_method(struct darwin_iokit_stub *stub, uint32_t type,
+    struct iokit_call *c)
+{
 	uint64_t bit;
 
 	bit = c->selector < 64 ? 1ULL << c->selector : 0;
@@ -161,7 +173,7 @@ darwin_stub_method(void *priv, struct iokit_call *c)
 		atomic_set_64(&stub->seen, bit);
 		printf("darwin: %s: pid %d (%s) type %u %smethod %u: scalars "
 		    "%u in %u out, struct %u in %u out, ool %ju in %ju out\n",
-		    stub->cls, curproc->p_pid, curproc->p_comm, sc->type,
+		    stub->cls, curproc->p_pid, curproc->p_comm, type,
 		    c->wake != NULL ? "async " : "", c->selector,
 		    c->scalar_in_cnt, c->scalar_out_cnt, c->struct_in_size,
 		    c->struct_out_size, (uintmax_t)c->ool_in_size,
@@ -366,6 +378,25 @@ darwin_netif_fini(void)
 	sx_xunlock(&darwin_netif_sx);
 }
 
+/*
+ * iokit_user_client_trap (Mach trap 100): IOConnectTrap0-6's
+ * (connect, index, p1..p6), on the connection's user client (mach.ko's
+ * iokit_connect_trap).  Returns an IOReturn.
+ */
+int
+darwin_iokit_trap(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	uint64_t args[6];
+	int i;
+
+	for (i = 0; i < 6; i++)
+		args[i] = a[2 + i];
+	td->td_retval[0] = iokit_connect_trap((uint32_t)a[0], (uint32_t)a[1],
+	    args);
+	return (0);
+}
+
 void
 darwin_iokit_init(void)
 {
@@ -405,6 +436,7 @@ darwin_iokit_init(void)
 	iokit_entry_attach(stack, res, IOKIT_PLANE_SERVICE);
 	darwin_hid_init(res);
 	darwin_timesync_init(res);
+	darwin_iosurface_init(res);
 
 	/*
 	 * The power plane's top is IOPMrootDomain's patriarch, IORootParent
@@ -438,4 +470,6 @@ darwin_iokit_fini(void)
 	darwin_netif_fini();
 	iokit_registry_reset();
 	darwin_hid_fini();
+	darwin_pvgpu_fini();
+	darwin_iosurface_fini();
 }

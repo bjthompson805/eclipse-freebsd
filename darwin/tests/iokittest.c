@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "iokit_user.c"		/* migcom's client stubs (device.defs) */
 
@@ -157,6 +158,172 @@ scalar_call(mach_port_t conn, uint32_t sel, uint64_t *in, uint32_t nin,
 	if (nout != NULL)
 		*nout = scnt;
 	return (kr);
+}
+
+/* IOConnectTrap: iokit_user_client_trap, Mach trap 100 */
+static kern_return_t
+connect_trap(mach_port_t conn, uint32_t index, uint64_t p1, uint64_t p2,
+    uint64_t p3)
+{
+	register uint64_t x0 __asm__("x0") = conn;
+	register uint64_t x1 __asm__("x1") = index;
+	register uint64_t x2 __asm__("x2") = p1;
+	register uint64_t x3 __asm__("x3") = p2;
+	register uint64_t x4 __asm__("x4") = p3;
+	register uint64_t x5 __asm__("x5") = 0;
+	register uint64_t x6 __asm__("x6") = 0;
+	register uint64_t x7 __asm__("x7") = 0;
+	register int64_t x16 __asm__("x16") = -100;
+
+	__asm__ volatile("svc #0x80"
+	    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5),
+	      "+r"(x6), "+r"(x7)
+	    : "r"(x16)
+	    : "memory", "cc");
+	return ((kern_return_t)x0);
+}
+
+/* libkern binary serialization: a dictionary of n numbers (32 bits) */
+static uint32_t
+numdict(char *buf, const char *const *keys, const uint32_t *vals, int n)
+{
+	uint32_t *w = (uint32_t *)buf, k = 0, len;
+	int i;
+
+	w[k++] = 0x000000d3;
+	w[k++] = 0x80000000 | 0x01000000 | n;
+	for (i = 0; i < n; i++) {
+		len = strlen(keys[i]) + 1;
+		w[k++] = 0x08000000 | len;
+		memset(&w[k], 0, (len + 3) & ~3);
+		memcpy(&w[k], keys[i], len);
+		k += (len + 3) / 4;
+		w[k++] = (i == n - 1 ? 0x80000000 : 0) | 0x04000000 | 32;
+		w[k++] = vals[i];
+		w[k++] = 0;
+	}
+	return (k * 4);
+}
+
+/*
+ * IOSurfaceRoot as IOSurface.framework uses it (darwin_iosurface.c): the
+ * limits (method 13), a surface made from properties (0) and mapped into
+ * the caller, the same one by ID (4) and by a port (35, 34) answered
+ * "held already" (-1), the seed across lock and unlock (traps 2, 3), and
+ * release (trap 5) taking the mapping away.
+ */
+static void
+iosurface(mach_port_t main_port)
+{
+	static const char *const keys[] = { "IOSurfaceWidth",
+	    "IOSurfaceHeight", "IOSurfaceBytesPerElement",
+	    "IOSurfacePixelFormat" };
+	static const uint32_t vals[] = { 64, 32, 4, 0x42475241 };
+	NDR_record_t ndr = NDR_record;
+	io_struct_inband_t sout, sin;
+	mach_msg_type_number_t soutcnt, scnt;
+	mach_vm_size_t oolsize;
+	mach_port_t conn = MACH_PORT_NULL, root;
+	kern_return_t kr, result;
+	uint64_t in[2], out[2], base;
+	uint32_t id, seed, seed2, cnt, nin;
+	volatile uint32_t *px;
+	char m[256];
+
+	cnt = match1(m, "IOProviderClass", "IOSurfaceRoot", NULL, 0);
+	expect(io_service_get_matching_service_bin(main_port, m, cnt, &root) ==
+	    KERN_SUCCESS && io_service_open_extended(root, mach_task_self(), 0,
+	    ndr, NULL, 0, &result, &conn) == KERN_SUCCESS && result == 0,
+	    "IOSurfaceRoot: opens");
+
+	soutcnt = 40;
+	scnt = 0;
+	oolsize = 0;
+	kr = io_connect_method(conn, 13, NULL, 0, NULL, 0, 0, 0, sout,
+	    &soutcnt, out, &scnt, 0, &oolsize);
+	expect(kr == KERN_SUCCESS && soutcnt == 40 &&
+	    *(uint16_t *)(sout + 34) == 1 && *(uint32_t *)(sout + 4) == 64,
+	    "method 13: the limits, version 1, rows aligned to 64");
+
+	nin = numdict(sin, keys, vals, 4);
+	in[0] = 0;
+	soutcnt = 3176;
+	scnt = 0;
+	kr = io_connect_method(conn, 0, in, 1, sin, nin, 0, 0, sout, &soutcnt,
+	    out, &scnt, 0, &oolsize);
+	base = *(uint64_t *)sout;
+	id = *(uint32_t *)(sout + 24);
+	expect(kr == KERN_SUCCESS && soutcnt == 3176 && base != 0 &&
+	    base != (uint64_t)-1 && id != 0 &&
+	    *(uint64_t *)(sout + 40) == 64 && *(uint64_t *)(sout + 48) == 32 &&
+	    *(uint64_t *)(sout + 56) == 256 &&
+	    *(uint64_t *)(sout + 32) == 256 * 32 &&
+	    *(uint32_t *)(sout + 72) == 0x42475241 &&
+	    *(uint16_t *)(sout + 96) == 4 &&
+	    *(uint64_t *)(sout + 8) == base +
+	    ((256 * 32 + getpagesize() - 1) & ~(uint64_t)(getpagesize() - 1)),
+	    "method 0: a 64x32 BGRA surface, mapped, its state page after it");
+	if (kr != KERN_SUCCESS || base == 0 || base == (uint64_t)-1)
+		return;
+	px = (volatile uint32_t *)base;
+	px[0] = 0x11223344;
+	px[64 * 32 - 1] = 0x55667788;
+	expect(px[0] == 0x11223344 && px[64 * 32 - 1] == 0x55667788 &&
+	    *(uint64_t *)(uintptr_t)*(uint64_t *)(sout + 8) == id,
+	    "its pixels are writable; the state page has its ID");
+
+	in[0] = id;
+	soutcnt = 3176;
+	scnt = 0;
+	kr = io_connect_method(conn, 4, in, 1, NULL, 0, 0, 0, sout, &soutcnt,
+	    out, &scnt, 0, &oolsize);
+	expect(kr == KERN_SUCCESS && *(uint64_t *)sout == (uint64_t)-1 &&
+	    *(uint32_t *)(sout + 24) == id,
+	    "method 4: by ID, held already (-1)");
+
+	in[0] = id;
+	in[1] = 0;
+	scnt = 1;
+	soutcnt = 0;
+	kr = io_connect_method(conn, 35, in, 2, NULL, 0, 0, 0, sout, &soutcnt,
+	    out, &scnt, 0, &oolsize);
+	expect(kr == KERN_SUCCESS && scnt == 1 && MACH_PORT_VALID(out[0]),
+	    "method 35: a port for it");
+	in[0] = out[0];
+	soutcnt = 3176;
+	scnt = 0;
+	kr = io_connect_method(conn, 34, in, 1, NULL, 0, 0, 0, sout, &soutcnt,
+	    out, &scnt, 0, &oolsize);
+	expect(kr == KERN_SUCCESS && *(uint32_t *)(sout + 24) == id,
+	    "method 34: the same surface from the port");
+	mach_port_deallocate(mach_task_self(), (mach_port_t)in[0]);
+
+	seed = seed2 = 0xffffffff;
+	expect(connect_trap(conn, 2, id, 0, (uint64_t)&seed) == KERN_SUCCESS &&
+	    connect_trap(conn, 3, id, 0, (uint64_t)&seed2) == KERN_SUCCESS &&
+	    seed2 == seed + 1,
+	    "traps 2, 3: lock, and an unlock that bumps the seed");
+
+	/* three holds: create, lookup, lookup from the port */
+	expect(connect_trap(conn, 5, id, 0, 0) == KERN_SUCCESS &&
+	    connect_trap(conn, 5, id, 0, 0) == KERN_SUCCESS &&
+	    connect_trap(conn, 5, id, 0, 0) == KERN_SUCCESS &&
+	    connect_trap(conn, 5, id, 0, 0) != KERN_SUCCESS,
+	    "trap 5: released as often as held, then not found");
+	/* the port's hold goes on a kernel taskqueue: wait a little for it */
+	for (cnt = 0; cnt < 100; cnt++) {
+		in[0] = id;
+		soutcnt = 3176;
+		scnt = 0;
+		kr = io_connect_method(conn, 4, in, 1, NULL, 0, 0, 0, sout,
+		    &soutcnt, out, &scnt, 0, &oolsize);
+		if (kr != KERN_SUCCESS)
+			break;
+		connect_trap(conn, 5, id, 0, 0);
+		usleep(10000);
+	}
+	expect(kr != KERN_SUCCESS, "and gone once its port's last right went");
+	io_service_close(conn);
 }
 
 /*
@@ -343,9 +510,9 @@ main(void)
 	nether = ether_interfaces(ifname, sizeof(ifname), mac);
 	/*
 	 * and IOHIDSystem, IOTimeSyncRootService and its three, IORootParent,
-	 * arm-io, gpu, AppleParavirtGPU and its framebuffer
+	 * arm-io, gpu, AppleParavirtGPU and its framebuffer, IOSurfaceRoot
 	 */
-	nservices = 14 + 2 * nether;
+	nservices = 15 + 2 * nether;
 	printf("  %d Ethernet interfaces, %d services\n", nether, nservices);
 	cnt = match1(m, "IOProviderClass", "IOService", NULL, 0);
 	expect(io_service_get_matching_services_bin(main_port, m, cnt, &it) ==
@@ -443,6 +610,7 @@ main(void)
 	    "the task port as the main port: kIOReturnNotPrivileged");
 
 	hidsystem(main_port);
+	iosurface(main_port);
 
 	/* clocksyncd's: a stub user client, every call succeeds, zeroed */
 	cnt = match1(m, "IOProviderClass", "IOTimeSyncDaemonService", NULL, 0);

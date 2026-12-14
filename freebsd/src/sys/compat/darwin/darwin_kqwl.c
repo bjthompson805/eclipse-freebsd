@@ -986,6 +986,115 @@ kqwl_thread_return(struct thread *td, struct darwin_kqwl *kqwl,
 	return (0);
 }
 
+/* bsd/pthread/workqueue_syscalls.h */
+#define	KQ_WORKLOOP_CREATE			0x01
+#define	KQ_WORKLOOP_DESTROY			0x02
+#define	KQ_WORKLOOP_CREATE_SCHED_PRI		0x01
+#define	KQ_WORKLOOP_CREATE_SCHED_POL		0x02
+#define	KQ_WORKLOOP_CREATE_CPU_PERCENT		0x04
+#define	KQ_WORKLOOP_CREATE_WORK_INTERVAL	0x08
+#define	KQ_WORKLOOP_CREATE_WITH_BOUND_THREAD	0x10
+
+struct kqueue_workloop_params {
+	int32_t		kqwlp_version;	/* its size */
+	int32_t		kqwlp_flags;
+	uint64_t	kqwlp_id;
+	int32_t		kqwlp_sched_pri;
+	int32_t		kqwlp_sched_pol;
+	int32_t		kqwlp_cpu_percent;
+	int32_t		kqwlp_cpu_refillms;
+	uint32_t	kqwl_wi_port;
+} __packed;
+
+/*
+ * kqueue_workloop_ctl(cmd, options, params, size) (530): libpthread's
+ * _pthread_workloop_create/_destroy, for a dispatch workloop with
+ * attributes (a scheduler priority, a policy, a CPU limit, a work
+ * interval: IOHID's event workloop has them).  CREATE makes workloop id
+ * up front (EEXIST if it is there), held until DESTROY.  The attributes
+ * are checked as xnu checks them and otherwise not applied: servicers
+ * run as any other.  A bound thread is ENOTSUP, as on an xnu without
+ * the boot-arg.  Without this, libdispatch's fallback sends such a
+ * workloop through a pthread root queue, where its sources' invoke reads
+ * the anonymous wlh as a workloop (WindowServer died in
+ * _dispatch_source_invoke).
+ */
+int
+darwin_kqueue_workloop_ctl(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	struct kqueue_workloop_params params;
+	struct darwin_kqwl *kqwl;
+	struct darwin_wq *wq;
+	size_t sz = (size_t)a[3];
+	bool drop = false;
+	int error;
+
+	if (!darwin_kqwl_ready)
+		return (ENOTSUP);
+	if (sz < sizeof(params.kqwlp_version))
+		return (EINVAL);
+	memset(&params, 0, sizeof(params));
+	if ((error = copyin((void *)a[2], &params, MIN(sizeof(params), sz))) != 0)
+		return (error);
+	if (params.kqwlp_version != (int)sz)
+		return (EINVAL);
+	if ((wq = darwin_proc_get_wq(td->td_proc)) == NULL) {
+		if ((error = darwin_workq_open(td, NULL)) != 0)
+			return (error);
+		if ((wq = darwin_proc_get_wq(td->td_proc)) == NULL)
+			return (EINVAL);
+	}
+	switch (a[0]) {
+	case KQ_WORKLOOP_CREATE:
+		if (params.kqwlp_flags == 0 || params.kqwlp_id == 0)
+			return (EINVAL);
+		if ((params.kqwlp_flags & KQ_WORKLOOP_CREATE_SCHED_PRI) &&
+		    (params.kqwlp_sched_pri < 1 || params.kqwlp_sched_pri > 63))
+			return (EINVAL);
+		if ((params.kqwlp_flags & KQ_WORKLOOP_CREATE_CPU_PERCENT) &&
+		    (params.kqwlp_cpu_percent <= 0 ||
+		    params.kqwlp_cpu_percent > 100 ||
+		    params.kqwlp_cpu_refillms <= 0 ||
+		    params.kqwlp_cpu_refillms > 0x00ffffff))
+			return (EINVAL);
+		if (params.kqwlp_flags & KQ_WORKLOOP_CREATE_WITH_BOUND_THREAD)
+			return (ENOTSUP);
+		error = kqwl_lookup(td, wq, params.kqwlp_id,
+		    KEVENT_FLAG_WORKLOOP | KEVENT_FLAG_DYNAMIC_KQ_MUST_NOT_EXIST,
+		    &kqwl);
+		if (error != 0)
+			return (error);
+		/* the lookup's reference is the create's now */
+		mtx_lock(&wq->mtx);
+		kqwl->params = params.kqwlp_flags;
+		mtx_unlock(&wq->mtx);
+		break;
+	case KQ_WORKLOOP_DESTROY:
+		error = kqwl_lookup(td, wq, params.kqwlp_id,
+		    KEVENT_FLAG_WORKLOOP | KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST,
+		    &kqwl);
+		if (error != 0)
+			return (error);
+		mtx_lock(&wq->mtx);
+		if (kqwl->params != 0 && !kqwl->params_released) {
+			kqwl->params_released = true;
+			drop = true;
+		} else
+			error = EINVAL;
+		mtx_unlock(&wq->mtx);
+		if (drop)
+			kqwl_rele(td, kqwl);	/* the create's */
+		kqwl_rele(td, kqwl);
+		break;
+	default:
+		return (EINVAL);
+	}
+	if (error == 0)
+		td->td_retval[0] = 0;
+	return (error);
+}
+
 /*
  * kevent_id(id, changelist, nchanges, eventlist, nevents, data_out,
  * data_available, flags) (375): kevent_qos on workloop id.

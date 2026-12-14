@@ -129,6 +129,12 @@ struct darwin_kqwl {
 	struct darwin_wlknote *treq;	/* NOTE_WL_THREAD_REQUEST */
 	bool		treq_active;
 	LIST_HEAD(, darwin_wlknote) knotes;	/* the others */
+	/*
+	 * kqueue_workloop_ctl's KQ_WORKLOOP_CREATE flags: made up front,
+	 * held (one reference) until KQ_WORKLOOP_DESTROY (released).
+	 */
+	int		params;
+	bool		params_released;
 };
 
 /* darwin_workq.c */

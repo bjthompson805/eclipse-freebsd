@@ -36,6 +36,7 @@ typedef void (*kev_fn)(void **, int *);
 typedef void (*wl_fn)(uint64_t *, void **, int *);
 int _pthread_workqueue_init_with_workloop(wq_fn, kev_fn, wl_fn, int, int);
 int _pthread_workqueue_supported(void);
+int __kqueue_workloop_ctl(uintptr_t, uint64_t, void *, size_t);
 
 #define	EVFILT_USER_D		(-10)
 #define	EVFILT_WORKLOOP		(-17)
@@ -381,6 +382,36 @@ main(void)
 		r += wl_exists(0x10000 + i * 16) != 0;
 	check(wl_calls == c + 32 && r == 0,
 	    "32 workloops at once: 32 servicers, all gone after");
+
+	/* -- kqueue_workloop_ctl: a workloop made up front, held -- */
+	{
+		struct {
+			int32_t version, flags;
+			uint64_t id;
+			int32_t pri, pol, cpu, refill;
+			uint32_t wiport;
+		} __attribute__((packed)) wp = { sizeof(wp),
+		    0x01 /* KQ_WORKLOOP_CREATE_SCHED_PRI */, 0x7000, 47 };
+
+		check(__kqueue_workloop_ctl(1, 0, &wp, sizeof(wp)) == 0 &&
+		    wl_exists(0x7000) == 1,
+		    "workloop_ctl CREATE: the workloop is there, idle");
+		check(__kqueue_workloop_ctl(1, 0, &wp, sizeof(wp)) == -1 &&
+		    errno == EEXIST, "CREATE again: EEXIST");
+		usleep(20000);
+		check(wl_exists(0x7000) == 1, "held while nothing is on it");
+		check(__kqueue_workloop_ctl(2, 0, &wp, sizeof(wp)) == 0 &&
+		    wl_exists(0x7000) == 0, "DESTROY: it goes");
+		check(__kqueue_workloop_ctl(2, 0, &wp, sizeof(wp)) == -1 &&
+		    errno == ENOENT, "DESTROY again: ENOENT");
+		wp.id = 0x7001;
+		wp.flags = 0;
+		check(__kqueue_workloop_ctl(1, 0, &wp, sizeof(wp)) == -1 &&
+		    errno == EINVAL, "CREATE with no attributes: EINVAL");
+		wp.flags = 0x01;
+		check(__kqueue_workloop_ctl(1, 0, &wp, sizeof(wp) - 4) == -1 &&
+		    errno == EINVAL, "a size not the version: EINVAL");
+	}
 
 	printf("calls " CALLS "\n", (int)kev_calls, (int)wl_calls);
 	printf("kqwltest: %d/%d passed\n", pass, pass + fail);

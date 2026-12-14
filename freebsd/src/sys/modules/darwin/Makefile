@@ -12,6 +12,7 @@ SRCS=	darwin_apple.c \
 	darwin_hid.c \
 	darwin_timesync.c \
 	darwin_pvgpu.c \
+	darwin_iosurface.c \
 	darwin_ioctl.c \
 	darwin_kevent.c \
 	darwin_kqwl.c \

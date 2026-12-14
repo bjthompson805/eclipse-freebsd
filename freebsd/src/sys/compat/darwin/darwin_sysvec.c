@@ -929,6 +929,8 @@ darwin_sysvec_init(void)
 	    "pid_for_task");
 	darwin_sysent_set(DARWIN_MACH_BASE + 47, darwin_mach_msg2, 8,
 	    "mach_msg2_trap");
+	darwin_sysent_set(DARWIN_MACH_BASE + 100, darwin_iokit_trap, 8,
+	    "iokit_user_client_trap");
 	darwin_sysent_set(DARWIN_MACH_BASE + 70,
 	    mach_darwin_host_create_mach_voucher, 4,
 	    "host_create_mach_voucher_trap");
@@ -1153,6 +1155,8 @@ darwin_sysvec_init(void)
 	darwin_sysent_set(369, darwin_kevent64, 7, "kevent64");
 	darwin_sysent_set(374, darwin_kevent_qos, 8, "kevent_qos");
 	darwin_sysent_set(375, darwin_kevent_id, 8, "kevent_id");
+	darwin_sysent_set(530, darwin_kqueue_workloop_ctl, 4,
+	    "kqueue_workloop_ctl");
 	darwin_sysent_set(DARWIN_MACH_BASE + 61, darwin_thread_switch, 3,
 	    "thread_switch");
 	/* swtch_pri(pri) and swtch(): the same, swtch without the priority */

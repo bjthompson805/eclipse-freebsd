@@ -360,11 +360,14 @@ void	darwin_kqwl_init(void);
 /* darwin_iokit.c: this Mac's I/O Registry, in mach.ko's IOKit */
 void	darwin_iokit_init(void);
 void	darwin_iokit_fini(void);
+int	darwin_iokit_trap(struct thread *td, void *argp);	/* trap 100 */
 struct iokit_object;
 void	darwin_hid_init(struct iokit_object *res);
 void	darwin_hid_fini(void);
 void	darwin_timesync_init(struct iokit_object *res);
 void	darwin_pvgpu_init(struct iokit_object *pe);
+void	darwin_pvgpu_fini(void);
+void	darwin_iosurface_init(struct iokit_object *res);
 /* darwin_iokit.c's stub user client; one per service, static */
 struct darwin_iokit_stub {
 	const char	*cls;		/* its IOUserClientClass */
@@ -373,6 +376,16 @@ struct darwin_iokit_stub {
 };
 void	darwin_iokit_stub_userclient(struct iokit_object *e,
 	    struct darwin_iokit_stub *stub);
+struct iokit_call;
+int	darwin_iokit_stub_method(struct darwin_iokit_stub *stub,
+	    uint32_t type, struct iokit_call *c);
+/* darwin_iosurface.c: IOSurfaceRoot; surfaces darwin.ko itself owns */
+struct darwin_surface;
+void	darwin_iosurface_fini(void);
+struct darwin_surface *darwin_iosurface_create_kernel(uint32_t width,
+	    uint32_t height, uint32_t bpe, uint32_t format);
+void	darwin_iosurface_release(struct darwin_surface *s);
+uint32_t darwin_iosurface_port(struct darwin_surface *s);
 /* darwin_necp.c: NECP clients, from FreeBSD's routing table */
 void	darwin_necp_init(void);
 void	darwin_necp_fini(void);
@@ -388,6 +401,7 @@ void	darwin_necp_sock_assign(struct thread *, struct socket *,
 int	darwin_kqwl_fini(void);
 int	darwin_kqwl_workq_fp(struct thread *td, struct file **fpp);
 int	darwin_kevent_id(struct thread *, void *);
+int	darwin_kqueue_workloop_ctl(struct thread *, void *);
 
 /* darwin_psynch_glue.c, darwin_psynch.c */
 void	darwin_psynch_init(void);
@@ -446,6 +460,22 @@ int	mach_darwin_thread_port(struct thread *td, mach_port_name_t *namep);
 int	mach_darwin_port_to_thread(mach_port_name_t name, pid_t *pidp,
 	    lwpid_t *tidp);
 int	mach_darwin_port_deallocate(mach_port_name_t name);
+/*
+ * mach_dobj.c: ports for darwin.ko's objects (IKOT_DARWIN_OBJECT); see
+ * there.  Ports are void *.  no_senders gets only the port; the object
+ * is found from it under darwin.ko's own lock.
+ */
+struct mach_dobj_ops {
+	const char	*name;
+	void		(*no_senders)(void *port);
+};
+void	*mach_dobj_port_alloc(void *obj, const struct mach_dobj_ops *ops);
+mach_port_name_t mach_dobj_copyout_send(void *port);
+void	*mach_dobj_lookup(mach_port_name_t name,
+	    const struct mach_dobj_ops *ops, void **portp);
+u_int	mach_dobj_senders(void *port);
+void	mach_dobj_port_destroy(void *port);
+void	mach_dobj_drain(void);
 /* mach_fileport.c: fileports (darwin_file.c's syscalls 430, 431) */
 int	mach_fileport_makeport(struct thread *td, int fd,
 	    mach_port_name_t *namep);
