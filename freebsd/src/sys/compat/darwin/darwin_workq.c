@@ -1061,23 +1061,25 @@ darwin_workq_thread_exit(struct thread *td)
 		(void)wq_create_thread(wq);
 }
 
-/* Whether td is a worker; with allowkill, BSDTHREAD_CTL_WORKQ_ALLOW_KILL. */
+/*
+ * BSDTHREAD_CTL_WORKQ_ALLOW_KILL: a worker's pthread_kill permission.  Any
+ * other thread gets 0 and nothing set, as xnu's workq_thread_allow_kill:
+ * abort() calls it on whatever thread aborts, before the error path could
+ * work (libSystem's cerror needs the pthread_t).
+ */
 int
 darwin_workq_allow_kill(struct thread *td, int enable)
 {
 	struct darwin_wq *wq = wq_get(td->td_proc);
 	struct darwin_wqthread *wt;
-	int error = EINVAL;
 
 	if (wq == NULL)
-		return (EINVAL);
+		return (0);
 	mtx_lock(&wq->mtx);
-	if ((wt = wq_find_thread(wq, td)) != NULL) {
+	if ((wt = wq_find_thread(wq, td)) != NULL)
 		wt->allow_kill = enable != 0;
-		error = 0;
-	}
 	mtx_unlock(&wq->mtx);
-	return (error);
+	return (0);
 }
 
 /* pthread_kill: a worker takes signals only if it allowed it (xnu). */

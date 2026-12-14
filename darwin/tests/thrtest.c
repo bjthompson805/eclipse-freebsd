@@ -14,6 +14,8 @@
 #include <mach/mach_time.h>
 #include <os/lock.h>
 
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"	/* syscall */
+
 static int fails, checks;
 
 #define CHECK(cond, ...) do {						\
@@ -192,6 +194,13 @@ main(void)
 	pthread_join(t, &rv);
 	CHECK(disabled_ran && rv == PTHREAD_CANCELED,
 	    "cancel held while disabled, acted on at pthread_testcancel");
+
+	/*
+	 * bsdthread_ctl(WORKQ_ALLOW_KILL) from a thread that isn't a
+	 * workqueue thread: 0, as xnu (abort() makes this call)
+	 */
+	CHECK(syscall(478, 0x1000, 1, 0, 0) == 0,
+	    "WORKQ_ALLOW_KILL on the main thread -> 0");
 
 	printf("%d of %d checks passed\n", checks - fails, checks);
 	return (fails != 0);

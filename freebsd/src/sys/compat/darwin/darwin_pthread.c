@@ -695,7 +695,7 @@ darwin_bsdthread_ctl(struct thread *td, void *argp)
 	case BSDTHREAD_CTL_QOS_DISPATCH_ASYNCHRONOUS_OVERRIDE_RESET:
 		return (0);
 	case BSDTHREAD_CTL_WORKQ_ALLOW_KILL:
-		/* xnu: EINVAL unless a workqueue thread */
+		/* xnu: 0, and set only for a workqueue thread */
 		return (darwin_workq_allow_kill(td, (int)a[1]));
 	case BSDTHREAD_CTL_GET_QOS:
 		return (0);		/* unspecified */
