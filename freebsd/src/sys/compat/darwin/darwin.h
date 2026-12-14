@@ -364,6 +364,7 @@ struct iokit_object;
 void	darwin_hid_init(struct iokit_object *res);
 void	darwin_hid_fini(void);
 void	darwin_timesync_init(struct iokit_object *res);
+void	darwin_pvgpu_init(struct iokit_object *pe);
 /* darwin_iokit.c's stub user client; one per service, static */
 struct darwin_iokit_stub {
 	const char	*cls;		/* its IOUserClientClass */

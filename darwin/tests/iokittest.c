@@ -264,10 +264,29 @@ main(void)
 	    io_registry_entry_get_name(root, name) == KERN_SUCCESS &&
 	    strcmp(name, "Root") == 0, "the root: IORegistryEntry \"Root\"");
 
-	expect(io_registry_entry_from_path(main_port, "IOService:/J815AP",
+	/* xnu: a path's "/" is the root's first child in the plane */
+	expect(io_registry_entry_from_path(main_port, "IOService:/",
 	    &pe) == KERN_SUCCESS && io_object_get_class(pe, name) ==
-	    KERN_SUCCESS && strcmp(name, "IOPlatformExpertDevice") == 0,
-	    "IOService:/J815AP is the platform expert");
+	    KERN_SUCCESS && strcmp(name, "IOPlatformExpertDevice") == 0 &&
+	    io_registry_entry_get_name(pe, name) == KERN_SUCCESS &&
+	    strcmp(name, "J815AP") == 0 &&
+	    io_registry_entry_get_path(pe, "IOService", path) ==
+	    KERN_SUCCESS && strcmp(path, "IOService:/") == 0,
+	    "IOService:/ is the platform expert, J815AP");
+	expect(io_registry_entry_from_path(main_port, "IOService:/J815AP",
+	    &o) == kIOReturnNotFound && io_registry_entry_from_path(main_port,
+	    "IOService:IOResources", &o) == kIOReturnNotFound,
+	    "paths start below it, and with a slash (no aliases)");
+	expect(io_registry_entry_from_path(main_port, "IODeviceTree:/", &o) ==
+	    KERN_SUCCESS && entry_id(o) == entry_id(pe),
+	    "IODeviceTree:/ is device-tree, the same entry");
+	expect(io_registry_entry_from_path(main_port,
+	    "IODeviceTree:/arm-io/gpu", &o) == KERN_SUCCESS &&
+	    io_object_get_class(o, name) == KERN_SUCCESS &&
+	    strcmp(name, "AppleARMIODevice") == 0 &&
+	    io_registry_entry_get_path(o, "IODeviceTree", path) ==
+	    KERN_SUCCESS && strcmp(path, "IODeviceTree:/arm-io/gpu") == 0,
+	    "IODeviceTree:/arm-io/gpu, the paravirtual GPU's device");
 	expect(io_object_conforms_to(pe, "IOService", &b) == KERN_SUCCESS &&
 	    b && io_object_conforms_to(pe, "IOResources", &b) ==
 	    KERN_SUCCESS && !b, "its class conforms to IOService only");
@@ -278,7 +297,7 @@ main(void)
 	expect(io_registry_entry_from_path(main_port,
 	    "IOPower:/IOPowerConnection/IOPMrootDomain", &pm) == KERN_SUCCESS &&
 	    io_registry_entry_get_path(pm, "IOService", path) == KERN_SUCCESS &&
-	    strcmp(path, "IOService:/J815AP/IOPMrootDomain") == 0,
+	    strcmp(path, "IOService:/IOPMrootDomain") == 0,
 	    "IORegisterForSystemPower's path, and IOPMrootDomain's in IOService");
 	expect(io_registry_entry_from_path(main_port, "IOService:/NoSuch",
 	    &o) == kIOReturnNotFound, "a path to nothing: kIOReturnNotFound");
@@ -322,8 +341,11 @@ main(void)
 	 * and a controller and interface for each Ethernet interface.
 	 */
 	nether = ether_interfaces(ifname, sizeof(ifname), mac);
-	/* and IOHIDSystem, IOTimeSyncRootService and its three */
-	nservices = 9 + 2 * nether;
+	/*
+	 * and IOHIDSystem, IOTimeSyncRootService and its three, IORootParent,
+	 * arm-io, gpu, AppleParavirtGPU and its framebuffer
+	 */
+	nservices = 14 + 2 * nether;
 	printf("  %d Ethernet interfaces, %d services\n", nether, nservices);
 	cnt = match1(m, "IOProviderClass", "IOService", NULL, 0);
 	expect(io_service_get_matching_services_bin(main_port, m, cnt, &it) ==
@@ -332,7 +354,9 @@ main(void)
 	    count(it) == nservices, "and the same again after a reset");
 
 	expect(io_registry_entry_get_child_iterator(root, "IOService", &it) ==
-	    KERN_SUCCESS && count(it) == 2, "the root's IOService children: 2");
+	    KERN_SUCCESS && count(it) == 1,
+	    "the root's IOService child: the platform expert (xnu's "
+	    "gIOServiceRoot)");
 	expect(io_registry_entry_create_iterator(root, "IOService", 1, &it) ==
 	    KERN_SUCCESS && count(it) == nservices,
 	    "a recursive iterator: every service");
@@ -415,7 +439,7 @@ main(void)
 	    "an interest notification on IOPMrootDomain");
 
 	expect(io_registry_entry_from_path(mach_task_self(),
-	    "IOService:/J815AP", &o) == kIOReturnNotPrivileged,
+	    "IOService:/", &o) == kIOReturnNotPrivileged,
 	    "the task port as the main port: kIOReturnNotPrivileged");
 
 	hidsystem(main_port);
@@ -437,6 +461,32 @@ main(void)
 		    KERN_SUCCESS && nout == 2 && out[0] == 0 && out[1] == 0 &&
 		    io_service_close(conn) == KERN_SUCCESS,
 		    "IOTimeSyncDaemonService: opens, a call gives zeros");
+	}
+
+	/* IOMobileFramebuffer.framework's getDisplayListNumber and match */
+	cnt = match1(m, "IOProviderClass", "AppleParavirtGPU", NULL, 0);
+	{
+		char bytes[16];
+		uint32_t n = sizeof(bytes);
+
+		expect(io_service_get_matching_service_bin(main_port, m, cnt,
+		    &o) == KERN_SUCCESS && io_registry_entry_get_property_bytes(o,
+		    "DisplayPortCount", bytes, &n) == KERN_SUCCESS && n == 4 &&
+		    *(uint32_t *)bytes == 1,
+		    "AppleParavirtGPU: DisplayPortCount 1 (32 bits)");
+	}
+	cnt = match1(m, "IOProviderClass", "IOMobileFramebuffer", NULL, 0);
+	{
+		char bytes[16];
+		uint32_t n = sizeof(bytes);
+
+		expect(io_service_get_matching_service_bin(main_port, m, cnt,
+		    &o) == KERN_SUCCESS && io_object_get_class(o, name) ==
+		    KERN_SUCCESS && strcmp(name, "AppleParavirtFramebuffer") ==
+		    0 && io_registry_entry_get_property_bytes(o, "primary",
+		    bytes, &n) == KERN_SUCCESS && n == 4 &&
+		    *(uint32_t *)bytes == 0,
+		    "an IOMobileFramebuffer, AppleParavirtFramebuffer, primary 0");
 	}
 
 	printf("iokittest: %d/%d passed\n", passed, passed + failed);

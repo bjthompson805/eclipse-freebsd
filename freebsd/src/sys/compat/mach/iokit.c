@@ -21,7 +21,9 @@
  *    others are freed when their last send right goes (no-senders), as
  *    mach_fileport.c's.
  *  - Planes: IOService, IODeviceTree, IOPower; an entry has at most one
- *    parent in each, and may have a name of its own in each.
+ *    parent in each, and may have a name of its own in each.  As in xnu,
+ *    a path's "/" is the root's first child in the plane (the platform
+ *    expert device, "device-tree", IORootParent), not the root.
  *  - Matching (IOService::passiveMatch) over the entries in the IOService
  *    plane: IOProviderClass, IONameMatch, IOPropertyMatch,
  *    IOPropertyExistsMatch, IOPathMatch, IOLocationMatch, IOParentMatch,
@@ -718,18 +720,35 @@ iok_is_service(const struct iokit_object *e)
 	    e->e.parent[IOKIT_PLANE_SERVICE] != NULL);
 }
 
-/* plane:/a/b@loc, or ENOENT if e isn't in it, ENAMETOOLONG */
+/*
+ * What "plane:/" names: the root's first child in the plane (xnu's
+ * gRegistryRoot->getChildEntry(plane)), so IOService paths start below the
+ * platform expert device and IODeviceTree paths below "device-tree".
+ */
+static struct iokit_object *
+iok_plane_top(int plane)
+{
+
+	sx_assert(&iokit_sx, SA_LOCKED);
+	return (TAILQ_FIRST(&iokit_root->e.children[plane]));
+}
+
+/*
+ * plane:/a/b@loc, from below the plane's top entry (IORegistryEntry::
+ * getPath), or ENOENT if e isn't in it, ENAMETOOLONG
+ */
 static int
 iok_path(const struct iokit_object *e, int plane, char *buf, size_t size)
 {
-	const struct iokit_object *chain[64];
+	const struct iokit_object *chain[64], *top;
 	int n = 0, i;
 	size_t len;
 
 	sx_assert(&iokit_sx, SA_LOCKED);
 	if (!iok_in_plane(e, plane))
 		return (ENOENT);
-	for (; e != NULL && e != iokit_root && n < 64;
+	top = iok_plane_top(plane);
+	for (; e != NULL && e != iokit_root && e != top && n < 64;
 	    e = e->e.parent[plane])
 		chain[n++] = e;
 	len = strlcpy(buf, iokit_plane_names[plane], size);
@@ -747,7 +766,11 @@ iok_path(const struct iokit_object *e, int plane, char *buf, size_t size)
 	return (len >= size ? ENAMETOOLONG : 0);
 }
 
-/* The entry a path names, held, or NULL. */
+/*
+ * The entry a path names, held, or NULL (IORegistryEntry::fromPath): an
+ * absolute path, from the plane's top entry.  There are no aliases (the
+ * device tree's /aliases), so a path not starting with '/' names nothing.
+ */
 static struct iokit_object *
 iok_from_path(const char *path)
 {
@@ -767,8 +790,10 @@ iok_from_path(const char *path)
 	if ((plane = iok_plane(comp)) < 0)
 		return (NULL);
 	p = s + 1;
+	if (*p != '/')
+		return (NULL);
 	sx_slock(&iokit_sx);
-	e = iokit_root;
+	e = iok_plane_top(plane);
 	while (e != NULL && *p != '\0') {
 		while (*p == '/')
 			p++;

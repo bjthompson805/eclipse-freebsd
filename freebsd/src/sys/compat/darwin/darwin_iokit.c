@@ -9,16 +9,23 @@
  *	Root
  *	  J815AP		IOPlatformExpertDevice (IOService plane;
  *	    IOPMrootDomain	   "device-tree" in IODeviceTree)
+ *	      IORootParent
+ *	    IOResources		IOResources
+ *	      IONetworkStack	IONetworkStack
+ *	      IOHIDSystem	IOHIDSystem (darwin_hid.c)
+ *	      IOTimeSyncRootService (darwin_timesync.c)
+ *	        IOTimeSyncDaemonService
+ *	        IOTimeSyncClockManager
+ *	    arm-io		AppleARMIO (both planes; darwin_pvgpu.c)
+ *	      gpu		  the paravirtual GPU and its display
  *	    n1w			IOEthernetController, one per interface
  *	      n1w0		  IOEthernetInterface
- *	  IOResources		IOResources
- *	    IONetworkStack	IONetworkStack
- *	    IOHIDSystem		IOHIDSystem (darwin_hid.c)
- *	    IOTimeSyncRootService (darwin_timesync.c)
- *	      IOTimeSyncDaemonService
- *	      IOTimeSyncClockManager
- *	  IOPowerConnection	(IOPower plane)
- *	    IOPMrootDomain	(IOPower plane)
+ *	  IORootParent		(IOPower plane)
+ *	    IOPowerConnection
+ *	      IOPMrootDomain
+ *
+ * As in xnu, a path's "/" is the root's first child in its plane, so
+ * IOResources is IOService:/IOResources and arm-io IODeviceTree:/arm-io.
  *
  * The platform expert has the device tree root's model, compatible,
  * target-type and manufacturer (as data, as the ADT gives them), and
@@ -362,7 +369,7 @@ darwin_netif_fini(void)
 void
 darwin_iokit_init(void)
 {
-	struct iokit_object *root, *pe, *res, *stack, *conn, *pm;
+	struct iokit_object *root, *pe, *res, *stack, *patriarch, *conn, *pm;
 	char uuid[HOSTUUIDLEN];
 	int i;
 
@@ -385,10 +392,11 @@ darwin_iokit_init(void)
 	iokit_entry_attach(pe, root, IOKIT_PLANE_SERVICE);
 	iokit_entry_attach(pe, root, IOKIT_PLANE_DEVICETREE);
 
+	/* xnu's setPlatform: under the platform expert device */
 	res = iokit_entry_create(ENTRY_CLASSES("IOResources"), "IOResources");
 	iokit_entry_set_property(res, "IOKit", iokit_value_string("IOService"));
 	iokit_entry_set_property(res, "IOBSD", iokit_value_string("IOService"));
-	iokit_entry_attach(res, root, IOKIT_PLANE_SERVICE);
+	iokit_entry_attach(res, pe, IOKIT_PLANE_SERVICE);
 
 	stack = iokit_entry_create(ENTRY_CLASSES("IONetworkStack"),
 	    "IONetworkStack");
@@ -398,17 +406,28 @@ darwin_iokit_init(void)
 	darwin_hid_init(res);
 	darwin_timesync_init(res);
 
-	conn = iokit_entry_create(ENTRY_CLASSES("IOPowerConnection"),
-	    "IOPowerConnection");
-	iokit_entry_attach(conn, root, IOKIT_PLANE_POWER);
-
+	/*
+	 * The power plane's top is IOPMrootDomain's patriarch, IORootParent
+	 * (IOPMrootDomain::start), its power parent through a connection:
+	 * IORegisterForSystemPower looks up
+	 * IOPower:/IOPowerConnection/IOPMrootDomain.
+	 */
 	pm = iokit_entry_create(ENTRY_CLASSES("IOPMrootDomain"),
 	    "IOPMrootDomain");
 	iokit_entry_set_property(pm, "IOUserClientClass",
 	    iokit_value_string("RootDomainUserClient"));
 	iokit_entry_attach(pm, pe, IOKIT_PLANE_SERVICE);
+
+	patriarch = iokit_entry_create(ENTRY_CLASSES("IORootParent"),
+	    "IORootParent");
+	iokit_entry_attach(patriarch, root, IOKIT_PLANE_POWER);
+	iokit_entry_attach(patriarch, pm, IOKIT_PLANE_SERVICE);
+	conn = iokit_entry_create(ENTRY_CLASSES("IOPowerConnection"),
+	    "IOPowerConnection");
+	iokit_entry_attach(conn, patriarch, IOKIT_PLANE_POWER);
 	iokit_entry_attach(pm, conn, IOKIT_PLANE_POWER);
 
+	darwin_pvgpu_init(pe);
 	darwin_netif_init(pe);
 }
 
