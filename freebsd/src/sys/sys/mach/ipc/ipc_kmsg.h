@@ -354,6 +354,10 @@ extern mach_msg_return_t ipc_kmsg_get(
 	ipc_kmsg_t		*kmsgp,
 	ipc_space_t		space);
 
+/* The whole trailer of a kernel-built message, with the kernel's tokens */
+extern void ipc_kmsg_init_kernel_trailer(
+	ipc_kmsg_t		kmsg);
+
 /* Allocate a kernel message buffer and copy a kernel message to the buffer */
 extern mach_msg_return_t ipc_kmsg_get_from_kernel(
 	mach_msg_header_t	*msg,

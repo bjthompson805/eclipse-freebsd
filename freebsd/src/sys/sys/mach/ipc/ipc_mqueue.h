@@ -190,6 +190,10 @@ extern mach_msg_return_t ipc_mqueue_finish_receive(
  *
  *	Unfortunately, to avoid warnings/lint about unused variables
  *	when assertions are turned off, we need two versions of this.
+ *
+ *	Every message sent this way is one the kernel built (notifications,
+ *	IOKit and host notifications), so its whole trailer is written here,
+ *	with the kernel's audit token (ipc_kmsg_init_kernel_trailer).
  */
 
 #if	MACH_ASSERT
@@ -198,6 +202,7 @@ extern mach_msg_return_t ipc_mqueue_finish_receive(
 MACRO_BEGIN								\
 	mach_msg_return_t mr;						\
 									\
+	ipc_kmsg_init_kernel_trailer(kmsg);				\
 	mr = ipc_mqueue_send((kmsg), MACH_SEND_ALWAYS,			\
 			     MACH_MSG_TIMEOUT_NONE);			\
 	assert(mr == MACH_MSG_SUCCESS);					\
@@ -207,6 +212,7 @@ MACRO_END
 
 #define	ipc_mqueue_send_always(kmsg)					\
 MACRO_BEGIN								\
+	ipc_kmsg_init_kernel_trailer(kmsg);				\
 	(void) ipc_mqueue_send((kmsg), MACH_SEND_ALWAYS,		\
 			       MACH_MSG_TIMEOUT_NONE);			\
 MACRO_END

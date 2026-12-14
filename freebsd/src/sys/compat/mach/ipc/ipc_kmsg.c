@@ -906,6 +906,37 @@ ipc_kmsg_get(
 }
 
 /*
+ *	Routine:	ipc_kmsg_init_kernel_trailer
+ *	Purpose:
+ *		xnu-7195 ipc_kmsg_init_trailer(kmsg, size, TASK_NULL): the
+ *		whole trailer of a message the kernel built (a notification, a
+ *		kernel object's reply), zeroed, with the kernel's security and
+ *		audit tokens. Those messages used to set only the minimum
+ *		trailer, so the audit token a receiver asks for was whatever the
+ *		buffer held (kmsgs aren't zeroed without INVARIANTS), and
+ *		libdispatch drops a Mach notification whose audit pid isn't 0
+ *		(the kernel's): send-possible and no-senders notifications got
+ *		lost at random (diagnosticd's stream to `log` stalled for good,
+ *		and it never saw a stream client exit).
+ *	Conditions:
+ *		The message's header is final; there are MAX_TRAILER_SIZE
+ *		bytes after it (every kmsg has them, ipc_kmsg_alloc()).
+ */
+void
+ipc_kmsg_init_kernel_trailer(ipc_kmsg_t kmsg)
+{
+	mach_msg_max_trailer_t *trailer;
+
+	trailer = (mach_msg_max_trailer_t *)((vm_offset_t)kmsg->ikm_header +
+	    round_msg(kmsg->ikm_header->msgh_size));
+	memset(trailer, 0, sizeof(*trailer));
+	trailer->msgh_trailer_type = MACH_MSG_TRAILER_FORMAT_0;
+	trailer->msgh_trailer_size = MACH_MSG_TRAILER_MINIMUM_SIZE;
+	trailer->msgh_sender = KERNEL_SECURITY_TOKEN;
+	trailer->msgh_audit = KERNEL_AUDIT_TOKEN;
+}
+
+/*
  *	Routine:	ipc_kmsg_get_from_kernel
  *	Purpose:
  *		Allocates a kernel message buffer.
@@ -927,7 +958,6 @@ ipc_kmsg_get_from_kernel(
 {
 	ipc_kmsg_t 	kmsg;
 	mach_msg_size_t	msg_and_trailer_size;
-	mach_msg_max_trailer_t *trailer;
 
 	assert(size >= sizeof(mach_msg_header_t));
 	assert((size & 3) == 0);
@@ -944,17 +974,8 @@ ipc_kmsg_get_from_kernel(
 	(void) memcpy((void *) kmsg->ikm_header, (const void *) msg, size);
 
 	kmsg->ikm_header->msgh_size = size;
-	/* 
-	 * I reserve for the trailer the largest space (MAX_TRAILER_SIZE)
-	 * However, the internal size field of the trailer (msgh_trailer_size)
-	 * is initialized to the minimum (sizeof(mach_msg_trailer_t)), to optimize
-	 * the cases where no implicit data is requested.
-	 */
-	trailer = (mach_msg_max_trailer_t *) ((vm_offset_t)kmsg->ikm_header + size);
-	trailer->msgh_sender = KERNEL_SECURITY_TOKEN;
-	trailer->msgh_audit = KERNEL_AUDIT_TOKEN;
-	trailer->msgh_trailer_type = MACH_MSG_TRAILER_FORMAT_0;
-	trailer->msgh_trailer_size = MACH_MSG_TRAILER_MINIMUM_SIZE;
+	/* the whole trailer (MAX_TRAILER_SIZE is reserved), the kernel's */
+	ipc_kmsg_init_kernel_trailer(kmsg);
 
 	*kmsgp = kmsg;
 	return MACH_MSG_SUCCESS;

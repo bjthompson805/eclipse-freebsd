@@ -66,6 +66,39 @@ recv1(mach_port_t p)
 	    100, MACH_PORT_NULL);
 }
 
+/*
+ * A message on n within ms, received with the audit trailer, as
+ * libdispatch receives notifications: its id (or 0), and whether the
+ * audit token is the kernel's (all zero; libdispatch drops a
+ * notification whose audit pid isn't 0).
+ */
+static int
+take_audit(mach_port_t n, int ms, int *kernel)
+{
+	struct {
+		mach_msg_header_t	h;
+		char			body[64];
+		mach_msg_audit_trailer_t t;
+		char			pad[64];
+	} m;
+	mach_msg_audit_trailer_t *t;
+	audit_token_t zero;
+
+	memset(&m, 0xa5, sizeof(m));
+	if (mach_msg(&m.h, MACH_RCV_MSG | MACH_RCV_TIMEOUT |
+	    MACH_RCV_TRAILER_TYPE(MACH_MSG_TRAILER_FORMAT_0) |
+	    MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT), 0, sizeof(m),
+	    n, ms, MACH_PORT_NULL) != MACH_MSG_SUCCESS)
+		return (0);
+	t = (mach_msg_audit_trailer_t *)((char *)&m.h +
+	    ((m.h.msgh_size + 3) & ~3));
+	memset(&zero, 0, sizeof(zero));
+	*kernel = t->msgh_trailer_size >= sizeof(*t) &&
+	    memcmp(&t->msgh_audit, &zero, sizeof(zero)) == 0 &&
+	    t->msgh_sender.val[0] == 0;
+	return (m.h.msgh_id);
+}
+
 static mach_port_t
 qport(void)
 {
@@ -137,6 +170,87 @@ main(void)
 	id = take(n, 500, &name);
 	expect(kr == KERN_SUCCESS && id == MACH_NOTIFY_DEAD_NAME && name == p,
 	    "the port dies: a dead-name notification");
+	/*
+	 * Kernel-made messages carry the kernel's audit token: send-possible
+	 * and no-senders notifications, many times (their trailers were
+	 * whatever the buffer held), and a kernel object's reply.
+	 */
+	{
+		int i, bad_sp = 0, bad_ns = 0, lost = 0, kernel;
+
+		for (i = 0; i < 300; i++) {
+			mach_port_t q = qport(), r;
+
+			kr = mach_port_request_notification(mach_task_self(),
+			    q, MACH_NOTIFY_SEND_POSSIBLE, 1, n,
+			    MACH_MSG_TYPE_MAKE_SEND_ONCE, &prev);
+			id = take_audit(n, 500, &kernel);
+			if (kr != KERN_SUCCESS ||
+			    id != MACH_NOTIFY_SEND_POSSIBLE)
+				lost++;
+			else if (!kernel)
+				bad_sp++;
+			mach_port_mod_refs(mach_task_self(), q,
+			    MACH_PORT_RIGHT_RECEIVE, -1);
+			mach_port_deallocate(mach_task_self(), q);
+			while (take_audit(n, 0, &kernel) != 0)
+				;	/* the dead-name one */
+
+			mach_port_allocate(mach_task_self(),
+			    MACH_PORT_RIGHT_RECEIVE, &r);
+			mach_port_insert_right(mach_task_self(), r, r,
+			    MACH_MSG_TYPE_MAKE_SEND);
+			kr = mach_port_request_notification(mach_task_self(),
+			    r, MACH_NOTIFY_NO_SENDERS, 0, n,
+			    MACH_MSG_TYPE_MAKE_SEND_ONCE, &prev);
+			mach_port_deallocate(mach_task_self(), r);
+			id = take_audit(n, 500, &kernel);
+			if (kr != KERN_SUCCESS || id != MACH_NOTIFY_NO_SENDERS)
+				lost++;
+			else if (!kernel)
+				bad_ns++;
+			mach_port_mod_refs(mach_task_self(), r,
+			    MACH_PORT_RIGHT_RECEIVE, -1);
+		}
+		expect(lost == 0 && bad_sp == 0,
+		    "300 send-possible notifications: the kernel's audit token");
+		expect(lost == 0 && bad_ns == 0,
+		    "300 no-senders notifications: the kernel's audit token");
+		if (lost || bad_sp || bad_ns)
+			printf("  (lost %d, send-possible %d bad, no-senders "
+			    "%d bad)\n", lost, bad_sp, bad_ns);
+	}
+	{
+		/* mach_port_get_refs through MIG: a reply from the kernel */
+		struct {
+			mach_msg_header_t	h;
+			NDR_record_t		ndr;
+			mach_port_name_t	name;
+			mach_port_right_t	right;
+		} rq;
+		mach_port_t reply = mig_get_reply_port();
+		int kernel = 0, i, bad = 0;
+
+		for (i = 0; i < 100; i++) {
+			memset(&rq, 0, sizeof(rq));
+			rq.h.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND,
+			    MACH_MSG_TYPE_MAKE_SEND_ONCE);
+			rq.h.msgh_size = sizeof(rq);
+			rq.h.msgh_remote_port = mach_task_self();
+			rq.h.msgh_local_port = reply;
+			rq.h.msgh_id = 3207;	/* mach_port_get_refs */
+			rq.ndr = NDR_record;
+			rq.name = n;
+			rq.right = MACH_PORT_RIGHT_RECEIVE;
+			if (mach_msg(&rq.h, MACH_SEND_MSG, sizeof(rq), 0,
+			    MACH_PORT_NULL, 0, MACH_PORT_NULL) !=
+			    MACH_MSG_SUCCESS ||
+			    take_audit(reply, 500, &kernel) != 3307 || !kernel)
+				bad++;
+		}
+		expect(bad == 0,
+		    "100 kernel MIG replies: the kernel's audit token");
+	}
 	printf("sptest: %d/%d passed\n", passed, passed + failed);
 	return (failed != 0);
 }
