@@ -95,8 +95,23 @@ save(const char *dir, const char *name, const void *p, size_t len)
  * (malloc'd, *lenp bytes) when keep, else NULL.
  */
 static uint8_t *
+save_range(mach_port_t host, uint32_t sel, const char *dir, const char *name,
+    uint32_t gid, uint32_t id, size_t off, size_t max, bool keep,
+    size_t *lenp);
+
+static uint8_t *
 save_mem(mach_port_t host, uint32_t sel, const char *dir, const char *name,
     uint32_t gid, uint32_t id, size_t max, bool keep, size_t *lenp)
+{
+
+	return (save_range(host, sel, dir, name, gid, id, 0, max, keep, lenp));
+}
+
+/* As save_mem, from byte off of it. */
+static uint8_t *
+save_range(mach_port_t host, uint32_t sel, const char *dir, const char *name,
+    uint32_t gid, uint32_t id, size_t off, size_t max, bool keep,
+    size_t *lenp)
 {
 	uint64_t in[2] = { gid, id }, size = 0;
 	mach_vm_address_t addr = 0;
@@ -114,10 +129,12 @@ save_mem(mach_port_t host, uint32_t sel, const char *dir, const char *name,
 		    gid, sel == HOST_SELECT ? "shmem" : "resource", id, kr);
 		return (NULL);
 	}
-	len = max != 0 && max < msize ? max : msize;
-	save(dir, name, (void *)addr, len);
+	if (off > msize)
+		off = msize;
+	len = max != 0 && max < msize - off ? max : msize - off;
+	save(dir, name, (void *)(addr + off), len);
 	if (keep && (copy = malloc(len)) != NULL) {
-		memcpy(copy, (void *)addr, len);
+		memcpy(copy, (void *)(addr + off), len);
 		*lenp = len;
 	}
 	io_connect_unmap_memory_from_task(host, 0, mach_task_self(), addr);
@@ -213,6 +230,18 @@ main(int argc, char **argv)
 			snprintf(name, sizeof(name), "%04d-m%x.op", n,
 			    *(uint32_t *)(rec + 20));
 			save(argv[1], name, rec, len);
+			/*
+			 * 0x104, a function variant: {u32 function ref, u32
+			 * resource, u64 offset, u64 length}: its code
+			 */
+			if (*(uint32_t *)(rec + 20) == 0x104 && len >= 32 + 24) {
+				snprintf(name, sizeof(name), "%04d-f%x.code", n,
+				    *(uint32_t *)(rec + 32));
+				(void)save_range(host, HOST_SELECT_RES, argv[1],
+				    name, gid, *(uint32_t *)(rec + 36),
+				    *(uint64_t *)(rec + 40),
+				    *(uint64_t *)(rec + 48), false, NULL);
+			}
 			n++;
 			continue;
 		}
