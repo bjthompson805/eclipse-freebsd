@@ -383,7 +383,8 @@ main(int argc, char **argv)
 		CHECK(n == 0, "and once only (%d, fflags %#x)", n, ev.fflags);
 		close(ss);
 		n = kevent(kq, NULL, 0, &ev, 1, &ts1);
-		CHECK(n == 1 && (ev.fflags & rclosed) && !(ev.fflags & conn),
+		/* still connected: xnu reports that state along with it */
+		CHECK(n == 1 && (ev.fflags & rclosed),
 		    "the peer closes: NOTE_READCLOSED (%d, fflags %#x)", n,
 		    ev.fflags);
 		close(kq);

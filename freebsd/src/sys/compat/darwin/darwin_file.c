@@ -16,6 +16,7 @@
 #include <sys/file.h>
 #include <sys/filedesc.h>
 #include <sys/ioccom.h>
+#include <sys/limits.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mman.h>
@@ -784,6 +785,210 @@ darwin_madvise(struct thread *td, void *argp)
 #define	D_F_CHECK_LV		98
 #define	D_F_SPECULATIVE_READ	101
 #define	D_F_GETPATH_NOFIRMLINK	102
+#define	D_F_OFD_SETLK		90
+#define	D_F_OFD_SETLKW		91
+#define	D_F_OFD_GETLK		92
+#define	D_F_OFD_SETLKWTIMEOUT	93
+#define	D_F_SETLKWTIMEOUT	10
+
+/* Darwin's struct flock (sys/fcntl.h): FreeBSD's has an l_sysid more. */
+struct darwin_flock {
+	off_t	l_start;
+	off_t	l_len;
+	pid_t	l_pid;
+	short	l_type;
+	short	l_whence;
+};
+CTASSERT(sizeof(struct darwin_flock) == 24);
+
+static int
+darwin_flock_in(const void *uaddr, struct flock *fl)
+{
+	struct darwin_flock dfl;
+	int error;
+
+	if ((error = copyin(uaddr, &dfl, sizeof(dfl))) != 0)
+		return (error);
+	memset(fl, 0, sizeof(*fl));
+	fl->l_start = dfl.l_start;
+	fl->l_len = dfl.l_len;
+	fl->l_pid = dfl.l_pid;
+	fl->l_type = dfl.l_type;	/* F_RDLCK 1, F_UNLCK 2, F_WRLCK 3 */
+	fl->l_whence = dfl.l_whence;
+	return (0);
+}
+
+static int
+darwin_flock_out(const struct flock *fl, void *uaddr)
+{
+	struct darwin_flock dfl;
+
+	memset(&dfl, 0, sizeof(dfl));
+	dfl.l_start = fl->l_start;
+	dfl.l_len = fl->l_len;
+	dfl.l_pid = fl->l_pid;
+	dfl.l_type = fl->l_type;
+	dfl.l_whence = fl->l_whence;
+	return (copyout(&dfl, uaddr, sizeof(dfl)));
+}
+
+/*
+ * F_GETLK, F_SETLK, F_SETLKW: process-owned (POSIX) locks, FreeBSD's,
+ * with Darwin's flock layout (FreeBSD's is 8 bytes longer: F_GETLK used to
+ * write past the caller's).
+ */
+static int
+darwin_posix_lock(struct thread *td, int fd, int cmd, void *uaddr)
+{
+	struct flock fl;
+	int error;
+
+	if ((error = darwin_flock_in(uaddr, &fl)) != 0)
+		return (error);
+	error = kern_fcntl(td, fd, cmd, (intptr_t)&fl);
+	if (error == 0 && cmd == F_GETLK)
+		error = darwin_flock_out(&fl, uaddr);
+	return (error);
+}
+
+/*
+ * F_OFD_SETLK, F_OFD_SETLKW, F_OFD_GETLK (90-92): byte-range locks owned
+ * by the open file description, as xnu's (bsd/kern/kern_descrip.c):
+ * shared by its dups and children, released when its last descriptor
+ * closes, conflicting with POSIX locks on the same file.  FreeBSD's
+ * flock(2) locks are owned that way (VOP_ADVLOCK with the file as owner
+ * and F_FLOCK; FHASLOCK has the last close release them), and its lock
+ * code takes any range for them.  l_pid must be 0, as xnu checks;
+ * F_OFD_GETLK answers -1 as the pid of an OFD lock in the way.  Apple's
+ * SQLite probes for these, and falls back to lock directories
+ * (<db>.lock) without them; a stale one left by a killed process then
+ * kept trustd's databases "busy" for good.
+ */
+static int
+darwin_ofd_do(struct thread *td, int fd, int cmd, struct flock flv,
+    void *uaddr)
+{
+	struct flock fl = flv;
+	struct file *fp;
+	struct vnode *vp;
+	off_t foffset;
+	int error, flags;
+
+	if (fl.l_pid != 0)
+		return (EINVAL);
+	error = fget(td, fd, &cap_flock_rights, &fp);
+	if (error != 0)
+		return (error);
+	if (fp->f_type != DTYPE_VNODE || (vp = fp->f_vnode) == NULL) {
+		error = EBADF;
+		goto out;
+	}
+	if (fl.l_whence == SEEK_CUR) {
+		foffset = foffset_get(fp);
+		if (foffset < 0 || (fl.l_start > 0 &&
+		    foffset > OFF_MAX - fl.l_start)) {
+			error = EOVERFLOW;
+			goto out;
+		}
+		fl.l_start += foffset;
+		fl.l_whence = SEEK_SET;
+	}
+	if (cmd == D_F_OFD_GETLK) {
+		if (fl.l_type != F_RDLCK && fl.l_type != F_WRLCK &&
+		    fl.l_type != F_UNLCK) {
+			error = EINVAL;
+			goto out;
+		}
+		error = VOP_ADVLOCK(vp, (caddr_t)fp, F_GETLK, &fl, F_FLOCK);
+		if (error == 0)
+			error = darwin_flock_out(&fl, uaddr);
+		goto out;
+	}
+	flags = F_FLOCK | (cmd == D_F_OFD_SETLKW ? F_WAIT : 0);
+	switch (fl.l_type) {
+	case F_RDLCK:
+		if ((fp->f_flag & FREAD) == 0) {
+			error = EBADF;
+			break;
+		}
+		atomic_set_int(&fp->f_flag, FHASLOCK);
+		error = VOP_ADVLOCK(vp, (caddr_t)fp, F_SETLK, &fl, flags);
+		break;
+	case F_WRLCK:
+		if ((fp->f_flag & FWRITE) == 0) {
+			error = EBADF;
+			break;
+		}
+		atomic_set_int(&fp->f_flag, FHASLOCK);
+		error = VOP_ADVLOCK(vp, (caddr_t)fp, F_SETLK, &fl, flags);
+		break;
+	case F_UNLCK:
+		error = VOP_ADVLOCK(vp, (caddr_t)fp, F_UNLCK, &fl, F_FLOCK);
+		break;
+	default:
+		error = EINVAL;
+		break;
+	}
+out:
+	fdrop(fp, td);
+	return (error);
+}
+
+static int
+darwin_ofd_lock(struct thread *td, int fd, int cmd, void *uaddr)
+{
+	struct flock fl;
+	int error;
+
+	if ((error = darwin_flock_in(uaddr, &fl)) != 0)
+		return (error);
+	return (darwin_ofd_do(td, fd, cmd, fl, uaddr));
+}
+
+/*
+ * F_SETLKWTIMEOUT (10) and F_OFD_SETLKWTIMEOUT (93): F_SETLKW and
+ * F_OFD_SETLKW, giving up with ETIMEDOUT after the relative timeout in
+ * struct flocktimeout { struct flock fl; struct timespec timeout; }.
+ * FreeBSD's lock wait has no timeout, so the lock is tried every 10 ms
+ * until it is granted, the time is up, or a signal comes (EINTR).  Apple's
+ * SQLite waits for its OFD locks this way.
+ */
+struct darwin_flocktimeout {
+	struct darwin_flock	fl;
+	int64_t			tv_sec;
+	long			tv_nsec;
+};
+CTASSERT(sizeof(struct darwin_flocktimeout) == 40);
+
+static int
+darwin_lock_timeout(struct thread *td, int fd, bool ofd, void *uaddr)
+{
+	struct darwin_flocktimeout ft;
+	struct flock fl, try;
+	sbintime_t deadline;
+	int error;
+
+	if ((error = copyin(uaddr, &ft, sizeof(ft))) != 0)
+		return (error);
+	if (ft.tv_sec < 0 || ft.tv_nsec < 0 || ft.tv_nsec >= 1000000000)
+		return (EINVAL);
+	if ((error = darwin_flock_in(uaddr, &fl)) != 0)
+		return (error);
+	deadline = sbinuptime() + tstosbt((struct timespec){ ft.tv_sec,
+	    ft.tv_nsec });
+	for (;;) {
+		try = fl;
+		error = ofd ? darwin_ofd_do(td, fd, D_F_OFD_SETLK, try, NULL) :
+		    kern_fcntl(td, fd, F_SETLK, (intptr_t)&try);
+		if (error != EAGAIN)
+			return (error);
+		if (sbinuptime() >= deadline)
+			return (ETIMEDOUT);
+		error = pause_sig("dlockto", MAX(1, hz / 100));
+		if (error != 0 && error != EWOULDBLOCK)
+			return (EINTR);
+	}
+}
 
 static int
 darwin_getpath(struct thread *td, int fd, void *ubuf)
@@ -847,11 +1052,19 @@ darwin_fcntl(struct thread *td, void *argp)
 	case D_F_SETOWN:
 		return (kern_fcntl(td, fd, F_SETOWN, arg));
 	case D_F_GETLK:
-		return (kern_fcntl_freebsd(td, fd, F_GETLK, arg));
+		return (darwin_posix_lock(td, fd, F_GETLK, (void *)arg));
 	case D_F_SETLK:
-		return (kern_fcntl_freebsd(td, fd, F_SETLK, arg));
+		return (darwin_posix_lock(td, fd, F_SETLK, (void *)arg));
 	case D_F_SETLKW:
-		return (kern_fcntl_freebsd(td, fd, F_SETLKW, arg));
+		return (darwin_posix_lock(td, fd, F_SETLKW, (void *)arg));
+	case D_F_OFD_SETLK:
+	case D_F_OFD_SETLKW:
+	case D_F_OFD_GETLK:
+		return (darwin_ofd_lock(td, fd, cmd, (void *)arg));
+	case D_F_SETLKWTIMEOUT:
+		return (darwin_lock_timeout(td, fd, false, (void *)arg));
+	case D_F_OFD_SETLKWTIMEOUT:
+		return (darwin_lock_timeout(td, fd, true, (void *)arg));
 	case D_F_GETPATH:
 	case D_F_GETPATH_NOFIRMLINK:
 		return (darwin_getpath(td, fd, (void *)arg));

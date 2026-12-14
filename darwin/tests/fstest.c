@@ -297,6 +297,115 @@ done:
 		}
 	}
 
+	/*
+	 * Locks: F_GETLK fills Darwin's 24-byte struct flock and no more;
+	 * OFD locks (F_OFD_SETLK/GETLK, 90/92) belong to the open file:
+	 * another open conflicts, a dup shares it, the last close frees it.
+	 */
+	{
+		char t[] = "/tmp/fstest.XXXXXX", f[64];
+		struct {
+			struct flock fl;
+			unsigned char guard[8];
+		} g;
+		struct flock fl;
+		int fd1, fd2, fd3, i, ok;
+
+		if (mkdtemp(t) != NULL) {
+			snprintf(f, sizeof(f), "%s/locked", t);
+			fd1 = open(f, O_CREAT | O_RDWR, 0644);
+			fd2 = open(f, O_RDWR);
+			write(fd1, "0123456789", 10);
+
+			memset(&g, 0xa5, sizeof(g));
+			g.fl.l_type = F_WRLCK;
+			g.fl.l_whence = SEEK_SET;
+			g.fl.l_start = 0;
+			g.fl.l_len = 0;
+			g.fl.l_pid = 0;
+			ok = fcntl(fd1, F_GETLK, &g.fl) == 0 &&
+			    g.fl.l_type == F_UNLCK;
+			for (i = 0; i < 8; i++)
+				ok &= g.guard[i] == 0xa5;
+			CHECK(ok && sizeof(struct flock) == 24,
+			    "F_GETLK: no lock, nothing written past the flock");
+
+			memset(&fl, 0, sizeof(fl));
+			fl.l_type = F_WRLCK;
+			fl.l_whence = SEEK_SET;
+			fl.l_start = 2;
+			fl.l_len = 3;
+			CHECK(fcntl(fd1, 90, &fl) == 0,
+			    "F_OFD_SETLK: a write lock on bytes 2-4 (%d)", errno);
+			fl.l_type = F_WRLCK;
+			errno = 0;
+			CHECK(fcntl(fd2, 90, &fl) == -1 &&
+			    (errno == EAGAIN || errno == EACCES),
+			    "another open of the file: refused (%d)", errno);
+			memset(&fl, 0, sizeof(fl));
+			fl.l_type = F_WRLCK;
+			fl.l_start = 0;
+			fl.l_len = 10;
+			CHECK(fcntl(fd2, 92, &fl) == 0 && fl.l_type == F_WRLCK &&
+			    fl.l_start == 2 && fl.l_len == 3 && fl.l_pid == -1,
+			    "F_OFD_GETLK from it: the lock, bytes 2-4, pid -1 "
+			    "(type %d start %lld len %lld pid %d)", fl.l_type,
+			    (long long)fl.l_start, (long long)fl.l_len, fl.l_pid);
+			{
+				/* F_OFD_SETLKWTIMEOUT (93): gives up in time */
+				struct {
+					struct flock fl;
+					struct timespec ts;
+				} ft;
+				struct timespec t0, t1;
+				long ms;
+
+				memset(&ft, 0, sizeof(ft));
+				ft.fl.l_type = F_WRLCK;
+				ft.fl.l_start = 3;
+				ft.fl.l_len = 1;
+				ft.ts.tv_nsec = 200000000;
+				clock_gettime(CLOCK_MONOTONIC, &t0);
+				errno = 0;
+				i = fcntl(fd2, 93, &ft);
+				clock_gettime(CLOCK_MONOTONIC, &t1);
+				ms = (t1.tv_sec - t0.tv_sec) * 1000 +
+				    (t1.tv_nsec - t0.tv_nsec) / 1000000;
+				CHECK(i == -1 && errno == ETIMEDOUT &&
+				    ms >= 150 && ms < 2000,
+				    "F_OFD_SETLKWTIMEOUT on a held range: "
+				    "ETIMEDOUT after %ld ms (%d)", ms, errno);
+			}
+			memset(&fl, 0, sizeof(fl));
+			fl.l_type = F_WRLCK;
+			fl.l_start = 6;
+			fl.l_len = 2;
+			CHECK(fcntl(fd2, 90, &fl) == 0,
+			    "a lock on other bytes: granted (%d)", errno);
+			fd3 = dup(fd1);
+			memset(&fl, 0, sizeof(fl));
+			fl.l_type = F_WRLCK;
+			fl.l_start = 2;
+			fl.l_len = 3;
+			CHECK(fcntl(fd3, 90, &fl) == 0,
+			    "a dup shares the lock (%d)", errno);
+			close(fd1);
+			errno = 0;
+			CHECK(fcntl(fd2, 90, &fl) == -1,
+			    "one descriptor closed: still held (%d)", errno);
+			close(fd3);
+			CHECK(fcntl(fd2, 90, &fl) == 0,
+			    "the last one closed: freed (%d)", errno);
+			fl.l_pid = 1;
+			errno = 0;
+			CHECK(fcntl(fd2, 90, &fl) == -1 && errno == EINVAL,
+			    "l_pid not 0: EINVAL (%d)", errno);
+			close(fd2);
+			unlink(f);
+			rmdir(t);
+		}
+	}
+
 	printf("%d/%d checks passed\n", checks - fails, checks);
 	return (fails != 0);
 }
