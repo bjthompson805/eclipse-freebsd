@@ -51,7 +51,8 @@
 #define	kIOReturnNoSpace	((int)0xe00002db)
 #define	kIOReturnNotPermitted	((int)0xe00002e2)
 
-#define	BP_SEP_MODULE		"apple_sep"
+#define	BP_SEP_MODULE		"apple_sep"	/* MODULE_VERSION's */
+#define	BP_SEP_DRIVER		"simplebus/apple_sep"	/* DRIVER_MODULE's */
 #define	BP_SEP_CALL		"apple_sep_pnon_call"
 
 static u_int darwin_bp_logged;
@@ -88,8 +89,13 @@ darwin_bp_sep(const void *req, size_t req_len, void *reply,
 	int error;
 	bool loaded;
 
+	/*
+	 * Loaded? (MODULE_VERSION's name is only linker metadata: the
+	 * module object is the driver's.) linker_reference_module would
+	 * load it otherwise.
+	 */
 	MOD_SLOCK;
-	loaded = module_lookupbyname(BP_SEP_MODULE) != NULL;
+	loaded = module_lookupbyname(BP_SEP_DRIVER) != NULL;
 	MOD_SUNLOCK;
 	if (!loaded)
 		return (ENXIO);
