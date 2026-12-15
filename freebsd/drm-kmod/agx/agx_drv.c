@@ -13,8 +13,15 @@
 
 #include <sys/param.h>
 #include <sys/bus.h>
+#include <sys/priv.h>
+#include <sys/proc.h>
+#include <sys/resourcevar.h>
 #include <sys/sysctl.h>
 #include <vm/vm.h>
+#include <vm/pmap.h>
+#include <vm/vm_extern.h>
+#include <vm/vm_map.h>
+#include <vm/vm_page.h>
 #include <machine/cpufunc.h>
 
 #include <linux/module.h>
@@ -76,6 +83,7 @@ struct agx_vm {
 	int			error;
 	bool			live;
 	bool			quarantined;
+	struct agx_pins		*pins;		/* GEM_USERPTR */
 };
 
 struct agx_drm {
@@ -98,12 +106,30 @@ struct agx_drm {
 #define	AGX_BUSY_RENDER		1
 #define	AGX_BUSY_COMPUTE	2
 
-/* Pages are allocated one at a time: large contiguous runs are not available. */
+/*
+ * The bytes a DRM file has pinned with GEM_USERPTR, charged against its
+ * RLIMIT_MEMLOCK. Its objects hold references: they can outlive the file.
+ */
+struct agx_pins {
+	refcount_t		refs;
+	atomic64_t		bytes;
+};
+
+/*
+ * Pages are allocated one at a time: large contiguous runs are not available.
+ * pages[i] is the first kernel page of UAT page i, an aligned block of them.
+ * A GEM_USERPTR object's pages are the caller's, held (held, nheld): not
+ * ours to free.
+ */
 struct agx_bo {
 	struct drm_gem_object	base;
 	struct page		**pages;
 	size_t			npages;
 	size_t			size;
+	vm_page_t		*held;		/* GEM_USERPTR: the held pages */
+	size_t			nheld;
+	struct agx_pins		*pins;		/* GEM_USERPTR: charged to */
+	bool			read_only;	/* GEM_USERPTR_READ_ONLY */
 };
 
 static vm_paddr_t
@@ -290,6 +316,12 @@ agx_open(struct drm_device *drm, struct drm_file *file)
 	vm = kzalloc(sizeof(*vm), GFP_KERNEL);
 	if (vm == NULL)
 		return (-ENOMEM);
+	vm->pins = kzalloc(sizeof(*vm->pins), GFP_KERNEL);
+	if (vm->pins == NULL) {
+		kfree(vm);
+		return (-ENOMEM);
+	}
+	refcount_set(&vm->pins->refs, 1);
 	INIT_LIST_HEAD(&vm->bindings);
 	INIT_LIST_HEAD(&vm->queues);
 	INIT_LIST_HEAD(&vm->ts_objects);
@@ -313,6 +345,14 @@ agx_bo_close(struct drm_gem_object *obj, struct drm_file *file)
 	if (atomic_read(&vm->pending) == 0)
 		agx_drop_bindings(agx, vm, true);
 	mutex_unlock(&agx->lock);
+}
+
+static void
+agx_pins_put(struct agx_pins *pins)
+{
+
+	if (refcount_dec_and_test(&pins->refs))
+		kfree(pins);
 }
 
 static void
@@ -347,6 +387,8 @@ agx_postclose(struct drm_device *drm, struct drm_file *file)
 		list_del(&queue->link);
 		agx_free_queue(queue);
 	}
+	agx_pins_put(vm->pins);
+	vm->pins = NULL;
 	if (!quarantined)
 		kfree(vm);
 }
@@ -358,7 +400,14 @@ agx_bo_free(struct drm_gem_object *obj)
 	size_t i;
 
 	drm_gem_object_release(obj);
-	if (bo->pages != NULL) {
+	if (bo->held != NULL) {
+		/* the caller's pages: let them go, uncharge them */
+		vm_page_unhold_pages(bo->held, bo->nheld);
+		kvfree(bo->held);
+		atomic64_sub(bo->size, &bo->pins->bytes);
+		agx_pins_put(bo->pins);
+		kvfree(bo->pages);
+	} else if (bo->pages != NULL) {
 		for (i = 0; i < bo->npages; i++)
 			if (bo->pages[i] != NULL)
 				__free_pages(bo->pages[i], AGX_PAGE_ORDER);
@@ -519,7 +568,8 @@ agx_ioctl_get_params(struct drm_device *drm, void *data, struct drm_file *file)
 	    DRM_ASAHI_FEATURE_RENDER_RESOURCES |
 	    DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2 |
 	    DRM_ASAHI_FEATURE_TASK_MESH_STORAGE |
-	    DRM_ASAHI_FEATURE_COMPUTE_RESOURCES;
+	    DRM_ASAHI_FEATURE_COMPUTE_RESOURCES |
+	    DRM_ASAHI_FEATURE_USERPTR;
 	p.gpu_generation = agx->params.generation;
 	p.gpu_variant = agx->params.variant;
 	p.gpu_revision = agx->params.revision;
@@ -596,7 +646,8 @@ agx_ioctl_gem_bind_object(struct drm_device *drm, void *data,
 	obj = drm_gem_object_lookup(file, args->handle);
 	if (obj == NULL)
 		return (-ENOENT);
-	if (args->offset > to_bo(obj)->size ||
+	if (to_bo(obj)->held != NULL ||	/* GEM_USERPTR: not this */
+	    args->offset > to_bo(obj)->size ||
 	    args->range > to_bo(obj)->size - args->offset) {
 		drm_gem_object_put(obj);
 		return (-EINVAL);
@@ -689,6 +740,95 @@ agx_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *file)
 	return (ret);
 }
 
+/*
+ * DRM_IOCTL_ASAHI_GEM_USERPTR: an object over the caller's own memory
+ * (asahi_drm.h), its pages held until the object is freed.
+ *
+ * The UAT maps 16K pages and the kernel's are 4K: each 16K page of the range
+ * must be one aligned, physically contiguous block, as the GPU maps it with
+ * one entry. Memory from a 16K-block allocator (darwin.ko's GPU resources
+ * and IOSurfaces, large-page shared memory) is; ordinary anonymous memory
+ * usually is not, and is refused (EINVAL).
+ *
+ * The GPU snoops the CPU caches on T8142 (apple_agx_uat.c): the caller's
+ * cached pages need no maintenance.
+ */
+#define	AGX_PAGE_KPAGES		(AGX_PAGE / PAGE_SIZE)
+
+static int
+agx_ioctl_gem_userptr(struct drm_device *drm, void *data,
+    struct drm_file *file)
+{
+	struct drm_asahi_gem_userptr *args = data;
+	struct agx_vm *vm = file->driver_priv;
+	struct thread *td = curthread;
+	struct agx_bo *bo;
+	vm_paddr_t pa;
+	vm_prot_t prot;
+	size_t i, k;
+	int n, ret;
+
+	if (args->pad != 0 || (args->flags & ~(DRM_ASAHI_GEM_VM_PRIVATE |
+	    DRM_ASAHI_GEM_USERPTR_READ_ONLY)) != 0)
+		return (-EINVAL);
+	if (args->size == 0 || ((args->userptr | args->size) &
+	    (AGX_PAGE - 1)) != 0 || args->userptr + args->size < args->userptr ||
+	    args->size / PAGE_SIZE > INT_MAX)
+		return (-EINVAL);
+	/* RLIMIT_MEMLOCK, unless the caller may lock memory regardless */
+	if (priv_check(td, PRIV_VM_MLOCK) != 0 &&
+	    (u64)atomic64_read(&vm->pins->bytes) + args->size >
+	    (u64)lim_cur(td, RLIMIT_MEMLOCK))
+		return (-ENOMEM);
+
+	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
+	if (bo == NULL)
+		return (-ENOMEM);
+	bo->size = args->size;
+	bo->npages = args->size / AGX_PAGE;
+	bo->nheld = args->size / PAGE_SIZE;
+	bo->read_only = (args->flags & DRM_ASAHI_GEM_USERPTR_READ_ONLY) != 0;
+	bo->pages = kvcalloc(bo->npages, sizeof(*bo->pages), GFP_KERNEL);
+	bo->held = kvcalloc(bo->nheld, sizeof(*bo->held), GFP_KERNEL);
+	if (bo->pages == NULL || bo->held == NULL) {
+		ret = -ENOMEM;
+		goto fail;
+	}
+	prot = VM_PROT_READ | (bo->read_only ? 0 : VM_PROT_WRITE);
+	n = vm_fault_quick_hold_pages(&td->td_proc->p_vmspace->vm_map,
+	    args->userptr, args->size, prot, bo->held, bo->nheld);
+	if (n < 0) {
+		ret = -EFAULT;		/* unmapped, not writable, or a device */
+		goto fail;
+	}
+	for (i = 0; i < bo->npages; i++) {
+		pa = VM_PAGE_TO_PHYS(bo->held[i * AGX_PAGE_KPAGES]);
+		for (k = 0; k < AGX_PAGE_KPAGES; k++)
+			if (VM_PAGE_TO_PHYS(bo->held[i * AGX_PAGE_KPAGES + k]) !=
+			    pa + k * PAGE_SIZE)
+				break;
+		if ((pa & (AGX_PAGE - 1)) != 0 || k != AGX_PAGE_KPAGES) {
+			vm_page_unhold_pages(bo->held, bo->nheld);
+			ret = -EINVAL;	/* not 16K blocks: see above */
+			goto fail;
+		}
+		bo->pages[i] = bo->held[i * AGX_PAGE_KPAGES];
+	}
+	bo->pins = vm->pins;
+	refcount_inc(&bo->pins->refs);
+	atomic64_add(bo->size, &bo->pins->bytes);
+	bo->base.funcs = &agx_bo_funcs;
+	drm_gem_private_object_init(drm, &bo->base, bo->size);
+	ret = drm_gem_handle_create(file, &bo->base, &args->handle);
+	drm_gem_object_put(&bo->base);
+	return (ret);
+fail:
+	kvfree(bo->held);
+	kvfree(bo->pages);
+	kfree(bo);
+	return (ret);
+}
+
 static int
 agx_ioctl_gem_mmap_offset(struct drm_device *drm, void *data,
     struct drm_file *file)
@@ -702,6 +842,10 @@ agx_ioctl_gem_mmap_offset(struct drm_device *drm, void *data,
 	obj = drm_gem_object_lookup(file, args->handle);
 	if (obj == NULL)
 		return (-ENOENT);
+	if (to_bo(obj)->held != NULL) {
+		drm_gem_object_put(obj);
+		return (-EINVAL);	/* the caller has its own mapping */
+	}
 	ret = drm_gem_create_mmap_offset(obj);
 	if (ret == 0)
 		args->offset = drm_vma_node_offset_addr(&obj->vma_node);
@@ -842,6 +986,10 @@ agx_bind_op(struct agx_drm *agx, struct agx_vm *vm, struct drm_file *file,
 	bo = to_bo(obj);
 	if (op->offset > bo->size || mapped_size > bo->size - op->offset) {
 		ret = -EINVAL;
+		goto out;
+	}
+	if (bo->read_only && (flags & APPLE_AGX_VM_WRITE) != 0) {
+		ret = -EACCES;
 		goto out;
 	}
 	binding = kmalloc(sizeof(*binding), GFP_KERNEL);
@@ -1906,6 +2054,7 @@ static const struct drm_ioctl_desc agx_ioctls[] = {
 	AGX_IOCTL(GEM_CREATE, agx_ioctl_gem_create),
 	AGX_IOCTL(GEM_MMAP_OFFSET, agx_ioctl_gem_mmap_offset),
 	AGX_IOCTL(GEM_BIND_OBJECT, agx_ioctl_gem_bind_object),
+	AGX_IOCTL(GEM_USERPTR, agx_ioctl_gem_userptr),
 	AGX_IOCTL(QUEUE_CREATE, agx_ioctl_queue_create),
 	AGX_IOCTL(QUEUE_DESTROY, agx_ioctl_queue_destroy),
 	AGX_IOCTL(SUBMIT, agx_ioctl_submit),
