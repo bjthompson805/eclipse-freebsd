@@ -717,6 +717,8 @@ struct pvgpu_res {
 	uint32_t	type;
 	vm_object_t	obj;
 	vm_size_t	size;
+	vm_offset_t	uaddr;		/* its mapping in the opener */
+	bool		dying;		/* deleted; until the host is done */
 };
 
 /* A command queue (7) and its notification queue (28), by ID. */
@@ -760,8 +762,11 @@ struct darwin_pvgpu_accel_conn {
  *	operation): a the selector, the struct input (at most 4064 bytes);
  *	or method 9, a resource made (buffers, IOSurface textures, whose
  *	input ends with the driver's operation): a 9, {u32 its ID, u32
- *	type, u64 GPU address} and then the input.
- *	The guest had its answer (success, 0) already; nothing to complete.
+ *	type, u64 GPU address} and then the input; or a 0x1001, a resource
+ *	deleted (trap 1): {u32 its ID}, nq 1.
+ *	The guest had its answer (success, 0) already; nothing to complete,
+ *	but a message with nq 1: a method its caller waits for, or a
+ *	deletion, whose resource stays selectable (3) until then.
  *	Both come in the order the guests made them.
  *   1	complete: scalars (sequence, status): the guest's blocks are
  *	posted with that status now.
@@ -807,6 +812,10 @@ struct pvgpu_submission {
 /* what a host message is: a submission (to complete) or a method's input */
 #define	PVGPU_MSG_SUBMIT	1
 #define	PVGPU_MSG_METHOD	2
+/* a pseudo-selector: a resource deleted (trap 1), {u32 its ID} */
+#define	PVGPU_HOST_RES_DELETED	0x1001
+#define	PVGPU_MSG_IS_RES_DELETED(s) ((s)->kind == PVGPU_MSG_METHOD && \
+				    (s)->queue == PVGPU_HOST_RES_DELETED)
 #define	PVGPU_HOST_HEADER	32
 #define	PVGPU_HOST_PAYLOAD_MAX	(4096 - PVGPU_HOST_HEADER)
 TAILQ_HEAD(pvgpu_submissions, pvgpu_submission);
@@ -884,11 +893,16 @@ pvgpu_post(struct darwin_pvgpu_accel_conn *ac, uint32_t nq,
 	return (error);
 }
 
-/* A submission done (by the host, or because it went): post its blocks. */
+/*
+ * A submission done (by the host, or because it went): post its blocks.
+ * A resource deletion done: the resource, kept for the host until now
+ * (darwin_pvgpu_delete_resource), goes.
+ */
 static void
 pvgpu_finish(struct pvgpu_submission *s, uint32_t status)
 {
 	struct darwin_pvgpu_accel_conn *ac;
+	struct pvgpu_res *r = NULL;
 
 	sx_slock(&pvgpu_sx);
 	LIST_FOREACH(ac, &pvgpu_guests, link)
@@ -896,10 +910,23 @@ pvgpu_finish(struct pvgpu_submission *s, uint32_t status)
 			break;
 	if (ac != NULL) {
 		sx_xlock(&ac->lock);
-		(void)pvgpu_post(ac, s->nq, s->blocks, status);
+		if (!PVGPU_MSG_IS_RES_DELETED(s))
+			(void)pvgpu_post(ac, s->nq, s->blocks, status);
+		else if (s->argsize >= sizeof(uint32_t)) {
+			LIST_FOREACH(r, &ac->res, link)
+				if (r->dying &&
+				    r->id == *(uint32_t *)s->args)
+					break;
+			if (r != NULL)
+				LIST_REMOVE(r, link);
+		}
 		sx_xunlock(&ac->lock);
 	}
 	sx_sunlock(&pvgpu_sx);
+	if (r != NULL) {
+		vm_object_deallocate(r->obj);
+		free(r, M_TEMP);
+	}
 	pvgpu_msg_free(s);
 }
 
@@ -1141,6 +1168,8 @@ darwin_pvgpu_dirty_setup(struct darwin_pvgpu_accel_conn *ac,
 static uint64_t pvgpu_traps_seen;
 static int darwin_pvgpu_submit(struct darwin_pvgpu_accel_conn *ac,
     const uint64_t *args);
+static int darwin_pvgpu_delete_resource(struct darwin_pvgpu_accel_conn *ac,
+    uint32_t id);
 
 static int
 darwin_pvgpu_accel_trap(void *priv, uint32_t index, const uint64_t *args)
@@ -1152,6 +1181,8 @@ darwin_pvgpu_accel_trap(void *priv, uint32_t index, const uint64_t *args)
 	switch (index) {
 	case 0:		/* PVGPU_T_SUBMIT, below */
 		return (darwin_pvgpu_submit(ac, args));
+	case 1:		/* PVGPU_T_DELETE_RESOURCE, below */
+		return (darwin_pvgpu_delete_resource(ac, (uint32_t)args[0]));
 	case PVGPU_T_DIRTY_SETUP:
 		return (darwin_pvgpu_dirty_setup(ac, args));
 	case PVGPU_T_DIRTY_DRAIN:
@@ -1618,6 +1649,7 @@ darwin_pvgpu_create_resource(struct darwin_pvgpu_accel_conn *ac,
 	id = ++ac->next_res;
 	if (r != NULL) {
 		r->id = id;
+		r->uaddr = data;
 		LIST_INSERT_HEAD(&ac->res, r, link);
 	}
 	if (data != 0)
@@ -1652,6 +1684,74 @@ darwin_pvgpu_create_resource(struct darwin_pvgpu_accel_conn *ac,
 
 		pvgpu_forward_method(ac, c, &made, sizeof(made));
 	}
+	return (0);
+}
+
+/*
+ * Trap 1 (IOConnectTrap1(connect, 1, resource ID)): a resource deleted.
+ * IOGPU.framework calls it from IOGPUResource's finalize, when the
+ * client lets the resource go; it retries while the answer is
+ * kIOReturnBusy and takes anything else as done.  Its memory goes as
+ * xnu's goes with the resource: the client's mapping is removed and
+ * the resource's reference on the object dropped.  The host, which may
+ * have it mapped for work still on the GPU, is told after everything the
+ * guest sent before it (method PVGPU_HOST_RES_DELETED, {u32 the ID}, nq 1:
+ * complete it) and keeps its own mapping until that work is done.  The
+ * resource stays findable (host method 3) until the host completes that
+ * message, as it may still map it for a message before; then pvgpu_finish
+ * drops it.  Without this every resource lived until the device was
+ * closed: the Language Chooser's animation made gigabytes of them in
+ * minutes.
+ */
+static int
+darwin_pvgpu_delete_resource(struct darwin_pvgpu_accel_conn *ac, uint32_t id)
+{
+	struct pvgpu_submission *s;
+	struct pvgpu_res *r;
+	vm_offset_t uaddr = 0;
+	vm_size_t size = 0;
+	uint32_t known;
+	bool queued = false;
+
+	sx_xlock(&ac->lock);
+	known = ac->next_res;
+	LIST_FOREACH(r, &ac->res, link)
+		if (r->id == id && !r->dying)
+			break;
+	if (r != NULL) {
+		r->dying = true;
+		uaddr = r->uaddr;
+		size = r->size;
+		r->uaddr = 0;
+	}
+	sx_xunlock(&ac->lock);
+	if (id == 0 || id > known)
+		return (0xe00002c2);		/* kIOReturnBadArgument */
+	/* the opener's own mapping (pvgpu_obj_map), if it is the caller */
+	if (uaddr != 0 && curproc->p_vmspace == ac->vm)
+		(void)vm_map_remove(&ac->vm->vm_map, uaddr, uaddr + size);
+
+	/* a resource without memory has nothing here; the host may */
+	s = malloc(sizeof(*s), M_TEMP, M_WAITOK | M_ZERO);
+	s->args = malloc(sizeof(id), M_TEMP, M_WAITOK);
+	memcpy(s->args, &id, sizeof(id));
+	s->argsize = sizeof(id);
+	s->kind = PVGPU_MSG_METHOD;
+	s->queue = PVGPU_HOST_RES_DELETED;
+	s->nq = 1;			/* to the host: complete it */
+	s->gid = ac->gid;
+	s->pid = ac->pid;
+	mtx_lock(&pvgpu_host_mtx);
+	if (pvgpu_host_attached) {
+		s->seq = ++pvgpu_host_seq;
+		TAILQ_INSERT_TAIL(&pvgpu_pending, s, link);
+		wakeup(&pvgpu_pending);
+		queued = true;
+	}
+	mtx_unlock(&pvgpu_host_mtx);
+	/* no host: done now */
+	if (!queued)
+		pvgpu_finish(s, 0);
 	return (0);
 }
 
@@ -1863,8 +1963,12 @@ pvgpu_host_wait(struct iokit_call *c)
 	memcpy(out + PVGPU_HOST_HEADER, s->args, s->argsize);
 	c->struct_out_size = PVGPU_HOST_HEADER + s->argsize;
 	c->scalar_out_cnt = 0;
-	/* a submission, or a method someone waits for, wants the answer */
-	if (s->kind == PVGPU_MSG_SUBMIT || s->wait != PVGPU_W_NONE) {
+	/*
+	 * a submission, a method someone waits for, or a resource deletion
+	 * (its memory kept until then) wants the answer
+	 */
+	if (s->kind == PVGPU_MSG_SUBMIT || s->wait != PVGPU_W_NONE ||
+	    PVGPU_MSG_IS_RES_DELETED(s)) {
 		if (s->wait != PVGPU_W_NONE)
 			s->wait = PVGPU_W_TAKEN;
 		TAILQ_INSERT_TAIL(&pvgpu_inflight, s, link);

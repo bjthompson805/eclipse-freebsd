@@ -46,7 +46,9 @@ extern kern_return_t host_get_io_master(host_t, mach_port_t *);
 #define	DEV_CREATE_RESOURCE 9
 #define	OBJ_TEXTURE	0x100
 #define	OBJ_STATE	0x101
+#define	OBJ_TEXTURE_RELEASED 0x102
 #define	OBJ_FUNCTION	0x104
+#define	HOST_RES_DELETED 0x1001	/* darwin.ko's: a resource deleted (trap 1) */
 
 static mach_port_t host;
 static id<MTLDevice> device;
@@ -457,6 +459,29 @@ texture_descriptor(const uint8_t *p)
 }
 
 /*
+ * Our mapping of guest memory (a resource or an IOSurface, host methods 3
+ * and 4, then IOConnectMapMemory), unmapped when the last of its users
+ * lets it go: the resource table until the guest deletes the resource,
+ * the textures and buffers on it, and the no-copy Metal buffers made on
+ * it, which Indium keeps until the command buffers that use them have
+ * completed (guest_buffer's deallocator).  So memory the guest let go
+ * stays mapped only while the GPU may still use it.
+ */
+@interface PVResMap : NSObject
+@property mach_vm_address_t addr;
+@property mach_vm_size_t size;
+@end
+
+@implementation PVResMap
+- (void)dealloc
+{
+	if (self.addr != 0)
+		(void)io_connect_unmap_memory_from_task(host, 0,
+		    mach_task_self(), self.addr);
+}
+@end
+
+/*
  * A guest texture.  One with guest memory (on an IOSurface, or a shared
  * or managed texture with its own resource) is laid out linearly there.
  * Indium can't make a buffer on our mapping of that memory
@@ -468,6 +493,8 @@ texture_descriptor(const uint8_t *p)
 @interface PVTexture : NSObject
 @property (strong) id<MTLTexture> texture;
 @property (strong) id<MTLBuffer> memory; /* the no-copy buffer it's on */
+@property (strong) PVResMap *map;	/* the guest memory it's on, or nil */
+@property uint32_t rid;			/* the resource that made it, or 0 */
 @property uint32_t surface;		/* IOSurface ID, or 0 */
 @property uint8_t *bytes;		/* the guest's memory, or NULL */
 @property uint64_t bytesPerRow;
@@ -494,33 +521,46 @@ texture_descriptor(const uint8_t *p)
 @end
 
 static NSMutableDictionary *textures;	/* (guest, ref): PVTexture */
-static unsigned ntextures, ntexfail;
+static unsigned ntextures, ntexfail, ntexreleased;
 
 /*
- * Our mapping of a guest resource (host methods 3, then IOConnectMapMemory),
- * kept: by (guest, resource ID).  Its size in *sizep.
+ * Our mappings of guest resources, by (guest, resource ID): kept until the
+ * guest deletes the resource (resource_deleted).
  */
-static NSMutableDictionary *resmaps;
+static NSMutableDictionary *resmaps;	/* (guest, resource ID): PVResMap */
 
-static uint8_t *
-res_map(uint32_t gid, uint32_t rid, uint64_t *sizep)
+static PVResMap *
+res_mapping(uint32_t gid, uint32_t rid)
 {
-	NSArray *k = @[@(gid), @(rid)], *v;
+	NSArray *k = @[@(gid), @(rid)];
 	uint64_t in[2] = { gid, rid }, size = 0;
 	mach_vm_address_t addr = 0;
 	mach_vm_size_t msize = 0;
+	PVResMap *m;
 
-	if ((v = resmaps[k]) != nil) {
-		*sizep = [v[1] unsignedLongLongValue];
-		return ((uint8_t *)(uintptr_t)[v[0] unsignedLongLongValue]);
-	}
+	if ((m = resmaps[k]) != nil)
+		return (m);
 	if (host_call(HOST_SELECT_RES, in, 2, &size, 1, NULL, NULL) !=
 	    KERN_SUCCESS || io_connect_map_memory_into_task(host, 0,
 	    mach_task_self(), &addr, &msize, 1) != KERN_SUCCESS)
+		return (nil);
+	m = [PVResMap new];
+	m.addr = addr;
+	m.size = msize;
+	resmaps[k] = m;
+	return (m);
+}
+
+/* A guest resource's bytes (mapped, kept as above) and size in *sizep. */
+static uint8_t *
+res_map(uint32_t gid, uint32_t rid, uint64_t *sizep)
+{
+	PVResMap *m = res_mapping(gid, rid);
+
+	if (m == nil)
 		return (NULL);
-	resmaps[k] = @[@(addr), @(msize)];
-	*sizep = msize;
-	return ((uint8_t *)addr);
+	*sizep = m.size;
+	return ((uint8_t *)(uintptr_t)m.addr);
 }
 
 /*
@@ -529,6 +569,8 @@ res_map(uint32_t gid, uint32_t rid, uint64_t *sizep)
  */
 @interface PVBuffer : NSObject
 @property (strong) id<MTLBuffer> buffer;
+@property (strong) PVResMap *map;	/* the guest memory (bytes) */
+@property uint32_t rid;			/* its resource */
 @property uint8_t *bytes;
 @property uint64_t length;
 @property BOOL copied;			/* not on the guest's memory */
@@ -549,14 +591,16 @@ static unsigned nbuffers, nsamplers;
 static bool force_copy;		/* PVGPU_COPY: the copying path, to compare */
 
 static id<MTLBuffer>
-guest_buffer(uint8_t *bytes, uint64_t size)
+guest_buffer(uint8_t *bytes, uint64_t size, PVResMap *map)
 {
 
 	if (force_copy)
 		return (nil);
+	/* the deallocator holds the mapping for as long as the buffer lives */
 	return ([device newBufferWithBytesNoCopy:bytes
 	    length:(size + 16383) & ~(uint64_t)16383
-	    options:MTLResourceStorageModeShared deallocator:nil]);
+	    options:MTLResourceStorageModeShared
+	    deallocator:^(void *p, NSUInteger l) { (void)map; }]);
 }
 
 static unsigned ntexcopied, nbufcopied;
@@ -573,7 +617,7 @@ static unsigned ntexcopied, nbufcopied;
 static id<MTLTexture>
 texture_made(uint32_t gid, uint32_t ref, MTLTextureDescriptor *td,
     uint8_t *bytes, uint64_t size, uint64_t offset, uint64_t bpr,
-    uint32_t surface)
+    uint32_t surface, PVResMap *map)
 {
 	PVTexture *t = [PVTexture new];
 	id<MTLTexture> tex = nil;
@@ -588,7 +632,7 @@ texture_made(uint32_t gid, uint32_t ref, MTLTextureDescriptor *td,
 		 */
 		if (td.height == 1 && td.depth == 1 && bpr % 16 != 0)
 			bpr = (bpr + 15) & ~(uint64_t)15;
-		if ((mem = guest_buffer(bytes, size)) != nil)
+		if ((mem = guest_buffer(bytes, size, map)) != nil)
 			tex = [mem newTextureWithDescriptor:td offset:offset
 			    bytesPerRow:bpr];
 		if (tex == nil) {
@@ -611,6 +655,7 @@ texture_made(uint32_t gid, uint32_t ref, MTLTextureDescriptor *td,
 	}
 	t.texture = tex;
 	t.memory = mem;
+	t.map = map;
 	t.surface = surface;
 	t.bytes = bytes != NULL ? bytes + offset : NULL;	/* the plane's */
 	t.bytesPerRow = bpr;
@@ -648,6 +693,20 @@ static bool trace;			/* PVGPU_TRACE (set in main) */
 
 static uint32_t last_rid;
 
+/* what each resource made, by (guest, resource ID): its (guest, ref) */
+static NSMutableDictionary *resobjs;
+static unsigned nresdeleted;
+
+/* texture (gid, ref), just made, is resource rid's: it goes with it */
+static void
+texture_of_resource(uint32_t gid, uint32_t ref, uint32_t rid)
+{
+	PVTexture *t = textures[@[@(gid), @(ref)]];
+
+	t.rid = rid;
+	resobjs[@[@(gid), @(rid)]] = @[@(gid), @(ref)];
+}
+
 static void
 resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 {
@@ -657,6 +716,7 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 	mach_vm_address_t addr = 0;
 	mach_vm_size_t msize = 0;
 	MTLTextureDescriptor *td;
+	PVResMap *map;
 	PVBuffer *b;
 	uint8_t *mem;
 
@@ -670,16 +730,20 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 	length = *(const uint64_t *)(in + RES_ARG_DRIVER + 8);
 	switch (kind) {
 	case RES_BUFFER:
-		if ((mem = res_map(gid, rid, &size)) == NULL || size < length) {
+		if ((map = res_mapping(gid, rid)) == nil ||
+		    (size = map.size) < length) {
 			fprintf(stderr, "pvgpuhost: buffer %#x: resource %u "
 			    "not mapped\n", ref, rid);
 			return;
 		}
+		mem = (uint8_t *)(uintptr_t)map.addr;
 		b = [PVBuffer new];
 		b.bytes = mem;
 		b.length = length;
+		b.map = map;
+		b.rid = rid;
 		/* the guest's memory itself; a copy only if Indium refuses it */
-		if ((b.buffer = guest_buffer(mem, size)) == nil) {
+		if ((b.buffer = guest_buffer(mem, size, map)) == nil) {
 			printf("pvgpuhost: buffer %#x (%llu bytes): not on the "
 			    "guest's memory: COPIED\n", ref,
 			    (unsigned long long)length);
@@ -691,6 +755,7 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 		if (b.buffer == nil)
 			return;
 		buffers[@[@(gid), @(ref)]] = b;
+		resobjs[@[@(gid), @(rid)]] = @[@(gid), @(ref)];
 		nbuffers++;
 		return;
 	case RES_TEXTURE:
@@ -700,14 +765,20 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 		ref = *(const uint32_t *)(op + TEX_OP_PREFIX + 4);
 		td = texture_descriptor(op + TEX_OP_PREFIX + 8);
 		mem = NULL;
+		map = nil;
 		/* private storage: no guest copy to follow */
-		if (td.storageMode != MTLStorageModePrivate)
-			mem = res_map(gid, kind == RES_TEXTURE ? rid : prev,
-			    &size);
+		if (td.storageMode != MTLStorageModePrivate &&
+		    (map = res_mapping(gid, kind == RES_TEXTURE ? rid :
+		    prev)) != nil) {
+			mem = (uint8_t *)(uintptr_t)map.addr;
+			size = map.size;
+		}
 		if (texture_made(gid, ref, td, mem, size, 0,
-		    *(const uint64_t *)(op + TEX_OP_BPR), 0) == nil)
+		    *(const uint64_t *)(op + TEX_OP_BPR), 0, map) == nil)
 			fprintf(stderr, "pvgpuhost: texture %#x NOT made\n",
 			    ref);
+		else
+			texture_of_resource(gid, ref, rid);
 		return;
 	case RES_SURFACE_TEXTURE:
 		break;
@@ -739,13 +810,48 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 		ntexfail++;
 		return;
 	}
-	/* the mapping stays: the texture is on it */
-	printf("pvgpuhost: texture %#x: surface %u%s, %llux%llu, format %lu\n",
-	    ref, sid, plane != 0 ? " plane 1+" : "", sout[1], sout[2],
-	    (unsigned long)td.pixelFormat);
+	/* the mapping stays while the texture is on it */
+	map = [PVResMap new];
+	map.addr = addr;
+	map.size = msize;
+	if (trace)
+		printf("pvgpuhost: texture %#x: surface %u%s, %llux%llu, "
+		    "format %lu\n", ref, sid, plane != 0 ? " plane 1+" : "",
+		    sout[1], sout[2], (unsigned long)td.pixelFormat);
 	if (texture_made(gid, ref, td, (uint8_t *)addr, msize, sout[5],
-	    sout[3], sid) == nil)
+	    sout[3], sid, map) == nil)
 		fprintf(stderr, "pvgpuhost: texture %#x NOT made\n", ref);
+	else
+		texture_of_resource(gid, ref, rid);
+}
+
+/*
+ * 0x1001 (darwin.ko's, trap 1): guest resource {u32 ID} deleted.  Our
+ * mapping of it and what it made (a buffer, a texture) are let go, if
+ * the ref is still theirs; the memory is unmapped when the GPU work that
+ * still uses it completes (PVResMap).  Completed (nq 1) when this
+ * returns: darwin.ko keeps the resource selectable until then.
+ */
+static void
+resource_deleted(uint32_t gid, const uint8_t *p, uint32_t len)
+{
+	NSArray *rk, *ok;
+	PVBuffer *b;
+	PVTexture *t;
+
+	if (len < 4)
+		return;
+	rk = @[@(gid), @(*(const uint32_t *)p)];
+	[resmaps removeObjectForKey:rk];
+	if ((ok = resobjs[rk]) != nil) {
+		[resobjs removeObjectForKey:rk];
+		/* a ref the guest has given to something newer stays */
+		if ((b = buffers[ok]) != nil && b.rid == [rk[1] unsignedIntValue])
+			[buffers removeObjectForKey:ok];
+		if ((t = textures[ok]) != nil && t.rid == [rk[1] unsignedIntValue])
+			[textures removeObjectForKey:ok];
+	}
+	nresdeleted++;
 }
 
 /*
@@ -761,7 +867,7 @@ texture_object(uint32_t gid, const uint8_t *p, uint32_t len)
 		return;
 	ref = *(const uint32_t *)p;
 	(void)texture_made(gid, ref, texture_descriptor(p + 16), NULL, 0, 0, 0,
-	    0);
+	    0, nil);
 }
 
 /*
@@ -1741,6 +1847,14 @@ handle_message(const uint8_t *rec, bool early)
 		texture_object(gid, rec + HOST_HEADER, plen);
 	else if (kind == MSG_METHOD && a == DEV_CREATE_RESOURCE)
 		resource_made(gid, rec + HOST_HEADER, plen);
+	else if (kind == MSG_METHOD && a == HOST_RES_DELETED)
+		resource_deleted(gid, rec + HOST_HEADER, plen);
+	else if (kind == MSG_METHOD && a == OBJ_TEXTURE_RELEASED &&
+	    plen >= 4) {
+		/* 0x102: a texture (0x100's) let go; the GPU keeps its own */
+		[textures removeObjectForKey:@[@(gid), @(MSG_REF(rec))]];
+		ntexreleased++;
+	}
 	else if (kind == MSG_METHOD && a == 0x10a) {
 		if (trace)
 			hexdump("compute pipeline part", MSG_REF(rec),
@@ -1853,6 +1967,7 @@ main(int argc, char **argv)
 	cpipelines = [NSMutableDictionary dictionary];
 	textures = [NSMutableDictionary dictionary];
 	resmaps = [NSMutableDictionary dictionary];
+	resobjs = [NSMutableDictionary dictionary];
 	buffers = [NSMutableDictionary dictionary];
 	samplers = [NSMutableDictionary dictionary];
 	queue = [device newCommandQueue];
@@ -1906,6 +2021,10 @@ main(int argc, char **argv)
 	    nbuffers, nsamplers, nsubmits, nreplayed, nreplayfail, ndraws,
 	    ndispatches,
 	    ntexcopied, nbufcopied);
+	printf("pvgpuhost: let go: %u resources, %u textures; held now: %lu "
+	    "resource mappings, %lu textures, %lu buffers\n", nresdeleted,
+	    ntexreleased, (unsigned long)resmaps.count,
+	    (unsigned long)textures.count, (unsigned long)buffers.count);
 	if (nreplayed + nreplayfail != 0)
 		printf("pvgpuhost: per submission (%s): encode %.3f ms, until "
 		    "done %.3f ms (max %.3f)\n", force_copy ? "PVGPU_COPY" :
