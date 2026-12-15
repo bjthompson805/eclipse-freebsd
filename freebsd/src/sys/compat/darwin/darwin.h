@@ -376,6 +376,8 @@ void	darwin_timesync_init(struct iokit_object *res);
 /* darwin_bluetooth.c: IOBluetoothHCIController (bluetoothd's HID shim) */
 void	darwin_bluetooth_init(struct iokit_object *res);
 void	darwin_bluetooth_fini(void);
+/* darwin_bootpolicy.c: BootPolicy (libbootpolicy -> apple_sep's pnon) */
+void	darwin_bootpolicy_init(struct iokit_object *res);
 void	darwin_pvgpu_init(struct iokit_object *pe);
 void	darwin_pvgpu_fini(void);
 void	darwin_iosurface_init(struct iokit_object *res);

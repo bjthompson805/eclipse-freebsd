@@ -438,6 +438,7 @@ darwin_iokit_init(void)
 	darwin_timesync_init(res);
 	darwin_bluetooth_init(res);
 	darwin_iosurface_init(res);
+	darwin_bootpolicy_init(res);
 
 	/*
 	 * The power plane's top is IOPMrootDomain's patriarch, IORootParent

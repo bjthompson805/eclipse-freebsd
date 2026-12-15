@@ -791,9 +791,9 @@ main(void)
 	/*
 	 * and IOHIDSystem, IOTimeSyncRootService and its three, IORootParent,
 	 * arm-io, gpu, AppleParavirtGPU, its framebuffer and host,
-	 * IOSurfaceRoot, IOBluetoothHCIController
+	 * IOSurfaceRoot, IOBluetoothHCIController, BootPolicy
 	 */
-	nservices = 17 + 2 * nether;
+	nservices = 18 + 2 * nether;
 	printf("  %d Ethernet interfaces, %d services\n", nether, nservices);
 	cnt = match1(m, "IOProviderClass", "IOService", NULL, 0);
 	expect(io_service_get_matching_services_bin(main_port, m, cnt, &it) ==
@@ -925,6 +925,65 @@ main(void)
 	    &result, &conn) == KERN_SUCCESS && result == KERN_SUCCESS &&
 	    io_service_close(conn) == KERN_SUCCESS,
 	    "IOBluetoothHCIController: by name, under IOResources, opens");
+
+	/*
+	 * libbootpolicy: IOServiceMatching("BootPolicy"), connect type 0,
+	 * struct method 0 (darwin_bootpolicy.c -> apple_sep's pnon). Root
+	 * only. The OIC read (0x26: 32 bytes in, 0x1024 out of line) answers
+	 * with a "hrPB" frame, or kIOReturnNotReady without a ready enclave;
+	 * store_oic (0x1d) never reaches the enclave.
+	 */
+	cnt = match1(m, "IOProviderClass", "BootPolicy", NULL, 0);
+	if (io_service_get_matching_service_bin(main_port, m, cnt, &o) !=
+	    KERN_SUCCESS || io_registry_entry_get_path(o, "IOService", path) !=
+	    KERN_SUCCESS || strcmp(path, "IOService:/IOResources/BootPolicy") !=
+	    0)
+		expect(0, "BootPolicy: under IOResources");
+	else if (geteuid() != 0)
+		expect(io_service_open_extended(o, mach_task_self(), 0, ndr,
+		    NULL, 0, &result, &conn) == KERN_SUCCESS &&
+		    result == (kern_return_t)0xe00002c1,
+		    "BootPolicy: not for a non-root caller (NotPrivileged)");
+	else {
+		io_struct_inband_t sout;
+		mach_msg_type_number_t soutcnt;
+		mach_vm_size_t oolsize;
+		uint32_t req[8];
+		uint8_t *reply;
+		uint64_t dummy[1];
+		mach_msg_type_number_t scnt;
+
+		reply = calloc(1, 0x1024);
+		memset(req, 0, sizeof(req));
+		memcpy(req, "hcPB", 4);
+		req[1] = 0x26;
+		expect(io_service_open_extended(o, mach_task_self(), 0, ndr,
+		    NULL, 0, &result, &conn) == KERN_SUCCESS && result ==
+		    KERN_SUCCESS, "BootPolicy: root opens connect type 0");
+		soutcnt = 0;
+		scnt = 0;
+		oolsize = 0x1024;
+		kr = io_connect_method(conn, 0, NULL, 0, (char *)req,
+		    sizeof(req), 0, 0, sout, &soutcnt, dummy, &scnt,
+		    (mach_vm_address_t)(uintptr_t)reply, &oolsize);
+		printf("  OIC read: %#x, %ju bytes\n", kr, (uintmax_t)oolsize);
+		expect((kr == KERN_SUCCESS && oolsize >= 32 &&
+		    memcmp(reply, "hrPB", 4) == 0) ||
+		    kr == (kern_return_t)0xe00002d8,	/* MIG: no outputs */
+		    "BootPolicy: the OIC read gives a reply frame, or NotReady");
+		req[1] = 0x1d;
+		soutcnt = 0;
+		scnt = 0;
+		oolsize = 0x1024;
+		kr = io_connect_method(conn, 0, NULL, 0, (char *)req,
+		    sizeof(req), 0, 0, sout, &soutcnt, dummy, &scnt,
+		    (mach_vm_address_t)(uintptr_t)reply, &oolsize);
+		expect(kr == (kern_return_t)0xe00002e2 ||
+		    kr == (kern_return_t)0xe00002d8,
+		    "BootPolicy: store_oic is refused (NotPermitted/NotReady)");
+		io_service_close(conn);
+		free(reply);
+	}
 
 	/* IOMobileFramebuffer.framework's getDisplayListNumber and match */
 	cnt = match1(m, "IOProviderClass", "AppleParavirtGPU", NULL, 0);
