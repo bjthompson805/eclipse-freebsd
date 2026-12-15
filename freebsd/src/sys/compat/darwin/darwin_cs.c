@@ -634,6 +634,19 @@ darwin_cs_exec_flags(uint32_t oldflags, const struct darwin_csblob *cs)
 #define	D_CS_OPS_TEAMID			14
 #define	D_CS_OPS_CLEAR_LV		15
 #define	D_CS_OPS_DER_ENTITLEMENTS_BLOB	16
+/*
+ * CS_OPS_VALIDATION_CATEGORY: a u32, the category AMFI gave the process at
+ * exec. 17 is AppSandbox's csops_audittoken(pid, 17, &u32, 4) in secinitd
+ * (macOS 27.2.1), whose table (AppSandbox 0x244a32fda, unslid) takes 0-10:
+ * 0 invalid, 1 platform, ..., 10 none (xnu's cs_blobs.h numbering).
+ * secinitd asks it of every app-sandboxed process it sets up, and gives up
+ * on an error: libsecinit then traps the process in its initializer
+ * (MenuBarAgent, SIGTRAP 20 ms in, every 10 s).
+ */
+#define	D_CS_OPS_VALIDATION_CATEGORY	17
+#define	D_CS_VALIDATION_CATEGORY_INVALID	0
+#define	D_CS_VALIDATION_CATEGORY_PLATFORM	1
+#define	D_CS_VALIDATION_CATEGORY_NONE		10
 
 /* xnu's csops_copy_token: a blob, or its length in a header (ERANGE). */
 static int
@@ -693,6 +706,7 @@ darwin_csops_internal(struct thread *td, pid_t pid, int ops, void *uaddr,
 	case D_CS_OPS_BLOB:
 	case D_CS_OPS_TEAMID:
 	case D_CS_OPS_CLEAR_LV:
+	case D_CS_OPS_VALIDATION_CATEGORY:
 		break;
 	default:
 		if (!forself && td->td_ucred->cr_uid != 0)
@@ -719,6 +733,28 @@ darwin_csops_internal(struct thread *td, pid_t pid, int ops, void *uaddr,
 		if (uaddr != NULL)
 			error = copyout(&flags, uaddr, sizeof(flags));
 		break;
+	case D_CS_OPS_VALIDATION_CATEGORY: {
+		/*
+		 * AMFI's, on a Mac: platform for Apple's own code. darwin.ko
+		 * checks no CMS signature or trust cache (see above), so the
+		 * Apple root's validly signed processes (that Mac's macOS) are
+		 * platform; another validly signed one has none; no valid
+		 * signature, invalid.
+		 */
+		uint32_t cat;
+
+		if ((flags & D_CS_VALID) == 0)
+			cat = D_CS_VALIDATION_CATEGORY_INVALID;
+		else if (darwin_proc_apple(p))
+			cat = D_CS_VALIDATION_CATEGORY_PLATFORM;
+		else
+			cat = D_CS_VALIDATION_CATEGORY_NONE;
+		if (usize < sizeof(cat))
+			error = EINVAL;
+		else if (uaddr != NULL)
+			error = copyout(&cat, uaddr, sizeof(cat));
+		break;
+	}
 	case D_CS_OPS_MARKINVALID:
 		(void)darwin_pdata_csflags(p, D_CS_VALID, 0, &old);
 		if ((old & (D_CS_VALID | D_CS_KILL)) ==

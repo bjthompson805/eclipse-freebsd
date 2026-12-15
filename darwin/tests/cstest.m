@@ -27,6 +27,7 @@ int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 #define	CS_OPS_IDENTITY		11
 #define	CS_OPS_TEAMID		14
 #define	CS_OPS_DER_ENTITLEMENTS_BLOB 16
+#define	CS_OPS_VALIDATION_CATEGORY 17	/* secinitd's (AppSandbox) */
 
 #define	CS_VALID		0x00000001
 #define	CS_ADHOC		0x00000002
@@ -155,6 +156,17 @@ signed_checks(const char *self)
 	    "DER_ENTITLEMENTS_BLOB: none, 0 and nothing copied");
 	r = csops(0, CS_OPS_PIDOFFSET, &off, sizeof(off));
 	expect(r == 0 && off == 0, "PIDOFFSET: 0 (thin file)");
+	{
+		uint32_t cat = 0x55;
+
+		r = csops(0, CS_OPS_VALIDATION_CATEGORY, &cat, sizeof(cat));
+		expect(r == 0 && cat == 10,
+		    "VALIDATION_CATEGORY: none (10), signed outside the Apple "
+		    "root");
+		r = csops(0, CS_OPS_VALIDATION_CATEGORY, &cat, 2);
+		expect(r == -1 && errno == EINVAL,
+		    "VALIDATION_CATEGORY into 2 bytes: EINVAL");
+	}
 
 	os = SecCodeCopySelf(kSecCSDefaultFlags, &code);
 	expect(os == 0, "SecCodeCopySelf");
