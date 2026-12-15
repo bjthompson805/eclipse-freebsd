@@ -1239,41 +1239,70 @@ replay_chunk(const uint8_t *d, uint64_t len)
 	}
 }
 
-/* BGRA8 (or RGBA8) guest memory, as a PPM in dumpdir */
-static void
-dump_texture(PVTexture *t)
+static bool
+dumpable(PVTexture *t)
 {
-	char path[512];
+	MTLPixelFormat f = t.texture.pixelFormat;
+
+	return (f == MTLPixelFormatBGRA8Unorm ||
+	    f == MTLPixelFormatBGRA8Unorm_sRGB || f == MTLPixelFormatRGBA8Unorm);
+}
+
+/*
+ * A BGRA8 (or RGBA8) render target, as a PPM in dumpdir: surfaceN.ppm for
+ * guest memory, private-ADDR.ppm for a texture of the host's own (e.g.
+ * WindowServer's intermediate composites), from READBACK, a shared buffer
+ * the submission blitted it into (rows of 4 * width bytes).
+ */
+static void
+dump_texture(PVTexture *t, id<MTLBuffer> readback)
+{
+	char path[512], name[64];
 	FILE *f;
-	uint64_t x, y, w = t.texture.width, h = t.texture.height;
+	uint64_t x, y, w = t.texture.width, h = t.texture.height, bpr;
 	bool bgra = t.texture.pixelFormat == MTLPixelFormatBGRA8Unorm ||
 	    t.texture.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB;
+	const uint8_t *bytes;
 
-	if (dumpdir == NULL || t.surface == 0 || (!bgra &&
-	    t.texture.pixelFormat != MTLPixelFormatRGBA8Unorm))
+	if (dumpdir == NULL || !dumpable(t))
+		return;
+	if (t.surface != 0 && t.bytes != NULL) {
+		bytes = t.bytes;
+		bpr = t.bytesPerRow;
+		snprintf(name, sizeof(name), "surface %u", t.surface);
+		snprintf(path, sizeof(path), "%s/surface%u.ppm", dumpdir,
+		    t.surface);
+	} else if (t.surface == 0 && readback != nil) {
+		bpr = 4 * w;
+		bytes = readback.contents;
+		snprintf(name, sizeof(name), "private %p", (__bridge void *)t);
+		snprintf(path, sizeof(path), "%s/private-%p.ppm", dumpdir,
+		    (__bridge void *)t);
+	} else
 		return;
 	{
-		uint64_t nonzero = 0;
+		uint64_t nonzero = 0, notblack = 0;
 		uint32_t first = 0;
 
 		for (y = 0; y < h; y++)
 			for (x = 0; x < w; x++) {
-				uint32_t v = *(const uint32_t *)(t.bytes +
-				    y * t.bytesPerRow + 4 * x);
+				uint32_t v = *(const uint32_t *)(bytes +
+				    y * bpr + 4 * x);
 
 				if (v != 0 && nonzero++ == 0)
 					first = v;
+				if ((v & 0xffffff) != 0)
+					notblack++;
 			}
-		printf("pvgpuhost: surface %u: %llu of %llu pixels not 0 "
-		    "(first %#x)\n", t.surface, nonzero, w * h, first);
+		printf("pvgpuhost: %s (%llux%llu): %llu pixels not 0, %llu not "
+		    "black (first %#x)\n", name, w, h, nonzero, notblack, first);
 	}
-	snprintf(path, sizeof(path), "%s/surface%u.ppm", dumpdir, t.surface);
 	if ((f = fopen(path, "w")) == NULL)
 		return;
 	fprintf(f, "P6\n%llu %llu\n255\n", w, h);
 	for (y = 0; y < h; y++)
 		for (x = 0; x < w; x++) {
-			const uint8_t *px = t.bytes + y * t.bytesPerRow + 4 * x;
+			const uint8_t *px = bytes + y * bpr + 4 * x;
 			uint8_t rgb[3] = { px[bgra ? 2 : 0], px[1],
 			    px[bgra ? 0 : 2] };
 
@@ -1353,6 +1382,31 @@ replay(uint32_t gid, uint32_t kcid, uint64_t seq)
 	end_encoder();
 	{
 		NSSet *written = rwritten;
+		/* PVGPU_DUMP: the host's own targets, blitted where the CPU
+		 * can read them (a private texture has no getBytes) */
+		NSMapTable *readback = [NSMapTable strongToStrongObjectsMapTable];
+
+		for (PVTexture *t in written) {
+			id<MTLBuffer> b;
+			id<MTLBlitCommandEncoder> be;
+
+			if (dumpdir == NULL || t.surface != 0 || !dumpable(t))
+				continue;
+			b = [device newBufferWithLength: 4 * t.texture.width *
+			    t.texture.height options: MTLResourceStorageModeShared];
+			if (b == nil || (be = [rcb blitCommandEncoder]) == nil)
+				continue;
+			[be copyFromTexture: t.texture sourceSlice: 0
+			    sourceLevel: 0 sourceOrigin: MTLOriginMake(0, 0, 0)
+			    sourceSize: MTLSizeMake(t.texture.width,
+			    t.texture.height, 1) toBuffer: b
+			    destinationOffset: 0
+			    destinationBytesPerRow: 4 * t.texture.width
+			    destinationBytesPerImage: 4 * t.texture.width *
+			    t.texture.height];
+			[be endEncoding];
+			[readback setObject: b forKey: t];
+		}
 
 		__sync_fetch_and_add(&rpending, 1);
 		[rcb addCompletedHandler:^(id<MTLCommandBuffer> cb) {
@@ -1370,6 +1424,11 @@ replay(uint32_t gid, uint32_t kcid, uint64_t seq)
 			{
 				uint64_t d = now_ns() - t0, m;
 
+				if (trace)
+					printf("pvgpuhost: submission %llu "
+					    "(guest %u) done in %.3f ms\n",
+					    (unsigned long long)seq, gid,
+					    d / 1e6);
 				__sync_fetch_and_add(&t_total, d);
 				while ((m = t_total_max) < d &&
 				    !__sync_bool_compare_and_swap(&t_total_max,
@@ -1377,7 +1436,7 @@ replay(uint32_t gid, uint32_t kcid, uint64_t seq)
 					;
 			}
 			for (PVTexture *t in written)
-				dump_texture(t);
+				dump_texture(t, [readback objectForKey: t]);
 			(void)host_call(HOST_COMPLETE, done, 2, NULL, 0, NULL,
 			    NULL);
 			__sync_fetch_and_sub(&rpending, 1);
@@ -1388,6 +1447,121 @@ replay(uint32_t gid, uint32_t kcid, uint64_t seq)
 	rcb = nil;
 	ruploaded = rwritten = nil;
 	return (true);
+}
+
+/* a message's fields (darwin_pvgpu.c, the host header) */
+#define	MSG_SEQ(r)	(*(const uint64_t *)(r))
+#define	MSG_GID(r)	(*(const uint32_t *)((r) + 8))
+#define	MSG_KIND(r)	(*(const uint32_t *)((r) + 16))
+#define	MSG_A(r)	(*(const uint32_t *)((r) + 20))
+#define	MSG_PLEN(r)	(*(const uint32_t *)((r) + 28))
+#define	MSG_REF(r)	(MSG_PLEN(r) >= 4 ? *(const uint32_t *)((r) + \
+			    HOST_HEADER) : 0)
+
+/*
+ * Messages taken from the kernel ahead of their turn (look_ahead), each
+ * handled in order before the next wait; a nil entry was handled early.
+ */
+static NSMutableArray *ahead;
+
+static bool
+is_creation(uint32_t a)
+{
+	return (a == OBJ_TEXTURE || a == OBJ_STATE || a == OBJ_FUNCTION);
+}
+
+static void look_ahead(uint32_t gid);
+
+/* one message: an object made, or a submission replayed */
+static void
+handle_message(const uint8_t *rec, bool early)
+{
+	uint32_t kind = MSG_KIND(rec), a = MSG_A(rec), gid = MSG_GID(rec);
+	uint32_t plen = MSG_PLEN(rec);
+	uint64_t in[2];
+
+	if (trace)
+		printf("pvgpuhost: msg %llu: guest %u %s %#x%s%#x%s\n",
+		    (unsigned long long)MSG_SEQ(rec), gid,
+		    kind == MSG_SUBMIT ? "submit, queue" : "method", a,
+		    kind == MSG_METHOD ? ", ref " : ", kc ", MSG_REF(rec),
+		    early ? " (made before the submission before it)" : "");
+	if (kind == MSG_METHOD && a == OBJ_FUNCTION)
+		function_variant(gid, rec + HOST_HEADER, plen);
+	else if (kind == MSG_METHOD && a == OBJ_STATE)
+		state_object(gid, rec + HOST_HEADER, plen);
+	else if (kind == MSG_METHOD && a == OBJ_TEXTURE)
+		texture_object(gid, rec + HOST_HEADER, plen);
+	else if (kind == MSG_METHOD && a == DEV_CREATE_RESOURCE)
+		resource_made(gid, rec + HOST_HEADER, plen);
+	else if (kind == MSG_SUBMIT) {
+		nsubmits++;
+		look_ahead(gid);
+		/* the kernel command buffer: the submit's first u32;
+		 * the replay completes it when the GPU is done */
+		if (plen < 4 || !replay(gid,
+		    *(const uint32_t *)(rec + HOST_HEADER), MSG_SEQ(rec))) {
+			in[0] = MSG_SEQ(rec);
+			in[1] = 0;
+			(void)host_call(HOST_COMPLETE, in, 2, NULL, 0, NULL,
+			    NULL);
+		}
+	}
+}
+
+/*
+ * Before guest GID's submission is replayed: the objects it makes just
+ * AFTER submitting, made first.  WindowServer's driver sends the 0x100 of
+ * a memoryless texture (a render pass's second color attachment) right
+ * after the submission that names it, under a ref that a texture it has
+ * dropped had before; replayed in arrival order, the pass got the old
+ * texture, its formats no longer matched the pipeline's, and Indium
+ * dropped the pass -- the one that composites the Language Chooser's
+ * window, so the screen stayed black.  A host that handles methods as
+ * they come and runs submissions later, as a paravirtual device does,
+ * never sees that order.  So: what is queued, or comes within a tick, up
+ * to the guest's next submission, is taken; the creations in it of refs
+ * the guest did not release first are made now, the rest wait their turn.
+ */
+static void
+look_ahead(uint32_t gid)
+{
+	static uint8_t rec[4096];
+	NSMutableSet *released = [NSMutableSet set];
+	uint64_t in[1];
+	uint32_t len;
+	NSUInteger i;
+
+	while (ahead.count < 64) {
+		in[0] = 1;
+		len = sizeof(rec);
+		if (host_call(HOST_WAIT, in, 1, NULL, 0, rec, &len) !=
+		    KERN_SUCCESS)
+			break;
+		[ahead addObject:[NSData dataWithBytes:rec length:len]];
+		if (MSG_KIND(rec) == MSG_SUBMIT && MSG_GID(rec) == gid)
+			break;
+	}
+	for (i = 0; i < ahead.count; i++) {
+		const uint8_t *r;
+
+		if (ahead[i] == [NSNull null])
+			continue;
+		r = [ahead[i] bytes];
+		if (MSG_GID(r) != gid)
+			continue;
+		if (MSG_KIND(r) == MSG_SUBMIT)
+			break;
+		if (MSG_KIND(r) != MSG_METHOD)
+			continue;
+		if (MSG_A(r) == 0x102 || MSG_A(r) == 0x103)
+			[released addObject:@(MSG_REF(r))];
+		else if (is_creation(MSG_A(r)) &&
+		    ![released containsObject:@(MSG_REF(r))]) {
+			handle_message(r, true);
+			ahead[i] = [NSNull null];
+		}
+	}
 }
 
 int
@@ -1414,6 +1588,7 @@ main(int argc, char **argv)
 		return (1);
 	}
 	functions = [NSMutableDictionary dictionary];
+	ahead = [NSMutableArray array];
 	pipelines = [NSMutableDictionary dictionary];
 	textures = [NSMutableDictionary dictionary];
 	resmaps = [NSMutableDictionary dictionary];
@@ -1437,8 +1612,15 @@ main(int argc, char **argv)
 	    device.name.UTF8String);
 	while (!stop && (end == 0 || time(NULL) < end)) {
 		@autoreleasepool {
-		uint32_t kind, a, gid, plen;
+		/* what look_ahead took first, in order */
+		if (ahead.count != 0) {
+			id m = ahead[0];
 
+			[ahead removeObjectAtIndex:0];
+			if (m != [NSNull null])
+				handle_message([m bytes], false);
+			continue;
+		}
 		in[0] = 500;
 		len = sizeof(rec);
 		kr = host_call(HOST_WAIT, in, 1, NULL, 0, rec, &len);
@@ -1448,30 +1630,7 @@ main(int argc, char **argv)
 			fprintf(stderr, "pvgpuhost: wait: 0x%x\n", kr);
 			break;
 		}
-		gid = *(uint32_t *)(rec + 8);
-		kind = *(uint32_t *)(rec + 16);
-		a = *(uint32_t *)(rec + 20);
-		plen = *(uint32_t *)(rec + 28);
-		if (kind == MSG_METHOD && a == OBJ_FUNCTION)
-			function_variant(gid, rec + HOST_HEADER, plen);
-		else if (kind == MSG_METHOD && a == OBJ_STATE)
-			state_object(gid, rec + HOST_HEADER, plen);
-		else if (kind == MSG_METHOD && a == OBJ_TEXTURE)
-			texture_object(gid, rec + HOST_HEADER, plen);
-		else if (kind == MSG_METHOD && a == DEV_CREATE_RESOURCE)
-			resource_made(gid, rec + HOST_HEADER, plen);
-		else if (kind == MSG_SUBMIT) {
-			nsubmits++;
-			/* the kernel command buffer: the submit's first u32;
-			 * the replay completes it when the GPU is done */
-			if (plen < 4 || !replay(gid,
-			    *(uint32_t *)(rec + HOST_HEADER), *(uint64_t *)rec)) {
-				in[0] = *(uint64_t *)rec;
-				in[1] = 0;
-				(void)host_call(HOST_COMPLETE, in, 2, NULL, 0,
-				    NULL, NULL);
-			}
-		}
+		handle_message(rec, false);
 		}
 	}
 	/* what the GPU still runs completes before the host goes */
