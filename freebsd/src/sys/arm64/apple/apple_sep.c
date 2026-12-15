@@ -26,8 +26,12 @@
  *     as from a read-only gigalocker). Ready once sks (0x12) is advertised
  *     and traffic is quiet: 12 endpoints on a J815.
  *
- * Then GET_ENTROPY works (APPLE_SEP_ENTROPY). Nothing is sent to the key
- * store or any other endpoint, nothing at shutdown, and system suspend is
+ * Then GET_ENTROPY works (APPLE_SEP_ENTROPY), and the boot-policy service
+ * (pnon) answers libbootpolicy's read operations (the OIC, the booted
+ * LocalPolicy, nonce digests: APPLE_SEP_PNON, apple_sep_pnon_call for
+ * darwin.ko); its buffers are registered at the first request, and every
+ * operation that writes is refused before it is sent. Nothing is sent to
+ * the key store or any other endpoint, nothing at shutdown, and system suspend is
  * refused (a firmware sleep commit over an enclave that wasn't told resets
  * the SoC). Registered memory is never freed.
  */
@@ -127,6 +131,17 @@
 #define	XARM_ROOT_PREFIX	17	/* zero bytes before a root's value */
 #define	XARM_POISON_IN		0xa5	/* host -> SEP */
 #define	XARM_POISON_OUT		0x5a	/* SEP -> host */
+
+/* Boot policy (aurora's pnon.rs; operations from libbootpolicy) */
+#define	EP_PNON			0x15
+#define	PNON_LAYOUT		0x05050707	/* 5-7 pages each way */
+#define	PNON_IN_SIZE		APPLE_SEP_PNON_MAX_IN	/* host writes */
+#define	PNON_OUT_SIZE		APPLE_SEP_PNON_MAX_OUT	/* SEP writes */
+#define	PNON_TAG		0x02
+#define	PNON_HDR		32
+#define	PNON_REQ_MAGIC		0x42506368	/* "hcPB" */
+#define	PNON_REPLY_MAGIC	0x42507268	/* "hrPB" */
+#define	PNON_TIMEOUT_MS		2000
 
 #define	OOL_SIZE		0x8000
 #define	SHMEM_SIZE		0x40000
@@ -228,7 +243,17 @@ struct apple_sep_softc {
 	enum tag_state		tag_state[NTAGS];
 	uint32_t		tag_data[NTAGS];
 
+	/* Boot policy: one request at a time (pnon_lock) */
+	struct sx		pnon_lock;
+	struct sep_dma		pin, pout;
+	bool			pnon_ool;	/* buffers registered */
+	bool			pnon_wait, pnon_done;
+	bool			pnon_stray;	/* unanswered: no more until */
+	uint8_t			pnon_status;
+	uint32_t		pnon_len;
+
 	/* Statistics */
+	u_long			pnon_calls, pnon_refused;
 	u_long			xarm_reads, xarm_refused, xarm_other;
 	u_long			other_msgs, unsolicited;
 	char			last_error[96];
@@ -731,6 +756,36 @@ sep_xarm(struct apple_sep_softc *sc, uint64_t msg)
 	    rlen);
 }
 
+/*
+ * A pnon reply: type = the transport status, data = the reply's length in
+ * the out buffer. The reply header names no operation, so after a request
+ * goes unanswered none is sent until its late answer comes (pnon.rs).
+ */
+static void
+sep_pnon_reply(struct apple_sep_softc *sc, uint64_t msg)
+{
+
+	if (MSG_TAG(msg) == PNON_TAG && MSG_PARAM(msg) == 0) {
+		if (sc->pnon_wait && !sc->pnon_done) {
+			sc->pnon_status = MSG_TYPE(msg);
+			sc->pnon_len = MSG_DATA(msg);
+			sc->pnon_done = true;
+			wakeup(&sc->pnon_wait);
+			return;
+		}
+		if (sc->pnon_stray) {
+			sc->pnon_stray = false;
+			memset(sc->pout.va, XARM_POISON_OUT, sc->pout.size);
+			device_printf(sc->dev, "pnon: late answer (status %u, "
+			    "%u bytes)\n", MSG_TYPE(msg), MSG_DATA(msg));
+			return;
+		}
+	}
+	if (sc->other_msgs++ < 32)
+		device_printf(sc->dev, "pnon: unexpected message %#jx\n",
+		    (uintmax_t)msg);
+}
+
 /* ---- Dispatch ---- */
 
 static void
@@ -768,6 +823,9 @@ sep_dispatch(struct apple_sep_softc *sc, uint64_t msg)
 		break;
 	case EP_XARM:
 		sep_xarm(sc, msg);
+		break;
+	case EP_PNON:
+		sep_pnon_reply(sc, msg);
 		break;
 	default:
 		if (sc->other_msgs++ < 32)
@@ -1096,6 +1154,229 @@ sep_thread(void *arg)
 	kthread_exit();
 }
 
+/* ---- Boot policy (pnon) ---- */
+
+/*
+ * The operations sent: libbootpolicy's getters (named from the calls in
+ * its bootpolicy_get_* and _verify_ functions), a superset of aurora's
+ * read set. Everything that stores, creates, updates, deletes, reverts,
+ * sets or opens a nonce transaction is refused here: store_oic 0x1d,
+ * linked-manifest create/delete 0x59/0x35, the LocalPolicy updates and
+ * creates, MDM mode changes, kcos tokens, hibernation 0x40, debug 0x15.
+ */
+static bool
+sep_pnon_op_ok(uint32_t op)
+{
+
+	switch (op) {
+	case 0x0b: case 0x0c: case 0x0d:	/* proposed nonce digests */
+	case 0x0e: case 0x0f: case 0x10:	/* blessed nonce digests */
+	case 0x11:				/* security mode */
+	case 0x26:				/* OIC */
+	case 0x2d:				/* linked manifest tags */
+	case 0x36:				/* booted LocalPolicy */
+	case 0x3a:				/* MDM managed */
+	case 0x3b: case 0x3c: case 0x4c:	/* bool/int/uuid tag */
+	case 0x3d:				/* digest tag */
+	case 0x3e:				/* current OS type */
+	case 0x3f:				/* OS restrictions override */
+	case 0x43:				/* pairing status */
+	case 0x44:				/* verify pairing */
+	case 0x47:				/* MDM DEP managed */
+	case 0x5a:				/* linked manifest */
+		return (true);
+	default:
+		return (false);
+	}
+}
+
+/* The endpoint's buffers, once: 7 pages in, 5 out, as macOS (pnon.rs). */
+static int
+sep_pnon_setup(struct apple_sep_softc *sc)
+{
+	int error;
+
+	sx_assert(&sc->pnon_lock, SA_XLOCKED);
+	if (sc->pnon_ool)
+		return (0);
+	mtx_lock(&sc->mtx);
+	if (sc->phase != PHASE_READY)
+		error = ENXIO;
+	else if (!sc->ep_known[EP_PNON] ||
+	    strcmp(sc->ep_name[EP_PNON], "pnon") != 0 ||
+	    sc->ep_layout[EP_PNON] != PNON_LAYOUT) {
+		/* Other layouts are another version of the service. */
+		device_printf(sc->dev, "pnon: endpoint %s layout %#x: not "
+		    "the known one\n", sc->ep_name[EP_PNON],
+		    sc->ep_layout[EP_PNON]);
+		error = ENODEV;
+	} else
+		error = 0;
+	mtx_unlock(&sc->mtx);
+	if (error != 0)
+		return (error);
+
+	if (sc->pin.va == NULL) {
+		error = sep_dma_alloc(sc, &sc->pin, PNON_IN_SIZE,
+		    XARM_POISON_IN);
+		if (error == 0)
+			error = sep_dma_alloc(sc, &sc->pout, PNON_OUT_SIZE,
+			    XARM_POISON_OUT);
+		if (error != 0) {
+			/* As sep_register: what's mapped stays. */
+			sc->pin.va = sc->pout.va = NULL;
+			device_printf(sc->dev, "pnon: buffers: error %d\n",
+			    error);
+			return (error);
+		}
+	}
+
+	mtx_lock(&sc->mtx);
+	error = sep_control(sc, CTL_OOL_IN_SIZE, EP_PNON, PNON_IN_SIZE, false,
+	    NULL);
+	if (error == 0)
+		error = sep_control(sc, CTL_OOL_IN_ADDR, EP_PNON,
+		    sc->pin.iova >> 12, false, NULL);
+	if (error == 0)
+		error = sep_control(sc, CTL_OOL_OUT_SIZE, EP_PNON,
+		    PNON_OUT_SIZE, false, NULL);
+	if (error == 0)
+		error = sep_control(sc, CTL_OOL_OUT_ADDR, EP_PNON,
+		    sc->pout.iova >> 12, false, NULL);
+	if (error == 0)
+		sc->pnon_ool = true;
+	mtx_unlock(&sc->mtx);
+	device_printf(sc->dev, "pnon: buffers %s (in %#x at %#jx, out %#x at "
+	    "%#jx)\n", error == 0 ? "registered" : "NOT registered", PNON_IN_SIZE,
+	    (uintmax_t)sc->pin.iova, PNON_OUT_SIZE, (uintmax_t)sc->pout.iova);
+	return (error);
+}
+
+static int
+sep_pnon(struct apple_sep_softc *sc, const uint8_t *req, size_t req_len,
+    uint8_t *reply, size_t *reply_len, uint32_t *status)
+{
+	const uint8_t *o;
+	sbintime_t deadline;
+	uint32_t op;
+	size_t len, room = *reply_len, i;
+	int error, tries;
+
+	*reply_len = 0;
+	*status = 0;
+	if (req_len < PNON_HDR || req_len > PNON_IN_SIZE ||
+	    le32dec(req) != PNON_REQ_MAGIC)
+		return (EINVAL);
+	op = le32dec(req + 4);
+	if (!sep_pnon_op_ok(op)) {
+		if (atomic_fetchadd_long(&sc->pnon_refused, 1) < 32)
+			device_printf(sc->dev, "pnon: operation %#x (%zu bytes) "
+			    "refused: not a read\n", op, req_len);
+		return (EPERM);
+	}
+
+	sx_xlock(&sc->pnon_lock);
+	error = sep_pnon_setup(sc);
+	if (error != 0) {
+		sx_xunlock(&sc->pnon_lock);
+		return (error);
+	}
+	mtx_lock(&sc->mtx);
+	if (sc->pnon_stray) {
+		error = EBUSY;
+		goto out;
+	}
+	sc->pnon_calls++;
+	/* The last answer must not be taken for this one's. */
+	memset(sc->pout.va, XARM_POISON_OUT, sc->pout.size);
+	memcpy(sc->pin.va, req, req_len);
+	sc->pnon_wait = true;
+	sc->pnon_done = false;
+	error = sep_send(sc, MSG(EP_PNON, PNON_TAG, 0, 0, req_len));
+	if (error != 0) {
+		sc->pnon_wait = false;
+		goto out;
+	}
+	deadline = getsbinuptime() + SBT_1MS * PNON_TIMEOUT_MS;
+	while (!sc->pnon_done) {
+		if (getsbinuptime() >= deadline) {
+			sc->pnon_wait = false;
+			sc->pnon_stray = true;
+			device_printf(sc->dev, "pnon: operation %#x: no answer "
+			    "in %d ms\n", op, PNON_TIMEOUT_MS);
+			error = ETIMEDOUT;
+			goto out;
+		}
+		msleep_sbt(&sc->pnon_wait, &sc->mtx, 0, "seppnon",
+		    SBT_1MS * 20, 0, 0);
+	}
+	sc->pnon_wait = false;
+	*status = sc->pnon_status;
+	len = sc->pnon_len;
+	if (*status != 0)
+		goto log;
+	if (len < PNON_HDR || len > PNON_OUT_SIZE) {
+		error = EIO;
+		goto log;
+	}
+	if (len > room) {
+		error = EMSGSIZE;
+		goto log;
+	}
+	/* The bytes may land after the message: wait for the poison to go. */
+	o = sc->pout.va;
+	for (tries = 0;; tries++) {
+		for (i = 0; i < len && o[i] == XARM_POISON_OUT; i++)
+			;
+		if (i < len)
+			break;
+		if (tries >= 200) {
+			error = EIO;
+			goto log;
+		}
+		msleep_sbt(&tries, &sc->mtx, 0, "seppnonb", SBT_1MS, 0, 0);
+	}
+	rmb();
+	if (le32dec(o) != PNON_REPLY_MAGIC) {
+		error = EIO;
+		goto log;
+	}
+	memcpy(reply, o, len);
+	*reply_len = len;
+log:
+	device_printf(sc->dev, "pnon: operation %#x (%zu bytes): status %u, "
+	    "%zu bytes, result %#x%s\n", op, req_len, *status, len,
+	    *reply_len >= 8 ? le32dec(reply + 4) : 0,
+	    error == 0 ? "" : error == EMSGSIZE ? " (no room)" : " (bad reply)");
+	memset(sc->pout.va, XARM_POISON_OUT, sc->pout.size);
+out:
+	mtx_unlock(&sc->mtx);
+	sx_xunlock(&sc->pnon_lock);
+	return (error);
+}
+
+int
+apple_sep_pnon_call(const void *req, size_t req_len, void *reply,
+    size_t *reply_len, uint32_t *status)
+{
+	struct apple_sep_softc *sc;
+	devclass_t dc;
+	device_t dev;
+
+	/* Registered means it can't detach: the softc stays. */
+	bus_topo_lock();
+	dc = devclass_find("apple_sep");
+	dev = dc != NULL ? devclass_get_device(dc, 0) : NULL;
+	sc = dev != NULL && device_is_attached(dev) ? device_get_softc(dev) :
+	    NULL;
+	if (sc != NULL && !sc->registered)
+		sc = NULL;
+	bus_topo_unlock();
+	if (sc == NULL)
+		return (ENXIO);
+	return (sep_pnon(sc, req, req_len, reply, reply_len, status));
+}
+
 /* ---- Device ---- */
 
 static int
@@ -1105,8 +1386,10 @@ sep_ioctl(struct cdev *cdev, u_long cmd, caddr_t data, int fflag,
 	struct apple_sep_softc *sc = cdev->si_drv1;
 	struct apple_sep_xart *x;
 	struct apple_sep_entropy *e;
-	uint8_t *buf;
+	struct apple_sep_pnon *p;
+	uint8_t *buf, *rbuf;
 	uint32_t i, n;
+	size_t room;
 	int error;
 
 	switch (cmd) {
@@ -1165,6 +1448,23 @@ sep_ioctl(struct cdev *cdev, u_long cmd, caddr_t data, int fflag,
 		mtx_unlock(&sc->mtx);
 		sx_xunlock(&sc->ent_lock);
 		return (e->n > 0 ? 0 : error);
+	case APPLE_SEP_PNON:
+		p = (struct apple_sep_pnon *)data;
+		if (p->req_len < PNON_HDR || p->req_len > PNON_IN_SIZE)
+			return (EINVAL);
+		room = MIN(p->reply_len, PNON_OUT_SIZE);
+		buf = malloc(p->req_len, M_APPLESEP, M_WAITOK);
+		rbuf = malloc(PNON_OUT_SIZE, M_APPLESEP, M_WAITOK | M_ZERO);
+		error = copyin(p->req, buf, p->req_len);
+		if (error == 0)
+			error = sep_pnon(sc, buf, p->req_len, rbuf, &room,
+			    &p->status);
+		if (error == 0 && room > 0)
+			error = copyout(rbuf, p->reply, room);
+		p->reply_len = error == 0 ? room : 0;
+		free(buf, M_APPLESEP);
+		free(rbuf, M_APPLESEP);
+		return (error);
 	default:
 		return (ENOTTY);
 	}
@@ -1236,6 +1536,7 @@ apple_sep_attach(device_t dev)
 	sc->next_tag = 1;
 	mtx_init(&sc->mtx, "apple_sep", NULL, MTX_DEF);
 	sx_init(&sc->ent_lock, "apple_sep entropy");
+	sx_init(&sc->pnon_lock, "apple_sep pnon");
 
 	sc->lpol_len = OF_getprop_alloc(sc->node, "local-policy-manifest",
 	    (void **)&sc->lpol);
@@ -1307,11 +1608,16 @@ apple_sep_attach(device_t dev)
 	    &sc->xarm_refused, "xART writes and deletes refused");
 	SYSCTL_ADD_ULONG(ctx, tree, OID_AUTO, "xarm_other", CTLFLAG_RD,
 	    &sc->xarm_other, "unknown xarm requests");
+	SYSCTL_ADD_ULONG(ctx, tree, OID_AUTO, "pnon_calls", CTLFLAG_RD,
+	    &sc->pnon_calls, "boot-policy requests sent");
+	SYSCTL_ADD_ULONG(ctx, tree, OID_AUTO, "pnon_refused", CTLFLAG_RD,
+	    &sc->pnon_refused, "boot-policy requests refused (not reads)");
 	return (0);
 
 fail:
 	OF_prop_free(sc->lpol);
 	OF_prop_free(sc->ibot);
+	sx_destroy(&sc->pnon_lock);
 	sx_destroy(&sc->ent_lock);
 	mtx_destroy(&sc->mtx);
 	return (error);
@@ -1344,6 +1650,7 @@ apple_sep_detach(device_t dev)
 	free(sc->xart, M_APPLESEP);
 	OF_prop_free(sc->lpol);
 	OF_prop_free(sc->ibot);
+	sx_destroy(&sc->pnon_lock);
 	sx_destroy(&sc->ent_lock);
 	mtx_destroy(&sc->mtx);
 	return (0);

@@ -10,6 +10,9 @@
  *   sepctl start          register with the enclave (once per boot!)
  *   sepctl status         the driver's dev.apple_sep.0 sysctls
  *   sepctl entropy [N]    N (<= 16) random words from the enclave
+ *   sepctl pnon OP [FILE] a header-only boot-policy read (0x26 = the OIC,
+ *                         0x36 = the booted LocalPolicy, 0x0e = the blessed
+ *                         nonce digest): the reply as hex, or into FILE
  *
  * The disk is opened read-only. The APFS walk follows aurora's
  * xart_apfs.rs: every object's Fletcher-64 is checked, the newest valid
@@ -356,12 +359,61 @@ cmd_entropy(int n)
 	return (0);
 }
 
+/* A header-only boot-policy request; the reply to stdout or to a file. */
+static int
+cmd_pnon(const char *opstr, const char *out)
+{
+	struct apple_sep_pnon p;
+	uint8_t req[32], *reply;
+	unsigned long op;
+	size_t i;
+	char *end;
+	FILE *f;
+	int fd;
+
+	op = strtoul(opstr, &end, 0);
+	if (*end != '\0' || op > 0xff)
+		errx(2, "bad operation %s", opstr);
+	memset(req, 0, sizeof(req));
+	memcpy(req, "hcPB", 4);
+	le32enc(req + 4, (uint32_t)op);
+	if ((reply = malloc(APPLE_SEP_PNON_MAX_OUT)) == NULL)
+		err(1, "malloc");
+	fd = open(SEPDEV, O_RDWR);
+	if (fd < 0)
+		err(1, "%s", SEPDEV);
+	memset(&p, 0, sizeof(p));
+	p.req = req;
+	p.req_len = sizeof(req);
+	p.reply = reply;
+	p.reply_len = APPLE_SEP_PNON_MAX_OUT;
+	if (ioctl(fd, APPLE_SEP_PNON, &p) != 0)
+		err(1, "APPLE_SEP_PNON %#lx", op);
+	printf("status %u, %zu bytes", p.status, p.reply_len);
+	if (p.reply_len >= 8)
+		printf(", result %#x", le32dec(reply + 4));
+	printf("\n");
+	if (out != NULL) {
+		if ((f = fopen(out, "w")) == NULL ||
+		    fwrite(reply, 1, p.reply_len, f) != p.reply_len ||
+		    fclose(f) != 0)
+			err(1, "%s", out);
+		return (0);
+	}
+	for (i = 0; i < p.reply_len && i < 512; i++)
+		printf("%02x%s", reply[i], (i + 1) % 32 == 0 ||
+		    i + 1 == p.reply_len ? "\n" : " ");
+	if (p.reply_len > 512)
+		printf("... (%zu more)\n", p.reply_len - 512);
+	return (0);
+}
+
 static int
 cmd_status(void)
 {
 	static const char *const names[] = { "phase", "endpoints", "last_error",
 	    "xart_records", "rx", "rx_drops", "irqs", "xarm_reads",
-	    "xarm_refused", "xarm_other" };
+	    "xarm_refused", "xarm_other", "pnon_calls", "pnon_refused" };
 	char mib[64], buf[1024];
 	size_t len;
 	u_long ul;
@@ -394,7 +446,7 @@ usage(void)
 {
 
 	fprintf(stderr, "usage: sepctl load [DEVICE] | start | status | "
-	    "entropy [N]\n");
+	    "entropy [N] | pnon OP [FILE]\n");
 	exit(2);
 }
 
@@ -412,5 +464,7 @@ main(int argc, char **argv)
 		return (cmd_status());
 	if (strcmp(argv[1], "entropy") == 0 && argc <= 3)
 		return (cmd_entropy(argc == 3 ? atoi(argv[2]) : 4));
+	if (strcmp(argv[1], "pnon") == 0 && (argc == 3 || argc == 4))
+		return (cmd_pnon(argv[2], argc == 4 ? argv[3] : NULL));
 	usage();
 }

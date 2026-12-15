@@ -39,4 +39,34 @@ struct apple_sep_entropy {
 };
 #define	APPLE_SEP_ENTROPY	_IOWR('S', 3, struct apple_sep_entropy)
 
+/*
+ * One request to the boot-policy service (endpoint pnon), as macOS's
+ * BootPolicy kext passes libbootpolicy's: req is a "hcPB" frame (magic,
+ * operation, 24 reserved bytes, then the operation's arguments), the
+ * reply a "hrPB" frame (magic, result, 24 bytes, then the data). Only
+ * read operations are sent (EPERM otherwise); only when ready. status is
+ * the enclave's transport status (0: reply_len bytes came back).
+ */
+#define	APPLE_SEP_PNON_MAX_IN	(7 * 0x4000)
+#define	APPLE_SEP_PNON_MAX_OUT	(5 * 0x4000)
+struct apple_sep_pnon {
+	const void	*req;
+	size_t		req_len;
+	void		*reply;
+	size_t		reply_len;	/* in: room; out: bytes */
+	uint32_t	status;
+};
+#define	APPLE_SEP_PNON		_IOWR('S', 4, struct apple_sep_pnon)
+
+#ifdef _KERNEL
+/*
+ * The same from the kernel, with kernel buffers (darwin.ko's BootPolicy
+ * service, which finds it with linker_file_lookup_symbol: no module
+ * dependency). ENXIO until the enclave is ready.
+ */
+typedef int apple_sep_pnon_call_t(const void *req, size_t req_len,
+    void *reply, size_t *reply_len, uint32_t *status);
+apple_sep_pnon_call_t apple_sep_pnon_call;
+#endif
+
 #endif /* _ARM64_APPLE_APPLE_SEP_H_ */
