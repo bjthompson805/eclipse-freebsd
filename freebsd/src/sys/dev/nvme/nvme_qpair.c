@@ -611,12 +611,20 @@ nvme_qpair_construct(struct nvme_qpair *qpair,
 	qpair->timer_armed = false;
 	qpair->recovery_state = RECOVERY_WAITING;
 
-	/* Note: NVMe PRP format is restricted to 4-byte alignment. */
+	/*
+	 * Note: NVMe PRP format is restricted to 4-byte alignment.  Only the
+	 * first PRP may start inside a page, and its data runs to that page's
+	 * end, so a bounced segment must keep its page offset: a non-coherent
+	 * arm64 tag bounces every segment that isn't cacheline aligned, and a
+	 * raw read into a buffer at page offset 0xbe0 otherwise landed at 0 of
+	 * its bounce page, the device filled that page from PRP1 alone and the
+	 * rest of the user's buffer was never written (writes alike).
+	 */
 	err = bus_dma_tag_create(bus_get_dma_tag(ctrlr->dev),
 	    4, ctrlr->page_size, BUS_SPACE_MAXADDR,
 	    BUS_SPACE_MAXADDR, NULL, NULL, ctrlr->max_xfer_size,
 	    howmany(ctrlr->max_xfer_size, ctrlr->page_size) + 1,
-	    ctrlr->page_size, 0,
+	    ctrlr->page_size, BUS_DMA_KEEP_PG_OFFSET,
 	    NULL, NULL, &qpair->dma_tag_payload);
 	if (err != 0) {
 		nvme_printf(ctrlr, "payload tag create failed %d\n", err);
