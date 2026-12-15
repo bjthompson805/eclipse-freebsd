@@ -62,6 +62,14 @@
 #define	D_SO_NECP_CLIENTUUID	0x1111
 #define	D_SO_NECP_LISTENUUID	0x1120
 #define	D_SO_NOAPNFALLBK	0x20000
+#define	D_SO_NOWAKEFROMSLEEP	0x10000
+#define	D_SO_TRAFFIC_CLASS	0x1086
+#define	D_SO_TC_BE		0
+#define	D_SO_TC_CTL		900
+#define	D_SO_TC_NET_SERVICE_OFFSET 10000
+#define	D_NET_SERVICE_TYPE_RD	8	/* the last (xnu sys/socket.h) */
+/* xnu sys/socket.h */
+#define	D_SO_NREAD		0x1020
 
 /* xnu uipc_socket.c: SO_LINGER is in ticks of hz (100, kern_time.c HZ). */
 #define	D_HZ			100
@@ -286,6 +294,56 @@ darwin_opt_out(int level, int name)
 	return (-1);
 }
 
+/*
+ * A traffic class xnu's so_set_traffic_class() takes: a class (BE, BK_SYS,
+ * BK, RD, OAM, AV, RV, VI, VO, CTL: multiples of 100 up to 900), a
+ * deprecated one (1-3), or SO_TC_NET_SERVICE_OFFSET plus a net service
+ * type (so_set_net_service_type: 0-8).
+ */
+static bool
+darwin_tc_valid(int tc)
+{
+
+	if (tc >= D_SO_TC_NET_SERVICE_OFFSET)
+		return (tc - D_SO_TC_NET_SERVICE_OFFSET <= D_NET_SERVICE_TYPE_RD);
+	if (tc < D_SO_TC_BE || tc > D_SO_TC_CTL)
+		return (false);
+	return (tc <= 3 || tc % 100 == 0);
+}
+
+/*
+ * SO_NREAD (getsockopt): as xnu, the first datagram's data bytes on an
+ * atomic socket, else the bytes waiting less control data.
+ */
+static int
+darwin_so_nread(struct thread *td, int s, int *v)
+{
+	struct file *fp;
+	struct socket *so;
+	struct mbuf *m;
+	int error, n = 0;
+
+	if ((error = getsock(td, s, &cap_getsockopt_rights, &fp)) != 0)
+		return (error);
+	so = fp->f_data;
+	SOCK_LOCK(so);
+	if (!SOLISTENING(so)) {
+		SOCK_RECVBUF_LOCK(so);
+		if (so->so_proto->pr_flags & PR_ATOMIC) {
+			for (m = so->so_rcv.sb_mb; m != NULL; m = m->m_next)
+				if (m->m_type == MT_DATA ||
+				    m->m_type == MT_OOBDATA)
+					n += m->m_len;
+		} else
+			n = sbavail(&so->so_rcv) - so->so_rcv.sb_ctl;
+		SOCK_RECVBUF_UNLOCK(so);
+	}
+	SOCK_UNLOCK(so);
+	fdrop(fp, td);
+	*v = n;
+	return (0);
+}
+
 /* setsockopt(s, level, name, val, valsize) */
 int
 darwin_setsockopt(struct thread *td, void *argp)
@@ -372,6 +430,31 @@ darwin_setsockopt(struct thread *td, void *argp)
 		fdrop(fp, td);
 		return (uval == NULL || valsize < sizeof(int) ? EINVAL : 0);
 	}
+	/*
+	 * SO_TRAFFIC_CLASS: xnu's per-socket service class, which orders its
+	 * interface queues and TCP's send priority; SO_NOWAKEFROMSLEEP: no
+	 * wake for this socket's traffic.  Both are checked as xnu checks
+	 * them and kept by no one: FreeBSD has neither the queues nor the
+	 * sleep (getsockopt reports best effort and off).  Network.framework
+	 * fails a connection whose parameters name a class when the option
+	 * fails (apsd's push courier: "Lower protocol stack error pre TLS
+	 * handshake").
+	 */
+	if (level == SOL_SOCKET && (name == D_SO_TRAFFIC_CLASS ||
+	    name == D_SO_NOWAKEFROMSLEEP)) {
+		int v;
+
+		if ((error = getsock(td, s, &cap_setsockopt_rights, &fp)) != 0)
+			return (error);
+		fdrop(fp, td);
+		if (uval == NULL || valsize < sizeof(v))	/* sooptcopyin */
+			return (EINVAL);
+		if ((error = copyin(uval, &v, sizeof(v))) != 0)
+			return (error);
+		if (name == D_SO_TRAFFIC_CLASS && !darwin_tc_valid(v))
+			return (EINVAL);
+		return (0);
+	}
 	if ((fname = darwin_opt_in(level, name)) < 0) {
 		darwin_sock_log(td, "setsockopt", level, name);
 		return (ENOPROTOOPT);
@@ -413,6 +496,28 @@ darwin_getsockopt(struct thread *td, void *argp)
 	struct linger l;
 	int fname, v, error;
 
+	/* SO_NREAD, and the two options setsockopt keeps for no one */
+	if (level == SOL_SOCKET && (name == D_SO_NREAD ||
+	    name == D_SO_TRAFFIC_CLASS || name == D_SO_NOWAKEFROMSLEEP)) {
+		if ((error = copyin(ulenp, &valsize, sizeof(valsize))) != 0)
+			return (error);
+		if (name == D_SO_NREAD)
+			error = darwin_so_nread(td, s, &v);
+		else {
+			struct file *fp;
+
+			error = getsock(td, s, &cap_getsockopt_rights, &fp);
+			if (error == 0)
+				fdrop(fp, td);
+			v = 0;		/* SO_TC_BE; off */
+		}
+		if (error != 0)
+			return (error);
+		ksize = MIN(valsize, sizeof(v));
+		if ((error = copyout(&v, uval, ksize)) == 0)
+			error = copyout(&ksize, ulenp, sizeof(ksize));
+		return (error);
+	}
 	if ((fname = darwin_opt_in(level, name)) < 0) {
 		darwin_sock_log(td, "getsockopt", level, name);
 		return (ENOPROTOOPT);
