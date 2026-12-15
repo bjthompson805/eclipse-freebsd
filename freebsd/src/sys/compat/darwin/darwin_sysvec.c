@@ -942,6 +942,8 @@ darwin_sysvec_init(void)
 
 	/* darwin_file.c: different flags, structures or semantics */
 	darwin_sysent_set(5, darwin_open, 3, "open");
+	darwin_sysent_set(216, darwin_open_dprotected_np, 5,
+	    "open_dprotected_np");
 	darwin_sysent_set(398, darwin_open, 3, "open_nocancel");
 	darwin_sysent_set(463, darwin_openat, 4, "openat");
 	darwin_sysent_set(464, darwin_openat, 4, "openat_nocancel");

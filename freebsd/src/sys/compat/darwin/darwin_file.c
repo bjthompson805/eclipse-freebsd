@@ -278,6 +278,23 @@ darwin_guarded_open_dprotected_np(struct thread *td, void *argp)
 }
 
 /*
+ * open_dprotected_np(path, flags, class, dpflags, mode) (216): open, with a
+ * data protection class there is none of here (see
+ * guarded_open_dprotected_np), taken and ignored. containermanagerd
+ * creates its files this way, and exited at once without it (every app
+ * sandbox's container lookup then failed: airportd, and the Language
+ * Chooser waiting on airportd).
+ */
+int
+darwin_open_dprotected_np(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	register_t b[3] = { a[0], a[1], a[4] };
+
+	return (darwin_open(td, b));
+}
+
+/*
  * guarded_write_np(fd, guard, buf, nbyte) (485), guarded_pwrite_np(fd,
  * guard, buf, nbyte, offset) (486), guarded_writev_np(fd, guard, iov,
  * iovcnt) (487): the guard is read (EFAULT), as xnu does, then the write;
@@ -777,6 +794,8 @@ darwin_madvise(struct thread *td, void *argp)
 #define	D_F_FULLFSYNC		51
 #define	D_F_ADDSIGS		59
 #define	D_F_ADDFILESIGS		61
+#define	D_F_GETPROTECTIONCLASS	63
+#define	D_F_SETPROTECTIONCLASS	64
 #define	D_F_DUPFD_CLOEXEC	67
 #define	D_F_SETNOSIGPIPE	73
 #define	D_F_GETNOSIGPIPE	74
@@ -1087,6 +1106,22 @@ darwin_fcntl(struct thread *td, void *argp)
 	case D_F_GETNOSIGPIPE:
 		td->td_retval[0] = 0;
 		return (0);
+	case D_F_GETPROTECTIONCLASS:
+	case D_F_SETPROTECTIONCLASS: {
+		/*
+		 * Data protection classes: xnu's answer on a volume without
+		 * content protection (no MNT_CPROTECT), as every volume is
+		 * here (see guarded_open_dprotected_np). containermanagerd
+		 * sets one on its directories, and stopped at EINVAL.
+		 */
+		struct file *fp;
+
+		error = getvnode(td, fd, &cap_fcntl_rights, &fp);
+		if (error != 0)
+			return (error);
+		fdrop(fp, td);
+		return (ENOTSUP);
+	}
 	case D_F_ADDFILESIGS_RETURN: {
 		/*
 		 * The argument is a fsignatures_t whose first member,

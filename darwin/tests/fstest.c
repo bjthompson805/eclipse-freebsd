@@ -406,6 +406,42 @@ done:
 		}
 	}
 
+	/*
+	 * open_dprotected_np (216): open with a data protection class
+	 * (here none, ignored); containermanagerd creates its files so.
+	 */
+	{
+		char p[] = "/tmp/fstest-dp.XXXXXX";
+		struct stat st;
+		int fd;
+
+		mktemp(p);
+		fd = syscall(216, p, O_CREAT | O_RDWR | O_EXCL, 3 /* class C */,
+		    0, 0640);
+		CHECK(fd >= 0 && write(fd, "dp", 2) == 2 &&
+		    fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+		    (st.st_mode & 0777) == 0640 && st.st_size == 2,
+		    "open_dprotected_np: a new file, its mode, written (%d)",
+		    errno);
+		/*
+		 * F_GETPROTECTIONCLASS (63), F_SETPROTECTIONCLASS (64): no
+		 * content protection on any volume here, ENOTSUP as xnu's
+		 * answer without MNT_CPROTECT; a bad descriptor is EBADF.
+		 */
+		errno = 0;
+		CHECK(fd >= 0 && fcntl(fd, 64, 4) == -1 && errno == ENOTSUP,
+		    "F_SETPROTECTIONCLASS: ENOTSUP (%d)", errno);
+		errno = 0;
+		CHECK(fd >= 0 && fcntl(fd, 63) == -1 && errno == ENOTSUP,
+		    "F_GETPROTECTIONCLASS: ENOTSUP (%d)", errno);
+		errno = 0;
+		CHECK(fcntl(-1, 64, 4) == -1 && errno == EBADF,
+		    "F_SETPROTECTIONCLASS on a bad descriptor: EBADF (%d)", errno);
+		if (fd >= 0)
+			close(fd);
+		unlink(p);
+	}
+
 	printf("%d/%d checks passed\n", checks - fails, checks);
 	return (fails != 0);
 }
