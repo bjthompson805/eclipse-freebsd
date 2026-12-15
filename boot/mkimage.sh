@@ -8,7 +8,8 @@
 #           failed to cold-boot; see docs/boot.md); a 5-second USB proxy
 #           window at power-on; ANS (the NVMe controller) primed and shut
 #           down cleanly for U-Boot
-#   DT      t8142-j815-noserial.dtb with U-Boot's boot command in /config
+#   DT      t8142-j815-noserial.dtb with U-Boot's boot command in /config,
+#           the MTP keyboard handed over running and a 150 s watchdog
 #   FAT16   a RAM disk holding only loader.efi, as EFI/BOOT/BOOTAA64.EFI
 #   U-Boot  the normal build, which feeds the watchdog until apple_wdog
 #
@@ -40,8 +41,12 @@ elif [ -z "${LOADER_EFI:-}" ]; then
 fi
 [ -f "$LOADER_EFI" ] || { echo "no arm64 loader.efi at $LOADER_EFI (set LOADER_EFI)" >&2; exit 1; }
 
-# U-Boot and the device trees.
-[ -f "$OBJ/u-boot-normal/u-boot-nodtb.bin" ] || sh "$ROOT/boot/build-uboot.sh" normal
+# U-Boot and the device trees. U-Boot is always (re)built, so a stale build
+# never goes into the image; boot-zroot.cmd needs its blkmap command.
+sh "$ROOT/boot/build-uboot.sh" normal > "$B/u-boot.log" 2>&1 ||
+    { tail -20 "$B/u-boot.log" >&2; exit 1; }
+grep -qx 'CONFIG_CMD_BLKMAP=y' "$OBJ/u-boot-normal/.config" ||
+    { echo "U-Boot lacks the blkmap command that boot-zroot.cmd needs" >&2; exit 1; }
 sh "$ROOT/boot/build-dtb.sh" > /dev/null
 
 # m1n1, packed build. A clean rebuild, since the defines change objects
@@ -65,11 +70,18 @@ d = open(sys.argv[1], "rb").read()
 open(sys.argv[2], "wb").write(gzip.compress(b"m1n1_initramfs" + struct.pack("<I", len(d)) + d, 1))' \
     "$B/fat.img" "$B/fat.initramfs.gz"
 
-# The DT, with U-Boot's boot command and no boot delay.
+# The DT, with U-Boot's boot command and no boot delay. The MTP (the internal
+# keyboard) is left running for FreeBSD: its firmware cannot be restarted
+# once quiesced, and U-Boot's MTP keyboard is what types at the loader menu.
+# The watchdog timeout is 150 s, as in the first boot object that booted.
 cp "$OBJ/dtb/t8142-j815-noserial.dtb" "$B/boot.dtb"
-/usr/local/bin/fdtput -c "$B/boot.dtb" /config 2>/dev/null || :
-/usr/local/bin/fdtput -t s "$B/boot.dtb" /config bootdelay 0
-/usr/local/bin/fdtput -t s "$B/boot.dtb" /config bootcmd "$(cat "$ROOT/boot/boot-zroot.cmd")"
+fdtput=/usr/local/bin/fdtput
+$fdtput -c "$B/boot.dtb" /config 2>/dev/null || :
+$fdtput -t s "$B/boot.dtb" /config bootdelay 0
+$fdtput -t s "$B/boot.dtb" /config bootcmd "$(cat "$ROOT/boot/boot-zroot.cmd")"
+$fdtput -t s "$B/boot.dtb" /soc/mtp@394600000 status okay
+$fdtput "$B/boot.dtb" /soc/mtp@394600000 apple,rtkit-keep-running
+$fdtput -t u "$B/boot.dtb" /soc/watchdog@3882b0000 timeout-sec 150
 
 # Append, then move the payload into m1n1's BSS.
 cat "$B/m1n1-packed.bin" "$B/boot.dtb" "$B/fat.initramfs.gz" \

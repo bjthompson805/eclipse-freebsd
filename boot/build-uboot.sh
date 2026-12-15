@@ -11,10 +11,14 @@ variant=${1:-normal}
 cd "$UBOOT"
 export PATH=$TOOLCHAIN_BIN:$PATH
 O=$OBJ/u-boot-$variant
-if [ ! -f $O/.config ]; then
+# The build starts from boot/u-boot-m5.config whenever that file changes, not
+# only the first time: a config edited in $O alone never reaches the repository
+# (a boot object once went out without blkmap that way).
+if ! cmp -s "$ROOT/boot/u-boot-m5.config" $O/.config.m5; then
 	mkdir -p $O
 	cp "$ROOT/boot/u-boot-m5.config" $O/.config
 	[ $variant = crumbs ] && scripts/config --file $O/.config -d WATCHDOG_AUTOSTART
+	cp "$ROOT/boot/u-boot-m5.config" $O/.config.m5
 fi
 extra=-mstrict-align
 [ $variant = crumbs ] && extra="$extra -DAPPLE_CRUMBS"
