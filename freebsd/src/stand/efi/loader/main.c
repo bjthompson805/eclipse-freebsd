@@ -294,6 +294,37 @@ probe_zfs_currdev(uint64_t guid)
 
 	return (sanity_check_currdev());
 }
+
+/*
+ * A ZFS rootdev gets what a probed pool gets. One that names only the pool
+ * ("zfs:zroot:") boots the pool's bootfs, so bectl activate and bootonce
+ * pick the boot environment; one that names a dataset boots that dataset.
+ * Either way the boot environment list is filled in for the menu.
+ */
+static bool
+zfs_rootdev(const char *rootdev)
+{
+	struct devdesc *dev;
+	const char *name, *end;
+	uint64_t guid;
+
+	if (strncmp(rootdev, "zfs:", 4) != 0)
+		return (false);
+	if (devparse(&dev, rootdev, NULL) != 0)
+		return (false);
+	guid = ((struct zfs_devdesc *)dev)->pool_guid;
+	free(dev);
+
+	name = rootdev + 4;
+	end = strrchr(name, ':');
+	if (end != NULL && memchr(name, '/', end - name) == NULL) {
+		(void)probe_zfs_currdev(guid);
+		return (true);
+	}
+	set_currdev(rootdev);
+	init_zfs_boot_options(rootdev);
+	return (true);
+}
 #endif
 
 #ifdef MD_IMAGE_SIZE
@@ -526,6 +557,10 @@ find_currdev(bool do_bootmgr, bool is_last,
 	if (rootdev != NULL && *rootdev != '\0') {
 		printf("    Setting currdev to configured rootdev %s\n",
 		    rootdev);
+#ifdef EFI_ZFS_BOOT
+		if (zfs_rootdev(rootdev))
+			return (0);
+#endif
 		set_currdev(rootdev);
 		return (0);
 	}
