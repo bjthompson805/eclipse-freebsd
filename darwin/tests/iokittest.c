@@ -989,7 +989,8 @@ main(void)
 	 * libaks: IOService:/IOResources/AppleKeyStore, connect type 0, the
 	 * selector 0 probe, then selector 43 (darwin_keystore.c -> apple_sep's
 	 * sks): the OIK's public half, {o: oskgp, skg: 2, skt: 6} on keybag
-	 * -1, gives a DER reply or kIOReturnNotReady without an enclave; a
+	 * -1, gives the raw P-384 point (04 X Y, 97 bytes: the OIC leaf's key)
+	 * or kIOReturnNotReady without an enclave; a
 	 * ref-key create ("oc") never reaches it.
 	 */
 	{
@@ -1022,9 +1023,9 @@ main(void)
 		    (mach_vm_address_t)(uintptr_t)reply, &oolsize);
 		printf("  OIK public key: %#x, %ju bytes\n", kr,
 		    (uintmax_t)oolsize);
-		expect((kr == KERN_SUCCESS && oolsize > 0 && reply[0] == 0x31) ||
+		expect((kr == KERN_SUCCESS && oolsize == 97 && reply[0] == 0x04) ||
 		    kr == (kern_return_t)0xe00002d8,
-		    "AppleKeyStore: oskgp gives a DER reply, or NotReady");
+		    "AppleKeyStore: oskgp gives a P-384 point, or NotReady");
 		soutcnt = scnt = 0;
 		oolsize = 0x8000;
 		kr = io_connect_method(conn, 43, &bag, 1, (char *)oc,

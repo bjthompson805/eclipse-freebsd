@@ -31,8 +31,11 @@
  * The platform expert has the device tree root's model, compatible,
  * target-type and manufacturer (as data, as the ADT gives them), and
  * IOPlatformUUID, which is gethostuuid's (darwin_file.c: kern.hostuuid),
- * upper case as macOS writes it.  There is no IOPlatformSerialNumber (it
- * would have to be made up).  IOPMrootDomain has IOUserClientClass
+ * upper case as macOS writes it, and the real serial number (the FDT
+ * root's, which m1n1 takes from the ADT) as IOPlatformSerialNumber and
+ * serial-number.  Under it in IODeviceTree, product: the ADT's /product
+ * identity (product-description etc., for MobileGestalt).  IOPMrootDomain
+ * has IOUserClientClass
  * RootDomainUserClient, so IORegisterForSystemPower's IOServiceOpen of it
  * works.  Its methods aren't implemented yet.
  *
@@ -58,6 +61,7 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/endian.h>
 #include <sys/eventhandler.h>
 #include <sys/jail.h>
 #include <sys/kernel.h>
@@ -76,6 +80,8 @@
 #include <net/vnet.h>
 
 #include <sys/mach/iokit.h>
+
+#include <dev/ofw/openfirm.h>
 
 #include <compat/darwin/darwin.h>
 
@@ -111,6 +117,74 @@ prop_cdata(struct iokit_object *e, const char *key, const char *s, size_t len)
 
 /* NUL-terminated string data, as the device tree's string properties */
 #define	PROP_CDATA(e, key, lit)	prop_cdata(e, key, lit, sizeof(lit))
+
+/* A device tree number: 4 bytes of data, little endian. */
+static void
+prop_u32(struct iokit_object *e, const char *key, uint32_t v)
+{
+	uint8_t b[4];
+
+	le32enc(b, v);
+	iokit_entry_set_property(e, key, iokit_value_data(b, sizeof(b)));
+}
+
+/*
+ * IODeviceTree:/product, from this Mac's static ADT (DeviceTree.j815ap.im4p
+ * on macOS's Preboot, EmbeddedDeviceTrees-12661.41.1): the identity and
+ * artwork properties MobileGestalt answers from (ProductTypeDescForAnalytics,
+ * which apsd needs, is product-description). Hardware capability flags
+ * (exclaves, virtualization, sandman, ...) are left out: they turn features
+ * on; so are the artwork and graphics-featureset ones, which change how
+ * CoreUI and WindowServer treat the (paravirtual) display.
+ */
+static void
+darwin_iokit_product(struct iokit_object *pe)
+{
+	static const uint8_t product_id[20] = { 0x13, 0x94, 0x44, 0x27, 0x9c,
+	    0x4c, 0x18, 0xbe, 0x40, 0xf8, 0x56, 0x68, 0xca, 0x8e, 0x1e, 0x95,
+	    0x9e, 0x0c, 0xc2, 0x9f };
+	struct iokit_object *p;
+
+	p = iokit_entry_create("IOService\0IORegistryEntry\0", "product");
+	PROP_CDATA(p, "name", "product");
+	PROP_CDATA(p, "product-name", "MacBook Air (15-inch, M5)");
+	PROP_CDATA(p, "product-description", "MacBook Air (15-inch, M5)");
+	PROP_CDATA(p, "product-soc-name", "Apple M5");
+	iokit_entry_set_property(p, "product-id",
+	    iokit_value_data(product_id, sizeof(product_id)));
+	PROP_CDATA(p, "fdr-product-type", "Mac17,4");
+	PROP_CDATA(p, "sub-product-type", "Mac17,4");
+	PROP_CDATA(p, "unique-model", "J815AP");
+	PROP_CDATA(p, "compatible-device-fallback", "Mac16,13");
+	PROP_CDATA(p, "compatible-app-variant", "MacFamily20,1");
+	PROP_CDATA(p, "partition-style", "macOS");
+	PROP_CDATA(p, "app-macho-architecture", "arm64");
+	prop_u32(p, "udid-version", 2);
+	iokit_entry_attach(p, pe, IOKIT_PLANE_DEVICETREE);
+}
+
+/*
+ * The serial number iBoot put in the ADT root (syscfg SrNm), which m1n1
+ * copies to the FDT root: IOPlatformSerialNumber and serial-number, as
+ * macOS has them. None if the FDT has none.
+ */
+static void
+darwin_iokit_serial(struct iokit_object *pe)
+{
+	char serial[33];
+	ssize_t len;
+
+	len = OF_getprop(OF_finddevice("/"), "serial-number", serial,
+	    sizeof(serial) - 1);
+	if (len <= 1)
+		return;
+	serial[len] = '\0';
+	if (strlen(serial) == 0)
+		return;
+	iokit_entry_set_property(pe, "IOPlatformSerialNumber",
+	    iokit_value_string(serial));
+	prop_cdata(pe, "serial-number", serial, strlen(serial) + 1);
+}
 
 /*
  * A stub user client (darwin_iokit_stub_userclient): every open and every
@@ -420,8 +494,10 @@ darwin_iokit_init(void)
 			uuid[i] -= 'a' - 'A';
 	iokit_entry_set_property(pe, "IOPlatformUUID",
 	    iokit_value_string(uuid));
+	darwin_iokit_serial(pe);
 	iokit_entry_attach(pe, root, IOKIT_PLANE_SERVICE);
 	iokit_entry_attach(pe, root, IOKIT_PLANE_DEVICETREE);
+	darwin_iokit_product(pe);
 
 	/* xnu's setPlatform: under the platform expert device */
 	res = iokit_entry_create(ENTRY_CLASSES("IOResources"), "IOResources");
