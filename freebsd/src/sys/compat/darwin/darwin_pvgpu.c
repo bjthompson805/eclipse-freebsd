@@ -106,6 +106,7 @@ static struct darwin_iokit_stub darwin_pvgpu_fb = {
 #define	IOMFB_M_DISPLAY_SIZE	8	/* -> width, height */
 #define	IOMFB_M_DIGITAL_OUT_STATE 25	/* -> state; 0 is off */
 #define	IOMFB_M_ENABLE_NOTIFY	72	/* callout, refcon, type, 0 */
+#define	IOMFB_M_FRAME_INFO_NAME	74	/* index -> count, mode; the name */
 #define	IOMFB_M_GET_BLOCK	79	/* type, ... -> the block */
 #define	IOMFB_M_LAYER_SURFACE	83	/* layer -> a port to its surface */
 
@@ -128,10 +129,27 @@ static struct darwin_iokit_stub darwin_pvgpu_fb = {
  * swap ID 0 and completed none, and it presented once.  Here a swap ends
  * on the next vblank (60 Hz), which also sends the vsyncs.
  * Types 1 (power) and 9 (DCP reset) never fire.
+ *
+ * Type 3 is frame info, a swap's presentation feedback, and it is what
+ * QuartzCore keeps its display timing by (CADisplayLink, the Language
+ * Chooser's animation): it asks IOMobileFramebufferSupportedFrameInfo for
+ * the display's frame-info names (method 74, index i -> {count, mode} and
+ * the name, 64 bytes; mode 1 would mean a shared data queue) and sets up
+ * none of it when there are none -- the stub's zeros.  Its callback reads
+ * Presentation_time (else Vbl_FrameTime) and Requested_presentation.  A
+ * notification's args: a mask of the names present (bit i: name i; bit 31:
+ * each value is a u64 in two 32-bit halves, low first), the swap's ID,
+ * then the values.  Sent with each swap's completion.
  */
 #define	IOMFB_NOTIFY_TYPES	16
+#define	IOMFB_NOTIFY_FRAME_INFO	3
 #define	IOMFB_NOTIFY_VSYNC	5
 #define	IOMFB_NOTIFY_SWAP_DONE	7
+#define	IOMFB_FRAME_INFO_NAME_SIZE 64
+static const char *const pvgpu_frame_info_names[] = {
+	"Presentation_time", "Vbl_FrameTime", "Requested_presentation",
+};
+#define	PVGPU_FRAME_INFO_NAMES	nitems(pvgpu_frame_info_names)
 #define	PVGPU_VSYNC_HZ		60
 #define	PVGPU_SWAPS_PENDING	8
 
@@ -213,14 +231,23 @@ static void
 pvgpu_vsync(void *arg __unused, int pending __unused)
 {
 	struct darwin_pvgpu_conn *pc;
-	uint64_t args[6], now;
-	u_int i;
+	uint64_t args[2 + 2 * PVGPU_FRAME_INFO_NAMES], now;
+	u_int i, k;
 
 	__asm __volatile("isb; mrs %0, cntvct_el0" : "=r" (now));
 	sx_xlock(&pvgpu_fb_sx);
 	pvgpu_vsync_armed = false;
 	LIST_FOREACH(pc, &pvgpu_fbs, link) {
 		for (i = 0; i < pc->nswaps; i++) {
+			/* frame info: every name, each the vblank's time */
+			args[0] = 0x80000000u | ((1u << PVGPU_FRAME_INFO_NAMES) - 1);
+			args[1] = pc->swaps[i];
+			for (k = 0; k < PVGPU_FRAME_INFO_NAMES; k++) {
+				args[2 + 2 * k] = (uint32_t)now;
+				args[3 + 2 * k] = (uint32_t)(now >> 32);
+			}
+			pvgpu_fb_notify(pc, IOMFB_NOTIFY_FRAME_INFO, args,
+			    2 + 2 * PVGPU_FRAME_INFO_NAMES);
 			args[0] = pc->swaps[i];
 			args[1] = (uint32_t)now;
 			args[2] = (uint32_t)(now >> 32);
@@ -341,6 +368,20 @@ darwin_pvgpu_fb_method(void *priv, struct iokit_call *c)
 		sx_xunlock(&pvgpu_fb_sx);
 		c->scalar_out_cnt = 0;
 		c->struct_out_size = 0;
+		return (0);
+	case IOMFB_M_FRAME_INFO_NAME:
+		if (c->scalar_in_cnt < 1 || c->scalar_out_cnt < 2 ||
+		    c->struct_out_size < IOMFB_FRAME_INFO_NAME_SIZE)
+			break;
+		if (c->scalar_in[0] >= PVGPU_FRAME_INFO_NAMES)
+			return (0xe00002c2);		/* kIOReturnBadArgument */
+		c->scalar_out[0] = PVGPU_FRAME_INFO_NAMES;
+		c->scalar_out[1] = 0;		/* by message, not a data queue */
+		c->scalar_out_cnt = 2;
+		memset(c->struct_out, 0, IOMFB_FRAME_INFO_NAME_SIZE);
+		strlcpy(c->struct_out, pvgpu_frame_info_names[c->scalar_in[0]],
+		    IOMFB_FRAME_INFO_NAME_SIZE);
+		c->struct_out_size = IOMFB_FRAME_INFO_NAME_SIZE;
 		return (0);
 	case IOMFB_M_SWAP_BEGIN:
 		if (c->scalar_out_cnt < 1)
@@ -2047,6 +2088,14 @@ darwin_pvgpu_init(struct iokit_object *pe)
 	iokit_entry_set_property(fb, "external", iokit_value_bool(false));
 	/* 0: named "primary", which QuartzCore's display 0 has to be */
 	iokit_entry_set_property(fb, "primary", iokit_value_number(0, 32));
+	/*
+	 * IOMobileFramebufferRelbufInfo enables notification type 7 (a
+	 * swap's buffers released, see IOMFB_NOTIFY_SWAP_DONE) only when this
+	 * is set; without it QuartzCore logged "relbuf info notification
+	 * enable failed" and WindowServer never learned its buffers were free.
+	 */
+	iokit_entry_set_property(fb, "SupportRelbufInfoCb",
+	    iokit_value_number(1, 32));
 	darwin_pvgpu_modes(fb);
 	darwin_pvgpu_surface = darwin_iosurface_create_kernel(PVGPU_WIDTH,
 	    PVGPU_HEIGHT, 4, PVGPU_FORMAT);
