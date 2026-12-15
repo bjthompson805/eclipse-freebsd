@@ -251,6 +251,7 @@ lookup(NSDictionary *dict, uint32_t gid, uint32_t ref)
 }
 
 static NSMutableDictionary *pipelines;
+static NSMutableDictionary *cpipelines;	/* (guest, ref): compute pipeline */
 static unsigned npipes, npipefail;
 
 /* A serialized render pipeline descriptor, as a descriptor. */
@@ -351,6 +352,21 @@ render_descriptor(uint32_t gid, const uint8_t *d, size_t len)
 	return (rp);
 }
 
+static bool trace;			/* PVGPU_TRACE (set in main) */
+
+/* PVGPU_TRACE: an object not decoded yet, as u32 words */
+static void
+hexdump(const char *what, uint32_t ref, const uint8_t *p, uint32_t len)
+{
+	uint32_t i;
+
+	printf("pvgpuhost: %s %#x (%u bytes):", what, ref, len);
+	for (i = 0; i + 4 <= len && i < 512; i += 4)
+		printf("%s%x", i % 32 == 0 ? "\n  " : " ",
+		    *(const uint32_t *)(p + i));
+	printf("\n");
+}
+
 /*
  * 0x101, a state object: {u32 ref, then the serializer's operation {u32
  * type, u32 size, u32 ref, ...}}.  Type 0xe, a render pipeline: {..., u32
@@ -377,8 +393,11 @@ state_object(uint32_t gid, const uint8_t *p, uint32_t len)
 		sampler_object(gid, p, len);
 		return;
 	}
-	if (type != OP_RENDER_PIPELINE || len < 20)
+	if (type != OP_RENDER_PIPELINE || len < 20) {
+		if (trace)
+			hexdump("state object", ref, p, len);
 		return;
+	}
 	dlen = *(const uint32_t *)(p + 16);
 	if (dlen > len - 20)
 		return;
@@ -785,6 +804,75 @@ sampler_object(uint32_t gid, const uint8_t *p, uint32_t len)
 	nsamplers++;
 }
 
+/*
+ * 0x10a, a compute pipeline (the "second part"; no 0x101 comes for one):
+ * 56 bytes, u32 words {5, 0, ?, 0, 6, ref, ...}, the kernel function's
+ * ref in the byte at 51 (VideoToolbox's VTMTSComputeFunction: refs 9 and
+ * 5 there, each right after its 0x104).  Word 5 is the ref 0xd0 selects.
+ */
+static void
+compute_pipeline(uint32_t gid, const uint8_t *p, uint32_t len)
+{
+	id<MTLFunction> fn;
+	id<MTLComputePipelineState> ps;
+	NSError *err = nil;
+	uint32_t ref, fref = 0;
+
+	uint64_t rsize, roff;
+	uint32_t *reply;
+
+	if (len < 56)
+		return;
+	ref = *(const uint32_t *)(p + 20);
+	memcpy(&fref, p + 51, 3);
+	/* the reply area, zeroed first: no answer reads as zeros, not junk */
+	roff = *(const uint64_t *)(p + 8);
+	reply = (uint32_t *)res_map(gid, *(const uint32_t *)p, &rsize);
+	if (reply != NULL && roff + 48 <= rsize) {
+		reply = (uint32_t *)((uint8_t *)reply + roff);
+		memset(reply, 0, 48);
+	} else {
+		printf("pvgpuhost: compute pipeline %#x: no reply area "
+		    "(resource %u + %#llx)\n", ref, *(const uint32_t *)p,
+		    (unsigned long long)roff);
+		reply = NULL;
+	}
+	fn = lookup(functions, gid, fref);
+	if (fn == nil || fn.functionType != MTLFunctionTypeKernel) {
+		fprintf(stderr, "pvgpuhost: compute pipeline %#x: function "
+		    "%#x %s\n", ref, fref, fn == nil ? "unknown" :
+		    "not a kernel");
+		npipefail++;
+		return;
+	}
+	ps = [device newComputePipelineStateWithFunction:fn error:&err];
+	printf("pvgpuhost: compute pipeline %#x %s: %s%s%s\n", ref,
+	    ps != nil ? "made" : "NOT made", fn.name.UTF8String,
+	    ps == nil ? ": " : "",
+	    ps == nil ? err.localizedDescription.UTF8String : "");
+	if (ps == nil) {
+		npipefail++;
+		return;
+	}
+	cpipelines[@[@(gid), @(ref)]] = ps;
+	npipes++;
+	/* {key, value}: 1 max threads, 2 a flag, 3 width, 4 threadgroup
+	 * memory (-[AppleParavirtComputePipelineState parseReply:]) */
+	if (reply != NULL) {
+		const uint32_t r[12] = {
+			1, (uint32_t)ps.maxTotalThreadsPerThreadgroup,
+			2, 0,
+			3, (uint32_t)ps.threadExecutionWidth,
+			4, (uint32_t)ps.staticThreadgroupMemoryLength,
+		};
+
+		memcpy(reply, r, sizeof(r));
+		if (trace)
+			printf("pvgpuhost:   reply: %u threads, width %u, %u "
+			    "bytes threadgroup memory\n", r[1], r[5], r[7]);
+	}
+}
+
 /* 0x104: a function variant's metallib, loaded and its functions made */
 static void
 function_variant(uint32_t gid, const uint8_t *p, uint32_t len)
@@ -871,7 +959,7 @@ function_variant(uint32_t gid, const uint8_t *p, uint32_t len)
 static id<MTLCommandQueue> queue;
 static const char *dumpdir;		/* PVGPU_DUMP: surfaces drawn, as PPM */
 static bool trace;			/* PVGPU_TRACE: each command */
-static unsigned nreplayed, nreplayfail, ndraws;
+static unsigned nreplayed, nreplayfail, ndraws, ndispatches;
 static uint64_t ops_unknown[8];		/* opcodes < 512, noted once */
 
 /* the submission being replayed */
@@ -879,6 +967,8 @@ static uint32_t rgid;
 static id<MTLCommandBuffer> rcb;
 static id<MTLRenderCommandEncoder> renc;
 static bool rpipeline;
+static id<MTLComputeCommandEncoder> cenc;	/* or a compute encoder */
+static id<MTLComputePipelineState> cpipeline;
 static NSMutableSet *ruploaded, *rwritten;
 
 static void
@@ -926,6 +1016,10 @@ end_encoder(void)
 		[renc endEncoding];
 	renc = nil;
 	rpipeline = false;
+	if (cenc != nil)
+		[cenc endEncoding];
+	cenc = nil;
+	cpipeline = nil;
 }
 
 /* 0x1a: the render pass, its encoder begun */
@@ -1074,6 +1168,149 @@ draw_indexed(uint32_t type, uint32_t itype, uint32_t ref, uint64_t count,
 	ndraws++;
 }
 
+/*
+ * A compute command (0xc8-0xe6).  The stream opens no compute encoder
+ * explicitly: the first compute op after a render pass (or at the start)
+ * begins one, and a render pass ends it.  Bindings have the render ops'
+ * shapes: 0xcb buffers {u32 first, n, {u32 ref, u64 off}}, 0xcf a buffer
+ * offset {u32 index, u64 off}, 0xce textures and 0xcc samplers {u32
+ * first, n, u32 refs}; 0xd0 the pipeline {u32 ref}; 0xc8/0xca dispatch
+ * {u64 groups or threads w, h, d; u64 threads per group w, h, d}.
+ */
+static void
+replay_compute(uint32_t op, const uint8_t *p, uint32_t len)
+{
+	uint32_t first, count, i;
+
+	if (cenc == nil) {
+		end_encoder();
+		cenc = [rcb computeCommandEncoder];
+		if (cenc == nil)
+			return;
+	}
+	switch (op) {
+	case 0xd0:
+		cpipeline = len >= 4 ?
+		    lookup(cpipelines, rgid, *(const uint32_t *)p) : nil;
+		if (cpipeline != nil)
+			[cenc setComputePipelineState:cpipeline];
+		else if (trace)
+			printf("pvgpuhost:   (no compute pipeline)\n");
+		break;
+	case 0xcb:
+		if (len < 8)
+			break;
+		first = *(const uint32_t *)p;
+		count = *(const uint32_t *)(p + 4);
+		for (i = 0; i < count && 8 + 12 * (i + 1) <= len; i++) {
+			const uint8_t *e = p + 8 + 12 * i;
+
+			[cenc setBuffer:use_buffer(*(const uint32_t *)e)
+			    offset:*(const uint64_t *)(e + 4) atIndex:first + i];
+		}
+		break;
+	case 0xcf:
+		if (len >= 12)
+			[cenc setBufferOffset:*(const uint64_t *)(p + 4)
+			    atIndex:*(const uint32_t *)p];
+		break;
+	case 0xce:
+	case 0xcc:
+		if (len < 8)
+			break;
+		first = *(const uint32_t *)p;
+		count = *(const uint32_t *)(p + 4);
+		for (i = 0; i < count && 8 + 4 * (i + 1) <= len; i++) {
+			uint32_t ref = *(const uint32_t *)(p + 8 + 4 * i);
+
+			if (op == 0xcc) {
+				[cenc setSamplerState:lookup(samplers, rgid, ref)
+				    atIndex:first + i];
+				continue;
+			}
+			PVTexture *t = use_texture(ref);
+
+			[cenc setTexture:t.texture atIndex:first + i];
+			/* a kernel may write it: a copy comes back */
+			if (t != nil)
+				[rwritten addObject:t];
+		}
+		break;
+	case 0xc8:
+	case 0xca: {
+		const uint64_t *w = (const uint64_t *)p;
+
+		if (len < 48 || cpipeline == nil)
+			break;
+		if (w[0] == 0 || w[1] == 0 || w[2] == 0 || w[3] == 0 ||
+		    w[4] == 0 || w[5] == 0) {
+			printf("pvgpuhost: dispatch %#x: an empty size (%llu %llu "
+			    "%llu, %llu %llu %llu): skipped\n", op,
+			    (unsigned long long)w[0], (unsigned long long)w[1],
+			    (unsigned long long)w[2], (unsigned long long)w[3],
+			    (unsigned long long)w[4], (unsigned long long)w[5]);
+			break;
+		}
+		if (op == 0xc8)
+			[cenc dispatchThreadgroups:MTLSizeMake(w[0], w[1], w[2])
+			    threadsPerThreadgroup:MTLSizeMake(w[3], w[4], w[5])];
+		else
+			[cenc dispatchThreads:MTLSizeMake(w[0], w[1], w[2])
+			    threadsPerThreadgroup:MTLSizeMake(w[3], w[4], w[5])];
+		ndispatches++;
+		break;
+	}
+	default:
+		note_op(op, "(compute) not replayed yet");
+		break;
+	}
+}
+
+/*
+ * 0x1c2, PGSerializerInfoCommandEncoder computePipelineStateInfo:info:
+ * {u32 compute pipeline ref, u32 buffer ref, u64 offset}: the host writes
+ * the pipeline's sizes at buffer + offset, 28 bytes {u64
+ * maxTotalThreadsPerThreadgroup, u64 threadExecutionWidth, u64
+ * staticThreadgroupMemoryLength, u32 0}; the guest's completion handler
+ * copies them into the pipeline (-[AppleParavirtComputePipelineState
+ * getComputePipelineStateInfo:] commits and waits).  Unanswered, they were
+ * whatever the buffer held -- threadExecutionWidth 0 -- and VideoToolbox
+ * sized every dispatch from them: (0,0,1) threadgroups of (0,0,1).
+ */
+static void
+compute_pipeline_info(const uint8_t *p, uint32_t len)
+{
+	id<MTLComputePipelineState> ps;
+	PVBuffer *b;
+	uint64_t off, info[3];
+	uint32_t zero = 0;
+
+	if (len < 16)
+		return;
+	ps = lookup(cpipelines, rgid, *(const uint32_t *)p);
+	b = lookup(buffers, rgid, *(const uint32_t *)(p + 4));
+	off = *(const uint64_t *)(p + 8);
+	if (ps == nil || b == nil || off + 28 > b.length) {
+		printf("pvgpuhost: compute pipeline info: pipeline %#x %s, "
+		    "buffer %#x %s (+%#llx)\n", *(const uint32_t *)p,
+		    ps ? "known" : "unknown", *(const uint32_t *)(p + 4),
+		    b ? "known" : "unknown", (unsigned long long)off);
+		return;
+	}
+	info[0] = ps.maxTotalThreadsPerThreadgroup;
+	info[1] = ps.threadExecutionWidth;
+	info[2] = ps.staticThreadgroupMemoryLength;
+	memcpy(b.bytes + off, info, sizeof(info));
+	memcpy(b.bytes + off + 24, &zero, 4);
+	if (b.copied)
+		memcpy((uint8_t *)b.buffer.contents + off, b.bytes + off, 28);
+	if (trace)
+		printf("pvgpuhost:   compute pipeline %#x: %llu threads, width "
+		    "%llu, %llu bytes threadgroup memory\n",
+		    *(const uint32_t *)p, (unsigned long long)info[0],
+		    (unsigned long long)info[1], (unsigned long long)info[2]);
+}
+
 /* One command; false when the stream can't be followed further. */
 static bool
 replay_op(uint32_t op, const uint8_t *p, uint32_t len)
@@ -1081,9 +1318,10 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 
 	if (trace) {
 		printf("pvgpuhost:   op %#x (%u):", op, len);
-		for (uint32_t i = 0; i < len / 4 && i < 8; i++)
+		for (uint32_t i = 0; i < len / 4 && i < 12; i++)
 			printf(" %x", ((const uint32_t *)p)[i]);
-		printf("%s\n", renc == nil && op != PG_RENDER_PASS ?
+		printf("%s\n", op >= 0xc8 && op <= 0xe6 ? "" :
+		    renc == nil && op != PG_RENDER_PASS ?
 		    " (no encoder)" : op == PG_PIPELINE && len >= 4 &&
 		    lookup(pipelines, rgid, *(const uint32_t *)p) == nil ?
 		    " (no pipeline)" : "");
@@ -1094,6 +1332,14 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 	}
 	if (op >= 0x1e && op <= 0x24)		/* render pass extras */
 		return (true);
+	if (op >= 0xc8 && op <= 0xe6) {
+		replay_compute(op, p, len);
+		return (true);
+	}
+	if (op == 0x1c2) {			/* info: no encoder of its own */
+		compute_pipeline_info(p, len);
+		return (true);
+	}
 	if (renc == nil) {
 		note_op(op, "outside a render pass: skipped");
 		return (true);
@@ -1454,6 +1700,7 @@ replay(uint32_t gid, uint32_t kcid, uint64_t seq)
 #define	MSG_GID(r)	(*(const uint32_t *)((r) + 8))
 #define	MSG_KIND(r)	(*(const uint32_t *)((r) + 16))
 #define	MSG_A(r)	(*(const uint32_t *)((r) + 20))
+#define	MSG_NQ(r)	(*(const uint32_t *)((r) + 24))
 #define	MSG_PLEN(r)	(*(const uint32_t *)((r) + 28))
 #define	MSG_REF(r)	(MSG_PLEN(r) >= 4 ? *(const uint32_t *)((r) + \
 			    HOST_HEADER) : 0)
@@ -1494,6 +1741,19 @@ handle_message(const uint8_t *rec, bool early)
 		texture_object(gid, rec + HOST_HEADER, plen);
 	else if (kind == MSG_METHOD && a == DEV_CREATE_RESOURCE)
 		resource_made(gid, rec + HOST_HEADER, plen);
+	else if (kind == MSG_METHOD && a == 0x10a) {
+		if (trace)
+			hexdump("compute pipeline part", MSG_REF(rec),
+			    rec + HOST_HEADER, plen);
+		compute_pipeline(gid, rec + HOST_HEADER, plen);
+	}
+	/* a method whose caller waits for the answer (darwin_pvgpu.c
+	 * pvgpu_method_waits; nq 1): answered now, after its handler */
+	if (kind == MSG_METHOD && MSG_NQ(rec) == 1) {
+		in[0] = MSG_SEQ(rec);
+		in[1] = 0;
+		(void)host_call(HOST_COMPLETE, in, 2, NULL, 0, NULL, NULL);
+	}
 	else if (kind == MSG_SUBMIT) {
 		nsubmits++;
 		look_ahead(gid);
@@ -1590,6 +1850,7 @@ main(int argc, char **argv)
 	functions = [NSMutableDictionary dictionary];
 	ahead = [NSMutableArray array];
 	pipelines = [NSMutableDictionary dictionary];
+	cpipelines = [NSMutableDictionary dictionary];
 	textures = [NSMutableDictionary dictionary];
 	resmaps = [NSMutableDictionary dictionary];
 	buffers = [NSMutableDictionary dictionary];
@@ -1639,9 +1900,11 @@ main(int argc, char **argv)
 	printf("pvgpuhost: %u metallibs loaded (%u failed), %u functions, "
 	    "%u render pipelines (%u failed), %u textures (%u failed), %u "
 	    "buffers, %u samplers; %u submissions: %u replayed (%u failed), "
-	    "%u draws; copied (not on guest memory): %u textures, %u buffers\n",
+	    "%u draws, %u dispatches; copied (not on guest memory): %u "
+	    "textures, %u buffers\n",
 	    nlibs, nlibfail, nfuncs, npipes, npipefail, ntextures, ntexfail,
 	    nbuffers, nsamplers, nsubmits, nreplayed, nreplayfail, ndraws,
+	    ndispatches,
 	    ntexcopied, nbufcopied);
 	if (nreplayed + nreplayfail != 0)
 		printf("pvgpuhost: per submission (%s): encode %.3f ms, until "
