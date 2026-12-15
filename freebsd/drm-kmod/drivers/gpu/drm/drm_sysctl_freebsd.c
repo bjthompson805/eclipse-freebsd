@@ -146,10 +146,9 @@ drm_sysctl_init(struct drm_device *dev)
 
 /*
  * drm.ko's own settings, once (they were added to each device's context: the
- * first device owned them, and they went when it did).
+ * first device owned them, and they went when it did). hw.dri.debug is the
+ * drm module's "debug" parameter already (moduleparam.h puts them in hw.dri).
  */
-SYSCTL_LONG(_hw_dri, OID_AUTO, debug, CTLFLAG_RW, &__drm_debug, 0,
-    "Enable debugging output");
 SYSCTL_INT(_hw_dri, OID_AUTO, vblank_offdelay, CTLFLAG_RW,
     &drm_vblank_offdelay, 0, "");
 SYSCTL_UINT(_hw_dri, OID_AUTO, timestamp_precision, CTLFLAG_RW,
