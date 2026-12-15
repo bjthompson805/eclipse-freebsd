@@ -82,6 +82,23 @@ agx_metal_compile(void *memctx, const void *bitcode, size_t size,
     * (hk_lower_nir) */
    if (stage == MESA_SHADER_FRAGMENT)
       NIR_PASS(_, nir, nir_lower_wpos_center);
+   /* [[point_coord]]: air_to_nir's load_point_coord, which the backend has
+    * no instruction for, becomes the VARYING_SLOT_PNTC input, as
+    * hk_shader.c does with nir_lower_sysvals_to_varyings; the draw binds
+    * that slot to the hardware's point-coordinate coefficient source
+    * (metal_draw.c).  Not perspective: the rasterizer makes the sprite UV in
+    * screen space, and a perspective PNTC binding needs RHW written.
+    * WindowServer's CoreAnimation pipelines (A2Xghc) use it. */
+   if (stage == MESA_SHADER_FRAGMENT) {
+      static const struct nir_lower_sysvals_to_varyings_options pntc = {
+         .point_coord = true,
+      };
+      if (nir_lower_sysvals_to_varyings(nir, &pntc)) {
+         nir_foreach_shader_in_variable(var, nir)
+            if (var->data.location == VARYING_SLOT_PNTC)
+               var->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
+      }
+   }
    /* Texture lowering as Honeykrisp does for M5 (hk_shader.c): the early
     * pass before the bindings, the descriptor-generation pass after. */
    NIR_PASS(_, nir, agx_nir_lower_g17p_texture_early,
