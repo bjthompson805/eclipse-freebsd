@@ -40,7 +40,10 @@ extern kern_return_t host_get_io_master(host_t, mach_port_t *);
 #define	MSG_METHOD	2
 #define	HOST_HEADER	32
 
-/* the driver's object methods */
+#define	HOST_SELECT_SURFACE 4
+
+/* IOGPU's resource create, and the driver's object methods */
+#define	DEV_CREATE_RESOURCE 9
 #define	OBJ_STATE	0x101
 #define	OBJ_FUNCTION	0x104
 
@@ -399,6 +402,126 @@ state_object(uint32_t gid, const uint8_t *p, uint32_t len)
 	npipes++;
 }
 
+/*
+ * The driver's packed texture descriptor (-[PGSerializer
+ * serializeTextureDescriptor:textureDescriptor:], 32 bytes): u32 {bits
+ * 0-3 textureType, 4-6 flags, 8-15 usage, 16-31 pixelFormat}, u32 width,
+ * height, depth, u16 mipmapLevelCount, sampleCount, arrayLength, resource
+ * options (storage mode in bits 4-7), u64 (not known yet).
+ */
+static MTLTextureDescriptor *
+texture_descriptor(const uint8_t *p)
+{
+	MTLTextureDescriptor *td = [MTLTextureDescriptor new];
+	uint32_t w0 = *(const uint32_t *)p;
+
+	td.textureType = w0 & 0xf;
+	td.usage = (w0 >> 8) & 0xff;
+	td.pixelFormat = w0 >> 16;
+	td.width = *(const uint32_t *)(p + 4);
+	td.height = *(const uint32_t *)(p + 8);
+	td.depth = *(const uint32_t *)(p + 12);
+	td.mipmapLevelCount = *(const uint16_t *)(p + 16);
+	td.sampleCount = *(const uint16_t *)(p + 18);
+	td.arrayLength = *(const uint16_t *)(p + 20);
+	return (td);
+}
+
+/*
+ * A texture on a guest IOSurface.  Indium can't make a buffer on our
+ * mapping of the surface (newBufferWithBytesNoCopy isn't implemented),
+ * so the texture is the host's own, copied from the surface before a
+ * command buffer that uses it and back after.
+ */
+@interface PVSurfaceTexture : NSObject
+@property (strong) id<MTLTexture> texture;
+@property uint32_t surface;
+@property uint8_t *bytes;		/* our mapping of the surface */
+@property uint64_t bytesPerRow;
+@end
+
+@implementation PVSurfaceTexture
+- (void)upload
+{
+	[self.texture replaceRegion:MTLRegionMake2D(0, 0, self.texture.width,
+	    self.texture.height) mipmapLevel:0 withBytes:self.bytes
+	    bytesPerRow:self.bytesPerRow];
+}
+
+- (void)download
+{
+	[self.texture getBytes:self.bytes bytesPerRow:self.bytesPerRow
+	    fromRegion:MTLRegionMake2D(0, 0, self.texture.width,
+	    self.texture.height) mipmapLevel:0];
+}
+@end
+
+static NSMutableDictionary *textures;	/* (guest, ref): PVSurfaceTexture */
+static unsigned ntextures, ntexfail;
+
+/*
+ * Method 9, a resource made: {u32 its ID, u32 type, u64 GPU address},
+ * then IOGPU's arguments (0x70 bytes; a texture on an IOSurface, type
+ * 0x82, has the surface's ID at 0x38) and the driver's operation: for an
+ * IOSurface texture {u32 0xc, u32 0x30, u32 texture ref, the texture
+ * descriptor (32), u16 plane, u16 rotation}.
+ */
+#define	RES_IOSURFACE		0x82
+#define	RES_ARGS		0x70
+#define	RES_ARG_SURFACE		0x38
+#define	OP_IOSURFACE_TEXTURE	0xc
+
+static void
+resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
+{
+	const uint8_t *in = p + 16, *op;
+	uint64_t sin[1], sout[5];
+	uint32_t n = 5, ref, sid, type;
+	mach_vm_address_t addr = 0;
+	mach_vm_size_t msize = 0;
+	MTLTextureDescriptor *td;
+	PVSurfaceTexture *st;
+	id<MTLTexture> tex;
+
+	if (len < 16 + RES_ARGS + 12)
+		return;
+	type = *(const uint32_t *)(p + 4);
+	op = in + RES_ARGS;
+	if (type != RES_IOSURFACE ||
+	    *(const uint32_t *)op != OP_IOSURFACE_TEXTURE ||
+	    len < 16 + RES_ARGS + 0x30)
+		return;
+	ref = *(const uint32_t *)(op + 8);
+	sid = *(const uint32_t *)(in + RES_ARG_SURFACE);
+	td = texture_descriptor(op + 12);
+	sin[0] = sid;
+	if (host_call(HOST_SELECT_SURFACE, sin, 1, sout, n, NULL, NULL) !=
+	    KERN_SUCCESS || io_connect_map_memory_into_task(host, 0,
+	    mach_task_self(), &addr, &msize, 1) != KERN_SUCCESS) {
+		fprintf(stderr, "pvgpuhost: texture %#x: surface %u not "
+		    "mapped\n", ref, sid);
+		ntexfail++;
+		return;
+	}
+	/* the mapping stays: the texture is copied to and from it */
+	td.storageMode = MTLStorageModeShared;
+	tex = [device newTextureWithDescriptor:td];
+	printf("pvgpuhost: texture %#x %s: surface %u, %llux%llu, format "
+	    "%lu, %llu bytes per row\n", ref, tex != nil ? "made" : "NOT made",
+	    sid, sout[1], sout[2], (unsigned long)td.pixelFormat, sout[3]);
+	if (tex == nil || sout[3] * td.height > msize) {
+		ntexfail++;
+		return;
+	}
+	st = [PVSurfaceTexture new];
+	st.texture = tex;
+	st.surface = sid;
+	st.bytes = (uint8_t *)addr;
+	st.bytesPerRow = sout[3];
+	textures[@[@(gid), @(ref)]] = st;
+	ntextures++;
+}
+
 /* 0x104: a function variant's metallib, loaded and its functions made */
 static void
 function_variant(uint32_t gid, const uint8_t *p, uint32_t len)
@@ -470,6 +593,7 @@ main(int argc, char **argv)
 	}
 	functions = [NSMutableDictionary dictionary];
 	pipelines = [NSMutableDictionary dictionary];
+	textures = [NSMutableDictionary dictionary];
 	host_get_io_master(mach_host_self(), &main_port);
 	io_service_get_matching_service_bin(main_port, m,
 	    match1(m, "IOProviderClass", "AppleParavirtGPUHost"), &svc);
@@ -503,6 +627,8 @@ main(int argc, char **argv)
 			function_variant(gid, rec + HOST_HEADER, plen);
 		else if (kind == MSG_METHOD && a == OBJ_STATE)
 			state_object(gid, rec + HOST_HEADER, plen);
+		else if (kind == MSG_METHOD && a == DEV_CREATE_RESOURCE)
+			resource_made(gid, rec + HOST_HEADER, plen);
 		else if (kind == MSG_SUBMIT) {
 			nsubmits++;
 			in[0] = *(uint64_t *)rec;
@@ -513,8 +639,9 @@ main(int argc, char **argv)
 		}
 	}
 	printf("pvgpuhost: %u metallibs loaded (%u failed), %u functions, "
-	    "%u render pipelines (%u failed), %u submissions completed\n",
-	    nlibs, nlibfail, nfuncs, npipes, npipefail, nsubmits);
+	    "%u render pipelines (%u failed), %u surface textures (%u "
+	    "failed), %u submissions completed\n", nlibs, nlibfail, nfuncs,
+	    npipes, npipefail, ntextures, ntexfail, nsubmits);
 	io_service_close(host);
 	}
 	return (0);
