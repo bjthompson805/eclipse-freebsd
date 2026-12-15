@@ -1,7 +1,7 @@
 # The boot chain
 
 ```
-iBoot ─► m1n1 ─► U-Boot ─► loader.efi ─► kernel (zroot/ROOT/default)
+iBoot ─► m1n1 ─► U-Boot ─► loader.efi ─► kernel (zroot's boot environment)
          │       │         │
          │       │         └ reads loader.conf, kernel and modules from ZFS
          │       └ finds the FreeBSD partition, starts loader.efi from a RAM disk
@@ -76,7 +76,7 @@ FreeBSD's `apple_wdog` takes it over.
 Its boot command (`boot/boot-zroot.cmd`, stored in the DT's `/config`):
 
 1. `nvme scan` and check that partition 3 has a GPT entry;
-2. set `bootargs` to `rootdev=zfs:zroot/ROOT/default:`;
+2. set `bootargs` to `rootdev=zfs:zroot:` (the pool, not a dataset);
 3. map the RAM disk m1n1 passed (`/chosen/linux,initrd-*`) as a block device
    with `blkmap`, load `EFI/BOOT/BOOTAA64.EFI` from it and `bootefi` it;
 4. if the SSD is not there, print a message and let the watchdog reset the
@@ -93,6 +93,16 @@ takes `rootdev` from its EFI load options (U-Boot's `bootargs`) and reads
 everything else from the pool: `/boot/loader.conf`, the kernel, the
 modules, the DT overlays and `/boot/firmware`. The loader settings the M5
 needs are in `system/loader.conf`.
+
+`loader.efi` is built from this tree (`freebsd/src/stand`), not taken from
+the base system: the stock loader, given a `rootdev`, uses it as is and
+skips what it does for a pool it finds by itself. This one treats a ZFS
+`rootdev` like a found pool. `zfs:zroot:` boots the pool's `bootfs`, so
+`bectl activate`, and `bectl activate -t` for one boot, choose the boot
+environment, and the menu lists the boot environments (option 8). For the
+same reason `loader.conf` sets no `vfs.root.mountfrom`: the loader mounts
+the boot environment it booted, and a fixed value would mount
+`zroot/ROOT/default` under another boot environment's kernel.
 
 ## The kernel
 

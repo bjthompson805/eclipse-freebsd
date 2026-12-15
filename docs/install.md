@@ -176,8 +176,12 @@ The boot object that replaces the plain m1n1 carries everything up to
 FreeBSD's loader, which then reads the kernel and modules from `zroot`:
 
 ```sh
-LOADER_EFI=obj/hv/root/boot/loader.efi sh boot/mkimage.sh   # → obj/boot/eclipse-boot.bin
+sh boot/mkimage.sh   # → obj/boot/eclipse-boot.bin
 ```
+
+Its `loader.efi` must be built from this tree (see
+[boot.md](boot.md#the-freebsd-loader)): on the Mac, `mkimage.sh` builds it;
+on a cross host it takes `obj/world/boot/loader.efi` from `world.sh`.
 
 See [boot.md](boot.md) for what is inside and why.
 

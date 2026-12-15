@@ -55,8 +55,10 @@ hostname="eclipse"
 zfs_enable="YES"
 EOF
 # Root on ZFS; zroot-config.sh (the first package batch) adds the M5 loader
-# settings from system/loader.conf.
-printf 'zfs_load="YES"\nvfs.root.mountfrom="zfs:zroot/ROOT/default"\n' > "$cstage/boot/loader.conf"
+# settings from system/loader.conf. No vfs.root.mountfrom: the loader takes
+# the root from the boot environment it booted, and a fixed one would mount
+# zroot/ROOT/default under any other boot environment's kernel.
+printf 'zfs_load="YES"\n' > "$cstage/boot/loader.conf"
 tar -cf "$install/config.tar" --uid 0 --gid 0 -C "$cstage" etc boot
 # The staged CTS (tests/gpu/cts/build.sh), unpacked into zroot/cts after the
 # system is verified.

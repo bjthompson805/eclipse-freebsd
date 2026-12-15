@@ -13,12 +13,15 @@
 #   U-Boot  the normal build, which feeds the watchdog until apple_wdog
 #
 # U-Boot checks that nvme 0:3 has a GPT entry, then starts loader.efi with
-# rootdev=zfs:zroot/ROOT/default:, so the loader, kernel and modules all come
-# from the ZFS pool and kernel updates need no new boot object.
+# rootdev=zfs:zroot:, so the loader, kernel and modules all come from the
+# pool's boot environment (its bootfs, as bectl activate sets it) and kernel
+# updates need no new boot object.
 #
 # Usage: mkimage.sh [output]   (default $OBJ/boot/eclipse-boot.bin)
-# LOADER_EFI: the arm64 loader.efi (default /boot/loader.efi on an arm64
-# host, else $DL/loader.efi, e.g. extracted from FreeBSD's arm64 base.txz).
+# LOADER_EFI: the arm64 loader.efi (default: built here from $SRC/stand on
+# an arm64 host, else world.sh's $OBJ/world/boot/loader.efi). It must be
+# this tree's loader: a stock one takes rootdev=zfs:zroot: as the pool's top
+# dataset, which holds no /boot.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 . "$ROOT/tools/env.sh"
@@ -26,8 +29,14 @@ OUT=${1:-$OBJ/boot/eclipse-boot.bin}
 B=$OBJ/boot
 mkdir -p "$B"
 
-if [ -z "${LOADER_EFI:-}" ]; then
-	if [ "$(uname -p)" = aarch64 ]; then LOADER_EFI=/boot/loader.efi; else LOADER_EFI=$DL/loader.efi; fi
+if [ -z "${LOADER_EFI:-}" ] && [ "$(uname -p)" != aarch64 ]; then
+	LOADER_EFI=$OBJ/world/boot/loader.efi
+elif [ -z "${LOADER_EFI:-}" ]; then
+	echo "building the loader from $SRC/stand (log: $B/stand.log)"
+	(cd "$SRC/stand" && env MAKEOBJDIRPREFIX="$B/stand" \
+	    make -j"$(sysctl -n hw.ncpu)" WITHOUT_DEBUG_FILES=1 obj all) > "$B/stand.log" 2>&1 ||
+	    { tail -20 "$B/stand.log" >&2; exit 1; }
+	LOADER_EFI=$(cd "$SRC/stand/efi/loader_lua" && env MAKEOBJDIRPREFIX="$B/stand" make -V .OBJDIR)/loader_lua.efi
 fi
 [ -f "$LOADER_EFI" ] || { echo "no arm64 loader.efi at $LOADER_EFI (set LOADER_EFI)" >&2; exit 1; }
 
