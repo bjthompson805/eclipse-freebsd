@@ -924,7 +924,7 @@ darwin_fill_kinfo_proc(struct proc *p, struct darwin_kinfo_proc *kp)
 		kp->p_stat = D_SSTOP;
 	else
 		kp->p_stat = D_SRUN;
-	kp->p_pid = p->p_pid;
+	kp->p_pid = darwin_apple_pid(p);	/* the Apple root's launchd: 1 */
 	if (p->p_flag & P_TRACED)
 		kp->p_oppid = p->p_oppid;
 
@@ -951,8 +951,9 @@ darwin_fill_kinfo_proc(struct proc *p, struct darwin_kinfo_proc *kp)
 			SESS_UNLOCK(sp);
 		}
 	}
-	if (p->p_pptr != NULL)
-		kp->e_ppid = p->p_pptr->p_pid;
+	/* as proc_info's pbi_ppid: process 1 has none */
+	if (p->p_pptr != NULL && kp->p_pid != 1)
+		kp->e_ppid = darwin_apple_pid(p->p_pptr);
 	if (cr != NULL) {
 		kp->p_ruid = cr->cr_ruid;
 		kp->p_svuid = cr->cr_svuid;
@@ -995,6 +996,12 @@ darwin_sysctl_proc_pid(struct thread *td, int pid, void *oldp,
 	    (error = copyin(oldlenp, &oldlen, sizeof(oldlen))) != 0)
 		return (error);
 	kp = malloc(sizeof(*kp), M_TEMP, M_WAITOK);
+	/*
+	 * The Apple root's process 1 is its launchd (darwin_apple.c), as for
+	 * proc_info: PowerLog runs only when its parent's name (this, for
+	 * getppid()) starts with "launchd".
+	 */
+	pid = darwin_apple_pid_in(td, pid);
 	sx_slock(&proctree_lock);
 	if ((p = pfind_any(pid)) != NULL) {
 		if (p_cansee(td, p) == 0 && p->p_state != PRS_NEW) {

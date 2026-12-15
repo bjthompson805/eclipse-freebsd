@@ -960,6 +960,16 @@ darwin_csops_audittoken(struct thread *td, void *argp)
  * form, consumed with a new handle, released; nothing is enforced, as for
  * profiles.  nsurlsessiond exits when it can't issue one for its client.
  *
+ * Call 12 is sandbox_passthrough_access(fd, oflags): arg points at { fd;
+ * open flags }.  cfprefsd asks it of the parent directory before it writes
+ * a preferences file for a client (CoreFoundation, oflags O_RDWR |
+ * O_NOFOLLOW), and calls the path "not accessible" when it fails: with
+ * ENOPOLICY no daemon's preferences were ever saved (PowerLog's Mode among
+ * them, so PerfPowerServices never ran and every synchronous PowerLog call
+ * waited forever).  Answered as call 2: allowed, but writing to a SIP file.
+ * Call 4 (sandbox_container_path_for_audit_token) stays ENOPOLICY: no
+ * process here has a container.
+ *
  * Calls 261 and 264 are rootless_mkdir_nounlink()'s ("rootless_mkdir_
  * protected"): 261 protects a new directory, 264 checks it is protected;
  * arg points at { descriptor; storage class name or ""; }.  dirhelper makes
@@ -1005,6 +1015,8 @@ darwin_csops_audittoken(struct thread *td, void *argp)
 #define	SANDBOX_EXT_ISSUE		5
 #define	SANDBOX_EXT_CONSUME		6
 #define	SANDBOX_EXT_RELEASE		7
+#define	SANDBOX_PASSTHROUGH_ACCESS	12
+#define	D_O_ACCMODE			0x3	/* Darwin's O_RDONLY/O_WRONLY/O_RDWR */
 #define	SANDBOX_BUILTIN_QUERY		22
 #define	SANDBOX_ROOTLESS_PROTECT_DIR	261
 #define	SANDBOX_ROOTLESS_CHECK_DIR	264
@@ -1097,6 +1109,30 @@ darwin_sandbox_check(struct thread *td, void *uarg)
 	    (a[3] == SANDBOX_FILTER_VNODE || a[3] == SANDBOX_FILTER_PATH))
 		denied = darwin_sip_protected(td, a[4]);
 	return (copyout(&denied, (void *)(uintptr_t)a[0], sizeof(denied)));
+}
+
+/*
+ * __mac_syscall("Sandbox", 12, arg): sandbox_passthrough_access(fd, oflags)
+ * (see above).
+ */
+static int
+darwin_sandbox_passthrough(struct thread *td, void *uarg)
+{
+	struct file *fp;
+	uint64_t a[2];
+	int error, fd;
+
+	if ((error = copyin(uarg, a, sizeof(a))) != 0)
+		return (error);
+	fd = (int)a[0];
+	if (fd < 0)
+		return (EBADF);
+	if ((error = getvnode(td, fd, &cap_no_rights, &fp)) != 0)
+		return (error);
+	fdrop(fp, td);
+	if ((a[1] & D_O_ACCMODE) != 0 && darwin_sip_protected(td, fd))
+		return (EPERM);
+	return (0);
 }
 
 /* __mac_syscall("Sandbox", 0, arg): see above. */
@@ -1403,6 +1439,8 @@ darwin_mac_syscall(struct thread *td, void *argp)
 		return (darwin_sandbox_ext_consume(td, (void *)a[2]));
 	if (strcmp(policy, "Sandbox") == 0 && call == SANDBOX_EXT_RELEASE)
 		return (0);
+	if (strcmp(policy, "Sandbox") == 0 && call == SANDBOX_PASSTHROUGH_ACCESS)
+		return (darwin_sandbox_passthrough(td, (void *)a[2]));
 	if (strcmp(policy, "Sandbox") == 0 && (call ==
 	    SANDBOX_ROOTLESS_PROTECT_DIR || call == SANDBOX_ROOTLESS_CHECK_DIR))
 		return (darwin_rootless_dir(td, (void *)a[2]));

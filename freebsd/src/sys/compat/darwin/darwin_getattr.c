@@ -61,6 +61,7 @@
 #include <sys/extattr.h>
 #include <sys/fcntl.h>
 #include <sys/file.h>
+#include <sys/jail.h>
 #include <sys/malloc.h>
 #include <sys/mount.h>
 #include <sys/namei.h>
@@ -1149,6 +1150,16 @@ gi_build(struct thread *td, struct vnode *vp, struct ginfo *gi,
 		error = VFS_ROOT(gi->mp, LK_SHARED, &rvp);
 		if (error == 0) {
 			error = VFS_STATFS(gi->mp, gi->sf);
+			/*
+			 * As kern_statfs: a jailed caller (the Apple root)
+			 * sees mount points below its root, not the host's
+			 * (cfprefsd made its temporary files in
+			 * /compat/apple/private/.TemporaryItems, which isn't
+			 * there inside the jail, and saved no preferences).
+			 */
+			if (error == 0)
+				prison_enforce_statfs(td->td_ucred, gi->mp,
+				    gi->sf);
 			if (error != 0) {
 				vput(rvp);
 				rvp = NULL;
