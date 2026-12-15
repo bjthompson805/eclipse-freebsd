@@ -469,7 +469,8 @@ val_is_pointerish(const struct air_val *v)
 static bool
 same_ptr(const struct air_ptr *a, const struct air_ptr *b)
 {
-   if (a->class != b->class || a->binding != b->binding || a->is_image != b->is_image)
+   if (a->class != b->class || a->binding != b->binding || a->is_image != b->is_image ||
+       a->is_null != b->is_null)
       return false;
    if (a->offset == b->offset)
       return true;
@@ -4352,6 +4353,9 @@ translate_buffer_ptr_cmp(struct air_ctx *c, const struct air_inst *in, bool *don
    bool bbuf = b->ptr.class == AIR_PTR_SSBO || b->ptr.class == AIR_PTR_UBO;
    if (!abuf || !bbuf)
       return true;
+   if (a->ptr.is_null || b->ptr.is_null)
+      return air_error(c, "instruction: two pointers compared, one of them null on some "
+                          "path (a phi with a null operand)");
    nir_def *aoff = a->ptr.offset ? nir_u2u64(&c->b, a->ptr.offset) : nir_imm_int64(&c->b, 0);
    nir_def *boff = b->ptr.offset ? nir_u2u64(&c->b, b->ptr.offset) : nir_imm_int64(&c->b, 0);
    nir_def *eq;
@@ -4384,8 +4388,11 @@ translate_pointer_null_cmp(struct air_ctx *c, const struct air_inst *in, bool *d
       return true;
    struct air_val *buf = a->ptr.class == AIR_PTR_NONE ? b : a;
    struct air_val *nul = a->ptr.class == AIR_PTR_NONE ? a : b;
-   if (nul->ptr.class != AIR_PTR_NONE ||
-       (buf->ptr.class != AIR_PTR_SSBO && buf->ptr.class != AIR_PTR_UBO))
+   if (nul->ptr.class != AIR_PTR_NONE || buf->ptr.class == AIR_PTR_NONE)
+      return true;
+   /* a pointer that a phi made null on some path (air_ptr.is_null) is null on
+    * that path, whatever it points into on the others */
+   if (!buf->ptr.is_null && buf->ptr.class != AIR_PTR_SSBO && buf->ptr.class != AIR_PTR_UBO)
       return true;
    nir_def *is_null;
    if (buf->ptr.class == AIR_PTR_SSBO)
@@ -4393,6 +4400,8 @@ translate_pointer_null_cmp(struct air_ctx *c, const struct air_inst *in, bool *d
                                                      nir_imm_int(&c->b, buf->ptr.binding)), 0);
    else
       is_null = nir_imm_false(&c->b);
+   if (buf->ptr.is_null)
+      is_null = nir_ior(&c->b, is_null, buf->ptr.is_null);
    air_set(c, &in->base, air_val_ssa(c, in->sub == AIR_ICMP_EQ ? is_null : nir_inot(&c->b, is_null)));
    *done = true;
    return true;
@@ -5673,6 +5682,16 @@ ptr_offset_to_pass(struct air_val *v)
    return nir_src_is_const(nir_src_for_ssa(v->ptr.offset)) ? NULL : v->ptr.offset;
 }
 
+/* The NULL BIT of a pointer passed to a call (air_ptr.is_null), the same way:
+ * one more parameter, 1 bit, right after the offset's (if that is passed).
+ * SetupAssistantSupportUI's textFragment hands its glyph pointer, null outside
+ * the text grid, down to sdHello, which tests it against null itself. */
+static nir_def *
+ptr_null_to_pass(struct air_val *v)
+{
+   return v && v->kind == AIR_VAL_PTR ? v->ptr.is_null : NULL;
+}
+
 /* A SLOT PASSED TO A CALL, and the parameters it costs.
  *
  * A slot NUMBER means the same thing in a callee as in a caller -- air_ctx.slots
@@ -5815,6 +5834,13 @@ rebind_here(struct air_ctx *c, struct air_val *v, unsigned arg)
             return NULL;
       }
       return n;
+   }
+   if (v->kind == AIR_VAL_PTR && v->ptr.is_null) {
+      /* only a pointer that IS the argument passes its null bit (ptr_null_to_pass) */
+      air_error(c, "intrinsic: a call passing a pointer that is null on some path inside "
+                   "a struct as argument %u, whose null bit belongs to the caller's own "
+                   "function", arg);
+      return NULL;
    }
    if (v->kind != AIR_VAL_PTR || !v->ptr.offset)
       return v;
@@ -6047,8 +6073,8 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    unsigned nargparams = 0;
    for (unsigned i = 0; i < f->num_args; i++) {
       if (!is_param[i]) {
-         if (ptr_offset_to_pass(argv ? argv[i] : NULL)) {
-            nargparams++;
+         if (ptr_offset_to_pass(argv ? argv[i] : NULL) || ptr_null_to_pass(argv ? argv[i] : NULL)) {
+            nargparams += !!ptr_offset_to_pass(argv[i]) + !!ptr_null_to_pass(argv[i]);
             continue;
          }
          /* a slot's value leaves, which are the caller's defs: slot_arg_leaves */
@@ -6098,8 +6124,11 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    for (unsigned i = 0; i < f->num_args; i++) {
       if (!is_param[i]) {
          /* a bound pointer whose byte offset is a value: see ptr_offset_to_pass */
-         if (ptr_offset_to_pass(argv ? argv[i] : NULL)) {
-            fn->params[idx++] = (nir_parameter){ .num_components = 1, .bit_size = 32 };
+         if (ptr_offset_to_pass(argv ? argv[i] : NULL) || ptr_null_to_pass(argv ? argv[i] : NULL)) {
+            if (ptr_offset_to_pass(argv[i]))
+               fn->params[idx++] = (nir_parameter){ .num_components = 1, .bit_size = 32 };
+            if (ptr_null_to_pass(argv[i]))
+               fn->params[idx++] = (nir_parameter){ .num_components = 1, .bit_size = 1 };
             continue;
          }
          /* a slot's value leaves. Each parameter is declared from its own def's
@@ -6192,10 +6221,17 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    unsigned pidx = nret;
    for (unsigned i = 0; i < f->num_args && ok; i++) {
       if (!is_param[i]) {
-         if (ptr_offset_to_pass(argv[i])) {
-            /* the binding from the caller, the offset from a parameter */
+         if (ptr_offset_to_pass(argv[i]) || ptr_null_to_pass(argv[i])) {
+            /* the binding from the caller, the offset (if it is a value) and the
+             * null bit (if it has one) from parameters; a constant offset is
+             * rebuilt here as rebind_here does */
             struct air_ptr pp = argv[i]->ptr;
-            pp.offset = nir_load_param(&c->b, pidx++);
+            if (ptr_offset_to_pass(argv[i]))
+               pp.offset = nir_load_param(&c->b, pidx++);
+            else if (pp.offset)
+               pp.offset = nir_imm_int(&c->b, nir_src_as_uint(nir_src_for_ssa(pp.offset)));
+            if (ptr_null_to_pass(argv[i]))
+               pp.is_null = nir_load_param(&c->b, pidx++);
             air_set(c, &f->args[i], air_val_ptr(c, pp));
             continue;
          }
@@ -6436,9 +6472,12 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
           * parameter declares, because a gep of an i64 index can leave a wider
           * def behind and a call source must match its parameter exactly.
           */
-         nir_def *off = ptr_offset_to_pass(argv[i]);
-         if (off) {
-            call->params[idx++] = nir_src_for_ssa(nir_u2u32(&c->b, off));
+         nir_def *off = ptr_offset_to_pass(argv[i]), *nul = ptr_null_to_pass(argv[i]);
+         if (off || nul) {
+            if (off)
+               call->params[idx++] = nir_src_for_ssa(nir_u2u32(&c->b, off));
+            if (nul)
+               call->params[idx++] = nir_src_for_ssa(nul);
             continue;
          }
          /* a slot's value leaves, in the order translate_callee declared them
@@ -6704,8 +6743,10 @@ wrap_library_function(struct air_ctx *c, const struct air_md *out_md,
          /* no argument this wrapper supplies has a run-time offset -- they are
           * bindings and 16-byte slots -- but the parameter would exist if one
           * did, so the source is pushed here rather than left to the count
-          * check below to catch
+          * check below to catch; nor is any null on some path (ptr_null_to_pass)
           */
+         if (ptr_null_to_pass(argv[i]))
+            return air_error(c, "library: argument %u is a pointer null on some path", i);
          nir_def *off = ptr_offset_to_pass(argv[i]);
          if (off) {
             call->params[idx++] = nir_src_for_ssa(nir_u2u32(&c->b, off));
@@ -7045,6 +7086,9 @@ stitch_graph(struct air_ctx *c)
             /* as in the wrapper above: a bound pointer takes no parameter
              * unless its byte offset is a value (ptr_offset_to_pass)
              */
+            if (ptr_null_to_pass(argv[a]))
+               return air_error(c, "stitch: node %u argument %u is a pointer null on some "
+                                   "path", n, a);
             nir_def *off = ptr_offset_to_pass(argv[a]);
             if (off) {
                call->params[idx++] = nir_src_for_ssa(nir_u2u32(&c->b, off));
@@ -7144,6 +7188,37 @@ undef_operand(const struct air_value *v)
    return k == AIR_CONST_UNDEF || k == AIR_CONST_POISON;
 }
 
+/* A literal `null` operand: the phi's pointer is null over that edge.
+ * SetupAssistantSupportUI's textFragment looks a glyph up in a buffer only for
+ * a pixel inside the grid, `phi ptr addrspace(1) [ %54, %46 ], [ null, %9 ]`,
+ * and tests the phi against null before it reads through it. */
+static bool
+null_operand(const struct air_value *v)
+{
+   if (!v || v->kind != AIR_VALUE_CONSTANT)
+      return false;
+   return ((const struct air_constant *)v)->ckind == AIR_CONST_NULL;
+}
+
+/* A phi operand's value, or NULL when it has none yet: an operand over a loop
+ * edge, translated after the phi. A constant (a global's address, say) is
+ * built on first use and so is not in the table before it. */
+static struct air_val *
+phi_operand_val(struct air_ctx *c, const struct air_value *v)
+{
+   if (air_value_as_constant(v))
+      return air_get(c, v);
+   struct hash_entry *e = _mesa_hash_table_search(c->values, v);
+   return e ? e->data : NULL;
+}
+
+/* The registers of a pointer phi whose offset is carried: the offset, and
+ * whether it is null when an operand is (NULL when none is). phi_regs maps
+ * such a phi to one of these, as it maps an aggregate's to a struct agg_phi. */
+struct ptr_carry {
+   nir_def *off, *null;
+};
+
 /* A phi between pointers to DIFFERENT resources (TexCube_FaceColor: one of six
  * constant buffers by the cube face a switch picked): which of them, and at
  * what offset, are two registers each edge stores, and the phi is the choice
@@ -7176,11 +7251,13 @@ resolve_pointer_phi_places(struct air_ctx *c, const struct air_inst *in, const b
          continue;
       if (undef_operand(in->operands[k]))
          continue;
-      struct hash_entry *e = _mesa_hash_table_search(c->values, in->operands[k]);
-      if (!e)
+      if (null_operand(in->operands[k]))
+         return air_error(c, "instruction: a phi between pointers that name different "
+                             "places, one of them null");
+      const struct air_val *v = phi_operand_val(c, in->operands[k]);
+      if (!v && !c->error[0])
          return air_error(c, "instruction: a phi between pointers that name different "
                              "places, one of them over a loop edge");
-      const struct air_val *v = e->data;
       if (!v || v->kind != AIR_VAL_PTR)
          return air_error(c, "instruction: a phi between places one of which is not a pointer");
       const enum air_ptr_class cl = v->ptr.class;
@@ -7244,6 +7321,8 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
 {
    struct air_val *first = NULL;
    bool carried = false;   /* an operand over a loop edge, or offsets same_ptr cannot equate */
+   const struct air_value *null_op = NULL;   /* a literal `null` operand (null_operand) */
+   bool maybe_null = false;   /* an operand that is itself null on some path */
    for (unsigned k = 0; k < in->num_operands; k++) {
       if (!in->targets[k] || !live[in->targets[k]->index])
          continue;
@@ -7262,13 +7341,20 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
          continue;
       if (undef_operand(in->operands[k]))
          continue;
-      struct hash_entry *e = _mesa_hash_table_search(c->values, in->operands[k]);
-      if (!e) {
+      if (null_operand(in->operands[k])) {
+         null_op = in->operands[k];
+         continue;
+      }
+      struct air_val *v = phi_operand_val(c, in->operands[k]);
+      if (c->error[0])
+         return false;
+      if (!v) {
          carried = true;   /* over a loop edge: stored, and checked, when the edge is */
          continue;
       }
-      struct air_val *v = e->data;
-      if (!v || v->kind != AIR_VAL_PTR)
+      if (v->kind == AIR_VAL_PTR && v->ptr.is_null)
+         maybe_null = true;
+      if (v->kind != AIR_VAL_PTR)
          return air_error(c, "instruction: a phi of pointers one of whose operands is "
                              "%s", v && v->kind == AIR_VAL_PTR_SELECT
                                       ? "itself a pointer chosen at run time"
@@ -7285,9 +7371,13 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
       return air_error(c, "instruction: a phi of pointers whose operand comes in over "
                           "a loop edge, so which resource it is depends on the "
                           "iteration");   /* every live operand over a back edge: nothing to name the resource by */
+   if (!first && null_op) {
+      air_set(c, &in->base, air_get(c, null_op));   /* null on every path it is reached by */
+      return true;
+   }
    if (!first)
       return air_error(c, "instruction: a phi of pointers with no reachable operand");
-   if (!carried) {
+   if (!carried && !null_op && !maybe_null) {
       air_set(c, &in->base, first);
       return true;
    }
@@ -7299,13 +7389,24 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
    if (first->ptr.is_image || (cl != AIR_PTR_UBO && cl != AIR_PTR_SSBO && cl != AIR_PTR_SHARED &&
                                cl != AIR_PTR_SCRATCH && cl != AIR_PTR_CONSTANT_DATA))
       return air_error(c, "instruction: a phi of a pointer that is not into memory (class %u) "
-                          "and changes round a loop or is computed twice", (unsigned)cl);
+                          "and changes round a loop, is computed twice or is null on "
+                          "some path", (unsigned)cl);
    nir_builder entry = nir_builder_at(nir_before_impl(c->b.impl));
-   nir_def *reg = nir_decl_reg(&entry, 1, 32, 0);
-   _mesa_hash_table_insert(c->phi_regs, in, reg);
+   struct ptr_carry *pc = rzalloc(c->mem_ctx, struct ptr_carry);
+   pc->off = nir_decl_reg(&entry, 1, 32, 0);
+   /* null over an edge: one more register, true where it is. A loop edge's
+    * operand that turns out to be null on some path finds none and is refused
+    * when its store is made. */
+   if (null_op || maybe_null)
+      pc->null = nir_decl_reg(&entry, 1, 1, 0);
+   _mesa_hash_table_insert(c->phi_regs, in, pc);
    struct air_ptr p = first->ptr;
-   p.offset = nir_load_reg(&c->b, reg);
+   p.offset = nir_load_reg(&c->b, pc->off);
+   p.is_null = pc->null ? nir_load_reg(&c->b, pc->null) : NULL;
    air_set(c, &in->base, air_val_ptr(c, p));
+   if (null_op)
+      air_note(c, "a phi of a pointer that is null over some edge: a null bit is carried "
+                  "with its offset, and a comparison with null reads it");
    return true;
 }
 
@@ -7741,17 +7842,35 @@ translate_body(struct air_ctx *c)
             if (in->base.type->kind == AIR_TYPE_POINTER) {
                /* a carried pointer phi (resolve_pointer_phi): the operand's offset, once
                 * it is known to name the phi's resource -- over a loop edge this is the
-                * first time it is seen at all
+                * first time it is seen at all -- and whether it is null
                 */
+               const struct ptr_carry *pc = re->data;
+               if (null_operand(in->operands[k])) {
+                  nir_store_reg(&c->b, nir_imm_int(&c->b, 0), pc->off);
+                  nir_store_reg(&c->b, nir_imm_true(&c->b), pc->null);
+                  *(nir_cursor *)ce->data = c->b.cursor;
+                  continue;
+               }
                struct hash_entry *pe = _mesa_hash_table_search(c->values, &in->base);
-               struct hash_entry *oe = _mesa_hash_table_search(c->values, in->operands[k]);
-               const struct air_val *pv = pe ? pe->data : NULL, *ov = oe ? oe->data : NULL;
+               const struct air_val *pv = pe ? pe->data : NULL;
+               const struct air_val *ov = phi_operand_val(c, in->operands[k]);
+               if (c->error[0])
+                  return false;
                if (!pv || !ov || ov->kind != AIR_VAL_PTR || ov->ptr.class != pv->ptr.class ||
                    ov->ptr.binding != pv->ptr.binding || ov->ptr.is_image != pv->ptr.is_image)
                   return air_error(c, "instruction: a phi of pointers whose operand over "
                                       "an edge names another resource, so which one it is "
                                       "depends on the path taken");
+               if (ov->ptr.is_null && !pc->null)
+                  return air_error(c, "instruction: a phi of pointers whose operand over "
+                                      "a loop edge is null on some path");
                val = ov->ptr.offset ? nir_u2u32(&c->b, ov->ptr.offset) : nir_imm_int(&c->b, 0);
+               if (pc->null)
+                  nir_store_reg(&c->b, ov->ptr.is_null ? ov->ptr.is_null : nir_imm_false(&c->b),
+                                pc->null);
+               nir_store_reg(&c->b, val, pc->off);
+               *(nir_cursor *)ce->data = c->b.cursor;
+               continue;
             } else {
                val = air_get_ssa(c, in->operands[k]);
             }

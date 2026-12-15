@@ -878,6 +878,72 @@ source(id<MTLDevice> dev)
 	    err ? [err.localizedDescription substringToIndex: MIN(err.localizedDescription.length, 80)] : @"no error"]);
 }
 
+/* A pointer that is null on one path (SetupAssistantSupportUI's textFragment:
+ * a glyph pointer into a buffer, null outside the text grid, tested against
+ * null in the shader and in a function it calls): `phi ptr [ %gep, ], [ null, ]`.
+ * grid = { n, index[0..n-1], words... }; threads < n read words[index[id]],
+ * the rest have no pointer. out[id] = 2 * word + id inside, 1007 outside. */
+static void
+nullphi(id<MTLDevice> dev)
+{
+	NSString *src =
+	    @"#include <metal_stdlib>\n"
+	    "using namespace metal;\n"
+	    "__attribute__((noinline)) static uint look(device const uint *g, uint i)\n"
+	    "{ if (g == nullptr) return 7u; return *g + i; }\n"
+	    "kernel void nullphi(device const uint *grid [[buffer(0)]],\n"
+	    "    device uint *out [[buffer(1)]], uint id [[thread_position_in_grid]])\n"
+	    "{\n"
+	    "\tdevice const uint *p = nullptr;\n"
+	    "\tif (id < grid[0])\n"
+	    "\t\tp = grid + 1 + grid[0] + grid[1 + id];\n"
+	    "\tuint v = p == nullptr ? 1000u : *p;\n"
+	    "\tout[id] = v + look(p, id);\n"
+	    "}\n";
+	NSError *err = nil;
+	id<MTLLibrary> lib = [dev newLibraryWithSource: src options: nil error: &err];
+	expect(lib != nil, [NSString stringWithFormat: @"nullphi: newLibraryWithSource (%@)",
+	    err ? err.localizedDescription : @"no error"]);
+	if (!lib)
+		return;
+	id<MTLFunction> fn = [lib newFunctionWithName: @"nullphi"];
+	id<MTLComputePipelineState> pso = fn ? [dev newComputePipelineStateWithFunction: fn
+	    error: &err] : nil;
+	expect(pso != nil, [NSString stringWithFormat: @"nullphi: pipeline (%@)",
+	    err ? err.localizedDescription : @"no error"]);
+	if (!pso)
+		return;
+	enum { NT = 64, IN = 40 };   /* threads, threads inside the grid */
+	id<MTLBuffer> grid = [dev newBufferWithLength: 4 * (1 + 2 * IN) options: MTLResourceStorageModeShared];
+	id<MTLBuffer> out = [dev newBufferWithLength: 4 * NT options: MTLResourceStorageModeShared];
+	uint32_t *g = grid.contents;
+	g[0] = IN;
+	for (unsigned i = 0; i < IN; i++) {
+		g[1 + i] = (i * 7) % IN;              /* index */
+		g[1 + IN + i] = 100 + 3 * i;           /* word */
+	}
+	memset(out.contents, 0xab, 4 * NT);
+	id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+	id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+	[enc setComputePipelineState: pso];
+	[enc setBuffer: grid offset: 0 atIndex: 0];
+	[enc setBuffer: out offset: 0 atIndex: 1];
+	[enc dispatchThreads: MTLSizeMake(NT, 1, 1) threadsPerThreadgroup: MTLSizeMake(32, 1, 1)];
+	[enc endEncoding];
+	[cb commit];
+	[cb waitUntilCompleted];
+	const uint32_t *o = out.contents;
+	unsigned bad = 0, first = NT;
+	for (unsigned i = 0; i < NT; i++) {
+		uint32_t want = i < IN ? 2 * (100 + 3 * ((i * 7) % IN)) + i : 1007;
+		if (o[i] != want && bad++ == 0)
+			first = i;
+	}
+	expect(cb.status == MTLCommandBufferStatusCompleted && bad == 0, [NSString stringWithFormat:
+	    @"nullphi: a pointer null on one path, tested here and in a callee: %u of %u wrong%@",
+	    bad, (unsigned)NT, bad ? [NSString stringWithFormat: @" (first %u: %u)", first, o[first]] : @""]);
+}
+
 /* visibility results (occlusion queries; WoW passes a visibilityResultBuffer):
  * tri_vs covers the S x S target's texels x < y (2016, plus whichever of the
  * 64 on the diagonal the fill rule takes). Over a buffer of 0xab bytes:
@@ -1589,6 +1655,7 @@ main(int argc, char **argv)
 		run(dev, lib, @"cmul", k, 5, 11);
 		textures(dev, lib);
 		source(dev);
+		nullphi(dev);
 		textypes(dev);
 
 		id<MTLLibrary> tri = [dev newLibraryWithURL: [NSURL fileURLWithPath: triPath] error: &err];

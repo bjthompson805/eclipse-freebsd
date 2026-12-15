@@ -88,6 +88,13 @@ struct air_ptr {
    bool is_image;                    /* a texture the shader writes: an image, not a view */
    nir_def *offset;                  /* bytes, 32-bit; NULL means zero */
    const struct air_type *pointee;   /* for sizes, and for loads without a type */
+
+   /* 1-bit, true where the pointer is null: a phi with a literal `null`
+    * operand (air_to_nir.c, resolve_pointer_phi). NULL means never null.
+    * Only `icmp eq|ne ptr %p, null` reads it; a load through the pointer on
+    * the null path is undefined in Metal, and gets offset 0 of the buffer.
+    */
+   nir_def *is_null;
 };
 
 enum air_val_kind {
