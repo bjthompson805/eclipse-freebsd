@@ -1616,26 +1616,37 @@ pvgpu_host_select(struct pvgpu_host_conn *hc, struct iokit_call *c)
 	return (0);
 }
 
-/* Method 4: an IOSurface (scalar: its ID) to map; its shape out. */
+/*
+ * Method 4: an IOSurface to map (scalars: its ID and, optionally, a plane
+ * of a planar surface); out its size and the plane's shape: width,
+ * height, bytes per row, format and (a sixth output, if asked for) the
+ * plane's offset in the mapping (the whole surface is mapped).
+ */
 static int
 pvgpu_host_select_surface(struct pvgpu_host_conn *hc, struct iokit_call *c)
 {
 	vm_object_t obj;
 	vm_size_t size;
-	uint64_t shape[4];
+	uint64_t shape[5];
+	uint32_t plane;
 
 	if (c->scalar_in_cnt < 1 || c->scalar_out_cnt < 5)
 		return (0xe00002c2);
-	if (!darwin_iosurface_object((uint32_t)c->scalar_in[0], &obj, &size,
-	    shape))
+	plane = c->scalar_in_cnt >= 2 ? (uint32_t)c->scalar_in[1] : 0;
+	if (!darwin_iosurface_object((uint32_t)c->scalar_in[0], plane, &obj,
+	    &size, shape))
 		return (0xe00002f0);		/* kIOReturnNotFound */
 	if (hc->sel != NULL)
 		vm_object_deallocate(hc->sel);
 	hc->sel = obj;
 	hc->sel_size = size;
 	c->scalar_out[0] = size;
-	memcpy(&c->scalar_out[1], shape, sizeof(shape));
-	c->scalar_out_cnt = 5;
+	memcpy(&c->scalar_out[1], shape, 4 * sizeof(shape[0]));
+	if (c->scalar_out_cnt >= 6) {
+		c->scalar_out[5] = shape[4];
+		c->scalar_out_cnt = 6;
+	} else
+		c->scalar_out_cnt = 5;
 	c->struct_out_size = 0;
 	return (0);
 }

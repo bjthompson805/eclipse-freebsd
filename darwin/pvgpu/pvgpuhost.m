@@ -553,7 +553,8 @@ static unsigned ntexcopied, nbufcopied;
  */
 static id<MTLTexture>
 texture_made(uint32_t gid, uint32_t ref, MTLTextureDescriptor *td,
-    uint8_t *bytes, uint64_t size, uint64_t bpr, uint32_t surface)
+    uint8_t *bytes, uint64_t size, uint64_t offset, uint64_t bpr,
+    uint32_t surface)
 {
 	PVTexture *t = [PVTexture new];
 	id<MTLTexture> tex = nil;
@@ -569,7 +570,7 @@ texture_made(uint32_t gid, uint32_t ref, MTLTextureDescriptor *td,
 		if (td.height == 1 && td.depth == 1 && bpr % 16 != 0)
 			bpr = (bpr + 15) & ~(uint64_t)15;
 		if ((mem = guest_buffer(bytes, size)) != nil)
-			tex = [mem newTextureWithDescriptor:td offset:0
+			tex = [mem newTextureWithDescriptor:td offset:offset
 			    bytesPerRow:bpr];
 		if (tex == nil) {
 			printf("pvgpuhost: texture %#x (%lux%lu, format %lu, "
@@ -592,7 +593,7 @@ texture_made(uint32_t gid, uint32_t ref, MTLTextureDescriptor *td,
 	t.texture = tex;
 	t.memory = mem;
 	t.surface = surface;
-	t.bytes = bytes;
+	t.bytes = bytes != NULL ? bytes + offset : NULL;	/* the plane's */
 	t.bytesPerRow = bpr;
 	textures[@[@(gid), @(ref)]] = t;
 	ntextures++;
@@ -612,6 +613,8 @@ texture_made(uint32_t gid, uint32_t ref, MTLTextureDescriptor *td,
  *     ID at 0x38 of IOGPU's arguments): {u32 0xc, u32 0x30, u32 ref, the
  *     texture descriptor, u16 plane, u16 rotation}.
  */
+static bool trace;			/* PVGPU_TRACE (set in main) */
+
 #define	RES_IOSURFACE		0x82
 #define	RES_ARGS		0x70
 #define	RES_ARG_SURFACE		0x38
@@ -630,8 +633,8 @@ static void
 resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 {
 	const uint8_t *in = p + 16, *op = in + RES_ARGS;
-	uint64_t sin[1], sout[5], size, length;
-	uint32_t n = 5, ref, sid, kind, rid, prev;
+	uint64_t sin[2], sout[6], size, length;
+	uint32_t n = 6, ref, sid, plane, kind, rid, prev;
 	mach_vm_address_t addr = 0;
 	mach_vm_size_t msize = 0;
 	MTLTextureDescriptor *td;
@@ -682,7 +685,7 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 		if (td.storageMode != MTLStorageModePrivate)
 			mem = res_map(gid, kind == RES_TEXTURE ? rid : prev,
 			    &size);
-		if (texture_made(gid, ref, td, mem, size,
+		if (texture_made(gid, ref, td, mem, size, 0,
 		    *(const uint64_t *)(op + TEX_OP_BPR), 0) == nil)
 			fprintf(stderr, "pvgpuhost: texture %#x NOT made\n",
 			    ref);
@@ -697,23 +700,32 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 	    len < 16 + RES_ARGS + 0x30)
 		return;
 	ref = *(const uint32_t *)(op + 8);
+	/*
+	 * The surface and, after it, the plane (of a planar surface: the
+	 * CMPhoto tiles of a HEIC wallpaper are Y and CbCr planes; the op's
+	 * last word says the same)
+	 */
 	sid = *(const uint32_t *)(in + RES_ARG_SURFACE);
+	plane = *(const uint32_t *)(in + RES_ARG_SURFACE + 4);
 	td = texture_descriptor(op + 12);
 	sin[0] = sid;
-	if (host_call(HOST_SELECT_SURFACE, sin, 1, sout, n, NULL, NULL) !=
+	sin[1] = plane;
+	sout[5] = 0;
+	if (host_call(HOST_SELECT_SURFACE, sin, 2, sout, n, NULL, NULL) !=
 	    KERN_SUCCESS || io_connect_map_memory_into_task(host, 0,
 	    mach_task_self(), &addr, &msize, 1) != KERN_SUCCESS ||
-	    sout[3] * td.height > msize) {
-		fprintf(stderr, "pvgpuhost: texture %#x: surface %u not "
-		    "mapped\n", ref, sid);
+	    sout[5] + sout[3] * td.height > msize) {
+		fprintf(stderr, "pvgpuhost: texture %#x: surface %u plane %u "
+		    "not mapped\n", ref, sid, plane);
 		ntexfail++;
 		return;
 	}
 	/* the mapping stays: the texture is on it */
-	printf("pvgpuhost: texture %#x: surface %u, %llux%llu, format %lu\n",
-	    ref, sid, sout[1], sout[2], (unsigned long)td.pixelFormat);
-	if (texture_made(gid, ref, td, (uint8_t *)addr, msize, sout[3],
-	    sid) == nil)
+	printf("pvgpuhost: texture %#x: surface %u%s, %llux%llu, format %lu\n",
+	    ref, sid, plane != 0 ? " plane 1+" : "", sout[1], sout[2],
+	    (unsigned long)td.pixelFormat);
+	if (texture_made(gid, ref, td, (uint8_t *)addr, msize, sout[5],
+	    sout[3], sid) == nil)
 		fprintf(stderr, "pvgpuhost: texture %#x NOT made\n", ref);
 }
 
@@ -729,7 +741,8 @@ texture_object(uint32_t gid, const uint8_t *p, uint32_t len)
 	if (len < 16 + 32 || *(const uint32_t *)(p + 4) != 1)
 		return;
 	ref = *(const uint32_t *)p;
-	(void)texture_made(gid, ref, texture_descriptor(p + 16), NULL, 0, 0, 0);
+	(void)texture_made(gid, ref, texture_descriptor(p + 16), NULL, 0, 0, 0,
+	    0);
 }
 
 /*

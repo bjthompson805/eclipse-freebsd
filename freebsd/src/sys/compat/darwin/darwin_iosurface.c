@@ -863,21 +863,32 @@ darwin_iosurface_release(struct darwin_surface *s)
  * GPU's host, which draws into the surfaces the guest's textures are on.
  */
 bool
-darwin_iosurface_object(uint32_t id, struct vm_object **objp,
-    vm_size_t *sizep, uint64_t shape[4])
+darwin_iosurface_object(uint32_t id, uint32_t plane, struct vm_object **objp,
+    vm_size_t *sizep, uint64_t shape[5])
 {
 	struct darwin_surface *s;
 
 	sx_xlock(&darwin_ios_sx);
-	if ((s = darwin_ios_find(id)) != NULL) {
+	if ((s = darwin_ios_find(id)) != NULL &&
+	    (plane == 0 || plane < s->nplanes)) {
 		vm_object_reference(s->obj);
 		*objp = s->obj;
 		*sizep = s->datasize;
-		shape[0] = s->width;
-		shape[1] = s->height;
-		shape[2] = s->bpr;
+		if (s->nplanes != 0) {
+			/* a plane of a planar surface: its own shape */
+			shape[0] = s->planes[plane].width;
+			shape[1] = s->planes[plane].height;
+			shape[2] = s->planes[plane].bpr;
+			shape[4] = s->planes[plane].offset;
+		} else {
+			shape[0] = s->width;
+			shape[1] = s->height;
+			shape[2] = s->bpr;
+			shape[4] = 0;
+		}
 		shape[3] = s->format;
-	}
+	} else
+		s = NULL;
 	sx_xunlock(&darwin_ios_sx);
 	return (s != NULL);
 }
