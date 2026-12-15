@@ -20,6 +20,7 @@ MALLOC_DECLARE(M_DARWIN_WQ);
 #define	WQ_FLAG_THREAD_EVENT_MANAGER	0x00100000
 #define	WQ_FLAG_THREAD_TSD_BASE_SET	0x00200000
 #define	WQ_FLAG_THREAD_WORKLOOP		0x00400000
+#define	WQ_FLAG_THREAD_COOPERATIVE	0x01000000
 #define	WQ_KEVENT_LIST_LEN		16
 #define	WQ_KEVENT_DATA_SIZE		(32 * 1024)
 
@@ -29,7 +30,14 @@ MALLOC_DECLARE(M_DARWIN_WQ);
 
 /* osfmk/mach/thread_policy.h */
 #define	THREAD_QOS_UNSPECIFIED		0
+#define	THREAD_QOS_MAINTENANCE		1
 #define	THREAD_QOS_LEGACY		4
+#define	THREAD_QOS_USER_INTERACTIVE	6
+
+/* xnu's cooperative pool buckets (_wq_bucket): MT and BG share one */
+#define	WQ_COOP_BUCKETS			5
+#define	WQ_COOP_BUCKET(qos)		((qos) == THREAD_QOS_MAINTENANCE ? 0 : \
+					    (qos) - 2)
 
 enum wqt_state { WQT_IDLE, WQT_RUN, WQT_DIE };
 
@@ -50,6 +58,7 @@ struct darwin_wqthread {
 	enum wqt_state	state;
 	bool		first_use;
 	bool		constrained;	/* runs a constrained request */
+	bool		cooperative;	/* runs a cooperative pool request */
 	bool		manager;	/* runs the event manager request */
 	bool		allow_kill;	/* BSDTHREAD_CTL_WORKQ_ALLOW_KILL */
 	bool		restarting;	/* THREAD_RETURN left with ERESTART */
@@ -64,6 +73,7 @@ struct darwin_wqreq {
 	enum wqr_kind	kind;
 	int		qos;
 	bool		overcommit;	/* runs regardless of the constraint */
+	bool		cooperative;	/* the cooperative pool's (REQTHREADS2) */
 	bool		manager;	/* the event manager (first, alone) */
 	bool		queued;		/* (kqwl's own) on the list */
 	uint32_t	count;
@@ -80,6 +90,7 @@ struct darwin_wq {
 	int		nthreads;
 	int		nidle;
 	int		nconstrained;		/* running constrained requests */
+	int		ncoop[WQ_COOP_BUCKETS];	/* running cooperative, by bucket */
 	int		nmanager;		/* running the event manager */
 	int		ncreating;
 	uint64_t	serialno_offs;

@@ -11,6 +11,12 @@
  *    fewer than one running thread per CPU and fewer than
  *    max(WORKQUEUE_MAXTHREADS / 8, ncpus * WORKQUEUE_CONSTRAINED_FACTOR)
  *    constrained threads are out);
+ *  - WQOPS_QUEUE_REQTHREADS2 asks for one thread of the cooperative pool
+ *    (Swift concurrency's, libdispatch's cooperative root queues), its own
+ *    admission (xnu's workq_cooperative_allowance): granted while fewer
+ *    than ncpus cooperative workers run, or none runs in the request's QoS
+ *    bucket, or fewer than ncpus run at its QoS or above; the worker comes
+ *    out with WQ_FLAG_THREAD_COOPERATIVE;
  *  - a worker enters user space at the wqthread function given to
  *    bsdthread_register: x0 its pthread_t, x1 its thread port, x2 its stack
  *    bottom, x3 the kevent list, x4 the upcall flags (QoS, overcommit,
@@ -34,7 +40,8 @@
  * is kept while requests wait (always, once kevent or workloop kqueues
  * exist) so that there is always one to wake.
  *
- * Differences that are this port's: no QoS buckets (running workers of
+ * Differences that are this port's: no QoS buckets outside the cooperative
+ * pool (running workers of
  * any QoS count against every request; requests are served by QoS, then
  * overcommit first; kevent and workloop servicers are never held back),
  * no scheduler callbacks (a worker counts as running unless it is asleep
@@ -198,6 +205,32 @@ wq_constrained_allowance(struct darwin_wq *wq, struct darwin_wqthread *self)
 	return (MIN((u_int)mp_ncpus - active, wq_max_constrained - scheduled));
 }
 
+/*
+ * xnu's workq_cooperative_allowance(): whether a cooperative request at qos
+ * may run now.  self, if a cooperative worker asking for itself, doesn't
+ * count.
+ */
+static bool
+wq_cooperative_allowance(struct darwin_wq *wq, int qos,
+    struct darwin_wqthread *self)
+{
+	int n[WQ_COOP_BUCKETS], b, bucket = WQ_COOP_BUCKET(qos);
+	u_int total = 0, above = 0;
+
+	mtx_assert(&wq->mtx, MA_OWNED);
+	memcpy(n, wq->ncoop, sizeof(n));
+	if (self != NULL && self->cooperative)
+		n[WQ_COOP_BUCKET(self->qos)]--;
+	for (b = 0; b < WQ_COOP_BUCKETS; b++) {
+		total += n[b];
+		if (b >= bucket)
+			above += n[b];
+	}
+	/* the pool isn't full; nothing serves this bucket; or room above */
+	return (total < (u_int)mp_ncpus || n[bucket] == 0 ||
+	    above < (u_int)mp_ncpus);
+}
+
 /* The highest request that may run now (one of its count), or NULL. */
 static struct darwin_wqreq *
 wq_select_request(struct darwin_wq *wq, struct darwin_wqthread *self)
@@ -214,6 +247,11 @@ wq_select_request(struct darwin_wq *wq, struct darwin_wqthread *self)
 		}
 		if (req->overcommit)
 			return (req);
+		if (req->cooperative) {
+			if (wq_cooperative_allowance(wq, req->qos, self))
+				return (req);
+			continue;
+		}
 		if (allowance < 0)
 			allowance = wq_constrained_allowance(wq, self);
 		if (allowance > 0)
@@ -234,16 +272,21 @@ wq_bind(struct darwin_wq *wq, struct darwin_wqthread *wt,
 	KASSERT(wt->kqwl == NULL, ("wq_bind: still servicing"));
 	if (wt->constrained)
 		wq->nconstrained--;
+	if (wt->cooperative)
+		wq->ncoop[WQ_COOP_BUCKET(wt->qos)]--;
 	if (wt->manager)
 		wq->nmanager--;
 	wt->manager = req->manager;
+	wt->cooperative = req->kind == WQR_THREADS && req->cooperative;
 	wt->constrained = req->kind == WQR_THREADS && !req->overcommit &&
-	    !req->manager;
+	    !req->manager && !req->cooperative;
+	wt->qos = req->qos;
 	if (wt->constrained)
 		wq->nconstrained++;
+	if (wt->cooperative)
+		wq->ncoop[WQ_COOP_BUCKET(wt->qos)]++;
 	if (wt->manager)
 		wq->nmanager++;
-	wt->qos = req->qos;
 	wt->state = WQT_RUN;
 	if (req->kind != WQR_THREADS) {
 		wt->upcall_flags = WQ_FLAG_THREAD_NEWSPI |
@@ -259,6 +302,7 @@ wq_bind(struct darwin_wq *wq, struct darwin_wqthread *wt,
 	}
 	wt->upcall_flags = WQ_FLAG_THREAD_NEWSPI |
 	    (req->overcommit ? WQ_FLAG_THREAD_OVERCOMMIT : 0) |
+	    (req->cooperative ? WQ_FLAG_THREAD_COOPERATIVE : 0) |
 	    (req->manager ? WQ_FLAG_THREAD_EVENT_MANAGER : 0);
 	if (--req->count == 0) {
 		TAILQ_REMOVE(&wq->reqs, req, link);
@@ -502,6 +546,10 @@ wq_park_idle(struct darwin_wq *wq, struct darwin_wqthread *wt)
 	if (wt->constrained) {
 		wq->nconstrained--;
 		wt->constrained = false;
+	}
+	if (wt->cooperative) {
+		wq->ncoop[WQ_COOP_BUCKET(wt->qos)]--;
+		wt->cooperative = false;
 	}
 	if (wt->manager) {
 		wq->nmanager--;
@@ -776,7 +824,7 @@ darwin_workq_open(struct thread *td, void *argp __unused)
 
 static int
 wq_reqthreads(struct thread *td, struct darwin_wq *wq, int reqcount,
-    uint32_t pp)
+    uint32_t pp, bool cooperative)
 {
 	struct darwin_wqreq *req, *nreq;
 	int qos = wq_pp_qos(pp);
@@ -799,11 +847,19 @@ wq_reqthreads(struct thread *td, struct darwin_wq *wq, int reqcount,
 	if (wq == NULL || reqcount <= 0 || reqcount > UINT16_MAX ||
 	    (qos == THREAD_QOS_UNSPECIFIED && !manager))
 		return (EINVAL);
+	if (cooperative) {
+		/* as xnu: one at a time, never overcommit or the manager */
+		if (manager || overcommit)
+			return (EINVAL);
+		if (reqcount > 1)
+			return (ENOTSUP);
+	}
 	nreq = malloc(sizeof(*nreq), M_DARWIN_WQ, M_WAITOK | M_ZERO);
 	mtx_lock(&wq->mtx);
 	TAILQ_FOREACH(req, &wq->reqs, link)
 		if (req->kind == WQR_THREADS && req->qos == qos &&
-		    req->overcommit == overcommit && req->manager == manager)
+		    req->overcommit == overcommit && req->manager == manager &&
+		    req->cooperative == cooperative)
 			break;
 	if (req != NULL)
 		req->count += reqcount;
@@ -813,6 +869,7 @@ wq_reqthreads(struct thread *td, struct darwin_wq *wq, int reqcount,
 		req->kind = WQR_THREADS;
 		req->qos = qos;
 		req->overcommit = overcommit;
+		req->cooperative = cooperative;
 		req->manager = manager;
 		req->count = reqcount;
 		wq_req_insert(wq, req);
@@ -958,7 +1015,9 @@ darwin_workq_kernreturn(struct thread *td, void *argp)
 		}
 		break;
 	case WQOPS_QUEUE_REQTHREADS:
-		error = wq_reqthreads(td, wq, arg2, (uint32_t)arg3);
+	case WQOPS_QUEUE_REQTHREADS2:
+		error = wq_reqthreads(td, wq, arg2, (uint32_t)arg3,
+		    options == WQOPS_QUEUE_REQTHREADS2);
 		break;
 	case WQOPS_SET_EVENT_MANAGER_PRIORITY:
 		pri = (uint32_t)arg2;
@@ -992,7 +1051,9 @@ darwin_workq_kernreturn(struct thread *td, void *argp)
 			return (EINVAL);
 		mtx_lock(&wq->mtx);
 		wt = wq_find_thread(wq, td);
-		if (wt == NULL || wt->state != WQT_RUN || !wt->constrained ||
+		/* as xnu: any worker not overcommit (constrained, cooperative) */
+		if (wt == NULL || wt->state != WQT_RUN ||
+		    !(wt->constrained || wt->cooperative) ||
 		    wq_pp_qos((uint32_t)arg2) == THREAD_QOS_UNSPECIFIED)
 			error = EINVAL;
 		else
@@ -1050,6 +1111,8 @@ darwin_workq_thread_exit(struct thread *td)
 		}
 		if (wt->constrained)
 			wq->nconstrained--;
+		if (wt->cooperative)
+			wq->ncoop[WQ_COOP_BUCKET(wt->qos)]--;
 		if (wt->manager)
 			wq->nmanager--;
 		wq->nthreads--;
