@@ -73,6 +73,7 @@ nocopytest
 pactest
 pactest-e
 pactest-fbsd
+sodietest
 iokitXtraceMig.c
 *.core
 *.o
