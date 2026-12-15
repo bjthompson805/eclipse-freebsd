@@ -159,12 +159,12 @@ agx_metal_launch_append(const struct agx_device *dev,
       *why = "the table's uniform is past the launch's uniform block";
       return false;
    }
+   /* scratch as a render pass has it on the M5: the program carries its size
+    * (desc.scratch_size below) and the compute command's resources ask the
+    * firmware for that much thread-private storage (primary_bytes,
+    * DRM_ASAHI_SET_COMPUTE_RESOURCES, agx_metal_submit) */
    const uint32_t scratch =
       MAX2(info->scratch_size, info->agx3_spectpr_scratch_size);
-   if (scratch) {
-      *why = "kernels with scratch are not handled yet";
-      return false;
-   }
 
    const bool indirect = l->indirect_va != 0;
    uint32_t local[3], threads = 1;

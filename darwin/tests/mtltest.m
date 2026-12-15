@@ -870,6 +870,24 @@ source(id<MTLDevice> dev)
 	if (lib)
 		run(dev, lib, @"src_madd", NULL, 2, 1);
 
+	/* a kernel with scratch: a local array indexed at run time
+	 * (VideoToolbox's VTMTSComputeFunction has one); out = in * 6 + 2 */
+	err = nil;
+	lib = [dev newLibraryWithSource:
+	    @"kernel void src_scratch(device const uint *in [[buffer(0)]],\n"
+	    "    device uint *out [[buffer(1)]], uint id [[thread_position_in_grid]])\n"
+	    "{\n"
+	    "\tuint a[96];\n"
+	    "\tfor (uint i = 0; i < 96; i++)\n"
+	    "\t\ta[(i * 37 + in[id]) % 96] = in[id] * 6 + (i * 37 + in[id]) % 96;\n"
+	    "\tuint j = (in[id] ^ id) % 96;\n"
+	    "\tout[id] = a[j] - j + 2;\n"
+	    "}\n" options: nil error: &err];
+	expect(lib != nil, [NSString stringWithFormat: @"newLibraryWithSource, scratch (%@)",
+	    err ? err.localizedDescription : @"no error"]);
+	if (lib)
+		run(dev, lib, @"src_scratch", NULL, 6, 2);
+
 	err = nil;
 	lib = [dev newLibraryWithSource: @"kernel void broken( {" options: nil error: &err];
 	expect(lib == nil && err != nil &&
