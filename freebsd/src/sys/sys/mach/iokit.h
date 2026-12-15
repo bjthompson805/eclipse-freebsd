@@ -187,6 +187,18 @@ int	iokit_port_notify(void *port, int32_t id);
 void	iokit_port_release(void *port);
 
 /*
+ * An async completion to port (a send right the caller keeps), as xnu's
+ * IOUserClient::sendAsyncResult64: kOSNotificationMessageID,
+ * OSNotificationHeader64 {size, kIOAsyncCompletionNotificationType, the
+ * 8-word reference}, the result, then nargs (at most 16) u64 args.
+ * IOKitLib's IODispatchCalloutFromMessage calls reference[1] (the
+ * callout) with reference[2] (its refcon), the result and the args.  Not
+ * sent when the port's queue is full.  Returns 0, or a mach_msg_return_t.
+ */
+int	iokit_port_async_result(void *port, const uint64_t *reference,
+	    int32_t result, const uint64_t *args, unsigned nargs);
+
+/*
  * iokit_user_client_trap (Mach trap 100, darwin.ko's table): the trap on
  * the connection connect names in the current task's space.
  */

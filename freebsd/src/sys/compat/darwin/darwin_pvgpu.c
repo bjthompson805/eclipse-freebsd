@@ -64,6 +64,7 @@
 #include <sys/proc.h>
 #include <sys/rwlock.h>
 #include <sys/sx.h>
+#include <sys/taskqueue.h>
 
 #include <vm/vm.h>
 #include <vm/vm_param.h>
@@ -99,10 +100,40 @@ static struct darwin_iokit_stub darwin_pvgpu_fb = {
 #define	PVGPU_FORMAT	0x42475241	/* 'BGRA' */
 
 /* IOMobileFramebufferUserClient's methods (IOMobileFramebuffer.framework) */
+#define	IOMFB_M_SWAP_BEGIN	4	/* -> the swap's ID */
+#define	IOMFB_M_SWAP_END	5	/* the swap record (1760 bytes) */
+#define	IOMFB_M_SWAP_WAIT	6	/* ID, ... */
 #define	IOMFB_M_DISPLAY_SIZE	8	/* -> width, height */
 #define	IOMFB_M_DIGITAL_OUT_STATE 25	/* -> state; 0 is off */
+#define	IOMFB_M_ENABLE_NOTIFY	72	/* callout, refcon, type, 0 */
 #define	IOMFB_M_GET_BLOCK	79	/* type, ... -> the block */
 #define	IOMFB_M_LAYER_SURFACE	83	/* layer -> a port to its surface */
+
+/*
+ * Notifications (IOMobileFramebufferEnable*Notifications): method 72 with
+ * {the type's handler in IOMobileFramebuffer (a callout), the framebuffer
+ * object (its refcon), type, 0}; all zero but the type disables it.  Each
+ * comes as an IOKit async completion (iokit_port_async_result) to the
+ * port the client set for its type, with the callout and refcon in the
+ * reference.  Type 5 is the vsync (IOMobileFramebufferEnableVSync-
+ * Notifications): six args, three u64 as 32-bit halves: the vblank's
+ * count, its time (mach_continuous_time, which the handler converts to
+ * mach_absolute_time; CNTVCT here, the same), and one more (0); the
+ * handler calls the client's (fb, count, time, that, refcon).
+ * Type 7 is a swap's completion (WindowServer's, set up without an
+ * exported Enable*): five args, the swap's ID and two u64 as 32-bit halves
+ * (the time it went on glass here, and 0); the handler calls (fb, ID,
+ * time, that, refcon).  WindowServer swaps (SwapBegin, SwapEnd, SwapWait:
+ * methods 4, 5, 6) and waits for that before its next; the stub gave every
+ * swap ID 0 and completed none, and it presented once.  Here a swap ends
+ * on the next vblank (60 Hz), which also sends the vsyncs.
+ * Types 1 (power) and 9 (DCP reset) never fire.
+ */
+#define	IOMFB_NOTIFY_TYPES	16
+#define	IOMFB_NOTIFY_VSYNC	5
+#define	IOMFB_NOTIFY_SWAP_DONE	7
+#define	PVGPU_VSYNC_HZ		60
+#define	PVGPU_SWAPS_PENDING	8
 
 /*
  * GetBlock's block 0x41 (44 bytes), IOMobileFramebufferGetDigitalOutMode's:
@@ -119,8 +150,97 @@ static struct darwin_iokit_stub darwin_pvgpu_fb = {
 static struct darwin_surface *darwin_pvgpu_surface;
 
 struct darwin_pvgpu_conn {
+	LIST_ENTRY(darwin_pvgpu_conn) link;
 	uint32_t	type;
+	/* under pvgpu_fb_sx: per notification type, its port and callout */
+	void		*ports[IOMFB_NOTIFY_TYPES];
+	uint64_t	callout[IOMFB_NOTIFY_TYPES], refcon[IOMFB_NOTIFY_TYPES];
+	uint64_t	vsync_count;
+	uint32_t	swap_next;		/* the last ID SwapBegin gave */
+	uint32_t	swaps[PVGPU_SWAPS_PENDING];	/* ended, not done */
+	u_int		nswaps;
 };
+
+static LIST_HEAD(, darwin_pvgpu_conn) pvgpu_fbs = LIST_HEAD_INITIALIZER(pvgpu_fbs);
+static struct sx pvgpu_fb_sx;
+static struct timeout_task pvgpu_vsync_task;
+static bool pvgpu_vsync_armed, pvgpu_vsync_stop;	/* under pvgpu_fb_sx */
+
+/* Whether pc would send anything on a vblank; pvgpu_fb_sx held. */
+static bool
+pvgpu_fb_wants_vblank(struct darwin_pvgpu_conn *pc)
+{
+
+	return ((pc->callout[IOMFB_NOTIFY_VSYNC] != 0 &&
+	    pc->ports[IOMFB_NOTIFY_VSYNC] != NULL) || pc->nswaps != 0);
+}
+
+/* Arms the next vblank if a framebuffer wants it; pvgpu_fb_sx held. */
+static void
+pvgpu_vsync_arm(void)
+{
+	struct darwin_pvgpu_conn *pc;
+
+	if (pvgpu_vsync_armed || pvgpu_vsync_stop)
+		return;
+	LIST_FOREACH(pc, &pvgpu_fbs, link)
+		if (pvgpu_fb_wants_vblank(pc))
+			break;
+	if (pc == NULL)
+		return;
+	pvgpu_vsync_armed = true;
+	taskqueue_enqueue_timeout_sbt(taskqueue_thread, &pvgpu_vsync_task,
+	    SBT_1S / PVGPU_VSYNC_HZ, 0, C_PREL(1));
+}
+
+/* One notification of TYPE to pc, if its client enabled it and set a port */
+static void
+pvgpu_fb_notify(struct darwin_pvgpu_conn *pc, u_int type,
+    const uint64_t *args, u_int nargs)
+{
+	uint64_t ref[8];
+
+	if (pc->callout[type] == 0 || pc->ports[type] == NULL)
+		return;
+	memset(ref, 0, sizeof(ref));
+	ref[1] = pc->callout[type];
+	ref[2] = pc->refcon[type];
+	(void)iokit_port_async_result(pc->ports[type], ref, 0, args, nargs);
+}
+
+/* A vblank: the swaps ended since the last complete, then the vsyncs. */
+static void
+pvgpu_vsync(void *arg __unused, int pending __unused)
+{
+	struct darwin_pvgpu_conn *pc;
+	uint64_t args[6], now;
+	u_int i;
+
+	__asm __volatile("isb; mrs %0, cntvct_el0" : "=r" (now));
+	sx_xlock(&pvgpu_fb_sx);
+	pvgpu_vsync_armed = false;
+	LIST_FOREACH(pc, &pvgpu_fbs, link) {
+		for (i = 0; i < pc->nswaps; i++) {
+			args[0] = pc->swaps[i];
+			args[1] = (uint32_t)now;
+			args[2] = (uint32_t)(now >> 32);
+			args[3] = 0;
+			args[4] = 0;
+			pvgpu_fb_notify(pc, IOMFB_NOTIFY_SWAP_DONE, args, 5);
+		}
+		pc->nswaps = 0;
+		pc->vsync_count++;
+		args[0] = (uint32_t)pc->vsync_count;
+		args[1] = (uint32_t)(pc->vsync_count >> 32);
+		args[2] = (uint32_t)now;
+		args[3] = (uint32_t)(now >> 32);
+		args[4] = 0;
+		args[5] = 0;
+		pvgpu_fb_notify(pc, IOMFB_NOTIFY_VSYNC, args, 6);
+	}
+	pvgpu_vsync_arm();
+	sx_xunlock(&pvgpu_fb_sx);
+}
 
 static int
 darwin_pvgpu_fb_open(void *arg __unused, uint32_t type,
@@ -130,6 +250,9 @@ darwin_pvgpu_fb_open(void *arg __unused, uint32_t type,
 
 	pc = malloc(sizeof(*pc), M_TEMP, M_WAITOK | M_ZERO);
 	pc->type = type;
+	sx_xlock(&pvgpu_fb_sx);
+	LIST_INSERT_HEAD(&pvgpu_fbs, pc, link);
+	sx_xunlock(&pvgpu_fb_sx);
 	*privp = pc;
 	return (0);
 }
@@ -137,8 +260,35 @@ darwin_pvgpu_fb_open(void *arg __unused, uint32_t type,
 static void
 darwin_pvgpu_fb_close(void *priv)
 {
+	struct darwin_pvgpu_conn *pc = priv;
+	u_int i;
 
-	free(priv, M_TEMP);
+	sx_xlock(&pvgpu_fb_sx);
+	LIST_REMOVE(pc, link);
+	sx_xunlock(&pvgpu_fb_sx);
+	for (i = 0; i < IOMFB_NOTIFY_TYPES; i++)
+		iokit_port_release(pc->ports[i]);
+	free(pc, M_TEMP);
+}
+
+/* IOConnectSetNotificationPort: the port for one notification type */
+static void
+darwin_pvgpu_fb_notify_port(void *priv, uint32_t type, void *port,
+    uint64_t reference __unused)
+{
+	struct darwin_pvgpu_conn *pc = priv;
+	void *old = port;
+
+	printf("darwin: IOMobileFramebuffer: pid %d: notification port, type "
+	    "%u\n", curproc->p_pid, type);
+	sx_xlock(&pvgpu_fb_sx);
+	if (type < IOMFB_NOTIFY_TYPES) {
+		old = pc->ports[type];
+		pc->ports[type] = port;
+		pvgpu_vsync_arm();
+	}
+	sx_xunlock(&pvgpu_fb_sx);
+	iokit_port_release(old);	/* the old one, or an unknown type's */
 }
 
 static int
@@ -179,6 +329,39 @@ darwin_pvgpu_fb_method(void *priv, struct iokit_call *c)
 		c->struct_out_size = MIN(c->struct_out_size,
 		    IOMFB_BLOCK_DIGITAL_OUT_SIZE);
 		c->scalar_out_cnt = 0;
+		return (0);
+	case IOMFB_M_ENABLE_NOTIFY:
+		if (c->scalar_in_cnt < 3 ||
+		    c->scalar_in[2] >= IOMFB_NOTIFY_TYPES)
+			break;
+		sx_xlock(&pvgpu_fb_sx);
+		pc->callout[c->scalar_in[2]] = c->scalar_in[0];
+		pc->refcon[c->scalar_in[2]] = c->scalar_in[1];
+		pvgpu_vsync_arm();
+		sx_xunlock(&pvgpu_fb_sx);
+		c->scalar_out_cnt = 0;
+		c->struct_out_size = 0;
+		return (0);
+	case IOMFB_M_SWAP_BEGIN:
+		if (c->scalar_out_cnt < 1)
+			break;
+		sx_xlock(&pvgpu_fb_sx);
+		if (++pc->swap_next == 0)
+			pc->swap_next = 1;
+		c->scalar_out[0] = pc->swap_next;
+		sx_xunlock(&pvgpu_fb_sx);
+		c->scalar_out_cnt = 1;
+		c->struct_out_size = 0;
+		return (0);
+	case IOMFB_M_SWAP_END:
+		/* done on the next vblank (pvgpu_vsync) */
+		sx_xlock(&pvgpu_fb_sx);
+		if (pc->nswaps < PVGPU_SWAPS_PENDING)
+			pc->swaps[pc->nswaps++] = pc->swap_next;
+		pvgpu_vsync_arm();
+		sx_xunlock(&pvgpu_fb_sx);
+		c->scalar_out_cnt = 0;
+		c->struct_out_size = 0;
 		return (0);
 	case IOMFB_M_LAYER_SURFACE:
 		if (c->scalar_out_cnt < 1 || darwin_pvgpu_surface == NULL)
@@ -1536,6 +1719,7 @@ static const struct iokit_uc_ops darwin_pvgpu_fb_ops = {
 	.open = darwin_pvgpu_fb_open,
 	.close = darwin_pvgpu_fb_close,
 	.method = darwin_pvgpu_fb_method,
+	.notify_port = darwin_pvgpu_fb_notify_port,
 };
 
 /* ---- AppleParavirtGPUHost: see "The host side" above ---- */
@@ -1872,6 +2056,10 @@ darwin_pvgpu_init(struct iokit_object *pe)
 
 	sx_init(&pvgpu_sx, "darwin pvgpu guests");
 	mtx_init(&pvgpu_host_mtx, "darwin pvgpu host", NULL, MTX_DEF);
+	sx_init(&pvgpu_fb_sx, "darwin pvgpu displays");
+	TIMEOUT_TASK_INIT(taskqueue_thread, &pvgpu_vsync_task, 0, pvgpu_vsync,
+	    NULL);
+	pvgpu_vsync_stop = false;
 	host = iokit_entry_create(ENTRY_CLASSES("AppleParavirtGPUHost"),
 	    "AppleParavirtGPUHost");
 	iokit_entry_set_userclient(host, "AppleParavirtGPUHostUserClient",
@@ -1884,6 +2072,15 @@ void
 darwin_pvgpu_fini(void)
 {
 
+	/* no vblank left armed or running (every connection is closed) */
+	sx_xlock(&pvgpu_fb_sx);
+	pvgpu_vsync_stop = true;
+	sx_xunlock(&pvgpu_fb_sx);
+	while (taskqueue_cancel_timeout(taskqueue_thread, &pvgpu_vsync_task,
+	    NULL) != 0)
+		taskqueue_drain_timeout(taskqueue_thread, &pvgpu_vsync_task);
+	taskqueue_drain_timeout(taskqueue_thread, &pvgpu_vsync_task);
+	sx_destroy(&pvgpu_fb_sx);
 	sx_destroy(&pvgpu_sx);
 	mtx_destroy(&pvgpu_host_mtx);
 

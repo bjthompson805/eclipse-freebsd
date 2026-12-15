@@ -2402,6 +2402,57 @@ iokit_port_notify(void *p, int32_t id)
 	return (mr);
 }
 
+#define	IOK_NOTIFICATION_MSG_ID		53	/* kOSNotificationMessageID */
+#define	IOK_ASYNC_COMPLETION_TYPE	150	/* kIOAsyncCompletionNotificationType */
+#define	IOK_ASYNC_REF64_COUNT		8	/* kOSAsyncRef64Count */
+#define	IOK_ASYNC_ARGS_MAX		16	/* kMaxAsyncArgs */
+
+int
+iokit_port_async_result(void *p, const uint64_t *reference, int32_t result,
+    const uint64_t *args, unsigned nargs)
+{
+	ipc_port_t port = p;
+	mach_msg_header_t *h;
+	ipc_kmsg_t kmsg;
+	mach_msg_return_t mr;
+	uint8_t *b;
+	uint32_t size;
+
+	if (!IP_VALID(port))
+		return (MACH_SEND_INVALID_DEST);
+	if (nargs > IOK_ASYNC_ARGS_MAX)
+		return (MACH_SEND_MSG_TOO_SMALL);
+	/* the header, OSNotificationHeader64 (8 + 64), the result, the args */
+	size = sizeof(*h) + 8 + 8 * IOK_ASYNC_REF64_COUNT + 4 + 8 * nargs;
+	kmsg = ipc_kmsg_alloc(roundup2(size, 4) + MAX_TRAILER_SIZE);
+	if (kmsg == IKM_NULL)
+		return (MACH_SEND_NO_BUFFER);
+	h = kmsg->ikm_header;
+	h->msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_PORT_SEND, 0);
+	h->msgh_size = roundup2(size, 4);
+	h->msgh_remote_port = (mach_port_t)ipc_port_copy_send(port);
+	h->msgh_local_port = MACH_PORT_NULL;
+	h->msgh_voucher_port = 0;
+	h->msgh_id = IOK_NOTIFICATION_MSG_ID;
+	if (!IP_VALID((ipc_port_t)h->msgh_remote_port)) {
+		ipc_kmsg_free(kmsg);
+		return (MACH_SEND_INVALID_DEST);
+	}
+	b = (uint8_t *)(h + 1);
+	*(uint32_t *)b = 4 + 8 * nargs;		/* the content's size */
+	*(uint32_t *)(b + 4) = IOK_ASYNC_COMPLETION_TYPE;
+	memcpy(b + 8, reference, 8 * IOK_ASYNC_REF64_COUNT);
+	b += 8 + 8 * IOK_ASYNC_REF64_COUNT;
+	memcpy(b, &result, 4);			/* IOAsyncCompletionContent */
+	if (nargs != 0)
+		memcpy(b + 4, args, 8 * nargs);	/* packed, as xnu's msg64 */
+	ipc_kmsg_init_kernel_trailer(kmsg);
+	mr = ipc_mqueue_send(kmsg, MACH_SEND_TIMEOUT, 0);
+	if (mr != MACH_MSG_SUCCESS)
+		ipc_kmsg_destroy(kmsg);
+	return (mr);
+}
+
 void
 iokit_port_release(void *port)
 {
