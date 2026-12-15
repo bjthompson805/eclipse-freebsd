@@ -48,6 +48,7 @@ SUBDIR=	\
 	${_apple_isp} \
 	${_apple_macaudio} \
 	${_apple_pmc} \
+	${_apple_sep} \
 	${_armv8crypto} \
 	${_armv8_rng} \
 	${_asmc} \
@@ -745,7 +746,8 @@ _dwwdt=		dwwdt
 _enetc=		enetc
 _felix=		felix
 _rockchip=	rockchip
-# Apple silicon (M5): audio, I2C, camera, power controller, keyboard backlight
+# Apple silicon (M5): audio, I2C, camera, power controller, keyboard
+# backlight, Secure Enclave
 _apple_admac=	apple_admac
 _apple_aop=	apple_aop
 _apple_fpwm=	apple_fpwm
@@ -753,6 +755,7 @@ _apple_i2c=	apple_i2c
 _apple_isp=	apple_isp
 _apple_macaudio=	apple_macaudio
 _apple_pmc=	apple_pmc
+_apple_sep=	apple_sep
 _cs42l84=	cs42l84
 _tas2764=	tas2764
 .endif
