@@ -43,6 +43,7 @@ static int drm_add_busid_modesetting(struct drm_device *dev, struct sysctl_ctx_l
 	   struct sysctl_oid *top);
 
 SYSCTL_DECL(_hw_drm);
+SYSCTL_DECL(_hw_dri);	/* static, drm_os_freebsd.c */
 
 #define DRM_SYSCTL_HANDLER_ARGS	(SYSCTL_HANDLER_ARGS)
 
@@ -79,14 +80,16 @@ drm_sysctl_init(struct drm_device *dev)
 	info = malloc(sizeof *info, DRM_MEM_DRIVER, M_WAITOK | M_ZERO);
 	dev->sysctl = info;
 
-	/* Add the sysctl node for DRI if it doesn't already exist */
-	drioid = SYSCTL_ADD_NODE(&info->ctx, SYSCTL_CHILDREN(&sysctl___hw), OID_AUTO,
-	    "dri", CTLFLAG_RW, NULL, "DRI Graphics");
-	if (!drioid) {
-		free(dev->sysctl, DRM_MEM_DRIVER);
-		dev->sysctl = NULL;
-		return (-ENOMEM);
-	}
+	/*
+	 * hw.dri is drm.ko's static node (drm_os_freebsd.c). Adding it to
+	 * this device's context made the context unfreeable: sysctl_ctx_free
+	 * refuses non-dynamic nodes ("can't remove non-dynamic nodes (dri)!")
+	 * and backs out, leaving hw.dri.N registered with this device as its
+	 * argument after drm_sysctl_cleanup freed the context, so the next
+	 * hw.dri read after an unregister (an unload, a failed probe) used a
+	 * dead device. The device's nodes hang off the static one instead.
+	 */
+	drioid = &sysctl___hw_dri;
 
 	/* Find the next free slot under hw.dri */
 	i = 0;
@@ -131,8 +134,6 @@ drm_sysctl_init(struct drm_device *dev)
 			return (-ENOMEM);
 		}
 	}
-	SYSCTL_ADD_LONG(&info->ctx, SYSCTL_CHILDREN(drioid), OID_AUTO, "debug",
-	    CTLFLAG_RW, &__drm_debug, "Enable debugging output");
 #ifdef notyet
 	if (dev->driver->sysctl_init != NULL)
 		dev->driver->sysctl_init(dev, &info->ctx, top);
@@ -140,17 +141,19 @@ drm_sysctl_init(struct drm_device *dev)
 
 	drm_add_busid_modesetting(dev, &info->ctx, top);
 
-	SYSCTL_ADD_INT(&info->ctx, SYSCTL_CHILDREN(drioid), OID_AUTO,
-	    "vblank_offdelay", CTLFLAG_RW, &drm_vblank_offdelay,
-	    sizeof(drm_vblank_offdelay),
-	    "");
-	SYSCTL_ADD_INT(&info->ctx, SYSCTL_CHILDREN(drioid), OID_AUTO,
-	    "timestamp_precision", CTLFLAG_RW, &drm_timestamp_precision,
-	    sizeof(drm_timestamp_precision),
-	    "");
-
 	return (0);
 }
+
+/*
+ * drm.ko's own settings, once (they were added to each device's context: the
+ * first device owned them, and they went when it did).
+ */
+SYSCTL_LONG(_hw_dri, OID_AUTO, debug, CTLFLAG_RW, &__drm_debug, 0,
+    "Enable debugging output");
+SYSCTL_INT(_hw_dri, OID_AUTO, vblank_offdelay, CTLFLAG_RW,
+    &drm_vblank_offdelay, 0, "");
+SYSCTL_UINT(_hw_dri, OID_AUTO, timestamp_precision, CTLFLAG_RW,
+    &drm_timestamp_precision, 0, "");
 
 int drm_sysctl_cleanup(struct drm_device *dev)
 {
@@ -160,9 +163,18 @@ int drm_sysctl_cleanup(struct drm_device *dev)
 		return (0);
 
 	error = sysctl_ctx_free(&dev->sysctl->ctx);
+	if (error != 0) {
+		/*
+		 * The nodes are still registered and their context with them:
+		 * freeing it would leave them on freed memory. Leak it, loudly.
+		 */
+		printf("drm: hw.dri.%d not removed (%d): its sysctls stay\n",
+		    dev->sysctl_node_idx, error);
+		return (-error);
+	}
 	free(dev->sysctl, DRM_MEM_DRIVER);
 	dev->sysctl = NULL;
-	return (-error);
+	return (0);
 }
 
 static int
