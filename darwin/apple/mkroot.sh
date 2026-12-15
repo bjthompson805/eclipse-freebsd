@@ -1,10 +1,15 @@
 #!/bin/sh
 # Build the Apple root (docs/darwin.md, "Darling and Apple") from the
 # tarballs fetch-macos.sh wrote on a Mac. As root:
-#   sh darwin/apple/mkroot.sh SRC [DST]
-# SRC is fetch-macos.sh's macos-system directory (macos, cryptexes and
-# safari .tar.gz.part-*, sw_vers.txt); DST, /compat/apple by default, must
-# not exist. The root is built in DST.partial and renamed to DST at the end.
+#   sh darwin/apple/mkroot.sh TRANSFER [DST]
+# TRANSFER is the transfer partition, the FAT32 partition
+# prepare-transfer.sh (fetch-macos.sh) wrote them to in macOS: its device,
+# FAT label or mount point (darwin/transfer.sh; it's mounted read-only for
+# the copy if it isn't); its macos-system directory (macos, cryptexes and
+# safari .tar.gz.part-*, sw_vers.txt) is taken too. darwin/install.sh runs
+# this.
+# DST, /compat/apple by default, must not exist. The root is built in
+# DST.partial and renamed to DST at the end.
 #
 # The root is the Mac's volumes, laid out as macOS shows them:
 # - the sealed system volume (System, usr, bin, sbin) at the root, with
@@ -37,9 +42,17 @@ VERSION=27.2.1
 BUILD=26B131
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-SRC=${1:-}
 DST=${2:-/compat/apple}
-[ -n "$SRC" ] || { echo "usage: $0 SRC [DST]" >&2; exit 2; }
+[ -n "${1:-}" ] || { echo "usage: $0 TRANSFER [DST]" >&2; exit 2; }
+DARWIN_DIR=$(cd "$HERE/.." && pwd)
+. "$DARWIN_DIR/transfer.sh"
+transfer_open "$1" || exit 1
+trap transfer_close EXIT
+if [ -d "$TRANSFER/macos-system" ]; then
+	SRC=$TRANSFER/macos-system
+else
+	SRC=$TRANSFER		# fetch-macos.sh's directory itself
+fi
 [ "$(id -u)" = 0 ] || { echo "$0: run as root" >&2; exit 1; }
 [ ! -e "$DST" ] || { echo "$0: $DST exists" >&2; exit 1; }
 P=$DST.partial

@@ -2,16 +2,17 @@
 # Run in macOS (Terminal): sh fetch-metal-toolchain.sh [VOLUME]
 #
 # Copies Apple's Metal shader compiler (the toolchain `xcrun metal` runs)
-# from this Mac's Xcode onto a volume FreeBSD can read (VOLUME, default
-# /Volumes/WOWXFER: a FAT32 partition both systems mount), so FreeBSD can
-# run it natively through the Darwin layer (MSL -> AIR, as macOS does) for
-# newLibraryWithSource. Nothing on macOS is changed except files written
-# under VOLUME/metal-toolchain. Writes a tarball (keeps symlinks and
-# permissions, which FAT32 can't) and a few text files saying what was
-# found. On FreeBSD, unpack it into
+# from this Mac's Xcode onto a volume FreeBSD can read (VOLUME, default the
+# one this script is on: the transfer partition, a FAT32 partition both
+# systems mount), so FreeBSD can run it natively through the Darwin layer
+# (MSL -> AIR, as macOS does) for newLibraryWithSource. prepare-transfer.sh
+# runs this. Nothing on macOS is changed except files written under
+# VOLUME/metal-toolchain. Writes a tarball (keeps symlinks and permissions,
+# which FAT32 can't) and a few text files saying what was found.
+# darwin/install.sh unpacks it into
 # /compat/darling/Library/Developer/Toolchains/Metal.xctoolchain.
 set -u
-D=${1:-/Volumes/WOWXFER}/metal-toolchain
+D=${1:-$(cd "$(dirname "$0")" && pwd)}/metal-toolchain
 mkdir -p "$D" || exit 1
 cd "$D" || exit 1
 

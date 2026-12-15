@@ -3,7 +3,8 @@
 #
 # Copies this Mac's macOS system -- what the Apple root (/compat/apple,
 # docs/darwin.md) is made of -- onto a volume FreeBSD can read (VOLUME,
-# default /Volumes/WOWXFER: a FAT32 partition both systems mount). The
+# default the one this script is on: the transfer partition, a FAT32
+# partition both systems mount). prepare-transfer.sh runs this. The
 # recovery image the Apple root started from is a BaseSystem: launchd
 # boots it as a recovery environment, and it lacks Safari's frameworks.
 # This is the installed system instead:
@@ -25,7 +26,7 @@
 # copied.
 set -u
 [ "$(id -u)" = 0 ] || { echo "run as root: sudo sh $0" >&2; exit 1; }
-V=${1:-/Volumes/WOWXFER}
+V=${1:-$(cd "$(dirname "$0")" && pwd)}
 D=$V/macos-system
 mkdir -p "$D" || exit 1
 cd "$D" || exit 1

@@ -34,9 +34,12 @@ configure() {
 	    { tail -30 "$LOGS/darling-config.txt"; exit 1; }
 }
 build() {
-	# ld64 (cctools-port) sometimes crashes on a link; a second run
-	# links it.
+	# ld64 (cctools-port) sometimes crashes on a link (a segfault); another
+	# run links it. Twice in a row happened (2026-12-14, the gui stage's
+	# xcselect clang++), so up to four runs.
 	ninja -C "$DARLING_BUILD" > "$LOGS/darling-build.txt" 2>&1 ||
+	    ninja -C "$DARLING_BUILD" >> "$LOGS/darling-build.txt" 2>&1 ||
+	    ninja -C "$DARLING_BUILD" >> "$LOGS/darling-build.txt" 2>&1 ||
 	    ninja -C "$DARLING_BUILD" >> "$LOGS/darling-build.txt" 2>&1 ||
 	    { grep -A5 FAILED "$LOGS/darling-build.txt" | head -30; exit 1; }
 }

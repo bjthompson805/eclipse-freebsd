@@ -1,28 +1,55 @@
 #!/bin/sh
-# Install the Darling root built by darwin/build.sh ($DARLING_ROOT,
-# /compat/darling), as root, for one user:
-#   - Darling's install (DESTDIR install, then copied over the root: files
-#     only added or replaced, never deleted)
-#   - the Mach-O host libraries and Indium into usr/lib/native
-#   - launchd's overrides: memberd disabled (it must run as root and
-#     respawns forever as the user; nothing here uses it)
+# Install the Darwin layer's roots and service, as root (sudo), from
+# darwin/build.sh's build and the transfer partition:
+#   - the Darling root, $DARLING_ROOT (/compat/darling): Darling's install
+#     (DESTDIR install, then copied over the root: files only added or
+#     replaced, never deleted), the Mach-O host libraries and Indium into
+#     usr/lib/native, Apple's Metal compiler from the transfer partition
+#     (if it has one) into Library/Developer/Toolchains, and launchd's
+#     overrides (memberd disabled: it must run as root and respawns forever
+#     as the user)
+#   - the Apple root, /compat/apple, from the transfer partition's macOS
+#     (darwin/apple/mkroot.sh), if it isn't there yet
 #   - the darwin rc.d service (system/rc.d/darwin) and its rc.conf lines
-# Usage: darwin/install.sh [-r] USER
-#   -r  the root only, into $DARLING_ROOT (set it for a scratch root, e.g.
-#       to check that a fresh install matches /compat/darling): no rc.d
-#       service, no rc.conf lines
+#
+# Usage: sudo sh darwin/install.sh [-r] TRANSFER
+#   TRANSFER  the transfer partition, the FAT32 partition macOS's
+#             prepare-transfer.sh filled: its device, FAT label or mount
+#             point (darwin/transfer.sh). It's the only thing that differs
+#             from one machine to the next. If it isn't prepared yet, the
+#             script for macOS is put on it, and how to run it is printed.
+#   -r        the Darling root only, into $DARLING_ROOT (set it for a
+#             scratch root, e.g. to check that a fresh install matches
+#             /compat/darling): no Apple root, service or rc.conf lines
+# launchd runs as the user who ran sudo ($SUDO_USER; DARWIN_USER=name to
+# choose another). darwin/setup.sh does the whole install, builds included.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 . "$ROOT/tools/env.sh"
+DARWIN_DIR=$ROOT/darwin
+. "$DARWIN_DIR/transfer.sh"
 root_only=false
 if [ "${1:-}" = -r ]; then
 	root_only=true
 	shift
 fi
-user=${1:?usage: darwin/install.sh [-r] USER (the user launchd runs as)}
-[ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
+[ -n "${1:-}" ] || { echo "usage: sudo sh darwin/install.sh [-r] TRANSFER" >&2; exit 2; }
+[ "$(id -u)" = 0 ] || { echo "run as root (sudo)" >&2; exit 1; }
+user=${DARWIN_USER:-${SUDO_USER:-}}
+[ -n "$user" ] && [ "$user" != root ] ||
+    { echo "who runs Darling? run with sudo as that user, or set DARWIN_USER" >&2; exit 1; }
 id "$user" > /dev/null
+[ -f "$DARLING_BUILD/build.ninja" ] ||
+    { echo "no Darling build in $DARLING_BUILD: run darwin/setup.sh (or darwin/build.sh)" >&2; exit 1; }
 
+transfer_open "$1"
+trap transfer_close EXIT
+if ! $root_only && ! transfer_prepared; then
+	transfer_put_scripts
+	exit 1
+fi
+
+echo "== the Darling root, $DARLING_ROOT"
 stage=$OBJ/darling-stage
 rm -rf "$stage"
 DESTDIR=$stage ninja -C "$DARLING_BUILD" install > "$LOGS/darling-install.txt" 2>&1 ||
@@ -33,6 +60,21 @@ if [ -d "$NATIVE_STAGE/usr/lib/native" ]; then
 	mkdir -p "$DARLING_ROOT/usr/lib/native"
 	(cd "$NATIVE_STAGE/usr/lib/native" && find . -name '*.dylib' | tar -cf - -T -) |
 	    (cd "$DARLING_ROOT/usr/lib/native" && tar -xpf -)
+fi
+
+# Apple's Metal compiler, which -newLibraryWithSource: runs (Darling's
+# Metal.framework runs it from Library/Developer/Toolchains/Metal.xctoolchain,
+# MTLDevice.mm). macOS's own metadata stays behind, as in the Apple root
+# (mkroot.sh).
+if transfer_has_metal; then
+	echo "== Apple's Metal compiler, from the transfer partition"
+	t=$DARLING_ROOT/Library/Developer/Toolchains
+	mkdir -p "$t"
+	cat "$TRANSFER"/metal-toolchain/toolchain.tar.gz.part-* |
+	    tar -xzpf - -C "$t" --no-fflags --no-xattrs --exclude '._*'
+else
+	echo "== no Metal compiler on the transfer partition:" \
+	    "-newLibraryWithSource: won't work (compiled .metallib files do)"
 fi
 
 # launchd runs as the user, so its database is the user's.
@@ -48,6 +90,17 @@ if $root_only; then
 	echo "== Darling root in $DARLING_ROOT (root only: no service installed)"
 	exit 0
 fi
+
+apple=$(sysrc -n darwin_apple_root 2>/dev/null || echo /compat/apple)
+if [ -e "$apple" ]; then
+	echo "== the Apple root, $apple: there already (move it away to make it again)"
+else
+	echo "== the Apple root, $apple, from the transfer partition's macOS"
+	sh "$DARWIN_DIR/apple/mkroot.sh" "$TRANSFER" "$apple"
+fi
+
 install -m 555 "$ROOT/system/rc.d/darwin" /usr/local/etc/rc.d/darwin
 sysrc darwin_enable=YES darwin_user="$user" > /dev/null
-echo "== Darling root in $DARLING_ROOT; start it with: service darwin start"
+echo "== installed. Start Darling with: sudo service darwin start"
+echo "   The Apple root (macOS's own userland, in a jail) is optional:"
+echo "   sudo sysrc darwin_apple_enable=YES; sudo service darwin apple_start"

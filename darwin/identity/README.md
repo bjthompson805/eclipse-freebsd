@@ -3,8 +3,9 @@
 What darwin.ko tells Darwin programs about the system, and where each value
 comes from. Nothing here is inferred: it is read from the macOS 27 stub FreeBSD
 boots from, from this Mac's ADT, or (for hardware) from the main macOS, using
-`WOWXFER/darwin-identity.sh` (run on the main macOS, 2026-12-03; the stub can't
-boot macOS since its boot object is m1n1).
+`darwin-identity.sh` on the transfer partition (the FAT32 partition both systems
+mount; run on the main macOS, 2026-12-03; the stub can't boot macOS since its
+boot object is m1n1).
 
 ## OS: the macOS 27 stub
 

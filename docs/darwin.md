@@ -68,12 +68,13 @@ took mapping the cache itself. Set `compat.darwin.shared_region_drop` after
 replacing the cache on disk.
 
 The Apple root is the Mac's installed macOS 27.2.1 (26B131) system. In
-macOS, `darwin/apple/fetch-macos.sh` writes it as tarballs to the FAT32
-partition both systems mount (`/System`, `/usr` without `/usr/local`,
-`/bin`, `/sbin`, the OS and App cryptexes with the dyld shared cache,
-WebKit and Safari, and `Safari.app`). In FreeBSD,
-`sudo sh darwin/apple/mkroot.sh <that directory>` builds `/compat/apple`
-from them, laid out as the Mac's volumes: the system at the root, the
+macOS, `darwin/apple/fetch-macos.sh` (run by `prepare-transfer.sh`, see
+"Building and installing") writes it as tarballs to the transfer
+partition, the FAT32 partition both systems mount (`/System`, `/usr`
+without `/usr/local`, `/bin`, `/sbin`, the OS and App cryptexes with the
+dyld shared cache, WebKit and Safari, and `Safari.app`). In FreeBSD,
+`darwin/apple/mkroot.sh` (run by `darwin/install.sh`) builds
+`/compat/apple` from them, laid out as the Mac's volumes: the system at the root, the
 cryptexes under `System/Volumes/Preboot/Cryptexes`, and the Data volume,
 `System/Volumes/Data`, made from `System/Library/Templates/Data` as
 macOS's installer makes a new one. macOS's firmlinks (its
@@ -95,19 +96,49 @@ through), the code says so.
 
 ## Building and installing
 
-Everything builds natively on the Mac, against an installed kernel with
-`mach.ko` and `darwin.ko` (both build with the kernel). The host libraries
-link against the installed Darling root, and the GUI frameworks link against
-the host libraries, so the first build goes in stages:
+Both roots are made by scripts, from this repository and one per-machine
+input: the transfer partition, the FAT32 partition that macOS and FreeBSD
+both mount (on the reference Mac it's labeled `WOWXFER`). It carries what
+only that Mac has: its macOS, for the Apple root, and, if Xcode is
+installed there, Apple's Metal compiler, which the Darling root runs for
+`newLibraryWithSource:` (programs that ship compiled `.metallib` files
+don't need it). A fresh install is two steps:
 
-```sh
-sh graphics/build-mesa.sh host        # Mesa's host tools, used by the Mach-O Mesa
-sh darwin/build.sh cli                # Darling's command-line component
-sudo sh darwin/install.sh $USER       # into /compat/darling
-sh darwin/build.sh native mesa gui    # host libraries, Mesa for Darwin, the GUI frameworks
-sudo sh darwin/install.sh $USER
-sudo service darwin start
-```
+1. In FreeBSD (after `tools/setup-host.sh`), as the user who will run
+   Darling, give the transfer partition (its device, FAT label or mount
+   point) to the installer:
+
+   ```sh
+   sh darwin/setup.sh WOWXFER
+   ```
+
+   The first time, it finds the partition unprepared, copies the macOS
+   script onto it and stops, saying what to run in macOS.
+2. In macOS, run that script from the partition (about 15 GB copied; it
+   changes nothing on macOS), then boot FreeBSD and run `darwin/setup.sh`
+   again:
+
+   ```sh
+   sudo sh /Volumes/WOWXFER/prepare-transfer.sh
+   ```
+
+`darwin/setup.sh` then builds everything natively on the Mac, against an
+installed kernel with `mach.ko` and `darwin.ko` (both build with the
+kernel), in the order the pieces need: Mesa's host tools
+(`graphics/build-mesa.sh host`), Darling's command-line component
+(`darwin/build.sh cli`), installed at once because the host libraries link
+against an installed Darling root, then the host libraries, Mesa for Darwin
+and the GUI frameworks (`darwin/build.sh native mesa gui`), and last
+`darwin/install.sh TRANSFER`: the Darling root (`/compat/darling`) with
+Apple's Metal compiler in it, the Apple root (`/compat/apple`, unless it's
+there already) and the `darwin` service. Each stage is quick when it's up
+to date, so running `darwin/setup.sh` again updates an install. Start
+Darling with `sudo service darwin start`; the Apple root's jail is optional
+(`sudo sysrc darwin_apple_enable=YES; sudo service darwin apple_start`).
+
+`darwin/install.sh -r TRANSFER` installs only the Darling root, into
+`$DARLING_ROOT`: with `DARLING_ROOT` set to a scratch directory, a fresh
+root can be compared with `/compat/darling`.
 
 `darwin/install.sh` also installs the `darwin` service, which at boot loads
 `mach.ko` and `darwin.ko`, prepares the Security daemon's directories, and
@@ -116,18 +147,19 @@ publish its bootstrap port as the system-wide one, then runs as that user,
 and so does every job it starts. `memberd` is disabled in launchd's
 overrides: it must run as root and would respawn forever.
 
-A Bourne-again shell for the Darling root comes from Darling's `system`
-component (`cmake -DCOMPONENTS=system` in `obj/darling`, then `ninja bash`).
+Apple's Metal compiler is not part of Darling:
+`darwin/metal/fetch-metal-toolchain.sh` (run by `prepare-transfer.sh`)
+copies it from Xcode in macOS, and `darwin/install.sh` unpacks it into
+`/compat/darling/Library/Developer/Toolchains/Metal.xctoolchain`, where
+Darling's Metal.framework runs it.
 
-Apple's Metal compiler, which `newLibraryWithSource:` runs, is not part of
-Darling: `darwin/metal/fetch-metal-toolchain.sh` copies it from Xcode in
-macOS, to be unpacked into
-`/compat/darling/Library/Developer/Toolchains/Metal.xctoolchain`. Programs
-that ship compiled `.metallib` files do not need it.
-
-*Note:* these scripts put the steps that were done by hand on the reference
-Mac in order. Each stage builds here, but the sequence has not been run from
-an empty `/compat/darling` in one go.
+*Note:* the stages were run in this order into an empty scratch root
+(2026-12-14, about 17 minutes) and the result compared with the reference
+Mac's `/compat/darling`: its files all come from the build, but for the
+Metal compiler (now installed from the transfer partition) and what
+Darling's daemons make as they run. Darwin programs the build runs still
+used the installed `/compat/darling` (darwin.ko's root), so a machine with
+no Darling root at all hasn't been tried yet.
 
 ## Running programs
 
