@@ -14,6 +14,7 @@ SRCS=	darwin_apple.c \
 	darwin_bluetooth.c \
 	darwin_pvgpu.c \
 	darwin_iosurface.c \
+	darwin_iosevent.c \
 	darwin_ioctl.c \
 	darwin_kevent.c \
 	darwin_kqwl.c \

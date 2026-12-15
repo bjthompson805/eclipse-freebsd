@@ -74,6 +74,7 @@ pactest
 pactest-e
 pactest-fbsd
 sodietest
+seventtest
 iokitXtraceMig.c
 *.core
 *.o

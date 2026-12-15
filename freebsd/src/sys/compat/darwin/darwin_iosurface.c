@@ -217,6 +217,7 @@ struct darwin_surface_hold {
 struct darwin_ios_conn {
 	struct vmspace	*vm;		/* the opener's; mappings go there */
 	LIST_HEAD(, darwin_surface_hold) holds;
+	struct darwin_iosev_conn *ev;	/* its shared events' state */
 };
 
 static struct sx darwin_ios_sx;
@@ -502,6 +503,7 @@ darwin_ios_open(void *arg __unused, uint32_t type, struct proc *p,
 	ic = malloc(sizeof(*ic), M_DARWIN_IOSURFACE, M_WAITOK | M_ZERO);
 	ic->vm = p->p_vmspace;
 	LIST_INIT(&ic->holds);
+	ic->ev = darwin_iosev_conn_new(ic->vm);
 	*privp = ic;
 	return (kIOReturnSuccess);
 }
@@ -517,6 +519,7 @@ darwin_ios_close(void *priv)
 	while ((h = LIST_FIRST(&ic->holds)) != NULL)
 		darwin_ios_drop_hold(ic, h, false);
 	sx_xunlock(&darwin_ios_sx);
+	darwin_iosev_conn_close(ic->ev);
 	free(ic, M_DARWIN_IOSURFACE);
 }
 
@@ -755,6 +758,9 @@ darwin_ios_method(void *priv, struct iokit_call *c)
 		c->ool_out_size = 0;
 		return (kIOReturnSuccess);
 	}
+	/* IOSurfaceSharedEvent's (darwin_iosevent.c) */
+	if ((kr = darwin_iosev_method(ic->ev, c)) != -1)
+		return (kr);
 	bit = c->selector < 64 ? 1ULL << c->selector : 0;
 	if (bit == 0 || (atomic_fetchadd_64(&darwin_ios_seen, 0) & bit) == 0) {
 		atomic_set_64(&darwin_ios_seen, bit);
@@ -812,6 +818,8 @@ darwin_ios_trap(void *priv, uint32_t index, const uint64_t *args)
 		sx_xunlock(&darwin_ios_sx);
 		return (kr);
 	}
+	if ((kr = darwin_iosev_trap(ic->ev, index, args)) != -1)
+		return (kr);
 	bit = index < 64 ? 1ULL << index : 0;
 	if (bit == 0 ||
 	    (atomic_fetchadd_64(&darwin_ios_traps_seen, 0) & bit) == 0) {
@@ -947,5 +955,6 @@ darwin_iosurface_fini(void)
 	if (!LIST_EMPTY(&darwin_surfaces))
 		printf("darwin: IOSurface: surfaces still held at unload\n");
 	sx_xunlock(&darwin_ios_sx);
+	darwin_iosev_fini();
 	mach_dobj_drain();	/* no no-senders handler of ours still runs */
 }

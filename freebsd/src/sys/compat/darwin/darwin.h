@@ -397,6 +397,20 @@ struct darwin_surface *darwin_iosurface_create_kernel(uint32_t width,
 	    uint32_t height, uint32_t bpe, uint32_t format);
 void	darwin_iosurface_release(struct darwin_surface *s);
 uint32_t darwin_iosurface_port(struct darwin_surface *s);
+/*
+ * darwin_iosevent.c: IOSurfaceSharedEvent, through the IOSurfaceRoot
+ * connection: its state per connection, its methods (36, 38-41) and traps
+ * (6, 7); each returns an IOReturn, or -1 when the selector isn't its.
+ */
+struct darwin_iosev_conn;
+struct vmspace;
+struct darwin_iosev_conn *darwin_iosev_conn_new(struct vmspace *vm);
+void	darwin_iosev_conn_close(struct darwin_iosev_conn *ec);
+int	darwin_iosev_method(struct darwin_iosev_conn *ec,
+	    struct iokit_call *c);
+int	darwin_iosev_trap(struct darwin_iosev_conn *ec, uint32_t index,
+	    const uint64_t *args);
+void	darwin_iosev_fini(void);
 struct vm_object;
 /* darwin_pvgpu.c: memory the host's GPU can use in place (16K blocks) */
 #define	DARWIN_GPU_PAGE		(16 * 1024)
