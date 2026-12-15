@@ -69,6 +69,7 @@ iokittest
 necptest
 witest
 pvgputest
+nocopytest
 iokitXtraceMig.c
 *.core
 *.o

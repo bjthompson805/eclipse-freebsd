@@ -88,7 +88,8 @@ static kern_return_t
 host_call(uint32_t sel, uint64_t *in, uint32_t nin, uint64_t *out,
     uint32_t nout, void *sout, uint32_t *soutlen)
 {
-	static io_struct_inband_t so;
+	/* per call: completion handlers call this from Metal's thread too */
+	io_struct_inband_t so;
 	mach_msg_type_number_t sc = soutlen != NULL ? *soutlen : 0, oc = nout;
 	mach_vm_size_t oolsize = 0;
 	uint64_t dummy[4];
@@ -447,15 +448,18 @@ texture_descriptor(const uint8_t *p)
  */
 @interface PVTexture : NSObject
 @property (strong) id<MTLTexture> texture;
+@property (strong) id<MTLBuffer> memory; /* the no-copy buffer it's on */
 @property uint32_t surface;		/* IOSurface ID, or 0 */
 @property uint8_t *bytes;		/* the guest's memory, or NULL */
 @property uint64_t bytesPerRow;
+@property BOOL copied;			/* a copy of it (see texture_made) */
 @end
 
+/* upload/download: only for a copied texture; the others are the memory */
 @implementation PVTexture
 - (void)upload
 {
-	if (self.bytes != NULL)
+	if (self.copied)
 		[self.texture replaceRegion:MTLRegionMake2D(0, 0,
 		    self.texture.width, self.texture.height) mipmapLevel:0
 		    withBytes:self.bytes bytesPerRow:self.bytesPerRow];
@@ -463,7 +467,7 @@ texture_descriptor(const uint8_t *p)
 
 - (void)download
 {
-	if (self.bytes != NULL)
+	if (self.copied)
 		[self.texture getBytes:self.bytes bytesPerRow:self.bytesPerRow
 		    fromRegion:MTLRegionMake2D(0, 0, self.texture.width,
 		    self.texture.height) mipmapLevel:0];
@@ -508,6 +512,7 @@ res_map(uint32_t gid, uint32_t rid, uint64_t *sizep)
 @property (strong) id<MTLBuffer> buffer;
 @property uint8_t *bytes;
 @property uint64_t length;
+@property BOOL copied;			/* not on the guest's memory */
 @end
 
 @implementation PVBuffer
@@ -517,22 +522,75 @@ static NSMutableDictionary *buffers;	/* (guest, ref): PVBuffer */
 static NSMutableDictionary *samplers;	/* (guest, ref): MTLSamplerState */
 static unsigned nbuffers, nsamplers;
 
+/*
+ * The guest's memory (size bytes at bytes, mapped 16K-aligned, darwin.ko's
+ * 16K blocks) as a buffer the GPU uses in place, or nil: Indium's
+ * newBufferNoCopy, agxdrm's GEM_USERPTR.
+ */
+static bool force_copy;		/* PVGPU_COPY: the copying path, to compare */
+
+static id<MTLBuffer>
+guest_buffer(uint8_t *bytes, uint64_t size)
+{
+
+	if (force_copy)
+		return (nil);
+	return ([device newBufferWithBytesNoCopy:bytes
+	    length:(size + 16383) & ~(uint64_t)16383
+	    options:MTLResourceStorageModeShared deallocator:nil]);
+}
+
+static unsigned ntexcopied, nbufcopied;
+
+/*
+ * A guest texture.  One with guest memory (bytes, size bytes, rows bpr
+ * apart) is a linear texture on that memory: what the GPU draws is in the
+ * guest's surface, what the guest's CPU writes is what the GPU samples.
+ * Only when Indium can't make that (more than one level, say) is it the
+ * host's own texture, copied in before and out after each command buffer
+ * that uses it, and said so.  One without guest memory (private,
+ * memoryless) is the host's own, private.
+ */
 static id<MTLTexture>
 texture_made(uint32_t gid, uint32_t ref, MTLTextureDescriptor *td,
-    uint8_t *bytes, uint64_t bpr, uint32_t surface)
+    uint8_t *bytes, uint64_t size, uint64_t bpr, uint32_t surface)
 {
-	PVTexture *t;
-	id<MTLTexture> tex;
+	PVTexture *t = [PVTexture new];
+	id<MTLTexture> tex = nil;
+	id<MTLBuffer> mem = nil;
 
-	/* the host's copy: shared when it mirrors guest memory */
-	td.storageMode = bytes != NULL ? MTLStorageModeShared :
-	    MTLStorageModePrivate;
-	if ((tex = [device newTextureWithDescriptor:td]) == nil) {
+	if (bytes != NULL) {
+		td.storageMode = MTLStorageModeShared;
+		/*
+		 * AGX's linear rows are a multiple of 16 bytes apart; the
+		 * guest's driver packs a one-row texture's (4 for 1x1 BGRA),
+		 * whose stride nothing reads: rounding it up is exact.
+		 */
+		if (td.height == 1 && td.depth == 1 && bpr % 16 != 0)
+			bpr = (bpr + 15) & ~(uint64_t)15;
+		if ((mem = guest_buffer(bytes, size)) != nil)
+			tex = [mem newTextureWithDescriptor:td offset:0
+			    bytesPerRow:bpr];
+		if (tex == nil) {
+			printf("pvgpuhost: texture %#x (%lux%lu, format %lu, "
+			    "%lu levels): not on the guest's memory: COPIED\n",
+			    ref, (unsigned long)td.width,
+			    (unsigned long)td.height,
+			    (unsigned long)td.pixelFormat,
+			    (unsigned long)td.mipmapLevelCount);
+			t.copied = YES;
+			ntexcopied++;
+		}
+	} else
+		td.storageMode = MTLStorageModePrivate;
+	if (tex == nil)
+		tex = [device newTextureWithDescriptor:td];
+	if (tex == nil) {
 		ntexfail++;
 		return (nil);
 	}
-	t = [PVTexture new];
 	t.texture = tex;
+	t.memory = mem;
 	t.surface = surface;
 	t.bytes = bytes;
 	t.bytesPerRow = bpr;
@@ -596,10 +654,18 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 			return;
 		}
 		b = [PVBuffer new];
-		b.buffer = [device newBufferWithLength:length
-		    options:MTLResourceStorageModeShared];
 		b.bytes = mem;
 		b.length = length;
+		/* the guest's memory itself; a copy only if Indium refuses it */
+		if ((b.buffer = guest_buffer(mem, size)) == nil) {
+			printf("pvgpuhost: buffer %#x (%llu bytes): not on the "
+			    "guest's memory: COPIED\n", ref,
+			    (unsigned long long)length);
+			b.buffer = [device newBufferWithLength:length
+			    options:MTLResourceStorageModeShared];
+			b.copied = YES;
+			nbufcopied++;
+		}
 		if (b.buffer == nil)
 			return;
 		buffers[@[@(gid), @(ref)]] = b;
@@ -616,7 +682,7 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 		if (td.storageMode != MTLStorageModePrivate)
 			mem = res_map(gid, kind == RES_TEXTURE ? rid : prev,
 			    &size);
-		if (texture_made(gid, ref, td, mem,
+		if (texture_made(gid, ref, td, mem, size,
 		    *(const uint64_t *)(op + TEX_OP_BPR), 0) == nil)
 			fprintf(stderr, "pvgpuhost: texture %#x NOT made\n",
 			    ref);
@@ -643,10 +709,11 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 		ntexfail++;
 		return;
 	}
-	/* the mapping stays: the texture is copied to and from it */
+	/* the mapping stays: the texture is on it */
 	printf("pvgpuhost: texture %#x: surface %u, %llux%llu, format %lu\n",
 	    ref, sid, sout[1], sout[2], (unsigned long)td.pixelFormat);
-	if (texture_made(gid, ref, td, (uint8_t *)addr, sout[3], sid) == nil)
+	if (texture_made(gid, ref, td, (uint8_t *)addr, msize, sout[3],
+	    sid) == nil)
 		fprintf(stderr, "pvgpuhost: texture %#x NOT made\n", ref);
 }
 
@@ -662,7 +729,7 @@ texture_object(uint32_t gid, const uint8_t *p, uint32_t len)
 	if (len < 16 + 32 || *(const uint32_t *)(p + 4) != 1)
 		return;
 	ref = *(const uint32_t *)p;
-	(void)texture_made(gid, ref, texture_descriptor(p + 16), NULL, 0, 0);
+	(void)texture_made(gid, ref, texture_descriptor(p + 16), NULL, 0, 0, 0);
 }
 
 /*
@@ -818,7 +885,8 @@ use_buffer(uint32_t ref)
 
 	if (b == nil)
 		return (nil);
-	if (![ruploaded containsObject:b]) {
+	/* on the guest's memory: nothing to do; a copy is refreshed */
+	if (b.copied && ![ruploaded containsObject:b]) {
 		memcpy(b.buffer.contents, b.bytes, b.length);
 		[ruploaded addObject:b];
 	}
@@ -830,7 +898,7 @@ use_texture(uint32_t ref)
 {
 	PVTexture *t = lookup(textures, rgid, ref);
 
-	if (t != nil && t.bytes != NULL && ![ruploaded containsObject:t]) {
+	if (t != nil && t.copied && ![ruploaded containsObject:t]) {
 		[t upload];
 		[ruploaded addObject:t];
 	}
@@ -1201,20 +1269,45 @@ dump_texture(PVTexture *t)
 	fclose(f);
 }
 
-/* The kernel command buffer kc (shmem a of guest gid), replayed. */
-static void
-replay(uint32_t gid, uint32_t kcid)
+static volatile unsigned rpending;	/* command buffers not completed */
+
+/*
+ * Timings, ns, summed over the submissions replayed: the host's CPU time
+ * to encode one (with any copies in), and from its start until the GPU
+ * finished it (and any copies out were made).
+ */
+static volatile uint64_t t_encode, t_total, t_total_max;
+
+static uint64_t
+now_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ((uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec);
+}
+
+/*
+ * The kernel command buffer kc (shmem a of guest gid), replayed, and
+ * submission seq completed (host method 1) when the GPU is done with it,
+ * from Metal's completion handler: the next submission is encoded while
+ * this one runs.  False (nothing committed; the caller completes it) if
+ * kc can't be read.
+ */
+static bool
+replay(uint32_t gid, uint32_t kcid, uint64_t seq)
 {
 	uint64_t in[2] = { gid, kcid }, size = 0;
 	mach_vm_address_t addr = 0;
 	mach_vm_size_t msize = 0;
 	const uint8_t *kc;
 	uint32_t off, type, csize, count, i;
+	uint64_t t0 = now_ns();
 
 	if (host_call(HOST_SELECT, in, 2, &size, 1, NULL, NULL) !=
 	    KERN_SUCCESS || io_connect_map_memory_into_task(host, 0,
 	    mach_task_self(), &addr, &msize, 1) != KERN_SUCCESS)
-		return;
+		return (false);
 	kc = (const uint8_t *)addr;
 	rgid = gid;
 	rcb = [queue commandBuffer];
@@ -1245,20 +1338,43 @@ replay(uint32_t gid, uint32_t kcid)
 	}
 	io_connect_unmap_memory_from_task(host, 0, mach_task_self(), addr);
 	end_encoder();
-	[rcb commit];
-	[rcb waitUntilCompleted];
-	if (rcb.error != nil) {
-		printf("pvgpuhost: command buffer failed: %s\n",
-		    rcb.error.localizedDescription.UTF8String);
-		nreplayfail++;
-	} else
-		nreplayed++;
-	for (PVTexture *t in rwritten) {
-		[t download];
-		dump_texture(t);
+	{
+		NSSet *written = rwritten;
+
+		__sync_fetch_and_add(&rpending, 1);
+		[rcb addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+			uint64_t done[2] = { seq, 0 };
+
+			if (cb.error != nil) {
+				printf("pvgpuhost: command buffer failed: %s\n",
+				    cb.error.localizedDescription.UTF8String);
+				__sync_fetch_and_add(&nreplayfail, 1);
+			} else
+				__sync_fetch_and_add(&nreplayed, 1);
+			/* copied textures only; the rest are the memory */
+			for (PVTexture *t in written)
+				[t download];
+			{
+				uint64_t d = now_ns() - t0, m;
+
+				__sync_fetch_and_add(&t_total, d);
+				while ((m = t_total_max) < d &&
+				    !__sync_bool_compare_and_swap(&t_total_max,
+				    m, d))
+					;
+			}
+			for (PVTexture *t in written)
+				dump_texture(t);
+			(void)host_call(HOST_COMPLETE, done, 2, NULL, 0, NULL,
+			    NULL);
+			__sync_fetch_and_sub(&rpending, 1);
+		}];
 	}
+	[rcb commit];
+	__sync_fetch_and_add(&t_encode, now_ns() - t0);
 	rcb = nil;
 	ruploaded = rwritten = nil;
+	return (true);
 }
 
 int
@@ -1292,6 +1408,7 @@ main(int argc, char **argv)
 	samplers = [NSMutableDictionary dictionary];
 	queue = [device newCommandQueue];
 	dumpdir = getenv("PVGPU_DUMP");
+	force_copy = getenv("PVGPU_COPY") != NULL;
 	trace = getenv("PVGPU_TRACE") != NULL;
 	host_get_io_master(mach_host_self(), &main_port);
 	io_service_get_matching_service_bin(main_port, m,
@@ -1332,22 +1449,34 @@ main(int argc, char **argv)
 			resource_made(gid, rec + HOST_HEADER, plen);
 		else if (kind == MSG_SUBMIT) {
 			nsubmits++;
-			/* the kernel command buffer: the submit's first u32 */
-			if (plen >= 4)
-				replay(gid, *(uint32_t *)(rec + HOST_HEADER));
-			in[0] = *(uint64_t *)rec;
-			in[1] = 0;
-			(void)host_call(HOST_COMPLETE, in, 2, NULL, 0, NULL,
-			    NULL);
+			/* the kernel command buffer: the submit's first u32;
+			 * the replay completes it when the GPU is done */
+			if (plen < 4 || !replay(gid,
+			    *(uint32_t *)(rec + HOST_HEADER), *(uint64_t *)rec)) {
+				in[0] = *(uint64_t *)rec;
+				in[1] = 0;
+				(void)host_call(HOST_COMPLETE, in, 2, NULL, 0,
+				    NULL, NULL);
+			}
 		}
 		}
 	}
+	/* what the GPU still runs completes before the host goes */
+	for (int i = 0; rpending != 0 && i < 500; i++)
+		usleep(10000);
 	printf("pvgpuhost: %u metallibs loaded (%u failed), %u functions, "
 	    "%u render pipelines (%u failed), %u textures (%u failed), %u "
 	    "buffers, %u samplers; %u submissions: %u replayed (%u failed), "
-	    "%u draws\n", nlibs, nlibfail, nfuncs, npipes, npipefail,
-	    ntextures, ntexfail, nbuffers, nsamplers, nsubmits, nreplayed,
-	    nreplayfail, ndraws);
+	    "%u draws; copied (not on guest memory): %u textures, %u buffers\n",
+	    nlibs, nlibfail, nfuncs, npipes, npipefail, ntextures, ntexfail,
+	    nbuffers, nsamplers, nsubmits, nreplayed, nreplayfail, ndraws,
+	    ntexcopied, nbufcopied);
+	if (nreplayed + nreplayfail != 0)
+		printf("pvgpuhost: per submission (%s): encode %.3f ms, until "
+		    "done %.3f ms (max %.3f)\n", force_copy ? "PVGPU_COPY" :
+		    "zero-copy",
+		    t_encode / 1e6 / (nreplayed + nreplayfail),
+		    t_total / 1e6 / (nreplayed + nreplayfail), t_total_max / 1e6);
 	io_service_close(host);
 	}
 	return (0);
