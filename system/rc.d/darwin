@@ -13,7 +13,9 @@
 #   darwin_apple_root="/compat/apple"
 #   darwin_apple_ruleset="40"   # the devfs ruleset its jail gets
 #   darwin_apple_minfree="3072" # MB; below it the guard stops the jail
-#   darwin_apple_maxproc="150"  # the guard stops a jail with more
+#   darwin_apple_maxproc="600"  # the guard stops a jail with more
+#                               # (a Mac at its login window runs a few
+#                               # hundred; ~2 MB each with the shared region)
 #
 # Darling's launchd starts as root only to publish its bootstrap port as
 # mach.ko's host-wide one (DARLING_HOST_BOOTSTRAP), then becomes
@@ -77,7 +79,7 @@ load_rc_config $name
 : ${darwin_apple_root:="/compat/apple"}
 : ${darwin_apple_ruleset:="40"}
 : ${darwin_apple_minfree:="3072"}
-: ${darwin_apple_maxproc:="150"}
+: ${darwin_apple_maxproc:="600"}
 : ${darwin_apple_log:="/var/log/apple-launchd.log"}
 
 launchd="${darling_root}/sbin/launchd"
