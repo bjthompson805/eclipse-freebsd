@@ -7,11 +7,19 @@
 #   - launchd's overrides: memberd disabled (it must run as root and
 #     respawns forever as the user; nothing here uses it)
 #   - the darwin rc.d service (system/rc.d/darwin) and its rc.conf lines
-# Usage: darwin/install.sh USER
+# Usage: darwin/install.sh [-r] USER
+#   -r  the root only, into $DARLING_ROOT (set it for a scratch root, e.g.
+#       to check that a fresh install matches /compat/darling): no rc.d
+#       service, no rc.conf lines
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 . "$ROOT/tools/env.sh"
-user=${1:?usage: darwin/install.sh USER (the user launchd runs as)}
+root_only=false
+if [ "${1:-}" = -r ]; then
+	root_only=true
+	shift
+fi
+user=${1:?usage: darwin/install.sh [-r] USER (the user launchd runs as)}
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
 id "$user" > /dev/null
 
@@ -36,6 +44,10 @@ mkdir -p "$db/com.apple.launchd"
 chown -R "$user:$(id -gn "$user")" "$db"
 chmod 600 "$db/com.apple.launchd/overrides.plist"
 
+if $root_only; then
+	echo "== Darling root in $DARLING_ROOT (root only: no service installed)"
+	exit 0
+fi
 install -m 555 "$ROOT/system/rc.d/darwin" /usr/local/etc/rc.d/darwin
 sysrc darwin_enable=YES darwin_user="$user" > /dev/null
 echo "== Darling root in $DARLING_ROOT; start it with: service darwin start"
