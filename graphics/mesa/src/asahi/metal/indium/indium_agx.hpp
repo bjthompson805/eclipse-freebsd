@@ -91,6 +91,12 @@ namespace IndiumAgx {
       GpuMemory(std::shared_ptr<Device> device, size_t size, unsigned align,
                 unsigned flags, const char *label);
       GpuMemory(std::shared_ptr<Heap> heap, size_t offset, size_t size);
+      /* the caller's memory at POINTER, without a copy (GEM_USERPTR): the BO
+       * goes with this, the memory stays the caller's */
+      GpuMemory(std::shared_ptr<Device> device, void *pointer, size_t size);
+      /* SIZE bytes at OFFSET of BASE, which OWNER keeps alive (a texture on
+       * a buffer: the buffer) */
+      GpuMemory(std::shared_ptr<void> owner, const GpuMemory &base, size_t offset, size_t size);
       ~GpuMemory();
       GpuMemory(const GpuMemory &) = delete;
       GpuMemory &operator=(const GpuMemory &) = delete;
@@ -111,6 +117,7 @@ namespace IndiumAgx {
       std::shared_ptr<Device> _device;
       struct agx_metal_bo _bo;
       std::shared_ptr<Heap> _heap;
+      std::shared_ptr<void> _owner; /* a borrowed range's: not freed here */
       size_t _offset = 0;
       bool _aliasable = false;
    };
@@ -202,8 +209,11 @@ namespace IndiumAgx {
        * SHAREABLE (a layer's images, kit.cpp) */
       std::shared_ptr<Texture> createTexture(const Indium::TextureDescriptor &descriptor, bool shareable);
       /* the layout of a texture like DESCRIPTOR, checked as newTexture
-       * checks it (logged when refused), or null; agx_metal_image_free it */
-      struct agx_metal_image *textureImage(const Indium::TextureDescriptor &descriptor);
+       * checks it (logged when refused), or null; agx_metal_image_free it.
+       * LINEAR_STRIDE nonzero: linear, rows that many bytes apart (a
+       * texture on a buffer) */
+      struct agx_metal_image *textureImage(const Indium::TextureDescriptor &descriptor,
+                                           uint32_t linearStride = 0);
       /* a texture of IMAGE (taken over) in MEMORY, or null */
       std::shared_ptr<Texture> textureIn(const Indium::TextureDescriptor &descriptor,
                                          struct agx_metal_image *image,
@@ -391,10 +401,18 @@ namespace IndiumAgx {
       /* the CPU mapping, whatever the storage mode */
       void *mapping() const { return _memory->map(); }
       uint64_t va() const { return _memory->va(); }
+      /* a no-copy buffer's: called with its memory once the GPU's BO is
+       * gone (newBufferWithBytesNoCopy:...:deallocator:) */
+      void setDeallocator(void *pointer, std::function<void(void *, size_t)> deallocator) {
+         _noCopyPointer = pointer;
+         _deallocator = std::move(deallocator);
+      }
 
    private:
       std::shared_ptr<Device> _device;
       std::unique_ptr<GpuMemory> _memory;
+      void *_noCopyPointer = nullptr;
+      std::function<void(void *, size_t)> _deallocator;
       size_t _length;
       Indium::StorageMode _storageMode;
       Indium::HazardTrackingMode _hazardTrackingMode;

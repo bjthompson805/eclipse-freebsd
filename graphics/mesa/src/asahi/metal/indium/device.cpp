@@ -38,8 +38,24 @@ GpuMemory::GpuMemory(std::shared_ptr<Heap> heap, size_t offset, size_t size)
    _aliasable = _heap->type() == Indium::HeapType::Placement;
 }
 
+GpuMemory::GpuMemory(std::shared_ptr<Device> device, void *pointer, size_t size)
+   : _device(std::move(device)) {
+   if (!agx_metal_bo_import_host(_device->agx(), pointer, size, &_bo))
+      _bo = {};
+}
+
+GpuMemory::GpuMemory(std::shared_ptr<void> owner, const GpuMemory &base, size_t offset, size_t size)
+   : _bo(), _owner(std::move(owner)), _offset(offset) {
+   _bo.bo = base._bo.bo;
+   _bo.map = static_cast<uint8_t *>(base.map()) + offset;
+   _bo.va = base.va() + offset;
+   _bo.size = size;
+}
+
 GpuMemory::~GpuMemory() {
-   if (_heap) {
+   if (_owner) {
+      /* a range of someone else's memory */
+   } else if (_heap) {
       if (!_aliasable)
          _heap->release(_offset);
    } else if (_bo.bo) {
@@ -48,8 +64,8 @@ GpuMemory::~GpuMemory() {
 }
 
 int GpuMemory::exportFd() const {
-   if (_heap)
-      return -1; /* a range of a heap: not exportable alone */
+   if (_heap || _owner)
+      return -1; /* a range of a heap or buffer: not exportable alone */
    return agx_metal_bo_export(_device->agx(), &_bo);
 }
 
@@ -335,14 +351,46 @@ std::shared_ptr<Indium::Buffer> Device::newBuffer(const void *pointer, size_t le
 }
 
 bool Device::supportsBufferNoCopy() const {
-   return false;
+   return agx_metal_has_host_memory(agx());
 }
 
-std::shared_ptr<Indium::Buffer> Device::newBufferNoCopy(void *, size_t, Indium::ResourceOptions, std::function<void(void *, size_t)>) {
-   /* the contract's fallback (a copy, synchronized at commit and completion)
-    * is not written either */
-   INDIUM_AGX_NOT_IMPLEMENTED("Device::newBufferNoCopy");
-   return nullptr;
+/* The caller's memory as a buffer, without a copy: a BO over it
+ * (agx_metal_bo_import_host, the kernel's GEM_USERPTR), coherent with the
+ * CPU. Metal's rules: POINTER and LENGTH multiples of the page, 16K on
+ * Apple's GPUs, which the kernel needs too; on FreeBSD each 16K page must
+ * also be physically contiguous (agxdrm), which memory from a 16K-block
+ * allocator is (darwin.ko's GPU resources and IOSurfaces). Without a kernel
+ * that can, or for memory it refuses, null (no copying fallback: a copy
+ * would hide the cost the caller chose this to avoid). */
+std::shared_ptr<Indium::Buffer> Device::newBufferNoCopy(void *pointer, size_t length,
+                                                        Indium::ResourceOptions options,
+                                                        std::function<void(void *, size_t)> deallocator) {
+   constexpr size_t page = 16384;
+   if (!supportsBufferNoCopy()) {
+      INDIUM_AGX_NOT_IMPLEMENTED("Device::newBufferNoCopy (the kernel has no GEM_USERPTR)");
+      return nullptr;
+   }
+   if (!pointer || !length || (reinterpret_cast<uintptr_t>(pointer) | length) % page != 0) {
+      log("newBufferNoCopy: %p, %zu bytes: not 16K-aligned pages", pointer, length);
+      return nullptr;
+   }
+   if (storageModeOf(options) == Indium::StorageMode::Private ||
+       storageModeOf(options) == Indium::StorageMode::Memoryless) {
+      log("newBufferNoCopy: the caller's memory is shared, not private");
+      return nullptr;
+   }
+   if (length > maxBufferLength()) {
+      log("newBufferNoCopy: %zu bytes is more than maxBufferLength", length);
+      return nullptr;
+   }
+   auto memory = std::make_unique<GpuMemory>(shared_from_this(), pointer, length);
+   if (!memory->valid()) {
+      log("newBufferNoCopy: the kernel refused %p, %zu bytes (errno %d)", pointer, length, errno);
+      return nullptr;
+   }
+   auto buffer = std::make_shared<Buffer>(shared_from_this(), std::move(memory), length, options);
+   buffer->setDeallocator(pointer, std::move(deallocator));
+   return buffer;
 }
 
 std::shared_ptr<Indium::Library> Device::newLibrary(const void *data, size_t length) {
@@ -809,6 +857,11 @@ Buffer::Buffer(std::shared_ptr<Device> device, std::unique_ptr<GpuMemory> memory
 Buffer::~Buffer() {
    if (!_memory->heap())
       _device->released(_memory->size());
+   /* a no-copy buffer: the BO (and its pin) first, then the caller's memory
+    * may go */
+   _memory.reset();
+   if (_deallocator)
+      _deallocator(_noCopyPointer, _length);
 }
 
 std::shared_ptr<Indium::Heap> Buffer::heap() { return _memory->heap(); }
@@ -832,9 +885,35 @@ void Buffer::didModifyRange(Indium::Range<size_t>) {
 
 uint64_t Buffer::gpuAddress() { return _memory->va(); }
 
-std::shared_ptr<Indium::Texture> Buffer::newTexture(const Indium::TextureDescriptor &, size_t, size_t) {
-   INDIUM_AGX_NOT_IMPLEMENTED("Buffer::newTexture");
-   return nullptr;
+/* -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:]: a linear
+ * texture in the buffer's memory at OFFSET, rows BYTES_PER_ROW apart, which
+ * the texture and the buffer share (CPU writes to the buffer are the
+ * texture's texels, GPU renders to the texture are the buffer's bytes). The
+ * texture keeps the buffer alive. Metal's rules: 2D, one level, not
+ * depth/stencil or compressed (agx_metal_image_create checks them); OFFSET
+ * a multiple of the linear texture alignment (16, the device's
+ * minimumLinearTextureAlignment), BYTES_PER_ROW of 16 (ail's), the rows
+ * inside the buffer. */
+std::shared_ptr<Indium::Texture> Buffer::newTexture(const Indium::TextureDescriptor &descriptor, size_t offset,
+                                                    size_t bytesPerRow) {
+   if (offset % 16 != 0 || bytesPerRow == 0 || bytesPerRow % 16 != 0 || bytesPerRow > UINT32_MAX ||
+       offset > _length || descriptor.height > (_length - offset) / bytesPerRow) {
+      log("Buffer::newTexture: offset %zu, %zu bytes per row, %zu rows: not in a %zu-byte "
+          "buffer, or not 16-byte aligned", offset, bytesPerRow, descriptor.height, _length);
+      return nullptr;
+   }
+   struct agx_metal_image *image = _device->textureImage(descriptor, uint32_t(bytesPerRow));
+   if (!image)
+      return nullptr;
+   const size_t size = size_t(agx_metal_image_size(image));
+   if (size > _length - offset) {
+      log("Buffer::newTexture: the texture's %zu bytes from %zu are past the buffer's %zu", size,
+          offset, _length);
+      agx_metal_image_free(image);
+      return nullptr;
+   }
+   auto memory = std::make_unique<GpuMemory>(shared_from_this(), *_memory, offset, size);
+   return _device->textureIn(descriptor, image, std::move(memory));
 }
 
 size_t Buffer::allocatedSize() { return _memory->size(); }

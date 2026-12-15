@@ -153,6 +153,26 @@ agx_metal_bo_export(struct agx_device *dev, const struct agx_metal_bo *bo)
    return bo->bo ? agx_bo_export(dev, bo->bo) : -1;
 }
 
+bool
+agx_metal_has_host_memory(const struct agx_device *dev)
+{
+   return agx_has_userptr(dev);
+}
+
+bool
+agx_metal_bo_import_host(struct agx_device *dev, void *ptr, size_t size,
+                         struct agx_metal_bo *out)
+{
+   memset(out, 0, sizeof(*out));
+   /* hk's VK_EXT_external_memory_host (hk_device_memory.c): the GPU may
+    * write it, as Metal lets it write a no-copy buffer */
+   struct agx_bo *bo = agx_bo_import_host_ptr(dev, ptr, size, AGX_HOST_PTR_WRITABLE);
+   if (!bo)
+      return false;
+   *out = (struct agx_metal_bo){ .bo = bo, .map = ptr, .va = bo->va->addr, .size = size };
+   return true;
+}
+
 int
 agx_metal_syncobj_create(struct agx_device *dev, uint32_t *handle)
 {

@@ -1,0 +1,248 @@
+/*
+ * nocopytest: Metal on the caller's memory without a copy, through Darling's
+ * Metal.framework and Indium on the M5: -newBufferWithBytesNoCopy: (Indium's
+ * newBufferNoCopy, Mesa's agx_bo_import_host_ptr, agxdrm's GEM_USERPTR) and
+ * -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:] (a linear
+ * texture in the buffer's memory).
+ *
+ * The memory is an IOSurface's (darwin.ko's IOSurfaceRoot, method 0): its
+ * pixels come in 16K blocks, physically contiguous, mapped 16K-aligned,
+ * which agxdrm takes (the GPU's pages are 16K, the kernel's 4K). This is
+ * how the paravirtual GPU's host (darwin/pvgpu/pvgpuhost) draws into the
+ * Apple root's surfaces and reads its buffers in place.
+ *
+ * Checked: the CPU's writes are what a GPU blit reads; a render pass that
+ * clears a texture on the buffer leaves its texels in the surface's memory;
+ * a blit into the texture shows there too; the deallocator runs when the
+ * buffer goes; memory that isn't 16K-aligned is refused.
+ *
+ * Build: sh nocopytest.sh.  Run: ./nocopytest
+ */
+#define	IOKIT	1
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <mach/mach.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "iokit_user.c"
+
+extern kern_return_t host_get_io_master(host_t, mach_port_t *);
+
+#define	W	256		/* the surface: 256x64 BGRA, rows 1024 bytes */
+#define	H	64
+#define	BPR	(W * 4)
+#define	SIZE	(BPR * H)	/* 64K: four 16K blocks */
+
+static int checks, failures;
+
+static void
+expect(int ok, const char *what)
+{
+
+	checks++;
+	if (!ok)
+		failures++;
+	printf("%s: %s\n", ok ? "ok" : "FAIL", what);
+}
+
+static mach_msg_type_number_t
+match1(char *buf, const char *key, const char *str)
+{
+	uint32_t *w = (uint32_t *)buf, n = 0, len;
+
+	w[n++] = 0x000000d3;
+	w[n++] = 0x80000000 | 0x01000000 | 1;
+	len = strlen(key) + 1;
+	w[n++] = 0x08000000 | len;
+	memset(&w[n], 0, (len + 3) & ~3);
+	memcpy(&w[n], key, len);
+	n += (len + 3) / 4;
+	len = strlen(str);
+	w[n++] = 0x80000000 | 0x09000000 | len;
+	memset(&w[n], 0, (len + 3) & ~3);
+	memcpy(&w[n], str, len);
+	n += (len + 3) / 4;
+	return (n * 4);
+}
+
+/* libkern binary serialization: a dictionary of n numbers (32 bits) */
+static uint32_t
+numdict(char *buf, const char *const *keys, const uint32_t *vals, int n)
+{
+	uint32_t *w = (uint32_t *)buf, k = 0, len;
+	int i;
+
+	w[k++] = 0x000000d3;
+	w[k++] = 0x80000000 | 0x01000000 | n;
+	for (i = 0; i < n; i++) {
+		len = strlen(keys[i]) + 1;
+		w[k++] = 0x08000000 | len;
+		memset(&w[k], 0, (len + 3) & ~3);
+		memcpy(&w[k], keys[i], len);
+		k += (len + 3) / 4;
+		w[k++] = (i == n - 1 ? 0x80000000 : 0) | 0x04000000 | 32;
+		w[k++] = vals[i];
+		w[k++] = 0;
+	}
+	return (k * 4);
+}
+
+/* A W x H BGRA IOSurface, mapped in this task: its pixels, or NULL. */
+static uint32_t *
+surface(void)
+{
+	static const char *const keys[] = { "IOSurfaceWidth",
+	    "IOSurfaceHeight", "IOSurfaceBytesPerElement",
+	    "IOSurfacePixelFormat" };
+	static const uint32_t vals[] = { W, H, 4, 0x42475241 };
+	static io_struct_inband_t sout;
+	NDR_record_t ndr = NDR_record;
+	mach_port_t main_port, conn = MACH_PORT_NULL;
+	mach_msg_type_number_t soutcnt = 3176, scnt = 0;
+	mach_vm_size_t oolsize = 0;
+	io_object_t root = MACH_PORT_NULL;
+	kern_return_t kr, result = -1;
+	uint64_t in[1] = { 0 }, out[2];
+	char m[256], sin[512];
+
+	host_get_io_master(mach_host_self(), &main_port);
+	io_service_get_matching_service_bin(main_port, m,
+	    match1(m, "IOProviderClass", "IOSurfaceRoot"), &root);
+	if (root == MACH_PORT_NULL || io_service_open_extended(root,
+	    mach_task_self(), 0, ndr, NULL, 0, &result, &conn) !=
+	    KERN_SUCCESS || result != 0)
+		return (NULL);
+	kr = io_connect_method(conn, 0, in, 1, sin, numdict(sin, keys, vals, 4),
+	    0, 0, sout, &soutcnt, out, &scnt, 0, &oolsize);
+	if (kr != KERN_SUCCESS || *(uint64_t *)sout == 0 ||
+	    *(uint64_t *)(sout + 56) != BPR)
+		return (NULL);
+	return ((uint32_t *)(uintptr_t)*(uint64_t *)sout);
+}
+
+static void
+run(id<MTLCommandQueue> q, void (^encode)(id<MTLCommandBuffer>))
+{
+	id<MTLCommandBuffer> cb = [q commandBuffer];
+
+	encode(cb);
+	[cb commit];
+	[cb waitUntilCompleted];
+	if (cb.error != nil)
+		printf("  command buffer: %s\n",
+		    cb.error.localizedDescription.UTF8String);
+}
+
+int
+main(void)
+{
+	@autoreleasepool {
+	id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+	id<MTLCommandQueue> q = [dev newCommandQueue];
+	__block int deallocated = 0;
+	uint32_t *px, bad, i;
+
+	setvbuf(stdout, NULL, _IONBF, 0);
+	px = surface();
+	expect(px != NULL && ((uintptr_t)px & 0x3fff) == 0,
+	    "an IOSurface's pixels, mapped 16K-aligned");
+	if (px == NULL)
+		return (1);
+	for (i = 0; i < SIZE / 4; i++)
+		px[i] = 0x11000000 + i;
+
+	@autoreleasepool {
+	id<MTLBuffer> buf = [dev newBufferWithBytesNoCopy:px length:SIZE
+	    options:MTLResourceStorageModeShared
+	    deallocator:^(void *p, NSUInteger n) {
+		deallocated = p == px && n == SIZE ? 1 : -1;
+	}];
+	expect(buf != nil && buf.contents == px && buf.length == SIZE,
+	    "newBufferWithBytesNoCopy: the surface's memory, contents its "
+	    "pointer");
+	if (buf == nil)
+		return (1);
+
+	/* the GPU reads the CPU's writes */
+	id<MTLBuffer> copy = [dev newBufferWithLength:SIZE
+	    options:MTLResourceStorageModeShared];
+	run(q, ^(id<MTLCommandBuffer> cb) {
+		id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+		[b copyFromBuffer:buf sourceOffset:0 toBuffer:copy
+		    destinationOffset:0 size:SIZE];
+		[b endEncoding];
+	});
+	for (bad = 0, i = 0; i < SIZE / 4; i++)
+		bad += ((uint32_t *)copy.contents)[i] != 0x11000000 + i;
+	expect(bad == 0, "a blit reads what the CPU wrote, no copy made");
+
+	/* a linear texture on it: a render pass clears it into the memory */
+	MTLTextureDescriptor *td = [MTLTextureDescriptor
+	    texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+	    width:W height:H mipmapped:NO];
+	td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	td.storageMode = MTLStorageModeShared;
+	id<MTLTexture> tex = [buf newTextureWithDescriptor:td offset:0
+	    bytesPerRow:BPR];
+	expect(tex != nil && tex.width == W && tex.height == H,
+	    "newTextureWithDescriptor:offset:bytesPerRow: on it");
+	if (tex != nil) {
+		run(q, ^(id<MTLCommandBuffer> cb) {
+			MTLRenderPassDescriptor *rp =
+			    [MTLRenderPassDescriptor renderPassDescriptor];
+			rp.colorAttachments[0].texture = tex;
+			rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+			rp.colorAttachments[0].storeAction =
+			    MTLStoreActionStore;
+			rp.colorAttachments[0].clearColor =
+			    MTLClearColorMake(1, 0.5, 0, 1);
+			[[cb renderCommandEncoderWithDescriptor:rp]
+			    endEncoding];
+		});
+		/* BGRA: blue 0, green 0x80 (0.5 rounds to 128), red 0xff */
+		for (bad = 0, i = 0; i < SIZE / 4; i++)
+			bad += (px[i] & 0xffffff00) != 0xffff8000 &&
+			    (px[i] & 0xffffff00) != 0xffff7f00;
+		expect(bad == 0, "a render pass clearing the texture leaves "
+		    "its texels in the surface's memory");
+		if (bad)
+			printf("  %u texels wrong; px[0] %#x px[%u] %#x\n",
+			    bad, px[0], W + 1, px[W + 1]);
+
+		/* the CPU's texels are the texture's: blit them out */
+		for (i = 0; i < SIZE / 4; i++)
+			px[i] = 0x22000000 + i;
+		id<MTLBuffer> out = [dev newBufferWithLength:SIZE
+		    options:MTLResourceStorageModeShared];
+		run(q, ^(id<MTLCommandBuffer> cb) {
+			id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+			[b copyFromTexture:tex sourceSlice:0 sourceLevel:0
+			    sourceOrigin:MTLOriginMake(0, 0, 0)
+			    sourceSize:MTLSizeMake(W, H, 1) toBuffer:out
+			    destinationOffset:0 destinationBytesPerRow:BPR
+			    destinationBytesPerImage:SIZE];
+			[b endEncoding];
+		});
+		for (bad = 0, i = 0; i < SIZE / 4; i++)
+			bad += ((uint32_t *)out.contents)[i] != 0x22000000 + i;
+		expect(bad == 0, "the CPU's writes to the memory are the "
+		    "texture's texels (a blit from it)");
+	}
+	tex = nil;
+	buf = nil;
+	copy = nil;
+	}
+	expect(deallocated == 1, "the deallocator runs when the buffer goes, "
+	    "with its pointer and length");
+
+	/* not 16K pages: refused */
+	id<MTLBuffer> odd = [dev newBufferWithBytesNoCopy:px + 1024
+	    length:SIZE / 2 options:MTLResourceStorageModeShared
+	    deallocator:nil];
+	expect(odd == nil, "memory not 16K-aligned: refused");
+
+	printf("nocopytest: %d/%d passed\n", checks - failures, checks);
+	}
+	return (failures != 0);
+}

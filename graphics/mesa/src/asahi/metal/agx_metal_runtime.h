@@ -67,6 +67,15 @@ bool agx_metal_bo_alloc(struct agx_device *dev, size_t size, unsigned align,
 void agx_metal_bo_free(struct agx_device *dev, struct agx_metal_bo *bo);
 /* A new dma-buf fd of a BO made with AGX_METAL_BO_SHAREABLE, or -1. */
 int agx_metal_bo_export(struct agx_device *dev, const struct agx_metal_bo *bo);
+/* Whether the kernel can make BOs over the caller's memory (GEM_USERPTR). */
+bool agx_metal_has_host_memory(const struct agx_device *dev);
+/* A BO over SIZE bytes of the caller's memory at PTR, without a copy, bound
+ * read-write; map is PTR. PTR and SIZE: multiples of the GPU page (16K), and
+ * on FreeBSD each 16K page one physically contiguous block (agxdrm's
+ * GEM_USERPTR). agx_metal_bo_free drops the BO, not the memory. False, with
+ * errno set, when the kernel refuses the range. */
+bool agx_metal_bo_import_host(struct agx_device *dev, void *ptr, size_t size,
+                              struct agx_metal_bo *out);
 
 /* -- syncobjs ------------------------------------------------------------- */
 

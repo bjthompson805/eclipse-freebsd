@@ -60,6 +60,11 @@ struct agx_metal_image_info {
    uint32_t samples; /* 0 or 1, or 2/4/8 for AGX_METAL_IMAGE_2D_MULTISAMPLE */
    /* MTLTextureSwizzle per channel (zero 0, one 1, red 2 .. alpha 5) */
    uint8_t swizzle[4];
+   /* nonzero: a linear image, rows this many bytes apart (a multiple of 16,
+    * at least a row's texels): a texture on a buffer (-[MTLBuffer
+    * newTextureWithDescriptor:offset:bytesPerRow:]), 2D, one level, one
+    * layer, one sample. 0: GPU tiled, laid out by ail. */
+   uint32_t linear_stride;
 };
 
 struct agx_metal_image;

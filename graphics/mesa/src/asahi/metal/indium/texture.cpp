@@ -154,7 +154,8 @@ std::shared_ptr<Indium::Texture> Device::newTexture(const Indium::TextureDescrip
    return createTexture(descriptor, false);
 }
 
-struct agx_metal_image *Device::textureImage(const Indium::TextureDescriptor &descriptor) {
+struct agx_metal_image *Device::textureImage(const Indium::TextureDescriptor &descriptor,
+                                             uint32_t linearStride) {
    if (!_textureHeap.valid() || !_samplerHeap.valid()) {
       INDIUM_AGX_NOT_IMPLEMENTED("Device::newTexture without the texture heap");
       return nullptr;
@@ -219,6 +220,7 @@ struct agx_metal_image *Device::textureImage(const Indium::TextureDescriptor &de
    info.swizzle[1] = uint8_t(descriptor.swizzle.green);
    info.swizzle[2] = uint8_t(descriptor.swizzle.blue);
    info.swizzle[3] = uint8_t(descriptor.swizzle.alpha);
+   info.linear_stride = linearStride;
    const char *why = nullptr;
    struct agx_metal_image *image = agx_metal_image_create(&info, &why);
    if (!image) {

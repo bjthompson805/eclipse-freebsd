@@ -285,6 +285,19 @@ agx_metal_image_create(const struct agx_metal_image_info *info, const char **why
       *why = "size, array length or mipmap level count out of range";
       return NULL;
    }
+   /* a texture on a buffer: Metal's rules (2D, one level and layer, not
+    * depth or stencil, not compressed), ail's stride (a multiple of 16,
+    * layout.c), at least a row of texels: hk's DRM_FORMAT_MOD_LINEAR image,
+    * AIL_TILING_LINEAR with linear_stride_B (hk_image.c) */
+   if (info->linear_stride != 0 &&
+       ((type != AGX_METAL_IMAGE_2D && type != AGX_METAL_IMAGE_1D) || info->levels != 1 ||
+        util_format_is_depth_or_stencil(format) || util_format_is_compressed(format) ||
+        info->linear_stride % 16 != 0 ||
+        info->linear_stride < util_format_get_stride(format, info->width))) {
+      *why = "texture on a buffer: not 2D, one level, uncompressed color, or the row stride "
+             "not a multiple of 16 holding a row";
+      return NULL;
+   }
 
    struct agx_metal_image *image = calloc(1, sizeof(*image));
    if (!image) {
@@ -315,10 +328,11 @@ agx_metal_image_create(const struct agx_metal_image_info *info, const char **why
    image->layout = (struct ail_layout){
       .policy = ail_layout_policy_for_descriptor_generation(
          agx_chip_descriptor_generation(CHIP)),
-      .tiling = AIL_TILING_GPU,
+      .tiling = info->linear_stride != 0 ? AIL_TILING_LINEAR : AIL_TILING_GPU,
       .compressed = false,
       .mipmapped_z = is_3d,
       .format = format,
+      .linear_stride_B = info->linear_stride,
       .width_px = info->width,
       .height_px = info->height,
       .depth_px = is_3d ? info->depth : info->layers * faces,
