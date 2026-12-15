@@ -708,13 +708,26 @@ agx_metal_image_pbe(const struct agx_metal_image *image, uint64_t va, void *out,
    cfg.level = level;                                        /* the view's first level */
    cfg.layers = layers;                                      /* 656 */
    cfg.levels = image->image_levels;                         /* 665: the image's, vk.mip_levels */
-   cfg.page_aligned_layers = layout->page_aligned_layers;    /* 678 */
+   /* A linear image (a texture on a buffer, or on an IOSurface the
+    * paravirtual GPU's host maps) has a row stride and no tiles, and one
+    * layer and level (667-669); the rest is page-aligned layers (678).
+    * Without the stride its tile size was taken for one and the image-
+    * atomic word did not pack: no linear texture could be written. */
+   const bool linear = layout->tiling == AIL_TILING_LINEAR;
+   if (linear) {
+      if (layers > 1 || layout->levels > 1)
+         return false;
+      cfg.stride = ail_get_linear_stride_B(layout, level) - 4;
+   } else {
+      cfg.page_aligned_layers = layout->page_aligned_layers;
+   }
 
-   /* the image-atomic word of the storage record (727-743) */
+   /* the image-atomic word of the storage record (727-743): a linear
+    * image's carries no tile geometry or layer stride */
    if (!hk_pack_g17p_image_atomic_sw(ail_get_level_offset_B(layout, cfg.level),
-                                     layout->tilesize_el[level].width_el,
-                                     layout->tilesize_el[level].height_el,
-                                     layout->layer_stride_B, 1, atomic_sw))
+                                     linear ? 1 : layout->tilesize_el[level].width_el,
+                                     linear ? 1 : layout->tilesize_el[level].height_el,
+                                     linear ? 0 : layout->layer_stride_B, 1, atomic_sw))
       return false;
 
    return hk_pack_native_pbe(generation, (struct hk_native_pbe_descriptor *)out, &cfg);

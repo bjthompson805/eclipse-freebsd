@@ -229,6 +229,56 @@ main(void)
 		expect(bad == 0, "the CPU's writes to the memory are the "
 		    "texture's texels (a blit from it)");
 	}
+
+	/*
+	 * A linear R32Uint texture on it that a kernel writes (shader write:
+	 * its PBE descriptor; the Language Chooser's background pass writes
+	 * R32Uint and RGBA32Uint views of IOSurfaces): the texels land in
+	 * the memory.
+	 */
+	{
+		MTLTextureDescriptor *wd = [MTLTextureDescriptor
+		    texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+		    width:W height:H mipmapped:NO];
+		NSError *err = nil;
+		id<MTLLibrary> lib = [dev newLibraryWithSource:
+		    @"#include <metal_stdlib>\nusing namespace metal;\n"
+		    "kernel void fill(texture2d<uint, access::write> t "
+		    "[[texture(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+		    "  t.write(uint4(0x33000000u + p.y * 4096u + p.x), p);\n"
+		    "}\n" options:nil error:&err];
+		id<MTLComputePipelineState> cp = lib == nil ? nil :
+		    [dev newComputePipelineStateWithFunction:
+		    [lib newFunctionWithName:@"fill"] error:&err];
+		id<MTLTexture> wt;
+
+		wd.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+		wd.storageMode = MTLStorageModeShared;
+		wt = [buf newTextureWithDescriptor:wd offset:0 bytesPerRow:BPR];
+		expect(wt != nil, "a linear R32Uint texture to write, on it");
+		if (wt != nil && cp != nil) {
+			memset(px, 0, SIZE);
+			run(q, ^(id<MTLCommandBuffer> cb) {
+				id<MTLComputeCommandEncoder> e =
+				    [cb computeCommandEncoder];
+				[e setComputePipelineState:cp];
+				[e setTexture:wt atIndex:0];
+				[e dispatchThreads:MTLSizeMake(W, H, 1)
+				    threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+				[e endEncoding];
+			});
+			for (bad = 0, i = 0; i < SIZE / 4; i++)
+				bad += px[i] != 0x33000000u + (i / W) * 4096u +
+				    i % W;
+			expect(bad == 0, "a kernel's writes to it are in the "
+			    "memory");
+			if (bad)
+				printf("  %u texels wrong; px[0] %#x px[%u] %#x\n",
+				    bad, px[0], W + 1, px[W + 1]);
+		} else if (cp == nil)
+			printf("  no kernel: %s\n",
+			    err.localizedDescription.UTF8String);
+	}
 	tex = nil;
 	buf = nil;
 	copy = nil;
