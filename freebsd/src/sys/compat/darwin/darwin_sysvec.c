@@ -35,6 +35,7 @@
 #include <vm/vm_map.h>
 
 #include <machine/armreg.h>
+#include <machine/cpu.h>
 #include <machine/frame.h>
 #include <machine/pcb.h>
 
@@ -373,6 +374,15 @@ darwin_exec_setregs(struct thread *td, struct image_params *imgp,
 	exec_setregs(td, imgp, stack);
 	darwin_sr_setregs(td);		/* the shared region's A keys */
 	darwin_exec_tbi(td);
+	/*
+	 * xnu runs a process whose code isn't arm64e with user JOP disabled:
+	 * pointer authentication off in userspace, where it uses the same
+	 * arm64e system libraries (the Apple root's shared cache), whose
+	 * checks of its unsigned pointers then pass. Without it a plain
+	 * arm64 program died there with SIGILL (FEAT_FPAC) in the first
+	 * library authenticating one, e.g. _Block_copy.
+	 */
+	ptrauth_user_disable(td->td_proc, !darwin_pdata_arm64e(td->td_proc));
 	tf->tf_x[0] = 0;
 	tf->tf_lr = 0;
 	if (imgp->reloc_base == 0) {

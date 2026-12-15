@@ -587,6 +587,9 @@ exec_macho_imgact(struct image_params *imgp)
 	cs = NULL;
 	darwin_pdata_set_apple(imgp->proc, apple);
 	darwin_pdata_set_uuid(imgp->proc, mi->uuid);
+	/* darwin_exec_setregs: pointer authentication off unless arm64e */
+	darwin_pdata_set_arm64e(imgp->proc, (mi->mh.cpusubtype &
+	    MACHO_CPU_SUBTYPE_MASK) == MACHO_CPU_SUBTYPE_ARM64E);
 
 	vmspace = imgp->proc->p_vmspace;
 	map = &vmspace->vm_map;

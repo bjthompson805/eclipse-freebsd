@@ -74,6 +74,8 @@ struct darwin_pdata {
 	 * PROC_PIDUNIQIDENTIFIERINFO); zero without one. Copied on fork.
 	 */
 	uint8_t		uuid[16];
+	/* the executable's code is arm64e (pointer authentication on) */
+	bool		arm64e;
 	/* the shared region (darwin_shared_region.c), held; mapped here */
 	struct darwin_sr *sr;
 	bool		sr_mapped;
@@ -436,6 +438,30 @@ darwin_pdata_set_uuid(struct proc *p, const uint8_t uuid[16])
 	pd = darwin_pdata_get(p);
 	memcpy(pd->uuid, uuid, sizeof(pd->uuid));
 	mtx_unlock(&darwin_pmtx);
+}
+
+/* Whether the new image is arm64e (imgact_macho.c), at exec. */
+void
+darwin_pdata_set_arm64e(struct proc *p, bool arm64e)
+{
+	struct darwin_pdata *pd;
+
+	pd = darwin_pdata_get(p);
+	pd->arm64e = arm64e;
+	mtx_unlock(&darwin_pmtx);
+}
+
+bool
+darwin_pdata_arm64e(struct proc *p)
+{
+	struct darwin_pdata *pd;
+	bool v = false;
+
+	mtx_lock(&darwin_pmtx);
+	if ((pd = darwin_pdata_find(p)) != NULL)
+		v = pd->arm64e;
+	mtx_unlock(&darwin_pmtx);
+	return (v);
 }
 
 /* p's executable's LC_UUID into uuid; zero if it has none. */

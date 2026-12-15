@@ -209,6 +209,8 @@ int	darwin_pdata_csflags_valid(struct proc *p, uint32_t set);
 void	darwin_pdata_set_apple(struct proc *p, bool apple);
 void	darwin_pdata_set_uuid(struct proc *p, const uint8_t uuid[16]);
 void	darwin_pdata_uuid(struct proc *p, uint8_t uuid[16]);
+void	darwin_pdata_set_arm64e(struct proc *p, bool arm64e);
+bool	darwin_pdata_arm64e(struct proc *p);
 bool	darwin_proc_apple(struct proc *p);
 /*
  * iopolicysys's policies (darwin_proc.c), kept here: one slot per xnu
