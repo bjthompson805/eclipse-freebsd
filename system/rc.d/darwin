@@ -19,6 +19,9 @@
 #   darwin_apple_private_logs="NO"  # YES: the Apple root's logs show what
 #                               # they redact as <private> (see
 #                               # apple_private_logs)
+#   darwin_apple_env=""         # more environment for Apple-root programs:
+#                               # "PATH VAR=value" entries, separated by
+#                               # "|" (for debugging, e.g. CA_PRINT_*)
 #
 # Darling's launchd starts as root only to publish its bootstrap port as
 # mach.ko's host-wide one (DARLING_HOST_BOOTSTRAP), then becomes
@@ -85,6 +88,7 @@ load_rc_config $name
 : ${darwin_apple_maxproc:="600"}
 : ${darwin_apple_private_logs:="NO"}
 : ${darwin_apple_log:="/var/log/apple-launchd.log"}
+: ${darwin_apple_env:=""}
 
 launchd="${darling_root}/sbin/launchd"
 pidfile="/var/run/darling-launchd.pid"
@@ -416,9 +420,10 @@ apple_start()
 	# bluetoothd runs Apple's simulated one (BT_HCI_TRANSPORT=VIRT; left
 	# alone, it waits forever for this Mac's PCIe controller, and every
 	# CoreBluetooth client with it). launchd gives its daemons only what
-	# their sealed plists say: darwin.ko adds the variable at exec.
-	sysctl -q compat.darwin.apple_env="/usr/sbin/bluetoothd BT_HCI_TRANSPORT=VIRT" \
-	    > /dev/null
+	# their sealed plists say: darwin.ko adds the variable at exec, with
+	# darwin_apple_env's entries.
+	sysctl -q compat.darwin.apple_env="/usr/sbin/bluetoothd BT_HCI_TRANSPORT=VIRT${darwin_apple_env:+
+$(echo "$darwin_apple_env" | tr '|' '\n')}" > /dev/null
 	echo "Starting Apple launchd in $r."
 	touch "$darwin_apple_log" && chmod 644 "$darwin_apple_log"
 	# daemon(8) supervises it so launchd isn't a session leader (its own
