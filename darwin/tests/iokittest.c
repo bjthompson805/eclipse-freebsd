@@ -791,9 +791,9 @@ main(void)
 	/*
 	 * and IOHIDSystem, IOTimeSyncRootService and its three, IORootParent,
 	 * arm-io, gpu, AppleParavirtGPU, its framebuffer and host,
-	 * IOSurfaceRoot
+	 * IOSurfaceRoot, IOBluetoothHCIController
 	 */
-	nservices = 16 + 2 * nether;
+	nservices = 17 + 2 * nether;
 	printf("  %d Ethernet interfaces, %d services\n", nether, nservices);
 	cnt = match1(m, "IOProviderClass", "IOService", NULL, 0);
 	expect(io_service_get_matching_services_bin(main_port, m, cnt, &it) ==
@@ -911,6 +911,20 @@ main(void)
 		    io_service_close(conn) == KERN_SUCCESS,
 		    "IOTimeSyncDaemonService: opens, a call gives zeros");
 	}
+
+	/*
+	 * bluetoothd's MacUserClient: IOServiceNameMatching, then opens
+	 * connect type 0 (darwin_bluetooth.c)
+	 */
+	cnt = match1(m, "IONameMatch", "IOBluetoothHCIController", NULL, 0);
+	expect(io_service_get_matching_service_bin(main_port, m, cnt, &o) ==
+	    KERN_SUCCESS && io_registry_entry_get_path(o, "IOService", path) ==
+	    KERN_SUCCESS && strcmp(path,
+	    "IOService:/IOResources/IOBluetoothHCIController") == 0 &&
+	    io_service_open_extended(o, mach_task_self(), 0, ndr, NULL, 0,
+	    &result, &conn) == KERN_SUCCESS && result == KERN_SUCCESS &&
+	    io_service_close(conn) == KERN_SUCCESS,
+	    "IOBluetoothHCIController: by name, under IOResources, opens");
 
 	/* IOMobileFramebuffer.framework's getDisplayListNumber and match */
 	cnt = match1(m, "IOProviderClass", "AppleParavirtGPU", NULL, 0);

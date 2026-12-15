@@ -24,8 +24,8 @@
  * The reply (methods 0, 4, 34; 3176 bytes) is the framework's client
  * object without its 112-byte header (IOSurfaceClientCreate copies it in
  * at 112): offsets below, from the framework's accessors.  Then 20 plane
- * records of 152 bytes, none used here: planar surfaces aren't
- * implemented (create refuses them, logged).
+ * records of 152 bytes (RP_*): a planar surface (IOSurfacePlaneInfo, up to
+ * IOS_MAX_PLANES) has its planes in its one allocation, at their offsets.
  *
  * Methods: 0 create (parent ID; properties in libkern's binary
  * serialization, which IOCFSerialize makes), 4 lookup by ID, 9 set value
@@ -133,10 +133,36 @@ static MALLOC_DEFINE(M_DARWIN_IOSURFACE, "darwin_iosurface",
 #define	R_ELEMH			99	/* u8 */
 #define	R_PARENT		112	/* u32 */
 #define	R_TRACEID		120	/* u64 */
+/*
+ * The plane records (R_PLANES of them), from IOSurfaceClientGet*OfPlane:
+ * width, height, offset of the plane in the mapping (its base address is
+ * the mapping's plus it), bytes per row, size, bytes per element, element
+ * width and height.  +108 is a flag that, when 1, gives offset and bytes
+ * per row another meaning (compressed planes): always 0 here.
+ */
+#define	R_PLANE0		136
+#define	R_PLANE_SIZE		152
+#define	RP_WIDTH		0	/* u64 */
+#define	RP_HEIGHT		8	/* u64 */
+#define	RP_OFFSET		24	/* u64 */
+#define	RP_BPR			32	/* u64 */
+#define	RP_SIZE			40	/* u64 */
+#define	RP_BPE			48	/* u16 */
+#define	RP_ELEMW		50	/* u8 */
+#define	RP_ELEMH		51	/* u8 */
+#define	IOS_MAX_PLANES		4	/* the reply has room for 20 */
+CTASSERT(R_PLANE0 + 20 * R_PLANE_SIZE == IOS_REPLY_SIZE);
 
 /* the state page */
 #define	STATE_REGID		0	/* u64 */
 #define	STATE_SEED		12	/* u32 */
+/*
+ * u8, IOSurfaceClientAllowsPixelSizeCasting: whether a Metal texture may
+ * view the pixels with another bytes per pixel (IOGPUMetalTexture refuses
+ * one otherwise).  Allowed unless the creator said
+ * IOSurfacePixelSizeCastingAllowed = false, as on a Mac.
+ */
+#define	STATE_SIZE_CASTING	44
 #define	STATE_TS		2048	/* R_TS points here */
 
 /* method 13's output */
@@ -157,8 +183,16 @@ _Static_assert(sizeof(struct iosurface_limits) == 40, "40 bytes");
 #define	IOS_BPR_ALIGN		64
 #define	IOS_MAX_ALLOC		(1024UL * 1024 * 1024)
 
+/* one plane of a planar surface (IOSurfacePlaneInfo) */
+struct darwin_plane {
+	uint64_t	width, height, offset, bpr, size;
+	uint32_t	bpe, elemw, elemh;
+};
+
 struct darwin_surface {
 	LIST_ENTRY(darwin_surface) link;
+	uint32_t	nplanes;	/* 0: not planar */
+	struct darwin_plane planes[IOS_MAX_PLANES];
 	u_int		refs;		/* holders: connections, port, owner */
 	uint32_t	id;
 	uint32_t	parent;
@@ -266,6 +300,7 @@ darwin_ios_alloc(uint64_t width, uint64_t height, uint32_t bpe,
 	vm_page_valid(m);
 	vm_page_xunbusy(m);
 	*(uint64_t *)(s->state + STATE_REGID) = s->id;
+	s->state[STATE_SIZE_CASTING] = 1;
 	LIST_INSERT_HEAD(&darwin_surfaces, s, link);
 	return (s);
 }
@@ -287,12 +322,78 @@ darwin_ios_reply(struct darwin_surface *s, uint64_t base, uint8_t *r)
 	*(uint64_t *)(r + R_BPR) = s->bpr;
 	*(uint64_t *)(r + R_OFFSET) = 0;
 	*(uint32_t *)(r + R_FORMAT) = s->format;
-	*(uint32_t *)(r + R_PLANES) = 0;
+	*(uint32_t *)(r + R_PLANES) = s->nplanes;
 	*(uint16_t *)(r + R_BPE) = s->bpe;
 	r[R_ELEMW] = s->elemw;
 	r[R_ELEMH] = s->elemh;
 	*(uint32_t *)(r + R_PARENT) = s->parent;
 	*(uint64_t *)(r + R_TRACEID) = s->id;
+	for (uint32_t i = 0; i < s->nplanes; i++) {
+		const struct darwin_plane *pl = &s->planes[i];
+		uint8_t *p = r + R_PLANE0 + i * R_PLANE_SIZE;
+
+		*(uint64_t *)(p + RP_WIDTH) = pl->width;
+		*(uint64_t *)(p + RP_HEIGHT) = pl->height;
+		*(uint64_t *)(p + RP_OFFSET) = pl->offset;
+		*(uint64_t *)(p + RP_BPR) = pl->bpr;
+		*(uint64_t *)(p + RP_SIZE) = pl->size;
+		*(uint16_t *)(p + RP_BPE) = pl->bpe;
+		p[RP_ELEMW] = pl->elemw;
+		p[RP_ELEMH] = pl->elemh;
+	}
+}
+
+static uint64_t dict_num(const struct iokit_value *d, const char *key,
+    uint64_t dflt);
+
+/*
+ * IOSurfacePlaneInfo's planes into pl (at most IOS_MAX_PLANES); their
+ * count, or -1 if one is malformed or doesn't fit in alloc bytes (alloc 0:
+ * not given, and *allocp is set to the end of the last plane).
+ */
+static int
+darwin_ios_planes(const struct iokit_value *planes, struct darwin_plane *pl,
+    uint64_t *allocp)
+{
+	uint64_t end = 0;
+	uint32_t i;
+
+	if (planes->count > IOS_MAX_PLANES)
+		return (-1);
+	for (i = 0; i < planes->count; i++) {
+		const struct iokit_value *d = planes->items[i];
+		struct darwin_plane *p = &pl[i];
+
+		if (d == NULL || d->type != IOV_DICT)
+			return (-1);
+		p->width = dict_num(d, "IOSurfacePlaneWidth", 0);
+		p->height = dict_num(d, "IOSurfacePlaneHeight", 0);
+		p->bpe = dict_num(d, "IOSurfacePlaneBytesPerElement", 1);
+		p->elemw = dict_num(d, "IOSurfacePlaneElementWidth", 1);
+		p->elemh = dict_num(d, "IOSurfacePlaneElementHeight", 1);
+		if (p->width == 0 || p->height == 0 ||
+		    p->width > IOS_MAX_DIM || p->height > IOS_MAX_DIM ||
+		    p->bpe == 0 || p->bpe > 64 || p->elemw == 0 ||
+		    p->elemw > 16 || p->elemh == 0 || p->elemh > 16)
+			return (-1);
+		p->bpr = dict_num(d, "IOSurfacePlaneBytesPerRow",
+		    roundup2(howmany(p->width, p->elemw) * p->bpe,
+		    IOS_BPR_ALIGN));
+		p->offset = dict_num(d, "IOSurfacePlaneOffset", end);
+		p->size = dict_num(d, "IOSurfacePlaneSize",
+		    p->bpr * howmany(p->height, p->elemh));
+		if (p->bpr > IOS_MAX_DIM * 64 ||
+		    p->bpr < howmany(p->width, p->elemw) * p->bpe ||
+		    p->size < p->bpr * howmany(p->height, p->elemh) ||
+		    p->offset > IOS_MAX_ALLOC || p->size > IOS_MAX_ALLOC)
+			return (-1);
+		end = MAX(end, p->offset + p->size);
+	}
+	if (*allocp == 0)
+		*allocp = end;
+	if (*allocp < end)
+		return (-1);
+	return (planes->count);
 }
 
 static struct darwin_surface_hold *
@@ -436,10 +537,13 @@ darwin_ios_create(struct darwin_ios_conn *ic, struct iokit_call *c)
 {
 	struct iokit_value *props;
 	const struct iokit_value *planes;
+	struct darwin_plane pl[IOS_MAX_PLANES];
+	const struct iokit_value *cast;
 	struct darwin_surface *s;
 	uint64_t width, height, bpe, bpr, alloc, elemw, elemh, base;
 	uint32_t format, parent;
-	int kr;
+	int kr, np = 0;
+	bool casting;
 
 	if (c->scalar_in_cnt < 1 || c->struct_out_size < IOS_REPLY_SIZE ||
 	    c->struct_in == NULL || c->struct_in_size == 0)
@@ -457,29 +561,51 @@ darwin_ios_create(struct darwin_ios_conn *ic, struct iokit_call *c)
 	elemw = dict_num(props, "IOSurfaceElementWidth", 1);
 	elemh = dict_num(props, "IOSurfaceElementHeight", 1);
 	format = (uint32_t)dict_num(props, "IOSurfacePixelFormat", 0);
-	planes = iokit_value_dict_get(props, "IOSurfacePlaneInfo");
-	if (planes != NULL && planes->type == IOV_ARRAY && planes->count > 0) {
-		iokit_value_rele(props);
-		printf("darwin: IOSurface: pid %d (%s): planar surface (%u "
-		    "planes, format %#x) not supported\n", curproc->p_pid,
-		    curproc->p_comm, planes->count, format);
-		return (kIOReturnUnsupported);
-	}
+	cast = iokit_value_dict_get(props, "IOSurfacePixelSizeCastingAllowed");
+	casting = cast == NULL || (cast->type == IOV_BOOL ? cast->b :
+	    cast->type == IOV_NUMBER ? cast->num != 0 : true);
 	if (elemw == 0 || elemh == 0 || bpe == 0 || bpe > 64 ||
 	    elemw > 16 || elemh > 16) {
 		iokit_value_rele(props);
 		return (kIOReturnBadArgument);
 	}
-	bpr = dict_num(props, "IOSurfaceBytesPerRow",
-	    roundup2(howmany(width, elemw) * bpe, IOS_BPR_ALIGN));
-	alloc = dict_num(props, "IOSurfaceAllocSize",
-	    bpr * howmany(height, elemh));
-	iokit_value_rele(props);
-	if (width == 0 || height == 0 || width > IOS_MAX_DIM ||
-	    height > IOS_MAX_DIM || bpr > IOS_MAX_DIM * 64 ||
-	    bpr < howmany(width, elemw) * bpe ||
-	    alloc < bpr * howmany(height, elemh) || alloc > IOS_MAX_ALLOC)
-		return (kIOReturnBadArgument);
+	/*
+	 * A planar surface (CMPhoto's YCbCr tiles of a HEIC image, the
+	 * first-boot wallpaper): its planes lie in the one allocation, each
+	 * at its offset; the surface's own rows and elements are what the
+	 * properties say, or nothing (0).
+	 */
+	planes = iokit_value_dict_get(props, "IOSurfacePlaneInfo");
+	if (planes != NULL && planes->type == IOV_ARRAY && planes->count > 0) {
+		alloc = dict_num(props, "IOSurfaceAllocSize", 0);
+		np = darwin_ios_planes(planes, pl, &alloc);
+		bpr = dict_num(props, "IOSurfaceBytesPerRow", 0);
+		iokit_value_rele(props);
+		if (np < 0) {
+			printf("darwin: IOSurface: pid %d (%s): planar surface "
+			    "(%u planes, format %#x) refused: malformed, or "
+			    "more than %d planes\n", curproc->p_pid,
+			    curproc->p_comm, planes->count, format,
+			    IOS_MAX_PLANES);
+			return (kIOReturnBadArgument);
+		}
+		if (width == 0 || height == 0 || width > IOS_MAX_DIM ||
+		    height > IOS_MAX_DIM || bpr > IOS_MAX_DIM * 64 ||
+		    alloc == 0 || alloc > IOS_MAX_ALLOC)
+			return (kIOReturnBadArgument);
+	} else {
+		bpr = dict_num(props, "IOSurfaceBytesPerRow",
+		    roundup2(howmany(width, elemw) * bpe, IOS_BPR_ALIGN));
+		alloc = dict_num(props, "IOSurfaceAllocSize",
+		    bpr * howmany(height, elemh));
+		iokit_value_rele(props);
+		if (width == 0 || height == 0 || width > IOS_MAX_DIM ||
+		    height > IOS_MAX_DIM || bpr > IOS_MAX_DIM * 64 ||
+		    bpr < howmany(width, elemw) * bpe ||
+		    alloc < bpr * howmany(height, elemh) ||
+		    alloc > IOS_MAX_ALLOC)
+			return (kIOReturnBadArgument);
+	}
 
 	sx_xlock(&darwin_ios_sx);
 	s = darwin_ios_alloc(width, height, bpe, bpr, alloc, format, elemw,
@@ -488,6 +614,9 @@ darwin_ios_create(struct darwin_ios_conn *ic, struct iokit_call *c)
 		sx_xunlock(&darwin_ios_sx);
 		return (kIOReturnNoMemory);
 	}
+	s->nplanes = np;
+	memcpy(s->planes, pl, np * sizeof(pl[0]));
+	s->state[STATE_SIZE_CASTING] = casting;
 	kr = darwin_ios_hold(ic, s, &base);
 	if (kr == kIOReturnSuccess)
 		darwin_ios_reply(s, base, c->struct_out);
