@@ -10,6 +10,9 @@
  *     resource, u64 offset, u64 length}): the code, a metallib (AIR), is
  *     read from the guest's buffer and loaded with newLibraryWithData:,
  *     and each of its functions made;
+ *   - render pipelines (driver method 0x101, type 0xe): Metal's serialized
+ *     descriptor decoded (see ser_node) and the pipeline made from the
+ *     functions above;
  *   - submissions are completed (status 0) without running them.
  *
  * Usage: pvgpuhost [SECONDS]   (default: until interrupted)
@@ -38,6 +41,7 @@ extern kern_return_t host_get_io_master(host_t, mach_port_t *);
 #define	HOST_HEADER	32
 
 /* the driver's object methods */
+#define	OBJ_STATE	0x101
 #define	OBJ_FUNCTION	0x104
 
 static mach_port_t host;
@@ -118,6 +122,283 @@ guest_bytes(uint32_t sel, uint32_t gid, uint32_t id, uint64_t off,
 	return (d);
 }
 
+/*
+ * Metal's serialized pipeline descriptors (-[_MTLDevice
+ * serializeRenderPipelineDescriptor:], what the driver sends in a render
+ * pipeline operation) are trees.  A node is {u8 count, then count
+ * fields {u8 key, u8 size, size bytes, little-endian}}; an array is {u32
+ * count, u32 offset of each element}.  A field naming a node, an array or
+ * a string holds its offset from the start of the node that has the
+ * field.  The keys, from the deserializer (-[_MTLDevice
+ * newRenderPipelineDescriptorWithSerializedData:...], its jump tables):
+ *
+ * pipeline: 0 label (string), 1 vertex function, 2 fragment function (the
+ *   driver's function refs), 3 vertex descriptor (node), 4
+ *   rasterSampleCount, 5 alphaToCoverageEnabled, 6 alphaToOneEnabled, 7
+ *   rasterizationEnabled, 8 color attachments (array), 9 depth pixel
+ *   format, 10 stencil pixel format, 11 inputPrimitiveTopology, 12-18
+ *   tessellation, 21/22 vertex/fragment buffer mutability (arrays), 24
+ *   vertexAmplificationMode, 25 supportIndirectCommandBuffers, 26
+ *   maxVertexAmplificationCount, 27 sampleCoverage, 28 sampleMask, 30
+ *   textureWriteRoundingMode, 45 alphaTestEnabled, 46 alphaTestFunction,
+ *   47 logicOperationEnabled, 48 clipDistanceEnableMask, 49
+ *   pointSmoothEnabled, 50 pointCoordLowerLeft, 51 pointSizeOutputVS, 52
+ *   twoSideEnabled, 53/54 vertex/fragment depth compare clamp mask, 55
+ *   logicOperation, 56 depthStencilWriteDisabled, 57
+ *   needsCustomBorderColorSamplers, 58 explicitVisibilityGroupID.
+ * color attachment: 0 index, 1 pixelFormat, 2 blendingEnabled, 3/4
+ *   source/destination RGB blend factor, 5 rgbBlendOperation, 6/7
+ *   source/destination alpha blend factor, 8 alphaBlendOperation, 9
+ *   writeMask.
+ * vertex descriptor: 0 attributes (array), 1 layouts (array).
+ * attribute: 0 index, 1 format, 2 offset, 3 bufferIndex.
+ * layout: 0 index, 1 stepFunction, 2 stepRate, 3 stride.
+ * Absent fields have their defaults.
+ */
+#define	SER_KEYS	64
+
+struct ser_node {
+	uint64_t	have;			/* bit per key present */
+	uint64_t	v[SER_KEYS];
+	size_t		off;			/* where the node starts */
+};
+
+static bool
+ser_node(const uint8_t *d, size_t len, size_t off, struct ser_node *n)
+{
+	size_t p;
+	unsigned count, i;
+
+	memset(n, 0, sizeof(*n));
+	n->off = off;
+	if (off + 1 > len)
+		return (false);
+	count = d[off];
+	p = off + 1;
+	for (i = 0; i < count; i++) {
+		uint8_t key, size;
+		uint64_t v = 0;
+
+		if (p + 2 > len)
+			return (false);
+		key = d[p];
+		size = d[p + 1];
+		p += 2;
+		if (size > 8 || p + size > len)
+			return (false);
+		for (unsigned b = 0; b < size; b++)
+			v |= (uint64_t)d[p + b] << (8 * b);
+		p += size;
+		if (key < SER_KEYS) {
+			n->have |= 1ULL << key;
+			n->v[key] = v;
+		}
+	}
+	return (true);
+}
+
+static bool
+ser_has(const struct ser_node *n, unsigned key)
+{
+
+	return ((n->have & 1ULL << key) != 0);
+}
+
+/* The array a field points to: its count, and element i's offset. */
+static unsigned
+ser_array(const uint8_t *d, size_t len, const struct ser_node *n,
+    unsigned key, size_t *at, unsigned max)
+{
+	size_t a;
+	uint32_t count, i;
+
+	if (!ser_has(n, key))
+		return (0);
+	a = n->off + n->v[key];
+	if (a + 4 > len)
+		return (0);
+	count = *(const uint32_t *)(d + a);
+	if (count > max || a + 4 + 4 * (size_t)count > len)
+		return (0);
+	for (i = 0; i < count; i++)
+		at[i] = a + *(const uint32_t *)(d + a + 4 + 4 * i);
+	return (count);
+}
+
+static NSString *
+ser_string(const uint8_t *d, size_t len, const struct ser_node *n,
+    unsigned key)
+{
+	size_t s;
+
+	if (!ser_has(n, key) || (s = n->off + n->v[key]) >= len ||
+	    memchr(d + s, 0, len - s) == NULL)
+		return (nil);
+	return ([NSString stringWithUTF8String:(const char *)d + s]);
+}
+
+/* functions and pipelines by (guest, ref) */
+static id
+lookup(NSDictionary *dict, uint32_t gid, uint32_t ref)
+{
+
+	return (dict[@[@(gid), @(ref)]]);
+}
+
+static NSMutableDictionary *pipelines;
+static unsigned npipes, npipefail;
+
+/* A serialized render pipeline descriptor, as a descriptor. */
+static MTLRenderPipelineDescriptor *
+render_descriptor(uint32_t gid, const uint8_t *d, size_t len)
+{
+	MTLRenderPipelineDescriptor *rp = [MTLRenderPipelineDescriptor new];
+	struct ser_node root, n, e;
+	size_t at[64];
+	unsigned i, k, count;
+	static uint64_t unknown;
+
+	if (!ser_node(d, len, 0, &root))
+		return (nil);
+	rp.label = ser_string(d, len, &root, 0);
+	if (ser_has(&root, 1))
+		rp.vertexFunction = lookup(functions, gid, root.v[1]);
+	if (ser_has(&root, 2))
+		rp.fragmentFunction = lookup(functions, gid, root.v[2]);
+	if (ser_has(&root, 3) &&
+	    ser_node(d, len, root.off + root.v[3], &n)) {
+		MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+
+		count = ser_array(d, len, &n, 0, at, 31);
+		for (i = 0; i < count; i++) {
+			if (!ser_node(d, len, at[i], &e) || e.v[0] >= 31)
+				continue;
+			MTLVertexAttributeDescriptor *a = vd.attributes[e.v[0]];
+			if (ser_has(&e, 1))
+				a.format = e.v[1];
+			if (ser_has(&e, 2))
+				a.offset = e.v[2];
+			if (ser_has(&e, 3))
+				a.bufferIndex = e.v[3];
+		}
+		count = ser_array(d, len, &n, 1, at, 31);
+		for (i = 0; i < count; i++) {
+			if (!ser_node(d, len, at[i], &e) || e.v[0] >= 31)
+				continue;
+			MTLVertexBufferLayoutDescriptor *l = vd.layouts[e.v[0]];
+			if (ser_has(&e, 1))
+				l.stepFunction = e.v[1];
+			if (ser_has(&e, 2))
+				l.stepRate = e.v[2];
+			if (ser_has(&e, 3))
+				l.stride = e.v[3];
+		}
+		rp.vertexDescriptor = vd;
+	}
+	if (ser_has(&root, 4))
+		rp.rasterSampleCount = root.v[4];
+	if (ser_has(&root, 5))
+		rp.alphaToCoverageEnabled = root.v[5] != 0;
+	if (ser_has(&root, 6))
+		rp.alphaToOneEnabled = root.v[6] != 0;
+	if (ser_has(&root, 7))
+		rp.rasterizationEnabled = root.v[7] != 0;
+	count = ser_array(d, len, &root, 8, at, 8);
+	for (i = 0; i < count; i++) {
+		if (!ser_node(d, len, at[i], &e) || e.v[0] >= 8)
+			continue;
+		MTLRenderPipelineColorAttachmentDescriptor *c =
+		    rp.colorAttachments[e.v[0]];
+		if (ser_has(&e, 1))
+			c.pixelFormat = e.v[1];
+		if (ser_has(&e, 2))
+			c.blendingEnabled = e.v[2] != 0;
+		if (ser_has(&e, 3))
+			c.sourceRGBBlendFactor = e.v[3];
+		if (ser_has(&e, 4))
+			c.destinationRGBBlendFactor = e.v[4];
+		if (ser_has(&e, 5))
+			c.rgbBlendOperation = e.v[5];
+		if (ser_has(&e, 6))
+			c.sourceAlphaBlendFactor = e.v[6];
+		if (ser_has(&e, 7))
+			c.destinationAlphaBlendFactor = e.v[7];
+		if (ser_has(&e, 8))
+			c.alphaBlendOperation = e.v[8];
+		if (ser_has(&e, 9))
+			c.writeMask = e.v[9];
+	}
+	if (ser_has(&root, 9))
+		rp.depthAttachmentPixelFormat = root.v[9];
+	if (ser_has(&root, 10))
+		rp.stencilAttachmentPixelFormat = root.v[10];
+	if (ser_has(&root, 11))
+		rp.inputPrimitiveTopology = root.v[11];
+	if (ser_has(&root, 25))
+		rp.supportIndirectCommandBuffers = root.v[25] != 0;
+	/* the rest: noted once each, until they matter */
+	for (k = 12; k < SER_KEYS; k++)
+		if (ser_has(&root, k) && k != 25 && (unknown & 1ULL << k) == 0) {
+			unknown |= 1ULL << k;
+			printf("pvgpuhost: render pipeline key %u (= %llu) not "
+			    "applied\n", k, (unsigned long long)root.v[k]);
+		}
+	return (rp);
+}
+
+/*
+ * 0x101, a state object: {u32 ref, then the serializer's operation {u32
+ * type, u32 size, u32 ref, ...}}.  Type 0xe, a render pipeline: {..., u32
+ * length, the serialized descriptor}.
+ */
+#define	OP_RENDER_PIPELINE	0xe
+
+static void
+state_object(uint32_t gid, const uint8_t *p, uint32_t len)
+{
+	MTLRenderPipelineDescriptor *rp;
+	id<MTLRenderPipelineState> ps;
+	NSError *err = nil;
+	uint32_t ref, type, dlen;
+
+	if (len < 16)
+		return;
+	ref = *(const uint32_t *)p;
+	type = *(const uint32_t *)(p + 4);
+	if (type != OP_RENDER_PIPELINE || len < 20)
+		return;
+	dlen = *(const uint32_t *)(p + 16);
+	if (dlen > len - 20)
+		return;
+	rp = render_descriptor(gid, p + 20, dlen);
+	if (rp == nil) {
+		fprintf(stderr, "pvgpuhost: pipeline %#x: descriptor not read\n",
+		    ref);
+		npipefail++;
+		return;
+	}
+	if (rp.vertexFunction == nil) {
+		fprintf(stderr, "pvgpuhost: pipeline %#x (%s): no vertex "
+		    "function\n", ref, rp.label.UTF8String);
+		npipefail++;
+		return;
+	}
+	ps = [device newRenderPipelineStateWithDescriptor:rp error:&err];
+	printf("pvgpuhost: pipeline %#x %s: %s, %s + %s, color0 %lu, "
+	    "%lu samples%s%s\n", ref, ps != nil ? "made" : "NOT made",
+	    rp.label.UTF8String, rp.vertexFunction.name.UTF8String,
+	    rp.fragmentFunction != nil ? rp.fragmentFunction.name.UTF8String :
+	    "(none)", (unsigned long)rp.colorAttachments[0].pixelFormat,
+	    (unsigned long)rp.rasterSampleCount, ps == nil ? ": " : "",
+	    ps == nil ? err.localizedDescription.UTF8String : "");
+	if (ps == nil) {
+		npipefail++;
+		return;
+	}
+	pipelines[@[@(gid), @(ref)]] = ps;
+	npipes++;
+}
+
 /* 0x104: a function variant's metallib, loaded and its functions made */
 static void
 function_variant(uint32_t gid, const uint8_t *p, uint32_t len)
@@ -188,6 +469,7 @@ main(int argc, char **argv)
 		return (1);
 	}
 	functions = [NSMutableDictionary dictionary];
+	pipelines = [NSMutableDictionary dictionary];
 	host_get_io_master(mach_host_self(), &main_port);
 	io_service_get_matching_service_bin(main_port, m,
 	    match1(m, "IOProviderClass", "AppleParavirtGPUHost"), &svc);
@@ -219,6 +501,8 @@ main(int argc, char **argv)
 		plen = *(uint32_t *)(rec + 28);
 		if (kind == MSG_METHOD && a == OBJ_FUNCTION)
 			function_variant(gid, rec + HOST_HEADER, plen);
+		else if (kind == MSG_METHOD && a == OBJ_STATE)
+			state_object(gid, rec + HOST_HEADER, plen);
 		else if (kind == MSG_SUBMIT) {
 			nsubmits++;
 			in[0] = *(uint64_t *)rec;
@@ -229,7 +513,8 @@ main(int argc, char **argv)
 		}
 	}
 	printf("pvgpuhost: %u metallibs loaded (%u failed), %u functions, "
-	    "%u submissions completed\n", nlibs, nlibfail, nfuncs, nsubmits);
+	    "%u render pipelines (%u failed), %u submissions completed\n",
+	    nlibs, nlibfail, nfuncs, npipes, npipefail, nsubmits);
 	io_service_close(host);
 	}
 	return (0);
