@@ -44,6 +44,7 @@ extern kern_return_t host_get_io_master(host_t, mach_port_t *);
 
 /* IOGPU's resource create, and the driver's object methods */
 #define	DEV_CREATE_RESOURCE 9
+#define	OBJ_TEXTURE	0x100
 #define	OBJ_STATE	0x101
 #define	OBJ_FUNCTION	0x104
 
@@ -355,6 +356,9 @@ render_descriptor(uint32_t gid, const uint8_t *d, size_t len)
  * length, the serialized descriptor}.
  */
 #define	OP_RENDER_PIPELINE	0xe
+#define	OP_SAMPLER		3
+
+static void sampler_object(uint32_t gid, const uint8_t *p, uint32_t len);
 
 static void
 state_object(uint32_t gid, const uint8_t *p, uint32_t len)
@@ -368,6 +372,10 @@ state_object(uint32_t gid, const uint8_t *p, uint32_t len)
 		return;
 	ref = *(const uint32_t *)p;
 	type = *(const uint32_t *)(p + 4);
+	if (type == OP_SAMPLER) {
+		sampler_object(gid, p, len);
+		return;
+	}
 	if (type != OP_RENDER_PIPELINE || len < 20)
 		return;
 	dlen = *(const uint32_t *)(p + 16);
@@ -424,70 +432,201 @@ texture_descriptor(const uint8_t *p)
 	td.mipmapLevelCount = *(const uint16_t *)(p + 16);
 	td.sampleCount = *(const uint16_t *)(p + 18);
 	td.arrayLength = *(const uint16_t *)(p + 20);
+	td.storageMode = (*(const uint16_t *)(p + 22) >> 4) & 0xf;
 	return (td);
 }
 
 /*
- * A texture on a guest IOSurface.  Indium can't make a buffer on our
- * mapping of the surface (newBufferWithBytesNoCopy isn't implemented),
- * so the texture is the host's own, copied from the surface before a
- * command buffer that uses it and back after.
+ * A guest texture.  One with guest memory (on an IOSurface, or a shared
+ * or managed texture with its own resource) is laid out linearly there.
+ * Indium can't make a buffer on our mapping of that memory
+ * (newBufferWithBytesNoCopy isn't implemented), so the texture is the
+ * host's own, copied from the guest's memory before a command buffer that
+ * uses it and back after one that draws into it.  A private one has no
+ * guest memory: only the GPU writes it.
  */
-@interface PVSurfaceTexture : NSObject
+@interface PVTexture : NSObject
 @property (strong) id<MTLTexture> texture;
-@property uint32_t surface;
-@property uint8_t *bytes;		/* our mapping of the surface */
+@property uint32_t surface;		/* IOSurface ID, or 0 */
+@property uint8_t *bytes;		/* the guest's memory, or NULL */
 @property uint64_t bytesPerRow;
 @end
 
-@implementation PVSurfaceTexture
+@implementation PVTexture
 - (void)upload
 {
-	[self.texture replaceRegion:MTLRegionMake2D(0, 0, self.texture.width,
-	    self.texture.height) mipmapLevel:0 withBytes:self.bytes
-	    bytesPerRow:self.bytesPerRow];
+	if (self.bytes != NULL)
+		[self.texture replaceRegion:MTLRegionMake2D(0, 0,
+		    self.texture.width, self.texture.height) mipmapLevel:0
+		    withBytes:self.bytes bytesPerRow:self.bytesPerRow];
 }
 
 - (void)download
 {
-	[self.texture getBytes:self.bytes bytesPerRow:self.bytesPerRow
-	    fromRegion:MTLRegionMake2D(0, 0, self.texture.width,
-	    self.texture.height) mipmapLevel:0];
+	if (self.bytes != NULL)
+		[self.texture getBytes:self.bytes bytesPerRow:self.bytesPerRow
+		    fromRegion:MTLRegionMake2D(0, 0, self.texture.width,
+		    self.texture.height) mipmapLevel:0];
 }
 @end
 
-static NSMutableDictionary *textures;	/* (guest, ref): PVSurfaceTexture */
+static NSMutableDictionary *textures;	/* (guest, ref): PVTexture */
 static unsigned ntextures, ntexfail;
 
 /*
+ * Our mapping of a guest resource (host methods 3, then IOConnectMapMemory),
+ * kept: by (guest, resource ID).  Its size in *sizep.
+ */
+static NSMutableDictionary *resmaps;
+
+static uint8_t *
+res_map(uint32_t gid, uint32_t rid, uint64_t *sizep)
+{
+	NSArray *k = @[@(gid), @(rid)], *v;
+	uint64_t in[2] = { gid, rid }, size = 0;
+	mach_vm_address_t addr = 0;
+	mach_vm_size_t msize = 0;
+
+	if ((v = resmaps[k]) != nil) {
+		*sizep = [v[1] unsignedLongLongValue];
+		return ((uint8_t *)(uintptr_t)[v[0] unsignedLongLongValue]);
+	}
+	if (host_call(HOST_SELECT_RES, in, 2, &size, 1, NULL, NULL) !=
+	    KERN_SUCCESS || io_connect_map_memory_into_task(host, 0,
+	    mach_task_self(), &addr, &msize, 1) != KERN_SUCCESS)
+		return (NULL);
+	resmaps[k] = @[@(addr), @(msize)];
+	*sizep = msize;
+	return ((uint8_t *)addr);
+}
+
+/*
+ * A guest buffer: its resource (kept mapped) and the host's copy,
+ * refreshed from the guest's before each command buffer that uses it.
+ */
+@interface PVBuffer : NSObject
+@property (strong) id<MTLBuffer> buffer;
+@property uint8_t *bytes;
+@property uint64_t length;
+@end
+
+@implementation PVBuffer
+@end
+
+static NSMutableDictionary *buffers;	/* (guest, ref): PVBuffer */
+static NSMutableDictionary *samplers;	/* (guest, ref): MTLSamplerState */
+static unsigned nbuffers, nsamplers;
+
+static id<MTLTexture>
+texture_made(uint32_t gid, uint32_t ref, MTLTextureDescriptor *td,
+    uint8_t *bytes, uint64_t bpr, uint32_t surface)
+{
+	PVTexture *t;
+	id<MTLTexture> tex;
+
+	/* the host's copy: shared when it mirrors guest memory */
+	td.storageMode = bytes != NULL ? MTLStorageModeShared :
+	    MTLStorageModePrivate;
+	if ((tex = [device newTextureWithDescriptor:td]) == nil) {
+		ntexfail++;
+		return (nil);
+	}
+	t = [PVTexture new];
+	t.texture = tex;
+	t.surface = surface;
+	t.bytes = bytes;
+	t.bytesPerRow = bpr;
+	textures[@[@(gid), @(ref)]] = t;
+	ntextures++;
+	return (tex);
+}
+
+/*
  * Method 9, a resource made: {u32 its ID, u32 type, u64 GPU address},
- * then IOGPU's arguments (0x70 bytes; a texture on an IOSurface, type
- * 0x82, has the surface's ID at 0x38) and the driver's operation: for an
- * IOSurface texture {u32 0xc, u32 0x30, u32 texture ref, the texture
- * descriptor (32), u16 plane, u16 rotation}.
+ * then IOGPU's arguments (0x70 bytes) and, for textures, the driver's
+ * operation.  The driver's own fields in IOGPU's arguments, at 0x58: {u32
+ * kind, u32 object ref, u64 length (a buffer) or its operation's size}.
+ *   kind 1, a buffer of that length; its memory is the resource's.
+ *   kind 2, a texture with its own memory; kind 4, the same on the
+ *     resource made before it: the operation is 0x40 bytes (bytes per row
+ *     at 0x28), then {u32 0x2c, u32 ref, the texture descriptor}.
+ *   kind 6, a texture on an IOSurface (resource type 0x82; the surface's
+ *     ID at 0x38 of IOGPU's arguments): {u32 0xc, u32 0x30, u32 ref, the
+ *     texture descriptor, u16 plane, u16 rotation}.
  */
 #define	RES_IOSURFACE		0x82
 #define	RES_ARGS		0x70
 #define	RES_ARG_SURFACE		0x38
+#define	RES_ARG_DRIVER		0x58
+#define	RES_BUFFER		1
+#define	RES_TEXTURE		2
+#define	RES_TEXTURE_PREV	4
+#define	RES_SURFACE_TEXTURE	6
 #define	OP_IOSURFACE_TEXTURE	0xc
+#define	TEX_OP_PREFIX		0x40
+#define	TEX_OP_BPR		0x28
+
+static uint32_t last_rid;
 
 static void
 resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 {
-	const uint8_t *in = p + 16, *op;
-	uint64_t sin[1], sout[5];
-	uint32_t n = 5, ref, sid, type;
+	const uint8_t *in = p + 16, *op = in + RES_ARGS;
+	uint64_t sin[1], sout[5], size, length;
+	uint32_t n = 5, ref, sid, kind, rid, prev;
 	mach_vm_address_t addr = 0;
 	mach_vm_size_t msize = 0;
 	MTLTextureDescriptor *td;
-	PVSurfaceTexture *st;
-	id<MTLTexture> tex;
+	PVBuffer *b;
+	uint8_t *mem;
 
-	if (len < 16 + RES_ARGS + 12)
+	if (len < 16 + RES_ARGS)
 		return;
-	type = *(const uint32_t *)(p + 4);
-	op = in + RES_ARGS;
-	if (type != RES_IOSURFACE ||
+	rid = *(const uint32_t *)p;
+	prev = last_rid;
+	last_rid = rid;
+	kind = *(const uint32_t *)(in + RES_ARG_DRIVER);
+	ref = *(const uint32_t *)(in + RES_ARG_DRIVER + 4);
+	length = *(const uint64_t *)(in + RES_ARG_DRIVER + 8);
+	switch (kind) {
+	case RES_BUFFER:
+		if ((mem = res_map(gid, rid, &size)) == NULL || size < length) {
+			fprintf(stderr, "pvgpuhost: buffer %#x: resource %u "
+			    "not mapped\n", ref, rid);
+			return;
+		}
+		b = [PVBuffer new];
+		b.buffer = [device newBufferWithLength:length
+		    options:MTLResourceStorageModeShared];
+		b.bytes = mem;
+		b.length = length;
+		if (b.buffer == nil)
+			return;
+		buffers[@[@(gid), @(ref)]] = b;
+		nbuffers++;
+		return;
+	case RES_TEXTURE:
+	case RES_TEXTURE_PREV:
+		if (len < 16 + RES_ARGS + TEX_OP_PREFIX + 8 + 32)
+			return;
+		ref = *(const uint32_t *)(op + TEX_OP_PREFIX + 4);
+		td = texture_descriptor(op + TEX_OP_PREFIX + 8);
+		mem = NULL;
+		/* private storage: no guest copy to follow */
+		if (td.storageMode != MTLStorageModePrivate)
+			mem = res_map(gid, kind == RES_TEXTURE ? rid : prev,
+			    &size);
+		if (texture_made(gid, ref, td, mem,
+		    *(const uint64_t *)(op + TEX_OP_BPR), 0) == nil)
+			fprintf(stderr, "pvgpuhost: texture %#x NOT made\n",
+			    ref);
+		return;
+	case RES_SURFACE_TEXTURE:
+		break;
+	default:
+		return;
+	}
+	if (*(const uint32_t *)(p + 4) != RES_IOSURFACE ||
 	    *(const uint32_t *)op != OP_IOSURFACE_TEXTURE ||
 	    len < 16 + RES_ARGS + 0x30)
 		return;
@@ -497,29 +636,73 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 	sin[0] = sid;
 	if (host_call(HOST_SELECT_SURFACE, sin, 1, sout, n, NULL, NULL) !=
 	    KERN_SUCCESS || io_connect_map_memory_into_task(host, 0,
-	    mach_task_self(), &addr, &msize, 1) != KERN_SUCCESS) {
+	    mach_task_self(), &addr, &msize, 1) != KERN_SUCCESS ||
+	    sout[3] * td.height > msize) {
 		fprintf(stderr, "pvgpuhost: texture %#x: surface %u not "
 		    "mapped\n", ref, sid);
 		ntexfail++;
 		return;
 	}
 	/* the mapping stays: the texture is copied to and from it */
-	td.storageMode = MTLStorageModeShared;
-	tex = [device newTextureWithDescriptor:td];
-	printf("pvgpuhost: texture %#x %s: surface %u, %llux%llu, format "
-	    "%lu, %llu bytes per row\n", ref, tex != nil ? "made" : "NOT made",
-	    sid, sout[1], sout[2], (unsigned long)td.pixelFormat, sout[3]);
-	if (tex == nil || sout[3] * td.height > msize) {
-		ntexfail++;
+	printf("pvgpuhost: texture %#x: surface %u, %llux%llu, format %lu\n",
+	    ref, sid, sout[1], sout[2], (unsigned long)td.pixelFormat);
+	if (texture_made(gid, ref, td, (uint8_t *)addr, sout[3], sid) == nil)
+		fprintf(stderr, "pvgpuhost: texture %#x NOT made\n", ref);
+}
+
+/*
+ * 0x100, a texture with no memory of its own (memoryless or private):
+ * {u32 ref, then {u32 1, u32 0x2c, u32 ref, the texture descriptor}}.
+ */
+static void
+texture_object(uint32_t gid, const uint8_t *p, uint32_t len)
+{
+	uint32_t ref;
+
+	if (len < 16 + 32 || *(const uint32_t *)(p + 4) != 1)
+		return;
+	ref = *(const uint32_t *)p;
+	(void)texture_made(gid, ref, texture_descriptor(p + 16), NULL, 0, 0);
+}
+
+/*
+ * 0x101 type 3, a sampler: {u32 ref, then {u32 3, u32 0x24, u32 ref, u64
+ * bits, float lodMinClamp, float lodMaxClamp, ...}}.  The bits, from
+ * newSamplerStateWithDescriptor:allocator: and the descriptor's own
+ * bitfield: 0-1 minFilter, 2-3 magFilter, 4 lodAverage (iOS only), 5-7
+ * compareFunction, 8-10/12-14/16-18 s/t/r address modes, 24-25
+ * mipFilter, 26-30 maxAnisotropy, 31 normalizedCoordinates, 33-34
+ * borderColor.
+ */
+static void
+sampler_object(uint32_t gid, const uint8_t *p, uint32_t len)
+{
+	MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+	id<MTLSamplerState> s;
+	uint64_t b;
+
+	if (len < 4 + 0x24)
+		return;
+	b = *(const uint64_t *)(p + 16);
+	sd.minFilter = b & 3;
+	sd.magFilter = (b >> 2) & 3;
+	sd.compareFunction = (b >> 5) & 7;
+	sd.sAddressMode = (b >> 8) & 7;
+	sd.tAddressMode = (b >> 12) & 7;
+	sd.rAddressMode = (b >> 16) & 7;
+	sd.mipFilter = (b >> 24) & 3;
+	sd.maxAnisotropy = MAX(1, (b >> 26) & 0x1f);
+	sd.normalizedCoordinates = (b >> 31) & 1;
+	sd.borderColor = (b >> 33) & 3;
+	sd.lodMinClamp = *(const float *)(p + 24);
+	sd.lodMaxClamp = *(const float *)(p + 28);
+	if ((s = [device newSamplerStateWithDescriptor:sd]) == nil) {
+		fprintf(stderr, "pvgpuhost: sampler %#x NOT made\n",
+		    *(const uint32_t *)p);
 		return;
 	}
-	st = [PVSurfaceTexture new];
-	st.texture = tex;
-	st.surface = sid;
-	st.bytes = (uint8_t *)addr;
-	st.bytesPerRow = sout[3];
-	textures[@[@(gid), @(ref)]] = st;
-	ntextures++;
+	samplers[@[@(gid), @(*(const uint32_t *)p)]] = s;
+	nsamplers++;
 }
 
 /* 0x104: a function variant's metallib, loaded and its functions made */
@@ -568,6 +751,516 @@ function_variant(uint32_t gid, const uint8_t *p, uint32_t len)
 	}
 }
 
+/* ---- replaying a submission ---- */
+
+/*
+ * The kernel command buffer (a device shmem; the submit's arguments name
+ * it first): {u32 ?, u32 first command's offset}, then commands {u32
+ * type, u32 size, ...}.  Type 0x10000, an exec: {u32 count}, then {u32
+ * resource ID, u32 length} each: PG command bytes in that resource, a
+ * chunk {u32 total, u32 0} then commands {u32 opcode, u32 size (with this
+ * header), payload}, in order.
+ */
+#define	KC_EXEC		0x10000
+
+/* PG opcodes the replay knows (darwin/pvgpu/pgops.txt) */
+#define	PG_DRAW_WIDE		0x0	/* u32 type, u64 start, u64 count */
+#define	PG_DRAW			0x1	/* u32 type, u16 start, u16 count */
+#define	PG_DRAW_INST_WIDE	0x2	/* u64 start, count, instances, u16 type */
+#define	PG_DRAW_INST		0x3	/* u16 start, count, instances, type */
+#define	PG_DRAW_IDX_WIDE	0x6	/* u16 type, idx type, u32 buf, u64 n, off */
+#define	PG_DRAW_IDX		0x7	/* u16 type, idx type, u32 buf, u16 n, off */
+#define	PG_RENDER_PASS		0x1a	/* the render pass descriptor (0x248) */
+#define	PG_BLEND_COLOR		0x65	/* 4 floats */
+#define	PG_DEPTH_STENCIL	0x68	/* u32 ref */
+#define	PG_CULL			0x6b	/* u32 mode */
+#define	PG_FRAG_BUFFERS		0x6e	/* u32 first, n, {u32 ref, u64 off} */
+#define	PG_FRAG_BUFFER_OFFSET	0x6f	/* u32 index, u64 offset */
+#define	PG_FRAG_SAMPLERS	0x70	/* u32 first, n, u32 refs */
+#define	PG_FRAG_TEXTURES	0x72	/* u32 first, n, u32 refs */
+#define	PG_WINDING		0x73	/* u32 */
+#define	PG_PIPELINE		0x74	/* u32 ref */
+#define	PG_SCISSOR		0x75	/* u64 x, y, width, height */
+#define	PG_FILL			0x7c	/* u32 */
+#define	PG_VERT_BUFFERS		0x7d
+#define	PG_VERT_BUFFER_OFFSET	0x7e
+#define	PG_VERT_SAMPLERS	0x7f
+#define	PG_VERT_TEXTURES	0x81
+#define	PG_VIEWPORT		0x82	/* doubles x, y, w, h, znear, zfar */
+
+static id<MTLCommandQueue> queue;
+static const char *dumpdir;		/* PVGPU_DUMP: surfaces drawn, as PPM */
+static bool trace;			/* PVGPU_TRACE: each command */
+static unsigned nreplayed, nreplayfail, ndraws;
+static uint64_t ops_unknown[8];		/* opcodes < 512, noted once */
+
+/* the submission being replayed */
+static uint32_t rgid;
+static id<MTLCommandBuffer> rcb;
+static id<MTLRenderCommandEncoder> renc;
+static bool rpipeline;
+static NSMutableSet *ruploaded, *rwritten;
+
+static void
+note_op(uint32_t op, const char *why)
+{
+
+	if (op < 512 && (ops_unknown[op / 64] & 1ULL << (op % 64)) == 0) {
+		ops_unknown[op / 64] |= 1ULL << (op % 64);
+		printf("pvgpuhost: PG opcode %#x %s\n", op, why);
+	}
+}
+
+static id<MTLBuffer>
+use_buffer(uint32_t ref)
+{
+	PVBuffer *b = lookup(buffers, rgid, ref);
+
+	if (b == nil)
+		return (nil);
+	if (![ruploaded containsObject:b]) {
+		memcpy(b.buffer.contents, b.bytes, b.length);
+		[ruploaded addObject:b];
+	}
+	return (b.buffer);
+}
+
+static PVTexture *
+use_texture(uint32_t ref)
+{
+	PVTexture *t = lookup(textures, rgid, ref);
+
+	if (t != nil && t.bytes != NULL && ![ruploaded containsObject:t]) {
+		[t upload];
+		[ruploaded addObject:t];
+	}
+	return (t);
+}
+
+static void
+end_encoder(void)
+{
+
+	if (renc != nil)
+		[renc endEncoding];
+	renc = nil;
+	rpipeline = false;
+}
+
+/* 0x1a: the render pass, its encoder begun */
+static void
+render_pass(const uint8_t *p, uint32_t len)
+{
+	MTLRenderPassDescriptor *rp;
+	PVTexture *t;
+	unsigned i;
+
+	end_encoder();
+	if (len < 0x248)
+		return;
+	rp = [MTLRenderPassDescriptor renderPassDescriptor];
+	for (i = 0; i < 8; i++) {
+		const uint8_t *a = p + 0x4c + i * 0x3c;
+		MTLRenderPassColorAttachmentDescriptor *c;
+
+		if (*(const uint32_t *)a == 0)
+			continue;
+		if ((t = use_texture(*(const uint32_t *)a)) == nil) {
+			printf("pvgpuhost: render pass: no texture %#x\n",
+			    *(const uint32_t *)a);
+			continue;
+		}
+		c = rp.colorAttachments[i];
+		c.texture = t.texture;
+		if (*(const uint16_t *)(a + 0x16) == MTLStoreActionStore)
+			[rwritten addObject:t];
+		c.level = *(const uint16_t *)(a + 8);
+		c.slice = *(const uint16_t *)(a + 10);
+		c.depthPlane = *(const uint16_t *)(a + 12);
+		c.loadAction = *(const uint16_t *)(a + 0x14);
+		c.storeAction = *(const uint16_t *)(a + 0x16);
+		c.clearColor = MTLClearColorMake(*(const double *)(a + 0x1c),
+		    *(const double *)(a + 0x24), *(const double *)(a + 0x2c),
+		    *(const double *)(a + 0x34));
+		if (trace)
+			printf("pvgpuhost:   color %u: texture %#x (surface %u, "
+			    "%lux%lu, format %lu), load %u, store %u, clear "
+			    "(%g %g %g %g)\n", i, *(const uint32_t *)a,
+			    t.surface, (unsigned long)t.texture.width,
+			    (unsigned long)t.texture.height,
+			    (unsigned long)t.texture.pixelFormat,
+			    *(const uint16_t *)(a + 0x14),
+			    *(const uint16_t *)(a + 0x16), c.clearColor.red,
+			    c.clearColor.green, c.clearColor.blue,
+			    c.clearColor.alpha);
+		if (*(const uint32_t *)(a + 4) != 0 &&
+		    (t = use_texture(*(const uint32_t *)(a + 4))) != nil) {
+			c.resolveTexture = t.texture;
+			c.resolveLevel = *(const uint16_t *)(a + 0xe);
+			c.resolveSlice = *(const uint16_t *)(a + 0x10);
+			[rwritten addObject:t];
+		}
+	}
+	if (*(const uint32_t *)p != 0 &&
+	    (t = use_texture(*(const uint32_t *)p)) != nil) {
+		rp.depthAttachment.texture = t.texture;
+		rp.depthAttachment.loadAction = *(const uint16_t *)(p + 0x14);
+		rp.depthAttachment.storeAction = *(const uint16_t *)(p + 0x16);
+		rp.depthAttachment.clearDepth = *(const double *)(p + 0x1c);
+	}
+	if (*(const uint32_t *)(p + 0x28) != 0 &&
+	    (t = use_texture(*(const uint32_t *)(p + 0x28))) != nil) {
+		rp.stencilAttachment.texture = t.texture;
+		rp.stencilAttachment.loadAction = *(const uint16_t *)(p + 0x3c);
+		rp.stencilAttachment.storeAction = *(const uint16_t *)(p + 0x3e);
+		rp.stencilAttachment.clearStencil =
+		    *(const uint32_t *)(p + 0x44);
+	}
+	if (*(const uint64_t *)(p + 0x238) != 0) {
+		rp.renderTargetWidth = *(const uint64_t *)(p + 0x238);
+		rp.renderTargetHeight = *(const uint64_t *)(p + 0x240);
+	}
+	renc = [rcb renderCommandEncoderWithDescriptor:rp];
+	if (renc == nil)
+		printf("pvgpuhost: render pass: no encoder\n");
+}
+
+/* {u32 first, u32 count, then count refs}: textures or samplers */
+static void
+bind_refs(uint32_t op, const uint8_t *p, uint32_t len)
+{
+	uint32_t first, count, i, ref;
+
+	if (len < 8)
+		return;
+	first = *(const uint32_t *)p;
+	count = *(const uint32_t *)(p + 4);
+	for (i = 0; i < count && 8 + 4 * (i + 1) <= len; i++) {
+		ref = *(const uint32_t *)(p + 8 + 4 * i);
+		switch (op) {
+		case PG_FRAG_TEXTURES:
+			[renc setFragmentTexture:use_texture(ref).texture
+			    atIndex:first + i];
+			break;
+		case PG_VERT_TEXTURES:
+			[renc setVertexTexture:use_texture(ref).texture
+			    atIndex:first + i];
+			break;
+		case PG_FRAG_SAMPLERS:
+			[renc setFragmentSamplerState:lookup(samplers, rgid, ref)
+			    atIndex:first + i];
+			break;
+		case PG_VERT_SAMPLERS:
+			[renc setVertexSamplerState:lookup(samplers, rgid, ref)
+			    atIndex:first + i];
+			break;
+		}
+	}
+}
+
+/* {u32 first, u32 count, then {u32 ref, u64 offset} each} */
+static void
+bind_buffers(bool vertex, const uint8_t *p, uint32_t len)
+{
+	uint32_t first, count, i;
+
+	if (len < 8)
+		return;
+	first = *(const uint32_t *)p;
+	count = *(const uint32_t *)(p + 4);
+	for (i = 0; i < count && 8 + 12 * (i + 1) <= len; i++) {
+		const uint8_t *e = p + 8 + 12 * i;
+		id<MTLBuffer> b = use_buffer(*(const uint32_t *)e);
+		uint64_t off = *(const uint64_t *)(e + 4);
+
+		if (vertex)
+			[renc setVertexBuffer:b offset:off atIndex:first + i];
+		else
+			[renc setFragmentBuffer:b offset:off atIndex:first + i];
+	}
+}
+
+static void
+draw_indexed(uint32_t type, uint32_t itype, uint32_t ref, uint64_t count,
+    uint64_t off)
+{
+	id<MTLBuffer> b = use_buffer(ref);
+
+	if (b == nil)
+		return;
+	[renc drawIndexedPrimitives:type indexCount:count indexType:itype
+	    indexBuffer:b indexBufferOffset:off];
+	ndraws++;
+}
+
+/* One command; false when the stream can't be followed further. */
+static bool
+replay_op(uint32_t op, const uint8_t *p, uint32_t len)
+{
+
+	if (trace) {
+		printf("pvgpuhost:   op %#x (%u):", op, len);
+		for (uint32_t i = 0; i < len / 4 && i < 8; i++)
+			printf(" %x", ((const uint32_t *)p)[i]);
+		printf("%s\n", renc == nil && op != PG_RENDER_PASS ?
+		    " (no encoder)" : op == PG_PIPELINE && len >= 4 &&
+		    lookup(pipelines, rgid, *(const uint32_t *)p) == nil ?
+		    " (no pipeline)" : "");
+	}
+	if (op == PG_RENDER_PASS) {
+		render_pass(p, len);
+		return (true);
+	}
+	if (op >= 0x1e && op <= 0x24)		/* render pass extras */
+		return (true);
+	if (renc == nil) {
+		note_op(op, "outside a render pass: skipped");
+		return (true);
+	}
+	switch (op) {
+	case PG_VIEWPORT:
+		if (len >= 48)
+			[renc setViewport:(MTLViewport){
+			    ((const double *)p)[0], ((const double *)p)[1],
+			    ((const double *)p)[2], ((const double *)p)[3],
+			    ((const double *)p)[4], ((const double *)p)[5] }];
+		break;
+	case PG_SCISSOR:
+		if (len >= 32)
+			[renc setScissorRect:(MTLScissorRect){
+			    ((const uint64_t *)p)[0], ((const uint64_t *)p)[1],
+			    ((const uint64_t *)p)[2],
+			    ((const uint64_t *)p)[3] }];
+		break;
+	case PG_PIPELINE: {
+		id<MTLRenderPipelineState> ps = len >= 4 ?
+		    lookup(pipelines, rgid, *(const uint32_t *)p) : nil;
+
+		rpipeline = ps != nil;
+		if (ps != nil)
+			[renc setRenderPipelineState:ps];
+		break;
+	}
+	case PG_VERT_BUFFERS:
+	case PG_FRAG_BUFFERS:
+		bind_buffers(op == PG_VERT_BUFFERS, p, len);
+		break;
+	case PG_VERT_BUFFER_OFFSET:
+	case PG_FRAG_BUFFER_OFFSET:
+		if (len < 12)
+			break;
+		if (op == PG_VERT_BUFFER_OFFSET)
+			[renc setVertexBufferOffset:*(const uint64_t *)(p + 4)
+			    atIndex:*(const uint32_t *)p];
+		else
+			[renc setFragmentBufferOffset:*(const uint64_t *)(p + 4)
+			    atIndex:*(const uint32_t *)p];
+		break;
+	case PG_FRAG_TEXTURES:
+	case PG_VERT_TEXTURES:
+	case PG_FRAG_SAMPLERS:
+	case PG_VERT_SAMPLERS:
+		bind_refs(op, p, len);
+		break;
+	case PG_CULL:
+		[renc setCullMode:*(const uint32_t *)p];
+		break;
+	case PG_WINDING:
+		[renc setFrontFacingWinding:*(const uint32_t *)p];
+		break;
+	case PG_FILL:
+		[renc setTriangleFillMode:*(const uint32_t *)p];
+		break;
+	case PG_BLEND_COLOR:
+		if (len >= 16)
+			[renc setBlendColorRed:((const float *)p)[0]
+			    green:((const float *)p)[1]
+			    blue:((const float *)p)[2]
+			    alpha:((const float *)p)[3]];
+		break;
+	case PG_DRAW_INST:
+		if (rpipeline && len >= 8) {
+			const uint16_t *h = (const uint16_t *)p;
+
+			[renc drawPrimitives:h[3] vertexStart:h[0]
+			    vertexCount:h[1] instanceCount:h[2]];
+			ndraws++;
+		}
+		break;
+	case PG_DRAW_INST_WIDE:
+		if (rpipeline && len >= 26) {
+			const uint64_t *w = (const uint64_t *)p;
+
+			[renc drawPrimitives:*(const uint16_t *)(p + 24)
+			    vertexStart:w[0] vertexCount:w[1]
+			    instanceCount:w[2]];
+			ndraws++;
+		}
+		break;
+	case PG_DRAW:
+		if (rpipeline && len >= 8) {
+			[renc drawPrimitives:*(const uint32_t *)p
+			    vertexStart:*(const uint16_t *)(p + 4)
+			    vertexCount:*(const uint16_t *)(p + 6)];
+			ndraws++;
+		}
+		break;
+	case PG_DRAW_WIDE:
+		if (rpipeline && len >= 20) {
+			[renc drawPrimitives:*(const uint32_t *)p
+			    vertexStart:*(const uint64_t *)(p + 4)
+			    vertexCount:*(const uint64_t *)(p + 12)];
+			ndraws++;
+		}
+		break;
+	case PG_DRAW_IDX:
+		if (rpipeline && len >= 12)
+			draw_indexed(*(const uint16_t *)p,
+			    *(const uint16_t *)(p + 2), *(const uint32_t *)(p + 4),
+			    *(const uint16_t *)(p + 8),
+			    *(const uint16_t *)(p + 10));
+		break;
+	case PG_DRAW_IDX_WIDE:
+		if (rpipeline && len >= 24)
+			draw_indexed(*(const uint16_t *)p,
+			    *(const uint16_t *)(p + 2), *(const uint32_t *)(p + 4),
+			    *(const uint64_t *)(p + 8),
+			    *(const uint64_t *)(p + 16));
+		break;
+	default:
+		if (op >= 0xc8) {		/* compute, blit, info */
+			note_op(op, "(another encoder) not replayed yet");
+			end_encoder();
+		} else
+			note_op(op, "not replayed yet");
+		break;
+	}
+	return (true);
+}
+
+static void
+replay_chunk(const uint8_t *d, uint64_t len)
+{
+	uint64_t off = 8, total;
+	uint32_t op, size;
+
+	if (len < 8)
+		return;
+	total = MIN(*(const uint32_t *)d, len);
+	while (off + 8 <= total) {
+		op = *(const uint32_t *)(d + off);
+		size = *(const uint32_t *)(d + off + 4);
+		if (size < 8 || off + size > total)
+			break;
+		if (!replay_op(op, d + off + 8, size - 8))
+			break;
+		off += size;
+	}
+}
+
+/* BGRA8 (or RGBA8) guest memory, as a PPM in dumpdir */
+static void
+dump_texture(PVTexture *t)
+{
+	char path[512];
+	FILE *f;
+	uint64_t x, y, w = t.texture.width, h = t.texture.height;
+	bool bgra = t.texture.pixelFormat == MTLPixelFormatBGRA8Unorm ||
+	    t.texture.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB;
+
+	if (dumpdir == NULL || t.surface == 0 || (!bgra &&
+	    t.texture.pixelFormat != MTLPixelFormatRGBA8Unorm))
+		return;
+	{
+		uint64_t nonzero = 0;
+		uint32_t first = 0;
+
+		for (y = 0; y < h; y++)
+			for (x = 0; x < w; x++) {
+				uint32_t v = *(const uint32_t *)(t.bytes +
+				    y * t.bytesPerRow + 4 * x);
+
+				if (v != 0 && nonzero++ == 0)
+					first = v;
+			}
+		printf("pvgpuhost: surface %u: %llu of %llu pixels not 0 "
+		    "(first %#x)\n", t.surface, nonzero, w * h, first);
+	}
+	snprintf(path, sizeof(path), "%s/surface%u.ppm", dumpdir, t.surface);
+	if ((f = fopen(path, "w")) == NULL)
+		return;
+	fprintf(f, "P6\n%llu %llu\n255\n", w, h);
+	for (y = 0; y < h; y++)
+		for (x = 0; x < w; x++) {
+			const uint8_t *px = t.bytes + y * t.bytesPerRow + 4 * x;
+			uint8_t rgb[3] = { px[bgra ? 2 : 0], px[1],
+			    px[bgra ? 0 : 2] };
+
+			fwrite(rgb, 1, 3, f);
+		}
+	fclose(f);
+}
+
+/* The kernel command buffer kc (shmem a of guest gid), replayed. */
+static void
+replay(uint32_t gid, uint32_t kcid)
+{
+	uint64_t in[2] = { gid, kcid }, size = 0;
+	mach_vm_address_t addr = 0;
+	mach_vm_size_t msize = 0;
+	const uint8_t *kc;
+	uint32_t off, type, csize, count, i;
+
+	if (host_call(HOST_SELECT, in, 2, &size, 1, NULL, NULL) !=
+	    KERN_SUCCESS || io_connect_map_memory_into_task(host, 0,
+	    mach_task_self(), &addr, &msize, 1) != KERN_SUCCESS)
+		return;
+	kc = (const uint8_t *)addr;
+	rgid = gid;
+	rcb = [queue commandBuffer];
+	ruploaded = [NSMutableSet set];
+	rwritten = [NSMutableSet set];
+	off = msize >= 8 ? *(const uint32_t *)(kc + 4) : (uint32_t)msize;
+	while (off + 8 <= msize) {
+		type = *(const uint32_t *)(kc + off);
+		csize = *(const uint32_t *)(kc + off + 4);
+		if (type == 0 || csize < 8 || off + csize > msize)
+			break;
+		if (type == KC_EXEC && csize >= 12) {
+			count = *(const uint32_t *)(kc + off + 8);
+			for (i = 0; i < count && 12 + 8 * (i + 1) <= csize;
+			    i++) {
+				uint32_t rid = *(const uint32_t *)(kc + off +
+				    12 + 8 * i);
+				uint32_t rlen = *(const uint32_t *)(kc + off +
+				    16 + 8 * i);
+				uint64_t rsize;
+				uint8_t *d = res_map(gid, rid, &rsize);
+
+				if (d != NULL)
+					replay_chunk(d, MIN(rlen, rsize));
+			}
+		}
+		off += csize;
+	}
+	io_connect_unmap_memory_from_task(host, 0, mach_task_self(), addr);
+	end_encoder();
+	[rcb commit];
+	[rcb waitUntilCompleted];
+	if (rcb.error != nil) {
+		printf("pvgpuhost: command buffer failed: %s\n",
+		    rcb.error.localizedDescription.UTF8String);
+		nreplayfail++;
+	} else
+		nreplayed++;
+	for (PVTexture *t in rwritten) {
+		[t download];
+		dump_texture(t);
+	}
+	rcb = nil;
+	ruploaded = rwritten = nil;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -594,6 +1287,12 @@ main(int argc, char **argv)
 	functions = [NSMutableDictionary dictionary];
 	pipelines = [NSMutableDictionary dictionary];
 	textures = [NSMutableDictionary dictionary];
+	resmaps = [NSMutableDictionary dictionary];
+	buffers = [NSMutableDictionary dictionary];
+	samplers = [NSMutableDictionary dictionary];
+	queue = [device newCommandQueue];
+	dumpdir = getenv("PVGPU_DUMP");
+	trace = getenv("PVGPU_TRACE") != NULL;
 	host_get_io_master(mach_host_self(), &main_port);
 	io_service_get_matching_service_bin(main_port, m,
 	    match1(m, "IOProviderClass", "AppleParavirtGPUHost"), &svc);
@@ -627,10 +1326,15 @@ main(int argc, char **argv)
 			function_variant(gid, rec + HOST_HEADER, plen);
 		else if (kind == MSG_METHOD && a == OBJ_STATE)
 			state_object(gid, rec + HOST_HEADER, plen);
+		else if (kind == MSG_METHOD && a == OBJ_TEXTURE)
+			texture_object(gid, rec + HOST_HEADER, plen);
 		else if (kind == MSG_METHOD && a == DEV_CREATE_RESOURCE)
 			resource_made(gid, rec + HOST_HEADER, plen);
 		else if (kind == MSG_SUBMIT) {
 			nsubmits++;
+			/* the kernel command buffer: the submit's first u32 */
+			if (plen >= 4)
+				replay(gid, *(uint32_t *)(rec + HOST_HEADER));
 			in[0] = *(uint64_t *)rec;
 			in[1] = 0;
 			(void)host_call(HOST_COMPLETE, in, 2, NULL, 0, NULL,
@@ -639,9 +1343,11 @@ main(int argc, char **argv)
 		}
 	}
 	printf("pvgpuhost: %u metallibs loaded (%u failed), %u functions, "
-	    "%u render pipelines (%u failed), %u surface textures (%u "
-	    "failed), %u submissions completed\n", nlibs, nlibfail, nfuncs,
-	    npipes, npipefail, ntextures, ntexfail, nsubmits);
+	    "%u render pipelines (%u failed), %u textures (%u failed), %u "
+	    "buffers, %u samplers; %u submissions: %u replayed (%u failed), "
+	    "%u draws\n", nlibs, nlibfail, nfuncs, npipes, npipefail,
+	    ntextures, ntexfail, nbuffers, nsamplers, nsubmits, nreplayed,
+	    nreplayfail, ndraws);
 	io_service_close(host);
 	}
 	return (0);
