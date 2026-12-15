@@ -30,7 +30,9 @@
  * Methods: 0 create (parent ID; properties in libkern's binary
  * serialization, which IOCFSerialize makes), 4 lookup by ID, 9 set value
  * (accepted, not kept yet), 13 limits, 34 lookup from a port (its name in
- * the caller's space), 35 a port (a send right in the caller's space).
+ * the caller's space), 35 a port (a send right in the caller's space);
+ * settings accepted and not kept (5, 17, 20, 27, 33, 57) and an empty
+ * transaction list (61), named below.
  * Traps (IOConnectTrap, Mach trap 100): 0/1 use count (accepted), 2/3
  * lock/unlock (an unlock that may have written bumps the seed), 4/5
  * release.  The rest are logged the first time and kIOReturnUnsupported.
@@ -86,6 +88,24 @@ static MALLOC_DEFINE(M_DARWIN_IOSURFACE, "darwin_iosurface",
 #define	IOS_M_LIMITS		13
 #define	IOS_M_LOOKUP_PORT	34
 #define	IOS_M_MAKE_PORT		35
+/*
+ * Surface settings this root keeps nothing of yet (each method's name is
+ * the IOSurface.framework function that calls it): accepted, as setting
+ * them changes nothing these surfaces do.
+ */
+#define	IOS_M_SET_YCBCR_MATRIX	5	/* IOSurfaceClientSetYCbCrMatrix */
+#define	IOS_M_SET_NOTIFY	17	/* IOSurfaceClientSetSurfaceNotify */
+#define	IOS_M_SET_PURGEABLE	20	/* ...SetPurgeable: out the old state */
+#define	IOS_M_SET_ATTACHMENTS	27	/* ...SetBulkAttachments */
+#define	IOS_M_SET_INDEXED_TS	33	/* ...SetIndexedTimestamp */
+#define	IOS_M_SET_CV_KEYS	57	/* ...SetCoreVideoBridgedKeys */
+/*
+ * IOSurfaceClientQueryTransactionList (5 scalars in, 3 out): the
+ * surface transactions pending for a list.  None are ever made here
+ * (no other transaction method is called), so the list is empty: zeros.
+ * WindowServer calls it as it composites, and failed it on every frame.
+ */
+#define	IOS_M_QUERY_TRANSACTIONS 61
 #define	IOS_T_USE_INC		0
 #define	IOS_T_USE_DEC		1
 #define	IOS_T_LOCK		2
@@ -577,7 +597,17 @@ darwin_ios_method(void *priv, struct iokit_call *c)
 		c->struct_out_size = 0;
 		return (kIOReturnSuccess);
 	case IOS_M_SET_VALUE:
+	case IOS_M_SET_YCBCR_MATRIX:
+	case IOS_M_SET_NOTIFY:
+	case IOS_M_SET_ATTACHMENTS:
+	case IOS_M_SET_INDEXED_TS:
+	case IOS_M_SET_CV_KEYS:
 		c->scalar_out_cnt = 0;
+		c->struct_out_size = 0;
+		return (kIOReturnSuccess);
+	case IOS_M_SET_PURGEABLE:		/* was non-volatile (0) */
+	case IOS_M_QUERY_TRANSACTIONS:		/* nothing pending */
+		memset(c->scalar_out, 0, c->scalar_out_cnt * sizeof(uint64_t));
 		c->struct_out_size = 0;
 		return (kIOReturnSuccess);
 	case IOS_M_LIMITS:
