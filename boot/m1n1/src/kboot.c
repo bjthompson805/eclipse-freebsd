@@ -313,7 +313,50 @@ static int dt_set_chosen(void)
     if (fdt_setprop(dt, node, "asahi,m1n1-stage2-version", m1n1_version, strlen(m1n1_version) + 1))
         bail("FDT: couldn't set asahi,m1n1-stage2-version\n");
 
-    if (dt_set_rng_seed_sep(node)) {
+    /*
+     * The booted OS's volume group (apfs-preboot-uuid, else boot-uuid in
+     * the ADT's /chosen): the SEP driver's xART identity. As aurora's
+     * m1n1.
+     */
+    int achosen = adt_path_offset(adt, "/chosen");
+    if (achosen >= 0) {
+        u32 ulen = 0;
+        const u8 *u = adt_getprop(adt, achosen, "apfs-preboot-uuid", &ulen);
+        char ustr[37];
+
+        if (!u)
+            u = adt_getprop(adt, achosen, "boot-uuid", &ulen);
+        if (u && ulen == 16) {
+            snprintf(ustr, sizeof(ustr),
+                     "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x", u[0],
+                     u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12],
+                     u[13], u[14], u[15]);
+            u = (const u8 *)ustr;
+            ulen = 36;
+        }
+        if (u && (ulen == 36 || ulen == 37)) {
+            memcpy(ustr, u, 36);
+            ustr[36] = '\0';
+            if (fdt_setprop(dt, node, "apfs-preboot-uuid", ustr, sizeof(ustr)) < 0)
+                printf("FDT: warning: couldn't set apfs-preboot-uuid\n");
+            else
+                printf("FDT: apfs-preboot-uuid = '%s'\n", ustr);
+        }
+    }
+
+    /*
+     * From M2 on (T8112, T602x and later), iBoot leaves sepOS running and
+     * warm-registered for the OS: a message on its mailbox here (the ROM
+     * endpoint's GETRAND) desynchronises it, and the kernel's later shared
+     * memory registration is never read (seen on the J815). Seed from the
+     * ADT there, as aurora's m1n1 does; only the M1s boot the SEP cold.
+     */
+    bool sep_warm = chip_id != T8103 && chip_id != T6000 && chip_id != T6001 && chip_id != T6002;
+    if (sep_warm) {
+        printf("SEP: leaving iBoot's warm registration alone; seeding RNG from ADT\n");
+        if (dt_set_rng_seed_adt(node))
+            bail("FDT: couldn't set random seed");
+    } else if (dt_set_rng_seed_sep(node)) {
         if (dt_set_rng_seed_adt(node))
             bail("FDT: couldn't set random seed");
     }
