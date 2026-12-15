@@ -78,6 +78,20 @@
 .macro	save_registers el
 	add	x29, sp, #(TF_SIZE)
 .if \el == 0
+	/*
+	 * Pointer authentication back on if the process runs without it in
+	 * userspace (ptrauth_user_disable), before any C: the kernel signs
+	 * its return addresses.
+	 */
+	ldr	x1, [x18, #PC_CURTHREAD]
+	ldr	x1, [x1, #TD_PROC]
+	ldr	x1, [x1, #P_MD_SCTLR_CLEAR]
+	cbz	x1, 2f
+	mrs	x2, sctlr_el1
+	orr	x2, x2, x1
+	msr	sctlr_el1, x2
+	isb
+2:
 #if defined(PERTHREAD_SSP)
 	/* Load the SSP canary to sp_el0 */
 	ldr	x1, [x18, #(PC_CURTHREAD)]
@@ -130,6 +144,21 @@
 	mov	w0, #0
 	blr	x1
 1:
+
+	/*
+	 * Pointer authentication off in userspace for the process
+	 * (ptrauth_user_disable), after the last C. No isb: the eret is
+	 * the context-synchronising event, and no PAC instruction comes
+	 * before it.
+	 */
+	ldr	x0, [x18, #PC_CURTHREAD]
+	ldr	x0, [x0, #TD_PROC]
+	ldr	x0, [x0, #P_MD_SCTLR_CLEAR]
+	cbz	x0, 2f
+	mrs	x1, sctlr_el1
+	bic	x1, x1, x0
+	msr	sctlr_el1, x1
+2:
 .endif
 	ldp	x18,  lr, [sp, #(TF_SP)]
 	ldp	x10, x11, [sp, #(TF_ELR)]

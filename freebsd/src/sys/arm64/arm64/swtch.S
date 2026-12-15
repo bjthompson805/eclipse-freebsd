@@ -252,6 +252,19 @@ ENTRY(fork_trampoline)
 
 	bl	ptrauth_enter_el0
 
+	/*
+	 * Pointer authentication off in userspace for the process
+	 * (ptrauth_user_disable), after the last C, as restore_registers.
+	 */
+	ldr	x0, [x18, #PC_CURTHREAD]
+	ldr	x0, [x0, #TD_PROC]
+	ldr	x0, [x0, #P_MD_SCTLR_CLEAR]
+	cbz	x0, 1f
+	mrs	x1, sctlr_el1
+	bic	x1, x1, x0
+	msr	sctlr_el1, x1
+1:
+
 	/* Restore sp, lr, elr, and spsr */
 	ldp	x18, lr, [sp, #TF_SP]
 	ldp	x10, x11, [sp, #TF_ELR]

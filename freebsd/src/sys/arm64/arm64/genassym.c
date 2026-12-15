@@ -65,6 +65,7 @@ ASSYM(PCB_FLAGS, offsetof(struct pcb, pcb_flags));
 
 ASSYM(P_PID, offsetof(struct proc, p_pid));
 ASSYM(P_MD_TCR, offsetof(struct proc, p_md.md_tcr));
+ASSYM(P_MD_SCTLR_CLEAR, offsetof(struct proc, p_md.md_sctlr_clear));
 
 ASSYM(SF_UC, offsetof(struct sigframe, sf_uc));
 

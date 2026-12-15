@@ -270,6 +270,8 @@ void	install_cpu_errata(void);
 void	ptrauth_init(void);
 void	ptrauth_fork(struct thread *, struct thread *);
 void	ptrauth_exec(struct thread *);
+struct proc;
+void	ptrauth_user_disable(struct proc *, bool);
 void	ptrauth_copy_thread(struct thread *, struct thread *);
 void	ptrauth_thread_alloc(struct thread *);
 void	ptrauth_thread0(struct thread *);

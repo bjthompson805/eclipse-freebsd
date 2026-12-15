@@ -122,6 +122,7 @@ cpu_fork(struct thread *td1, struct proc *p2, struct thread *td2, int flags)
 
 	/* Copy the TCR_EL1 value */
 	td2->td_proc->p_md.md_tcr = td1->td_proc->p_md.md_tcr;
+	td2->td_proc->p_md.md_sctlr_clear = td1->td_proc->p_md.md_sctlr_clear;
 
 #if defined(PERTHREAD_SSP)
 	/* Set the new canary */

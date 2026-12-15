@@ -75,7 +75,12 @@ struct mdthread {
 
 struct mdproc {
 	uint64_t md_tcr;		/* TCR_EL1 fields to update */
-	uint64_t md_reserved[2];
+	/*
+	 * SCTLR_EL1 bits cleared while the process runs in userspace
+	 * (ptrauth_user_disable): pointer authentication off for it.
+	 */
+	uint64_t md_sctlr_clear;
+	uint64_t md_reserved[1];
 };
 #endif /* !LOCORE */
 

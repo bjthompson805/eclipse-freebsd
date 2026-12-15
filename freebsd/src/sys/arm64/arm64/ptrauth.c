@@ -179,11 +179,32 @@ ptrauth_fork(struct thread *new_td, struct thread *orig_td)
 void
 ptrauth_exec(struct thread *td)
 {
+	/* a new image has pointer authentication unless its ABI turns it off */
+	td->td_proc->p_md.md_sctlr_clear = 0;
 	if (!enable_ptrauth)
 		return;
 
 	arc4rand(&td->td_md.md_ptrauth_user, sizeof(td->td_md.md_ptrauth_user),
 	    0);
+}
+
+/*
+ * Pointer authentication off in userspace for p (after exec_setregs, which
+ * turns it back on): SCTLR_EL1's EnIA, EnIB, EnDA and EnDB are cleared on
+ * the way to EL0 and set again first thing on the way back (exception.S's
+ * save_registers and restore_registers, swtch.S's fork_trampoline), so the
+ * kernel's own return-address signing is unaffected. PAC instructions in
+ * the hint space are then NOPs and the others pass pointers through.
+ *
+ * For a Mach-O ABI whose code isn't arm64e: xnu runs a plain arm64 process
+ * with user JOP disabled, while it uses the same arm64e system libraries,
+ * whose authentication of the process's unsigned pointers then passes.
+ */
+void
+ptrauth_user_disable(struct proc *p, bool disable)
+{
+
+	p->p_md.md_sctlr_clear = disable && enable_ptrauth ? SCTLR_PTRAUTH : 0;
 }
 
 /*
