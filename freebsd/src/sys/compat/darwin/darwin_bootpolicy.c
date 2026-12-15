@@ -79,14 +79,16 @@ darwin_bp_close(void *priv __unused)
 {
 }
 
-/* apple_sep's call, with the module held; ENXIO if it isn't loaded. */
-static int
-darwin_bp_sep(const void *req, size_t req_len, void *reply,
-    size_t *reply_len, uint32_t *status)
+/*
+ * A function of apple_sep's, with the module held until
+ * darwin_sep_release(); NULL if it isn't loaded. Also for
+ * darwin_keystore.c.
+ */
+void *
+darwin_sep_lookup(const char *name, struct linker_file **lfp)
 {
-	apple_sep_pnon_call_t *fn;
 	linker_file_t lf;
-	int error;
+	void *fn;
 	bool loaded;
 
 	/*
@@ -97,16 +99,38 @@ darwin_bp_sep(const void *req, size_t req_len, void *reply,
 	MOD_SLOCK;
 	loaded = module_lookupbyname(BP_SEP_DRIVER) != NULL;
 	MOD_SUNLOCK;
-	if (!loaded)
-		return (ENXIO);
-	error = linker_reference_module(BP_SEP_MODULE, NULL, &lf);
-	if (error != 0)
-		return (ENXIO);
-	fn = (apple_sep_pnon_call_t *)linker_file_lookup_symbol(lf,
-	    BP_SEP_CALL, 0);
-	error = fn != NULL ? fn(req, req_len, reply, reply_len, status) :
-	    ENXIO;
+	if (!loaded || linker_reference_module(BP_SEP_MODULE, NULL, &lf) != 0)
+		return (NULL);
+	fn = linker_file_lookup_symbol(lf, name, 0);
+	if (fn == NULL) {
+		linker_release_module(NULL, NULL, lf);
+		return (NULL);
+	}
+	*lfp = lf;
+	return (fn);
+}
+
+void
+darwin_sep_release(struct linker_file *lf)
+{
+
 	linker_release_module(NULL, NULL, lf);
+}
+
+/* apple_sep's call; ENXIO if it isn't loaded. */
+static int
+darwin_bp_sep(const void *req, size_t req_len, void *reply,
+    size_t *reply_len, uint32_t *status)
+{
+	apple_sep_pnon_call_t *fn;
+	linker_file_t lf;
+	int error;
+
+	fn = (apple_sep_pnon_call_t *)darwin_sep_lookup(BP_SEP_CALL, &lf);
+	if (fn == NULL)
+		return (ENXIO);
+	error = fn(req, req_len, reply, reply_len, status);
+	darwin_sep_release(lf);
 	return (error);
 }
 

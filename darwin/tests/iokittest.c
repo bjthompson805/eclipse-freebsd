@@ -791,9 +791,9 @@ main(void)
 	/*
 	 * and IOHIDSystem, IOTimeSyncRootService and its three, IORootParent,
 	 * arm-io, gpu, AppleParavirtGPU, its framebuffer and host,
-	 * IOSurfaceRoot, IOBluetoothHCIController, BootPolicy
+	 * IOSurfaceRoot, IOBluetoothHCIController, BootPolicy, AppleKeyStore
 	 */
-	nservices = 18 + 2 * nether;
+	nservices = 19 + 2 * nether;
 	printf("  %d Ethernet interfaces, %d services\n", nether, nservices);
 	cnt = match1(m, "IOProviderClass", "IOService", NULL, 0);
 	expect(io_service_get_matching_services_bin(main_port, m, cnt, &it) ==
@@ -981,6 +981,58 @@ main(void)
 		expect(kr == (kern_return_t)0xe00002e2 ||
 		    kr == (kern_return_t)0xe00002d8,
 		    "BootPolicy: store_oic is refused (NotPermitted/NotReady)");
+		io_service_close(conn);
+		free(reply);
+	}
+
+	/*
+	 * libaks: IOService:/IOResources/AppleKeyStore, connect type 0, the
+	 * selector 0 probe, then selector 43 (darwin_keystore.c -> apple_sep's
+	 * sks): the OIK's public half, {o: oskgp, skg: 2, skt: 6} on keybag
+	 * -1, gives a DER reply or kIOReturnNotReady without an enclave; a
+	 * ref-key create ("oc") never reaches it.
+	 */
+	{
+		static const uint8_t oskgp[] = { 0x31, 0x20,
+		    0x30, 0x0a, 0x0c, 0x01, 'o', 0x0c, 0x05, 'o', 's', 'k', 'g',
+		    'p',
+		    0x30, 0x08, 0x0c, 0x03, 's', 'k', 'g', 0x02, 0x01, 0x02,
+		    0x30, 0x08, 0x0c, 0x03, 's', 'k', 't', 0x02, 0x01, 0x06 };
+		static const uint8_t oc[] = { 0x31, 0x09,
+		    0x30, 0x07, 0x0c, 0x01, 'o', 0x0c, 0x02, 'o', 'c' };
+		io_struct_inband_t sout;
+		mach_msg_type_number_t soutcnt, scnt;
+		mach_vm_size_t oolsize;
+		uint64_t bag = (uint64_t)(int64_t)-1, dummy[1];
+		uint8_t *reply = calloc(1, 0x8000);
+
+		o = MACH_PORT_NULL;
+		expect(io_registry_entry_from_path(main_port,
+		    "IOService:/IOResources/AppleKeyStore", &o) ==
+		    KERN_SUCCESS && o != MACH_PORT_NULL &&
+		    io_service_open_extended(o, mach_task_self(), 0, ndr, NULL,
+		    0, &result, &conn) == KERN_SUCCESS && result ==
+		    KERN_SUCCESS && scalar_call(conn, 0, NULL, 0, NULL, NULL) ==
+		    KERN_SUCCESS,
+		    "AppleKeyStore: by path, opens, the selector 0 probe");
+		soutcnt = scnt = 0;
+		oolsize = 0x8000;
+		kr = io_connect_method(conn, 43, &bag, 1, (char *)oskgp,
+		    sizeof(oskgp), 0, 0, sout, &soutcnt, dummy, &scnt,
+		    (mach_vm_address_t)(uintptr_t)reply, &oolsize);
+		printf("  OIK public key: %#x, %ju bytes\n", kr,
+		    (uintmax_t)oolsize);
+		expect((kr == KERN_SUCCESS && oolsize > 0 && reply[0] == 0x31) ||
+		    kr == (kern_return_t)0xe00002d8,
+		    "AppleKeyStore: oskgp gives a DER reply, or NotReady");
+		soutcnt = scnt = 0;
+		oolsize = 0x8000;
+		kr = io_connect_method(conn, 43, &bag, 1, (char *)oc,
+		    sizeof(oc), 0, 0, sout, &soutcnt, dummy, &scnt,
+		    (mach_vm_address_t)(uintptr_t)reply, &oolsize);
+		expect(kr == (kern_return_t)0xe00002e2 ||
+		    kr == (kern_return_t)0xe00002d8,
+		    "AppleKeyStore: a ref-key create is refused");
 		io_service_close(conn);
 		free(reply);
 	}

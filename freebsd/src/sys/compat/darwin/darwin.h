@@ -378,6 +378,11 @@ void	darwin_bluetooth_init(struct iokit_object *res);
 void	darwin_bluetooth_fini(void);
 /* darwin_bootpolicy.c: BootPolicy (libbootpolicy -> apple_sep's pnon) */
 void	darwin_bootpolicy_init(struct iokit_object *res);
+struct linker_file;
+void	*darwin_sep_lookup(const char *name, struct linker_file **lfp);
+void	darwin_sep_release(struct linker_file *lf);
+/* darwin_keystore.c: AppleKeyStore (libaks -> apple_sep's sks) */
+void	darwin_keystore_init(struct iokit_object *res);
 void	darwin_pvgpu_init(struct iokit_object *pe);
 void	darwin_pvgpu_fini(void);
 void	darwin_iosurface_init(struct iokit_object *res);
