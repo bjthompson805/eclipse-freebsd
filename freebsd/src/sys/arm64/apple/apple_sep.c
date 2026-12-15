@@ -36,6 +36,7 @@
 #include <sys/systm.h>
 #include <sys/bus.h>
 #include <sys/conf.h>
+#include <sys/ctype.h>
 #include <sys/endian.h>
 #include <sys/gsb_crc32.h>
 #include <sys/kernel.h>
@@ -253,10 +254,40 @@ sep_fail(struct apple_sep_softc *sc, const char *why)
 	sc->phase = sc->registered ? PHASE_BROKEN : PHASE_FAILED;
 }
 
+/* /chosen/apfs-preboot-uuid ("xxxxxxxx-xxxx-..."), as m1n1 publishes it. */
+static bool
+sep_chosen_uuid(uint8_t uuid[16])
+{
+	char s[37];
+	phandle_t chosen;
+	int i, j, hi, lo;
+
+	chosen = OF_finddevice("/chosen");
+	if (chosen == -1 || OF_getprop(chosen, "apfs-preboot-uuid", s,
+	    sizeof(s)) < 36)
+		return (false);
+	for (i = 0, j = 0; i < 16; i++) {
+		if (j == 8 || j == 13 || j == 18 || j == 23) {
+			if (s[j] != '-')
+				return (false);
+			j++;
+		}
+		hi = isxdigit(s[j]) ? (isdigit(s[j]) ? s[j] - '0' :
+		    (s[j] | 0x20) - 'a' + 10) : -1;
+		lo = isxdigit(s[j + 1]) ? (isdigit(s[j + 1]) ? s[j + 1] - '0' :
+		    (s[j + 1] | 0x20) - 'a' + 10) : -1;
+		if (hi < 0 || lo < 0)
+			return (false);
+		uuid[i] = hi << 4 | lo;
+		j += 2;
+	}
+	return (true);
+}
+
 /*
- * The volume group UUID of this boot's LocalPolicy (its IM4M's "vuid"),
- * the identity aurora takes from /chosen/apfs-preboot-uuid, which m1n1
- * doesn't publish: it selects the OS's anti-replay lane in xART.
+ * The volume group UUID of this boot's LocalPolicy (its IM4M's "vuid"):
+ * the identity aurora takes from /chosen/apfs-preboot-uuid, for boot
+ * loaders that don't publish it. It selects the OS's anti-replay lane.
  */
 static bool
 sep_find_vuid(const uint8_t *der, ssize_t len, uint8_t uuid[16])
@@ -752,8 +783,8 @@ sep_process(struct apple_sep_softc *sc)
 	uint64_t msg;
 
 	mtx_assert(&sc->mtx, MA_OWNED);
-	if (sc->irq == NULL || sc->irq_kill)
-		sep_mbox_drain(sc);
+	/* Also with the line: a miswired one must not strand messages. */
+	sep_mbox_drain(sc);
 	while (sc->ring_tail != sc->ring_head) {
 		msg = sc->ring[sc->ring_tail];
 		sc->ring_tail = (sc->ring_tail + 1) % RING;
@@ -861,10 +892,13 @@ sep_register(struct apple_sep_softc *sc)
 	}
 
 	mtx_unlock(&sc->mtx);
-	error = apple_dart_fw_attach(sc->dev, sc->node, 0, &sc->fw);
-	if (error == ENXIO)
-		device_printf(sc->dev, "the SEP's DART stream has no live "
-		    "table: not giving it one in this version\n");
+	/*
+	 * iBoot leaves stream 0 translating with no table (J815: TCR 0x1,
+	 * TTBR 0), and the enclave's own firmware doesn't use it: give it a
+	 * 3-level table of ours (the window is at bit 40), as Linux's DART
+	 * driver does for aurora. A locked DART (PROTECT) is refused.
+	 */
+	error = apple_dart_fw_attach_own(sc->dev, sc->node, 0, 3, &sc->fw);
 	if (error == 0)
 		error = sep_dma_alloc(sc, &sc->shmem, SHMEM_SIZE, -1);
 	if (error == 0)
@@ -1193,7 +1227,7 @@ apple_sep_attach(device_t dev)
 	bus_addr_t pa;
 	bus_size_t size;
 	pcell_t xref;
-	uint8_t *u;
+	uint8_t *u, vuid[16];
 	int error;
 
 	sc->dev = dev;
@@ -1214,9 +1248,16 @@ apple_sep_attach(device_t dev)
 		goto fail;
 	}
 	sc->have_uuid = sep_find_vuid(sc->lpol, sc->lpol_len, sc->os_uuid);
+	if (sep_chosen_uuid(vuid)) {
+		if (sc->have_uuid && memcmp(vuid, sc->os_uuid, 16) != 0)
+			device_printf(dev, "/chosen/apfs-preboot-uuid differs "
+			    "from the LocalPolicy's vuid: using the former\n");
+		memcpy(sc->os_uuid, vuid, 16);
+		sc->have_uuid = true;
+	}
 	if (sc->have_uuid) {
 		u = sc->os_uuid;
-		device_printf(dev, "OS identity (LocalPolicy vuid) "
+		device_printf(dev, "OS identity "
 		    "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-"
 		    "%02x%02x%02x%02x%02x%02x\n", u[0], u[1], u[2], u[3], u[4],
 		    u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13],
