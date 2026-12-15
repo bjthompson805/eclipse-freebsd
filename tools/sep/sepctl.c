@@ -13,6 +13,9 @@
  *   sepctl pnon OP [FILE] a header-only boot-policy read (0x26 = the OIC,
  *                         0x36 = the booted LocalPolicy, 0x0e = the blessed
  *                         nonce digest): the reply as hex, or into FILE
+ *   sepctl syskey TYPE GEN [FILE]
+ *                         a system key's public half from the key store
+ *                         (mobileactivationd's OIK is type 6, generation 2)
  *
  * The disk is opened read-only. The APFS walk follows aurora's
  * xart_apfs.rs: every object's Fletcher-64 is checked, the newest valid
@@ -408,12 +411,96 @@ cmd_pnon(const char *opstr, const char *out)
 	return (0);
 }
 
+/* DER INTEGER of a small non-negative value. */
+static size_t
+der_int(uint8_t *p, unsigned v)
+{
+
+	if (v < 0x80) {
+		p[0] = 0x02, p[1] = 1, p[2] = (uint8_t)v;
+		return (3);
+	}
+	p[0] = 0x02, p[1] = 2, p[2] = (uint8_t)(v >> 8), p[3] = (uint8_t)v;
+	return (4);
+}
+
+/* One SEQUENCE { UTF8String key, value } (short lengths only). */
+static size_t
+der_member(uint8_t *p, const char *key, const uint8_t *val, size_t vlen)
+{
+	size_t klen = strlen(key);
+
+	p[0] = 0x30;
+	p[1] = (uint8_t)(2 + klen + vlen);
+	p[2] = 0x0c;
+	p[3] = (uint8_t)klen;
+	memcpy(p + 4, key, klen);
+	memcpy(p + 4 + klen, val, vlen);
+	return (4 + klen + vlen);
+}
+
+/*
+ * A system key's public half, as libaks's aks_system_key_get_public
+ * builds it: SET { o: "oskgp", skg: GEN, skt: TYPE } (sorted by key), on
+ * keybag -1. The DER reply as hex, or into FILE.
+ */
+static int
+cmd_syskey(const char *typestr, const char *genstr, const char *out)
+{
+	struct apple_sep_sks_op k;
+	uint8_t der[64], v[8], *result;
+	static const uint8_t op[] = { 0x0c, 5, 'o', 's', 'k', 'g', 'p' };
+	unsigned type, gen;
+	size_t n, i, vl;
+	FILE *f;
+	int fd;
+
+	type = (unsigned)strtoul(typestr, NULL, 0);
+	gen = (unsigned)strtoul(genstr, NULL, 0);
+	if (type > 0x7fff || gen > 0x7fff)
+		errx(2, "type and generation: 0..0x7fff");
+	n = 2;
+	n += der_member(der + n, "o", op, sizeof(op));
+	vl = der_int(v, gen);
+	n += der_member(der + n, "skg", v, vl);
+	vl = der_int(v, type);
+	n += der_member(der + n, "skt", v, vl);
+	der[0] = 0x31;
+	der[1] = (uint8_t)(n - 2);
+	if ((result = malloc(APPLE_SEP_SKS_MAX_OUT)) == NULL)
+		err(1, "malloc");
+	fd = open(SEPDEV, O_RDWR);
+	if (fd < 0)
+		err(1, "%s", SEPDEV);
+	memset(&k, 0, sizeof(k));
+	k.bag = -1;
+	k.der = der;
+	k.der_len = n;
+	k.result = result;
+	k.result_len = APPLE_SEP_SKS_MAX_OUT;
+	if (ioctl(fd, APPLE_SEP_SKS_OP, &k) != 0)
+		err(1, "APPLE_SEP_SKS_OP");
+	printf("status %d, %zu bytes\n", k.status, k.result_len);
+	if (out != NULL) {
+		if ((f = fopen(out, "w")) == NULL ||
+		    fwrite(result, 1, k.result_len, f) != k.result_len ||
+		    fclose(f) != 0)
+			err(1, "%s", out);
+		return (0);
+	}
+	for (i = 0; i < k.result_len && i < 512; i++)
+		printf("%02x%s", result[i], (i + 1) % 32 == 0 ||
+		    i + 1 == k.result_len ? "\n" : " ");
+	return (0);
+}
+
 static int
 cmd_status(void)
 {
 	static const char *const names[] = { "phase", "endpoints", "last_error",
 	    "xart_records", "rx", "rx_drops", "irqs", "xarm_reads",
-	    "xarm_refused", "xarm_other", "pnon_calls", "pnon_refused" };
+	    "xarm_refused", "xarm_other", "pnon_calls", "pnon_refused",
+	    "sks_calls", "sks_refused" };
 	char mib[64], buf[1024];
 	size_t len;
 	u_long ul;
@@ -446,7 +533,7 @@ usage(void)
 {
 
 	fprintf(stderr, "usage: sepctl load [DEVICE] | start | status | "
-	    "entropy [N] | pnon OP [FILE]\n");
+	    "entropy [N] | pnon OP [FILE] | syskey TYPE GEN [FILE]\n");
 	exit(2);
 }
 
@@ -466,5 +553,8 @@ main(int argc, char **argv)
 		return (cmd_entropy(argc == 3 ? atoi(argv[2]) : 4));
 	if (strcmp(argv[1], "pnon") == 0 && (argc == 3 || argc == 4))
 		return (cmd_pnon(argv[2], argc == 4 ? argv[3] : NULL));
+	if (strcmp(argv[1], "syskey") == 0 && (argc == 4 || argc == 5))
+		return (cmd_syskey(argv[2], argv[3], argc == 5 ? argv[4] :
+		    NULL));
 	usage();
 }

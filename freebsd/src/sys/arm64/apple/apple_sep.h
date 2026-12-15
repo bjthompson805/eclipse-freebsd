@@ -58,15 +58,39 @@ struct apple_sep_pnon {
 };
 #define	APPLE_SEP_PNON		_IOWR('S', 4, struct apple_sep_pnon)
 
+/*
+ * One key-store reference-key operation (endpoint sks, PERFORM_OPERATION),
+ * as macOS's AppleKeyStoreUserClient selector 43 sends libaks's: a DER
+ * SET OF {UTF8 key, value} whose "o" names the operation, for keybag bag.
+ * Only reads are sent: "oskgp" (a system key's public half); EPERM
+ * otherwise. status is the enclave's transport status (negative) or, when
+ * that is 0, the operation's; result is its DER reply.
+ */
+#define	APPLE_SEP_SKS_MAX_DER	0x4000
+#define	APPLE_SEP_SKS_MAX_OUT	0x4000
+struct apple_sep_sks_op {
+	int32_t		bag;
+	const void	*der;
+	size_t		der_len;
+	void		*result;
+	size_t		result_len;	/* in: room; out: bytes */
+	int32_t		status;
+};
+#define	APPLE_SEP_SKS_OP	_IOWR('S', 5, struct apple_sep_sks_op)
+
 #ifdef _KERNEL
 /*
  * The same from the kernel, with kernel buffers (darwin.ko's BootPolicy
- * service, which finds it with linker_file_lookup_symbol: no module
- * dependency). ENXIO until the enclave is ready.
+ * and AppleKeyStore services, which find them with
+ * linker_file_lookup_symbol: no module dependency). ENXIO until the
+ * enclave is ready.
  */
 typedef int apple_sep_pnon_call_t(const void *req, size_t req_len,
     void *reply, size_t *reply_len, uint32_t *status);
 apple_sep_pnon_call_t apple_sep_pnon_call;
+typedef int apple_sep_sks_op_t(int32_t bag, const void *der, size_t der_len,
+    void *result, size_t *result_len, int32_t *status);
+apple_sep_sks_op_t apple_sep_sks_op;
 #endif
 
 #endif /* _ARM64_APPLE_APPLE_SEP_H_ */

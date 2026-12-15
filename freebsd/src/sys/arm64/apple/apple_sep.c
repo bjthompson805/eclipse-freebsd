@@ -30,8 +30,13 @@
  * (pnon) answers libbootpolicy's read operations (the OIC, the booted
  * LocalPolicy, nonce digests: APPLE_SEP_PNON, apple_sep_pnon_call for
  * darwin.ko); its buffers are registered at the first request, and every
- * operation that writes is refused before it is sent. Nothing is sent to
- * the key store or any other endpoint, nothing at shutdown, and system suspend is
+ * operation that writes is refused before it is sent. The key store (sks)
+ * takes one reference-key operation, a system key's public half ("oskgp"
+ * on keybag -1, as libaks's aks_system_key_get_public through macOS's
+ * AppleKeyStoreUserClient selector 43: APPLE_SEP_SKS_OP,
+ * apple_sep_sks_op); its buffers too are registered at the first request.
+ * Nothing else is sent to it or any other endpoint, nothing at shutdown,
+ * and system suspend is
  * refused (a firmware sleep commit over an enclave that wasn't told resets
  * the SoC). Registered memory is never freed.
  */
@@ -59,6 +64,8 @@
 #include <vm/vm.h>
 #include <vm/pmap.h>
 #include <vm/vm_extern.h>
+
+#include <crypto/sha2/sha256.h>
 
 #include <machine/bus.h>
 #include <machine/resource.h>
@@ -142,6 +149,22 @@
 #define	PNON_REQ_MAGIC		0x42506368	/* "hcPB" */
 #define	PNON_REPLY_MAGIC	0x42507268	/* "hrPB" */
 #define	PNON_TIMEOUT_MS		2000
+
+/* Key store (aurora's sks.rs, image.rs, refkey.rs, der.rs: the Variant5
+ * store of T8112 and later, which T8142 inherits) */
+#define	SKS_LAYOUT		0x02010201	/* 2 pages in, 1 out */
+#define	SKS_IN_SIZE		0x8000
+#define	SKS_OUT_SIZE		0x4000
+#define	SKS_REPLY_BIT		0x80
+#define	SKS_SEQ_MIN		0x60
+#define	SKS_PERFORM_OPERATION	0x22
+#define	SKS_IMG_HDR		0x50	/* after its u32 size */
+#define	SKS_IMG_VERSION		1
+#define	SKS_REFKEY_ENVELOPE	2
+#define	SKS_CLIENT_ID		0x4652454542534453ULL	/* "FREEBSDS" */
+#define	SKS_TIMEOUT_MS		2000
+#define	SKS_TIMEOUT_PER_KIB_MS	6000
+#define	SKS_TIMEOUT_MAX_MS	30000
 
 #define	OOL_SIZE		0x8000
 #define	SHMEM_SIZE		0x40000
@@ -252,8 +275,19 @@ struct apple_sep_softc {
 	uint8_t			pnon_status;
 	uint32_t		pnon_len;
 
+	/* Key store: one request at a time (sks_lock) */
+	struct sx		sks_lock;
+	struct sep_dma		kin, kout;
+	bool			sks_ool;	/* buffers registered */
+	bool			sks_wedged;	/* unanswered: none after */
+	bool			sks_wait, sks_done;
+	uint8_t			sks_seq, sks_sent_seq;
+	int8_t			sks_status;
+	uint16_t		sks_len;
+
 	/* Statistics */
 	u_long			pnon_calls, pnon_refused;
+	u_long			sks_calls, sks_refused;
 	u_long			xarm_reads, xarm_refused, xarm_other;
 	u_long			other_msgs, unsolicited;
 	char			last_error[96];
@@ -786,6 +820,29 @@ sep_pnon_reply(struct apple_sep_softc *sc, uint64_t msg)
 		    (uintmax_t)msg);
 }
 
+/*
+ * An sks reply: tag = the selector (reply bit 0x80), type = the sequence,
+ * param = the transport status (signed), bits 48-63 = the response length
+ * in the out buffer (sks.rs decode_sks).
+ */
+static void
+sep_sks_reply(struct apple_sep_softc *sc, uint64_t msg)
+{
+
+	if (sc->sks_wait && !sc->sks_done &&
+	    (MSG_TAG(msg) & ~SKS_REPLY_BIT) == SKS_PERFORM_OPERATION &&
+	    MSG_TYPE(msg) == sc->sks_sent_seq) {
+		sc->sks_status = (int8_t)MSG_PARAM(msg);
+		sc->sks_len = (uint16_t)(msg >> 48);
+		sc->sks_done = true;
+		wakeup(&sc->sks_wait);
+		return;
+	}
+	if (sc->other_msgs++ < 32)
+		device_printf(sc->dev, "sks: unexpected message %#jx\n",
+		    (uintmax_t)msg);
+}
+
 /* ---- Dispatch ---- */
 
 static void
@@ -826,6 +883,9 @@ sep_dispatch(struct apple_sep_softc *sc, uint64_t msg)
 		break;
 	case EP_PNON:
 		sep_pnon_reply(sc, msg);
+		break;
+	case EP_SKS:
+		sep_sks_reply(sc, msg);
 		break;
 	default:
 		if (sc->other_msgs++ < 32)
@@ -1355,15 +1415,280 @@ out:
 	return (error);
 }
 
-int
-apple_sep_pnon_call(const void *req, size_t req_len, void *reply,
-    size_t *reply_len, uint32_t *status)
+/* ---- Key store (sks) ---- */
+
+/* One DER TLV with a short or 1-2 byte long length (der.rs take_tlv). */
+static bool
+sep_der_tlv(const uint8_t **p, size_t *left, uint8_t *tag,
+    const uint8_t **val, size_t *len)
+{
+	const uint8_t *b = *p;
+	size_t l, off;
+
+	if (*left < 2)
+		return (false);
+	if (b[1] < 0x80) {
+		l = b[1];
+		off = 2;
+	} else if (b[1] == 0x81 && *left >= 3) {
+		l = b[2];
+		off = 3;
+	} else if (b[1] == 0x82 && *left >= 4) {
+		l = (size_t)b[2] << 8 | b[3];
+		off = 4;
+	} else
+		return (false);
+	if (l > *left - off)
+		return (false);
+	*tag = b[0];
+	*val = b + off;
+	*len = l;
+	*p = b + off + l;
+	*left -= off + l;
+	return (true);
+}
+
+/*
+ * The operation a reference-key request names: its one "o" member, in a
+ * well-formed SET OF SEQUENCE {UTF8String key, value} with nothing after.
+ */
+static bool
+sep_sks_op_name(const uint8_t *der, size_t der_len, char *op, size_t oplen)
+{
+	const uint8_t *p = der, *set, *seq, *key, *val;
+	size_t left = der_len, setlen, seqlen, keylen, vallen;
+	uint8_t tag;
+	bool found = false;
+
+	if (!sep_der_tlv(&p, &left, &tag, &set, &setlen) || tag != 0x31 ||
+	    left != 0)
+		return (false);
+	p = set;
+	left = setlen;
+	while (left > 0) {
+		if (!sep_der_tlv(&p, &left, &tag, &seq, &seqlen) || tag != 0x30)
+			return (false);
+		if (!sep_der_tlv(&seq, &seqlen, &tag, &key, &keylen) ||
+		    tag != 0x0c)
+			return (false);
+		if (!sep_der_tlv(&seq, &seqlen, &tag, &val, &vallen) ||
+		    seqlen != 0)
+			return (false);
+		if (keylen != 1 || key[0] != 'o')
+			continue;
+		if (found || tag != 0x0c || vallen == 0 || vallen >= oplen)
+			return (false);
+		memcpy(op, val, vallen);
+		op[vallen] = '\0';
+		found = true;
+	}
+	return (found);
+}
+
+/* The endpoint's buffers, once: 0x8000 in, 0x4000 out (sep.rs). */
+static int
+sep_sks_setup(struct apple_sep_softc *sc)
+{
+	int error;
+
+	sx_assert(&sc->sks_lock, SA_XLOCKED);
+	if (sc->sks_ool)
+		return (0);
+	mtx_lock(&sc->mtx);
+	if (sc->phase != PHASE_READY)
+		error = ENXIO;
+	else if (!sc->ep_known[EP_SKS] ||
+	    strcmp(sc->ep_name[EP_SKS], "sks ") != 0 ||
+	    sc->ep_layout[EP_SKS] != SKS_LAYOUT) {
+		device_printf(sc->dev, "sks: endpoint %s layout %#x: not the "
+		    "known one\n", sc->ep_name[EP_SKS], sc->ep_layout[EP_SKS]);
+		error = ENODEV;
+	} else
+		error = 0;
+	mtx_unlock(&sc->mtx);
+	if (error != 0)
+		return (error);
+
+	if (sc->kin.va == NULL) {
+		error = sep_dma_alloc(sc, &sc->kin, SKS_IN_SIZE, 0);
+		if (error == 0)
+			error = sep_dma_alloc(sc, &sc->kout, SKS_OUT_SIZE, 0);
+		if (error != 0) {
+			sc->kin.va = sc->kout.va = NULL;
+			device_printf(sc->dev, "sks: buffers: error %d\n",
+			    error);
+			return (error);
+		}
+	}
+
+	mtx_lock(&sc->mtx);
+	error = sep_control(sc, CTL_OOL_IN_SIZE, EP_SKS, SKS_IN_SIZE, false,
+	    NULL);
+	if (error == 0)
+		error = sep_control(sc, CTL_OOL_IN_ADDR, EP_SKS,
+		    sc->kin.iova >> 12, false, NULL);
+	if (error == 0)
+		error = sep_control(sc, CTL_OOL_OUT_SIZE, EP_SKS, SKS_OUT_SIZE,
+		    false, NULL);
+	if (error == 0)
+		error = sep_control(sc, CTL_OOL_OUT_ADDR, EP_SKS,
+		    sc->kout.iova >> 12, false, NULL);
+	if (error == 0)
+		sc->sks_ool = true;
+	mtx_unlock(&sc->mtx);
+	device_printf(sc->dev, "sks: buffers %s (in %#x at %#jx, out %#x at "
+	    "%#jx)\n", error == 0 ? "registered" : "NOT registered", SKS_IN_SIZE,
+	    (uintmax_t)sc->kin.iova, SKS_OUT_SIZE, (uintmax_t)sc->kout.iova);
+	return (error);
+}
+
+/*
+ * PERFORM_OPERATION (refkey.rs sks_req_refkey): a version-1 request image
+ * (u32 0x50, then the header: the first 16 bytes of SHA-256 over header
+ * 0x10..0x48 and the body, version, boot-time timestamp in us, the rest
+ * zero) whose body is u32 0, u64 client, i32 keybag, u32 envelope 2 and
+ * the DER as a blob; the response image's body is i32 status and the DER
+ * result as a blob.
+ */
+static int
+sep_sks_perform(struct apple_sep_softc *sc, int32_t bag, const uint8_t *der,
+    size_t der_len, uint8_t *result, size_t *result_len, int32_t *status)
+{
+	SHA256_CTX ctx;
+	sbintime_t deadline;
+	uint8_t digest[SHA256_DIGEST_LENGTH], *img, *h, *b, seq;
+	const uint8_t *r, *body;
+	size_t room = *result_len, body_len, img_len, rlen, hdr, blen, l;
+	char op[16];
+	int error, timeout_ms;
+
+	*result_len = 0;
+	*status = 0;
+	if (der_len == 0 || der_len > APPLE_SEP_SKS_MAX_DER)
+		return (EINVAL);
+	if (!sep_sks_op_name(der, der_len, op, sizeof(op)))
+		strlcpy(op, "?", sizeof(op));
+	if (strcmp(op, "oskgp") != 0 || bag != -1) {
+		if (atomic_fetchadd_long(&sc->sks_refused, 1) < 32)
+			device_printf(sc->dev, "sks: operation \"%s\" on keybag "
+			    "%d refused: not a read\n", op, bag);
+		return (EPERM);
+	}
+
+	body_len = 4 + 8 + 4 + 4 + 4 + roundup2(der_len, 4);
+	img_len = 4 + SKS_IMG_HDR + body_len;
+	if (img_len > SKS_IN_SIZE)
+		return (EFBIG);
+	img = malloc(img_len, M_APPLESEP, M_WAITOK | M_ZERO);
+	le32enc(img, SKS_IMG_HDR);
+	h = img + 4;
+	le32enc(h + 0x10, SKS_IMG_VERSION);
+	le64enc(h + 0x14, sbttous(getsbinuptime()));
+	b = h + SKS_IMG_HDR;
+	le64enc(b + 4, SKS_CLIENT_ID);
+	le32enc(b + 12, (uint32_t)bag);
+	le32enc(b + 16, SKS_REFKEY_ENVELOPE);
+	le32enc(b + 20, (uint32_t)der_len);
+	memcpy(b + 24, der, der_len);
+	SHA256_Init(&ctx);
+	SHA256_Update(&ctx, h + 0x10, 0x48 - 0x10);
+	SHA256_Update(&ctx, b, body_len);
+	SHA256_Final(digest, &ctx);
+	memcpy(h, digest, 16);
+
+	sx_xlock(&sc->sks_lock);
+	error = sep_sks_setup(sc);
+	if (error != 0) {
+		sx_xunlock(&sc->sks_lock);
+		free(img, M_APPLESEP);
+		return (error);
+	}
+	mtx_lock(&sc->mtx);
+	if (sc->sks_wedged) {
+		error = EBUSY;
+		goto out;
+	}
+	sc->sks_calls++;
+	memset(sc->kin.va, 0, SKS_IN_SIZE);
+	memset(sc->kout.va, 0, SKS_OUT_SIZE);
+	memcpy(sc->kin.va, img, img_len);
+	seq = SKS_SEQ_MIN | (sc->sks_seq++ & ~SKS_SEQ_MIN);
+	sc->sks_sent_seq = seq;
+	sc->sks_wait = true;
+	sc->sks_done = false;
+	error = sep_send(sc, (uint64_t)EP_SKS |
+	    (uint64_t)SKS_PERFORM_OPERATION << 8 | (uint64_t)seq << 16 |
+	    (uint64_t)img_len << 48);
+	if (error != 0) {
+		sc->sks_wait = false;
+		goto out;
+	}
+	timeout_ms = MIN(SKS_TIMEOUT_MS + SKS_TIMEOUT_PER_KIB_MS *
+	    (int)(img_len / 1024), SKS_TIMEOUT_MAX_MS);
+	deadline = getsbinuptime() + SBT_1MS * timeout_ms;
+	while (!sc->sks_done) {
+		if (getsbinuptime() >= deadline) {
+			/* A late reply can't be told from the next one's. */
+			sc->sks_wait = false;
+			sc->sks_wedged = true;
+			device_printf(sc->dev, "sks: \"%s\": no answer in %d ms; "
+			    "the key store stays closed this boot\n", op,
+			    timeout_ms);
+			error = ETIMEDOUT;
+			goto out;
+		}
+		msleep_sbt(&sc->sks_wait, &sc->mtx, 0, "sepsks", SBT_1MS * 20,
+		    0, 0);
+	}
+	sc->sks_wait = false;
+	rlen = sc->sks_len;
+	if (sc->sks_status != 0) {
+		*status = sc->sks_status;
+		goto log;
+	}
+	rmb();
+	r = sc->kout.va;
+	if (rlen < 4 || rlen > SKS_OUT_SIZE || (hdr = le32dec(r)) < 0x14 ||
+	    hdr > rlen - 4 - 4) {
+		error = EIO;
+		goto log;
+	}
+	body = r + 4 + hdr;
+	blen = rlen - 4 - hdr;
+	*status = (int32_t)le32dec(body);
+	if (*status == 0 && blen >= 8) {
+		l = le32dec(body + 4);
+		if (l > blen - 8)
+			error = EIO;
+		else if (l > room)
+			error = EMSGSIZE;
+		else {
+			memcpy(result, body + 8, l);
+			*result_len = l;
+		}
+	}
+log:
+	device_printf(sc->dev, "sks: \"%s\" (image %zu bytes): transport %d, "
+	    "%zu bytes back, status %d, result %zu bytes%s\n", op, img_len,
+	    sc->sks_status, rlen, *status, *result_len, error == 0 ? "" :
+	    error == EMSGSIZE ? " (no room)" : " (bad response)");
+	memset(sc->kin.va, 0, SKS_IN_SIZE);
+	memset(sc->kout.va, 0, SKS_OUT_SIZE);
+out:
+	mtx_unlock(&sc->mtx);
+	sx_xunlock(&sc->sks_lock);
+	free(img, M_APPLESEP);
+	return (error);
+}
+
+/* The registered enclave's softc; registered means it can't detach. */
+static struct apple_sep_softc *
+sep_registered(void)
 {
 	struct apple_sep_softc *sc;
 	devclass_t dc;
 	device_t dev;
 
-	/* Registered means it can't detach: the softc stays. */
 	bus_topo_lock();
 	dc = devclass_find("apple_sep");
 	dev = dc != NULL ? devclass_get_device(dc, 0) : NULL;
@@ -1372,9 +1697,30 @@ apple_sep_pnon_call(const void *req, size_t req_len, void *reply,
 	if (sc != NULL && !sc->registered)
 		sc = NULL;
 	bus_topo_unlock();
+	return (sc);
+}
+
+int
+apple_sep_pnon_call(const void *req, size_t req_len, void *reply,
+    size_t *reply_len, uint32_t *status)
+{
+	struct apple_sep_softc *sc = sep_registered();
+
 	if (sc == NULL)
 		return (ENXIO);
 	return (sep_pnon(sc, req, req_len, reply, reply_len, status));
+}
+
+int
+apple_sep_sks_op(int32_t bag, const void *der, size_t der_len, void *result,
+    size_t *result_len, int32_t *status)
+{
+	struct apple_sep_softc *sc = sep_registered();
+
+	if (sc == NULL)
+		return (ENXIO);
+	return (sep_sks_perform(sc, bag, der, der_len, result, result_len,
+	    status));
 }
 
 /* ---- Device ---- */
@@ -1387,6 +1733,7 @@ sep_ioctl(struct cdev *cdev, u_long cmd, caddr_t data, int fflag,
 	struct apple_sep_xart *x;
 	struct apple_sep_entropy *e;
 	struct apple_sep_pnon *p;
+	struct apple_sep_sks_op *k;
 	uint8_t *buf, *rbuf;
 	uint32_t i, n;
 	size_t room;
@@ -1465,6 +1812,24 @@ sep_ioctl(struct cdev *cdev, u_long cmd, caddr_t data, int fflag,
 		free(buf, M_APPLESEP);
 		free(rbuf, M_APPLESEP);
 		return (error);
+	case APPLE_SEP_SKS_OP:
+		k = (struct apple_sep_sks_op *)data;
+		if (k->der_len == 0 || k->der_len > APPLE_SEP_SKS_MAX_DER)
+			return (EINVAL);
+		room = MIN(k->result_len, APPLE_SEP_SKS_MAX_OUT);
+		buf = malloc(k->der_len, M_APPLESEP, M_WAITOK);
+		rbuf = malloc(APPLE_SEP_SKS_MAX_OUT, M_APPLESEP,
+		    M_WAITOK | M_ZERO);
+		error = copyin(k->der, buf, k->der_len);
+		if (error == 0)
+			error = sep_sks_perform(sc, k->bag, buf, k->der_len,
+			    rbuf, &room, &k->status);
+		if (error == 0 && room > 0)
+			error = copyout(rbuf, k->result, room);
+		k->result_len = error == 0 ? room : 0;
+		free(buf, M_APPLESEP);
+		free(rbuf, M_APPLESEP);
+		return (error);
 	default:
 		return (ENOTTY);
 	}
@@ -1537,6 +1902,7 @@ apple_sep_attach(device_t dev)
 	mtx_init(&sc->mtx, "apple_sep", NULL, MTX_DEF);
 	sx_init(&sc->ent_lock, "apple_sep entropy");
 	sx_init(&sc->pnon_lock, "apple_sep pnon");
+	sx_init(&sc->sks_lock, "apple_sep sks");
 
 	sc->lpol_len = OF_getprop_alloc(sc->node, "local-policy-manifest",
 	    (void **)&sc->lpol);
@@ -1612,11 +1978,16 @@ apple_sep_attach(device_t dev)
 	    &sc->pnon_calls, "boot-policy requests sent");
 	SYSCTL_ADD_ULONG(ctx, tree, OID_AUTO, "pnon_refused", CTLFLAG_RD,
 	    &sc->pnon_refused, "boot-policy requests refused (not reads)");
+	SYSCTL_ADD_ULONG(ctx, tree, OID_AUTO, "sks_calls", CTLFLAG_RD,
+	    &sc->sks_calls, "key-store requests sent");
+	SYSCTL_ADD_ULONG(ctx, tree, OID_AUTO, "sks_refused", CTLFLAG_RD,
+	    &sc->sks_refused, "key-store requests refused (not reads)");
 	return (0);
 
 fail:
 	OF_prop_free(sc->lpol);
 	OF_prop_free(sc->ibot);
+	sx_destroy(&sc->sks_lock);
 	sx_destroy(&sc->pnon_lock);
 	sx_destroy(&sc->ent_lock);
 	mtx_destroy(&sc->mtx);
@@ -1650,6 +2021,7 @@ apple_sep_detach(device_t dev)
 	free(sc->xart, M_APPLESEP);
 	OF_prop_free(sc->lpol);
 	OF_prop_free(sc->ibot);
+	sx_destroy(&sc->sks_lock);
 	sx_destroy(&sc->pnon_lock);
 	sx_destroy(&sc->ent_lock);
 	mtx_destroy(&sc->mtx);
