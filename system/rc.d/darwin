@@ -396,9 +396,14 @@ apple_start()
 	# allow.set_hostname: launchd sets kern.hostname (the jail's own).
 	# allow.chflags: system file flags, which macOS's root sets
 	# (dirhelper makes /var/folders/zz no-unlink).
+	# enforce_statfs=1: the mounts below the root (the firmlinks) show
+	# with their paths in the jail; with 2 (the default) only the root's
+	# own does and the rest are named "[restricted]", which macOS takes
+	# for a path (the keychain code statfs()es /Library and looks its
+	# mount point up: no System keychain could be made).
 	if ! jail -c name=apple path="$r" host.hostname=apple ip4=inherit \
 	    ip6=inherit mount.devfs devfs_ruleset="$darwin_apple_ruleset" \
-	    allow.set_hostname allow.chflags persist; then
+	    enforce_statfs=1 allow.set_hostname allow.chflags persist; then
 		apple_firmlinks unmount
 		return 1
 	fi
