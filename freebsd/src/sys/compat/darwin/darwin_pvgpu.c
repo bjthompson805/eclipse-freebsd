@@ -512,7 +512,10 @@ struct darwin_pvgpu_accel_conn {
  *	submit's arguments; it waits for method 1.  Kind 2, one of the
  *	driver's object methods (0x100-0x10d: textures, states, pipelines,
  *	functions made and released; their struct input is the serialized
- *	operation): a the selector, the struct input (at most 4064 bytes).
+ *	operation): a the selector, the struct input (at most 4064 bytes);
+ *	or method 9, a resource made (buffers, IOSurface textures, whose
+ *	input ends with the driver's operation): a 9, {u32 its ID, u32
+ *	type, u64 GPU address} and then the input.
  *	The guest had its answer (success, 0) already; nothing to complete.
  *	Both come in the order the guests made them.
  *   1	complete: scalars (sequence, status): the guest's blocks are
@@ -524,6 +527,9 @@ struct darwin_pvgpu_accel_conn {
  *	the kernel command buffer (device shmem) holds "exec" commands
  *	{u32 0x10000, u32 size, u32 count, then {u32 resource ID, u32
  *	length} each} naming them.
+ *   4	select an IOSurface: scalar (its ID, at 0x38 of a type 0x82
+ *	resource's input); scalars out {data size, width, height, bytes per
+ *	row, pixel format}; mapped the same way.  The host draws into it.
  *
  * While a host is attached, trap 0 queues the submission for it instead
  * of completing it; when the host goes, what it hadn't completed is
@@ -562,6 +568,7 @@ pvgpu_msg_free(struct pvgpu_submission *s)
 #define	PVGPU_HOST_COMPLETE	1
 #define	PVGPU_HOST_SELECT	2
 #define	PVGPU_HOST_SELECT_RES	3
+#define	PVGPU_HOST_SELECT_SURFACE 4
 #define	PVGPU_HOST_WAIT_MAX	1000	/* ms */
 
 static struct sx pvgpu_sx;		/* the guest list; before ac->lock */
@@ -1122,25 +1129,30 @@ darwin_pvgpu_submit(struct darwin_pvgpu_accel_conn *ac, const uint64_t *args)
 #define	PVGPU_UC_OBJ_FIRST	0x100
 #define	PVGPU_UC_OBJ_LAST	0x10d
 
-/* A copy of c's struct input to the host, if one is attached. */
+/*
+ * A copy of c's struct input to the host, if one is attached, after plen
+ * bytes of what the kernel made of it (prefix).
+ */
 static void
 pvgpu_forward_method(struct darwin_pvgpu_accel_conn *ac,
-    struct iokit_call *c)
+    struct iokit_call *c, const void *prefix, uint32_t plen)
 {
 	struct pvgpu_submission *s;
 	uint32_t len;
 
 	if (!atomic_load_bool(&pvgpu_host_attached))
 		return;
-	len = MIN(c->struct_in_size, PVGPU_HOST_PAYLOAD_MAX);
+	len = MIN(c->struct_in_size, PVGPU_HOST_PAYLOAD_MAX - plen);
 	if (len < c->struct_in_size)
 		printf("darwin: AppleParavirtGPU: pid %d: method %#x's input "
 		    "(%u bytes) cut to %u for the host\n", ac->pid,
 		    c->selector, c->struct_in_size, len);
 	s = malloc(sizeof(*s), M_TEMP, M_WAITOK | M_ZERO);
-	s->args = malloc(MAX(len, 1), M_TEMP, M_WAITOK);
-	memcpy(s->args, c->struct_in, len);
-	s->argsize = len;
+	s->args = malloc(MAX(plen + len, 1), M_TEMP, M_WAITOK);
+	if (plen != 0)
+		memcpy(s->args, prefix, plen);
+	memcpy(s->args + plen, c->struct_in, len);
+	s->argsize = plen + len;
 	s->kind = PVGPU_MSG_METHOD;
 	s->queue = c->selector;
 	s->gid = ac->gid;
@@ -1280,6 +1292,15 @@ darwin_pvgpu_create_resource(struct darwin_pvgpu_accel_conn *ac,
 	if (ppsratecheck(&lastlog, &curlog, 5))
 		printf("darwin: AppleParavirtGPU: pid %d resource %u type %#x "
 		    "size %ju\n", curproc->p_pid, id, type, (uintmax_t)size);
+	/* the host: {u32 ID, u32 type, u64 GPU address}, then the input */
+	{
+		struct {
+			uint32_t id, type;
+			uint64_t gpu_va;
+		} made = { id, type, gpu_va };
+
+		pvgpu_forward_method(ac, c, &made, sizeof(made));
+	}
 	return (0);
 }
 
@@ -1358,7 +1379,7 @@ darwin_pvgpu_accel_method(void *priv, struct iokit_call *c)
 	/* the driver's object methods: the host sees them, in order */
 	if (c->selector >= PVGPU_UC_OBJ_FIRST &&
 	    c->selector <= PVGPU_UC_OBJ_LAST)
-		pvgpu_forward_method(ac, c);
+		pvgpu_forward_method(ac, c, NULL, 0);
 	return (darwin_iokit_stub_method(&darwin_pvgpu_accel, ac->type, c));
 }
 
@@ -1544,6 +1565,30 @@ pvgpu_host_select(struct pvgpu_host_conn *hc, struct iokit_call *c)
 	return (0);
 }
 
+/* Method 4: an IOSurface (scalar: its ID) to map; its shape out. */
+static int
+pvgpu_host_select_surface(struct pvgpu_host_conn *hc, struct iokit_call *c)
+{
+	vm_object_t obj;
+	vm_size_t size;
+	uint64_t shape[4];
+
+	if (c->scalar_in_cnt < 1 || c->scalar_out_cnt < 5)
+		return (0xe00002c2);
+	if (!darwin_iosurface_object((uint32_t)c->scalar_in[0], &obj, &size,
+	    shape))
+		return (0xe00002f0);		/* kIOReturnNotFound */
+	if (hc->sel != NULL)
+		vm_object_deallocate(hc->sel);
+	hc->sel = obj;
+	hc->sel_size = size;
+	c->scalar_out[0] = size;
+	memcpy(&c->scalar_out[1], shape, sizeof(shape));
+	c->scalar_out_cnt = 5;
+	c->struct_out_size = 0;
+	return (0);
+}
+
 static int
 pvgpu_host_method(void *priv, struct iokit_call *c)
 {
@@ -1556,6 +1601,8 @@ pvgpu_host_method(void *priv, struct iokit_call *c)
 	case PVGPU_HOST_SELECT:
 	case PVGPU_HOST_SELECT_RES:
 		return (pvgpu_host_select(priv, c));
+	case PVGPU_HOST_SELECT_SURFACE:
+		return (pvgpu_host_select_surface(priv, c));
 	}
 	return (0xe00002c7);			/* kIOReturnUnsupported */
 }

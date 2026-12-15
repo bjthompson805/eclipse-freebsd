@@ -388,6 +388,9 @@ struct darwin_surface *darwin_iosurface_create_kernel(uint32_t width,
 	    uint32_t height, uint32_t bpe, uint32_t format);
 void	darwin_iosurface_release(struct darwin_surface *s);
 uint32_t darwin_iosurface_port(struct darwin_surface *s);
+struct vm_object;
+bool	darwin_iosurface_object(uint32_t id, struct vm_object **objp,
+	    vm_size_t *sizep, uint64_t shape[4]);
 /* darwin_necp.c: NECP clients, from FreeBSD's routing table */
 void	darwin_necp_init(void);
 void	darwin_necp_fini(void);

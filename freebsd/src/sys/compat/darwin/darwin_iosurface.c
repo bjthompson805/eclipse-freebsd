@@ -685,6 +685,32 @@ darwin_iosurface_release(struct darwin_surface *s)
 	sx_xunlock(&darwin_ios_sx);
 }
 
+/*
+ * Surface id's memory (its data pages, without the state page),
+ * referenced for the caller, and its shape {width, height, bytes per row,
+ * pixel format}; false if there is no such surface.  For the paravirtual
+ * GPU's host, which draws into the surfaces the guest's textures are on.
+ */
+bool
+darwin_iosurface_object(uint32_t id, struct vm_object **objp,
+    vm_size_t *sizep, uint64_t shape[4])
+{
+	struct darwin_surface *s;
+
+	sx_xlock(&darwin_ios_sx);
+	if ((s = darwin_ios_find(id)) != NULL) {
+		vm_object_reference(s->obj);
+		*objp = s->obj;
+		*sizep = s->datasize;
+		shape[0] = s->width;
+		shape[1] = s->height;
+		shape[2] = s->bpr;
+		shape[3] = s->format;
+	}
+	sx_xunlock(&darwin_ios_sx);
+	return (s != NULL);
+}
+
 /* A send right to s's port in the caller's space: its name, or 0. */
 uint32_t
 darwin_iosurface_port(struct darwin_surface *s)

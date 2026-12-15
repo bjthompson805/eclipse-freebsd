@@ -96,6 +96,28 @@ call(mach_port_t conn, uint32_t sel, uint64_t *in, uint32_t nin,
 	return (kr);
 }
 
+/* libkern binary serialization: a dictionary of n numbers (32 bits) */
+static uint32_t
+numdict(char *buf, const char *const *keys, const uint32_t *vals, int n)
+{
+	uint32_t *w = (uint32_t *)buf, k = 0, len;
+	int i;
+
+	w[k++] = 0x000000d3;
+	w[k++] = 0x80000000 | 0x01000000 | n;
+	for (i = 0; i < n; i++) {
+		len = strlen(keys[i]) + 1;
+		w[k++] = 0x08000000 | len;
+		memset(&w[k], 0, (len + 3) & ~3);
+		memcpy(&w[k], keys[i], len);
+		k += (len + 3) / 4;
+		w[k++] = (i == n - 1 ? 0x80000000 : 0) | 0x04000000 | 32;
+		w[k++] = vals[i];
+		w[k++] = 0;
+	}
+	return (k * 4);
+}
+
 static io_object_t
 service(mach_port_t main_port, const char *cls)
 {
@@ -275,6 +297,50 @@ main(void)
 			((volatile uint32_t *)baddr)[1] = 0x55aa55aa;
 		expect(kr == KERN_SUCCESS && buf[1] == 0x55aa55aa,
 		    "and the host's writes show in the guest's mapping");
+	}
+
+	/* an IOSurface (IOSurfaceRoot method 0), shared with the host (4) */
+	{
+		static const char *const keys[] = { "IOSurfaceWidth",
+		    "IOSurfaceHeight", "IOSurfaceBytesPerElement",
+		    "IOSurfacePixelFormat" };
+		static const uint32_t vals[] = { 64, 32, 4, 0x42475241 };
+		mach_port_t ios;
+		mach_vm_address_t saddr = 0;
+		mach_vm_size_t ssize = 0;
+		uint64_t sout[5] = { 0 }, sin1 = 0, base;
+		uint32_t sid, n = 5, slen = 3176;
+		static uint8_t so[3176];
+		char sd[512];
+
+		ios = open_conn(service(main_port, "IOSurfaceRoot"), 0,
+		    &result);
+		kr = call(ios, 0, &sin1, 1, sd, numdict(sd, keys, vals, 4),
+		    NULL, NULL, so, &slen);
+		base = *(uint64_t *)so;
+		sid = *(uint32_t *)(so + 24);
+		if (kr == KERN_SUCCESS && base != 0)
+			((volatile uint32_t *)base)[64 * 31 + 5] = 0xc0ffee;
+		in[0] = sid;
+		kr = call(host, 4, in, 1, NULL, 0, sout, &n, NULL, NULL);
+		expect(kr == KERN_SUCCESS && n == 5 && sout[0] >= 256 * 32 &&
+		    sout[1] == 64 && sout[2] == 32 && sout[3] == 256 &&
+		    sout[4] == 0x42475241,
+		    "host method 4: an IOSurface by ID, its size and shape");
+		kr = io_connect_map_memory_into_task(host, 0, mach_task_self(),
+		    &saddr, &ssize, 1);
+		if (kr == KERN_SUCCESS)
+			((volatile uint32_t *)saddr)[1] = 0xbeef;
+		expect(kr == KERN_SUCCESS && ((volatile uint32_t *)saddr)
+		    [64 * 31 + 5] == 0xc0ffee &&
+		    ((volatile uint32_t *)base)[1] == 0xbeef,
+		    "its pixels are the guest's, both ways");
+		in[0] = 0x7fffffff;
+		n = 5;
+		expect(call(host, 4, in, 1, NULL, 0, sout, &n, NULL, NULL) ==
+		    (kern_return_t)0xe00002f0,
+		    "no such surface: kIOReturnNotFound");
+		io_service_close(ios);
 	}
 
 	/* completed with status 7 */
