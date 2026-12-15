@@ -72,6 +72,7 @@
 #include <vm/vm_map.h>
 #include <vm/vm_object.h>
 #include <vm/vm_page.h>
+#include <vm/vm_pageout.h>
 #include <vm/vm_pager.h>
 
 #include <machine/atomic.h>
@@ -421,8 +422,9 @@ static uint64_t darwin_pvgpu_next_gid = PVGPU_GID_GROUP_SIZE;
  *
  * The arguments: 0 u32 type (low nibble 0: a buffer; 0x82: a texture on
  * an IOSurface, whose ID is at 0x38), 20 u32 flags, 72 u64 the data size.
- * A resource with a size gets anonymous memory in the caller, whose
- * address is its GPU address too; others get a GPU address of their own.
+ * A resource with a size gets memory in 16K blocks (darwin_gpu_pages, for
+ * the host's GPU to use in place), mapped in the caller, whose address is
+ * its GPU address too; others get a GPU address of their own.
  * Every one gets 256 bytes of client shared memory, zeroed.  Nothing is
  * freed until the caller exits (the release method isn't known yet).
  */
@@ -646,6 +648,51 @@ pvgpu_finish(struct pvgpu_submission *s, uint32_t status)
 	}
 	sx_sunlock(&pvgpu_sx);
 	pvgpu_msg_free(s);
+}
+
+/*
+ * Memory the host's GPU can use in place: the first size bytes (a multiple
+ * of DARWIN_GPU_PAGE) of obj, an OBJT_PHYS object, filled with zeroed
+ * pages in aligned, physically contiguous 16K blocks.  The host imports its
+ * mapping of such memory with agxdrm's GEM_USERPTR, which needs each 16K
+ * GPU page to be one block (the kernel's pages are 4K); that is what lets
+ * the host draw into guest buffers and IOSurfaces without copying them.
+ * The pages are unmanaged (OBJT_PHYS): never paged out, freed with obj.
+ * ENOMEM if the blocks can't be found; the pages made so far stay in obj.
+ */
+int
+darwin_gpu_pages(vm_object_t obj, vm_size_t size)
+{
+	const u_int n = DARWIN_GPU_PAGE / PAGE_SIZE;
+	vm_pindex_t pi;
+	vm_page_t m;
+	u_int i, tries;
+
+	KASSERT((size & (DARWIN_GPU_PAGE - 1)) == 0,
+	    ("darwin_gpu_pages: size %#jx", (uintmax_t)size));
+	VM_OBJECT_WLOCK(obj);
+	for (pi = 0; pi < atop(size); pi += n) {
+		tries = 0;
+		while ((m = vm_page_alloc_contig(obj, pi, VM_ALLOC_NORMAL |
+		    VM_ALLOC_ZERO, n, 0, ~(vm_paddr_t)0, DARWIN_GPU_PAGE, 0,
+		    VM_MEMATTR_DEFAULT)) == NULL) {
+			VM_OBJECT_WUNLOCK(obj);
+			if (tries++ >= 3)
+				return (ENOMEM);
+			if (vm_page_reclaim_contig(VM_ALLOC_NORMAL, n, 0,
+			    ~(vm_paddr_t)0, DARWIN_GPU_PAGE, 0) == ENOMEM)
+				vm_wait(NULL);
+			VM_OBJECT_WLOCK(obj);
+		}
+		for (i = 0; i < n; i++) {
+			if ((m[i].flags & PG_ZERO) == 0)
+				pmap_zero_page(&m[i]);
+			vm_page_valid(&m[i]);
+			vm_page_xunbusy(&m[i]);
+		}
+	}
+	VM_OBJECT_WUNLOCK(obj);
+	return (0);
 }
 
 static struct pvgpu_shm *
@@ -1200,7 +1247,8 @@ pvgpu_obj_map(struct darwin_pvgpu_accel_conn *ac, vm_object_t obj,
 	if (curproc->p_vmspace != ac->vm)
 		return (0xe00002c2);		/* kIOReturnBadArgument */
 	vm_object_reference(obj);
-	if (vm_map_find(map, obj, 0, &addr, size, 0, VMFS_ANY_SPACE,
+	if (vm_map_find(map, obj, 0, &addr, size, 0,
+	    VMFS_ALIGNED_SPACE(ilog2(DARWIN_GPU_PAGE)),
 	    VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, 0) !=
 	    KERN_SUCCESS) {
 		vm_object_deallocate(obj);
@@ -1248,12 +1296,15 @@ darwin_pvgpu_create_resource(struct darwin_pvgpu_accel_conn *ac,
 	/* a failure past here wastes the slot, nothing else */
 	if (size != 0) {
 		r = malloc(sizeof(*r), M_TEMP, M_WAITOK | M_ZERO);
-		r->size = round_page(size);
+		/* in 16K blocks: the host's GPU uses it in place */
+		r->size = roundup2(size, DARWIN_GPU_PAGE);
 		r->type = type;
-		r->obj = vm_pager_allocate(OBJT_SWAP, NULL, r->size,
-		    VM_PROT_DEFAULT, 0, curthread->td_ucred);
-		if (r->obj == NULL) {
+		r->obj = vm_pager_allocate(OBJT_PHYS, NULL, r->size,
+		    VM_PROT_DEFAULT, 0, NULL);
+		if (r->obj == NULL || darwin_gpu_pages(r->obj, r->size) != 0) {
 			sx_xunlock(&ac->lock);
+			if (r->obj != NULL)
+				vm_object_deallocate(r->obj);
 			free(r, M_TEMP);
 			return (0xe00002bd);	/* kIOReturnNoMemory */
 		}

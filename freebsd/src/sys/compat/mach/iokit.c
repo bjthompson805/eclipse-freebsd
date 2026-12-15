@@ -2537,6 +2537,7 @@ is_io_connect_map_memory(io_connect_t connection, uint32_t memory_type,
 /* IOMapTypes.h */
 #define	kIOMapAnywhere		0x00000001
 #define	kIOMapReadOnly		0x00001000
+#define	IOK_MAP_MASK		(16 * 1024 - 1)
 
 /*
  * clientMemoryForType's memory, shared into the caller's map (another
@@ -2566,7 +2567,12 @@ is_io_connect_map_memory_into_task(io_connect_t connection,
 		return (kr);
 	if (flags & kIOMapReadOnly)
 		prot &= ~VM_PROT_WRITE;
-	if (mach_vm_map_object(current_map(), address, len, 0,
+	/*
+	 * 16K-aligned, as on a Mac (arm64 pages are 16K there): the paravirtual
+	 * GPU's host hands such mappings to agxdrm (GEM_USERPTR), whose GPU
+	 * pages are 16K.
+	 */
+	if (mach_vm_map_object(current_map(), address, len, IOK_MAP_MASK,
 	    (flags & kIOMapAnywhere) ? VM_FLAGS_ANYWHERE : 0, obj, 0, 0,
 	    prot, prot, VM_INHERIT_NONE) != 0) {
 		vm_object_deallocate(obj);

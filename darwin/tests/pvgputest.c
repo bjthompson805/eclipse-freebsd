@@ -289,10 +289,13 @@ main(void)
 		if (kr == KERN_SUCCESS)
 			kr = io_connect_map_memory_into_task(host, 0,
 			    mach_task_self(), &baddr, &bsize, 1);
-		expect(kr == KERN_SUCCESS && out[0] == 8192 && bsize == 8192 &&
+		/* 8K asked: one 16K block, for the host's GPU */
+		expect(kr == KERN_SUCCESS && out[0] == 16384 &&
+		    bsize == 16384 && (baddr & 0x3fff) == 0 &&
 		    ((volatile uint32_t *)baddr)[0] == 0x12345678 &&
 		    ((volatile uint32_t *)baddr)[2047] == 0x9abcdef0,
-		    "host method 3: a guest buffer, with the guest's writes");
+		    "host method 3: a guest buffer (a 16K block, mapped 16K-"
+		    "aligned), with the guest's writes");
 		if (kr == KERN_SUCCESS)
 			((volatile uint32_t *)baddr)[1] = 0x55aa55aa;
 		expect(kr == KERN_SUCCESS && buf[1] == 0x55aa55aa,
@@ -335,6 +338,10 @@ main(void)
 		    [64 * 31 + 5] == 0xc0ffee &&
 		    ((volatile uint32_t *)base)[1] == 0xbeef,
 		    "its pixels are the guest's, both ways");
+		expect(kr == KERN_SUCCESS && (saddr & 0x3fff) == 0 &&
+		    (base & 0x3fff) == 0 && ssize >= 16384,
+		    "both mappings 16K-aligned, 16K blocks (what agxdrm's "
+		    "GEM_USERPTR takes)");
 		in[0] = 0x7fffffff;
 		n = 5;
 		expect(call(host, 4, in, 1, NULL, 0, sout, &n, NULL, NULL) ==

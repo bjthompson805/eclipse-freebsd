@@ -389,6 +389,9 @@ struct darwin_surface *darwin_iosurface_create_kernel(uint32_t width,
 void	darwin_iosurface_release(struct darwin_surface *s);
 uint32_t darwin_iosurface_port(struct darwin_surface *s);
 struct vm_object;
+/* darwin_pvgpu.c: memory the host's GPU can use in place (16K blocks) */
+#define	DARWIN_GPU_PAGE		(16 * 1024)
+int	darwin_gpu_pages(struct vm_object *obj, vm_size_t size);
 bool	darwin_iosurface_object(uint32_t id, struct vm_object **objp,
 	    vm_size_t *sizep, uint64_t shape[4]);
 /* darwin_necp.c: NECP clients, from FreeBSD's routing table */

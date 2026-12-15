@@ -285,9 +285,9 @@ iosurface(mach_port_t main_port)
 	    *(uint64_t *)(sout + 32) == 256 * 32 &&
 	    *(uint32_t *)(sout + 72) == 0x42475241 &&
 	    *(uint16_t *)(sout + 96) == 4 &&
-	    *(uint64_t *)(sout + 8) == base +
-	    ((256 * 32 + getpagesize() - 1) & ~(uint64_t)(getpagesize() - 1)),
-	    "method 0: a 64x32 BGRA surface, mapped, its state page after it");
+	    *(uint64_t *)(sout + 8) == base + 16384,
+	    "method 0: a 64x32 BGRA surface, mapped, its state page after it "
+	    "(the pixels take 16K blocks, for the GPU)");
 	if (kr != KERN_SUCCESS || base == 0 || base == (uint64_t)-1)
 		return;
 	px = (volatile uint32_t *)base;

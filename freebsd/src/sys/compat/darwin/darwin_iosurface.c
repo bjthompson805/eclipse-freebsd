@@ -146,7 +146,7 @@ struct darwin_surface {
 	uint32_t	bpe;
 	uint32_t	elemw, elemh;
 	uint64_t	width, height, bpr, allocsize;
-	vm_size_t	datasize;	/* allocsize in pages */
+	vm_size_t	datasize;	/* allocsize in 16K blocks */
 	vm_object_t	obj;		/* datasize + the state page */
 	char		*state;		/* the state page, through the DMAP */
 	void		*port;		/* mach_dobj port, or NULL */
@@ -205,7 +205,7 @@ darwin_ios_rele(struct darwin_surface *s)
 	free(s, M_DARWIN_IOSURFACE);
 }
 
-/* A new surface, held once (the caller's), in the table. */
+/* A new surface, held once (the caller's), in the table; NULL if no memory. */
 static struct darwin_surface *
 darwin_ios_alloc(uint64_t width, uint64_t height, uint32_t bpe,
     uint64_t bpr, uint64_t allocsize, uint32_t format, uint32_t elemw,
@@ -229,9 +229,15 @@ darwin_ios_alloc(uint64_t width, uint64_t height, uint32_t bpe,
 	s->height = height;
 	s->bpr = bpr;
 	s->allocsize = allocsize;
-	s->datasize = round_page(allocsize);
+	/* the pixels in 16K blocks: the paravirtual GPU's host draws in them */
+	s->datasize = roundup2(allocsize, DARWIN_GPU_PAGE);
 	s->obj = vm_pager_allocate(OBJT_PHYS, NULL, s->datasize + PAGE_SIZE,
 	    VM_PROT_DEFAULT, 0, NULL);
+	if (darwin_gpu_pages(s->obj, s->datasize) != 0) {
+		vm_object_deallocate(s->obj);
+		free(s, M_DARWIN_IOSURFACE);
+		return (NULL);
+	}
 	VM_OBJECT_WLOCK(s->obj);
 	m = vm_page_grab(s->obj, atop(s->datasize), VM_ALLOC_ZERO);
 	VM_OBJECT_WUNLOCK(s->obj);
@@ -306,7 +312,9 @@ darwin_ios_hold(struct darwin_ios_conn *ic, struct darwin_surface *s,
 	size = s->datasize + PAGE_SIZE;
 	addr = 0;
 	vm_object_reference(s->obj);
-	rv = vm_map_find(map, s->obj, 0, &addr, size, 0, VMFS_ANY_SPACE,
+	/* 16K-aligned, as a Mac's pages */
+	rv = vm_map_find(map, s->obj, 0, &addr, size, 0,
+	    VMFS_ALIGNED_SPACE(ilog2(DARWIN_GPU_PAGE)),
 	    VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, 0);
 	if (rv != KERN_SUCCESS) {
 		vm_object_deallocate(s->obj);
@@ -456,6 +464,10 @@ darwin_ios_create(struct darwin_ios_conn *ic, struct iokit_call *c)
 	sx_xlock(&darwin_ios_sx);
 	s = darwin_ios_alloc(width, height, bpe, bpr, alloc, format, elemw,
 	    elemh, parent);
+	if (s == NULL) {
+		sx_xunlock(&darwin_ios_sx);
+		return (kIOReturnNoMemory);
+	}
 	kr = darwin_ios_hold(ic, s, &base);
 	if (kr == kIOReturnSuccess)
 		darwin_ios_reply(s, base, c->struct_out);
