@@ -436,6 +436,7 @@ darwin_iokit_init(void)
 	iokit_entry_attach(stack, res, IOKIT_PLANE_SERVICE);
 	darwin_hid_init(res);
 	darwin_timesync_init(res);
+	darwin_bluetooth_init(res);
 	darwin_iosurface_init(res);
 
 	/*
@@ -470,6 +471,7 @@ darwin_iokit_fini(void)
 	darwin_netif_fini();
 	iokit_registry_reset();
 	darwin_hid_fini();
+	darwin_bluetooth_fini();
 	darwin_pvgpu_fini();
 	darwin_iosurface_fini();
 }

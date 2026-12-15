@@ -407,6 +407,13 @@ apple_start()
 	ln -s /private/var/log/console.log "$r/dev/console"
 	apple_private_logs ||
 	    warn "could not apply darwin_apple_private_logs in $r"
+	# Bluetooth is virtual, as in a VM: the host keeps its controller, and
+	# bluetoothd runs Apple's simulated one (BT_HCI_TRANSPORT=VIRT; left
+	# alone, it waits forever for this Mac's PCIe controller, and every
+	# CoreBluetooth client with it). launchd gives its daemons only what
+	# their sealed plists say: darwin.ko adds the variable at exec.
+	sysctl -q compat.darwin.apple_env="/usr/sbin/bluetoothd BT_HCI_TRANSPORT=VIRT" \
+	    > /dev/null
 	echo "Starting Apple launchd in $r."
 	touch "$darwin_apple_log" && chmod 644 "$darwin_apple_log"
 	# daemon(8) supervises it so launchd isn't a session leader (its own

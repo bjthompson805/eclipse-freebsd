@@ -554,6 +554,8 @@ exec_macho_imgact(struct image_params *imgp)
 	    MACHO_CPU_SUBTYPE_ARM64E;
 	if (apple && !shared)
 		darwin_apple_exec_env(imgp);	/* the private shared cache */
+	if (apple)
+		darwin_apple_exec_vars(imgp);	/* compat.darwin.apple_env */
 
 	/* the signature; unsigned if it doesn't pass xnu's checks */
 	if (mi->cs_size != 0 && darwin_cs_load(imgp->vp,

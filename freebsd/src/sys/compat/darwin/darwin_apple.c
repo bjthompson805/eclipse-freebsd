@@ -174,6 +174,78 @@ darwin_apple_exec_env(struct image_params *imgp)
 	    UIO_SYSSPACE);
 }
 
+/*
+ * compat.darwin.apple_env: environment variables for particular programs in
+ * the Apple root, set by the darwin service: lines "PATH VAR=value", PATH
+ * as the root sees it.  launchd starts its daemons with only what their
+ * (sealed) plists say, and some settings exist only as variables:
+ * bluetoothd's HCI transport (BT_HCI_TRANSPORT) for the host's controller.
+ * A variable the exec already has is left alone.
+ */
+static char darwin_apple_env[1024];
+static struct sx darwin_apple_env_sx;
+SX_SYSINIT(darwin_apple_env_sx, &darwin_apple_env_sx, "darwin apple env");
+
+static int
+darwin_apple_env_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	int error;
+
+	sx_xlock(&darwin_apple_env_sx);
+	error = sysctl_handle_string(oidp, darwin_apple_env,
+	    sizeof(darwin_apple_env), req);
+	sx_xunlock(&darwin_apple_env_sx);
+	return (error);
+}
+SYSCTL_PROC(_compat_darwin, OID_AUTO, apple_env,
+    CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_MPSAFE, NULL, 0,
+    darwin_apple_env_sysctl, "A",
+    "Environment for programs in the Apple root: lines \"PATH VAR=value\"");
+
+/* Whether the exec's environment has the variable of assignment a. */
+static bool
+darwin_exec_has_var(struct image_args *args, const char *a)
+{
+	const char *s = exec_args_get_begin_envv(args);
+	size_t n = strcspn(a, "=") + 1;
+	int i;
+
+	for (i = 0; s != NULL && i < args->envc; i++) {
+		if (strncmp(s, a, n) == 0)
+			return (true);
+		s += strlen(s) + 1;
+	}
+	return (false);
+}
+
+void
+darwin_apple_exec_vars(struct image_params *imgp)
+{
+	const char *path;
+	char *buf, *line, *next, *sp;
+
+	path = imgp->execpath != NULL ? imgp->execpath : imgp->args->fname;
+	if (path == NULL)
+		return;
+	buf = malloc(sizeof(darwin_apple_env), M_TEMP, M_WAITOK);
+	sx_slock(&darwin_apple_env_sx);
+	strlcpy(buf, darwin_apple_env, sizeof(darwin_apple_env));
+	sx_sunlock(&darwin_apple_env_sx);
+	for (line = buf; line != NULL && *line != '\0'; line = next) {
+		if ((next = strchr(line, '\n')) != NULL)
+			*next++ = '\0';
+		if ((sp = strchr(line, ' ')) == NULL)
+			continue;
+		*sp++ = '\0';
+		if (strcmp(line, path) != 0 || strchr(sp, '=') == NULL ||
+		    darwin_exec_has_var(imgp->args, sp))
+			continue;
+		if (exec_args_add_env(imgp->args, sp, UIO_SYSSPACE) != 0)
+			printf("darwin: %s: no room for %s\n", path, sp);
+	}
+	free(buf, M_TEMP);
+}
+
 /* Process exit: the launchd role ends with its process. */
 void
 darwin_apple_exit(struct proc *p)
