@@ -16,6 +16,9 @@
 #   darwin_apple_maxproc="600"  # the guard stops a jail with more
 #                               # (a Mac at its login window runs a few
 #                               # hundred; ~2 MB each with the shared region)
+#   darwin_apple_private_logs="NO"  # YES: the Apple root's logs show what
+#                               # they redact as <private> (see
+#                               # apple_private_logs)
 #
 # Darling's launchd starts as root only to publish its bootstrap port as
 # mach.ko's host-wide one (DARLING_HOST_BOOTSTRAP), then becomes
@@ -80,6 +83,7 @@ load_rc_config $name
 : ${darwin_apple_ruleset:="40"}
 : ${darwin_apple_minfree:="3072"}
 : ${darwin_apple_maxproc:="600"}
+: ${darwin_apple_private_logs:="NO"}
 : ${darwin_apple_log:="/var/log/apple-launchd.log"}
 
 launchd="${darling_root}/sbin/launchd"
@@ -291,6 +295,40 @@ apple_firmlinks()
 	return $rc
 }
 
+# darwin_apple_private_logs: os_log redacts dynamic arguments as <private>
+# unless logging's system preferences set Enable-Private-Data. On a Mac a
+# configuration profile (com.apple.system.logging) sets it in
+# /Library/Preferences/Logging/com.apple.system.logging.plist; log config's
+# private_data mode is gone. With YES the service writes that file there
+# before launchd starts (logd reads it as it starts; messages logged
+# before stay redacted). With NO it removes the file only if it is the
+# one written here, so one Apple's own programs made is left alone.
+apple_private_logs()
+{
+	local f="$darwin_apple_root/System/Volumes/Data/Library/Preferences/Logging/com.apple.system.logging.plist"
+	local plist
+
+	plist='<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Enable-Logging</key>
+	<true/>
+	<key>Enable-Private-Data</key>
+	<true/>
+</dict>
+</plist>'
+	if ! checkyesno darwin_apple_private_logs; then
+		if [ -f "$f" ] && [ "$(cat "$f")" = "$plist" ]; then
+			rm -f "$f"
+		fi
+		return 0
+	fi
+	[ -d "${f%/*}" ] || return 1
+	printf '%s\n' "$plist" > "$f" && chown root:wheel "$f" &&
+	    chmod 644 "$f"
+}
+
 # Memory that can be had, in MB: free and inactive pages, and ZFS's ARC
 # above its minimum (it shrinks under pressure)
 apple_free_mb()
@@ -367,6 +405,8 @@ apple_start()
 	touch "$r/private/var/log/console.log"
 	rm -f "$r/dev/console"
 	ln -s /private/var/log/console.log "$r/dev/console"
+	apple_private_logs ||
+	    warn "could not apply darwin_apple_private_logs in $r"
 	echo "Starting Apple launchd in $r."
 	touch "$darwin_apple_log" && chmod 644 "$darwin_apple_log"
 	# daemon(8) supervises it so launchd isn't a session leader (its own
