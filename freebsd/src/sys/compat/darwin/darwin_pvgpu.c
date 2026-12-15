@@ -383,6 +383,25 @@ static const struct {
  * notifications use.  Nothing completes yet, so it stays empty.
  */
 /*
+ * Method 0 (IOGPUDeviceCreateWithOptions, right after opening): struct out,
+ * 64 bytes, kept at IOGPUDevice + 160: u32 config at 0 and 4, u64 at 8 and
+ * 16, u32 at 24 (IOGPUDeviceGetConfig64), u64 the shared memory size at 32
+ * (IOGPUDeviceGetSharedMemorySize), u64 the largest resource at 40
+ * (IOGPUDeviceGetMaxResourceSize).  -[IOGPUMetalDevice
+ * recommendedMaxWorkingSetSize] is the u64 at 16, or when 0 the shared
+ * memory size; maxBufferLength is the largest resource.  The stub's zeros
+ * made both 0, and CoreImage refused every tile of the Language Chooser's
+ * background ("memory requirement of 768 too big").  Given as an
+ * Apple-silicon Mac gives them for its memory: working set 3/4 of it, the
+ * largest buffer half.  The config words stay 0.
+ */
+#define	PVGPU_UC_DEVICE_CONFIG	0
+#define	PVGPU_CONFIG_SIZE	64
+#define	PVGPU_CONFIG_WORKING_SET 16
+#define	PVGPU_CONFIG_SHARED_MEM	32
+#define	PVGPU_CONFIG_MAX_RESOURCE 40
+
+/*
  * Method 6 (IOGPUDeviceRef.c's getNextGIDGroup): struct out {u64 min, u64
  * max}, the next group of global trace IDs, which the client hands out
  * from min until it reaches max; min must not be 0.  Groups are
@@ -549,7 +568,17 @@ struct pvgpu_submission {
 	uint32_t	argsize;
 	uint64_t	blocks[2];
 	uint8_t		*args;		/* argsize bytes, M_TEMP */
+	/*
+	 * A method whose caller waits for the host (pvgpu_method_waits):
+	 * the caller owns it and frees it; the host's complete only marks it
+	 * answered.  PVGPU_W_* says where it is, under pvgpu_host_mtx.
+	 */
+	int		wait;
 };
+#define	PVGPU_W_NONE		0	/* not waited for */
+#define	PVGPU_W_PENDING		1	/* queued for the host */
+#define	PVGPU_W_TAKEN		2	/* the host has it (pvgpu_inflight) */
+#define	PVGPU_W_ANSWERED	3	/* completed, or the host went */
 
 /* what a host message is: a submission (to complete) or a method's input */
 #define	PVGPU_MSG_SUBMIT	1
@@ -817,13 +846,14 @@ darwin_pvgpu_accel_close(void *priv)
 	sx_xunlock(&pvgpu_sx);
 	/* its submissions go unanswered: there is no one to answer */
 	mtx_lock(&pvgpu_host_mtx);
+	/* (a method someone waits for is its waiter's to free) */
 	TAILQ_FOREACH_SAFE(s, &pvgpu_pending, link, ns)
-		if (s->gid == ac->gid) {
+		if (s->gid == ac->gid && s->wait == PVGPU_W_NONE) {
 			TAILQ_REMOVE(&pvgpu_pending, s, link);
 			TAILQ_INSERT_TAIL(&gone, s, link);
 		}
 	TAILQ_FOREACH_SAFE(s, &pvgpu_inflight, link, ns)
-		if (s->gid == ac->gid) {
+		if (s->gid == ac->gid && s->wait == PVGPU_W_NONE) {
 			TAILQ_REMOVE(&pvgpu_inflight, s, link);
 			TAILQ_INSERT_TAIL(&gone, s, link);
 		}
@@ -1177,8 +1207,32 @@ darwin_pvgpu_submit(struct darwin_pvgpu_accel_conn *ac, const uint64_t *args)
 #define	PVGPU_UC_OBJ_LAST	0x10d
 
 /*
+ * The methods whose caller reads the host's reply as soon as the call
+ * returns, so the call waits for the host to complete it.  0x10a, a
+ * compute pipeline: its first 16 bytes name a 48-byte reply area in the
+ * guest's memory {u32 resource, u32 0, u64 offset}, which the host fills
+ * with {u32 key, u32 value} pairs (1 maxTotalThreadsPerThreadgroup, 2 a
+ * flag, 3 threadExecutionWidth, 4 staticThreadgroupMemoryLength);
+ * -[AppleParavirtComputePipelineState parseReply:] reads them right after
+ * IOConnectCallMethod.  Unanswered, VideoToolbox's kernels had a
+ * threadExecutionWidth of 0 and every dispatch was empty.
+ */
+#define	PVGPU_UC_COMPUTE_PIPELINE	0x10a
+#define	PVGPU_METHOD_WAIT	10	/* s: a host that never answers */
+
+static bool
+pvgpu_method_waits(uint32_t selector)
+{
+
+	return (selector == PVGPU_UC_COMPUTE_PIPELINE);
+}
+
+/*
  * A copy of c's struct input to the host, if one is attached, after plen
- * bytes of what the kernel made of it (prefix).
+ * bytes of what the kernel made of it (prefix).  A method the caller needs
+ * answered (pvgpu_method_waits) is marked so in the message (nq 1) and
+ * waits here until the host completes it, the host goes, PVGPU_METHOD_WAIT
+ * passes, or the caller is signalled.
  */
 static void
 pvgpu_forward_method(struct darwin_pvgpu_accel_conn *ac,
@@ -1186,6 +1240,7 @@ pvgpu_forward_method(struct darwin_pvgpu_accel_conn *ac,
 {
 	struct pvgpu_submission *s;
 	uint32_t len;
+	int error = 0;
 
 	if (!atomic_load_bool(&pvgpu_host_attached))
 		return;
@@ -1204,16 +1259,37 @@ pvgpu_forward_method(struct darwin_pvgpu_accel_conn *ac,
 	s->queue = c->selector;
 	s->gid = ac->gid;
 	s->pid = ac->pid;
-	mtx_lock(&pvgpu_host_mtx);
-	if (pvgpu_host_attached) {
-		s->seq = ++pvgpu_host_seq;
-		TAILQ_INSERT_TAIL(&pvgpu_pending, s, link);
-		wakeup(&pvgpu_pending);
-		s = NULL;
+	if (pvgpu_method_waits(c->selector)) {
+		s->wait = PVGPU_W_PENDING;
+		s->nq = 1;		/* to the host: complete it */
 	}
-	mtx_unlock(&pvgpu_host_mtx);
-	if (s != NULL)
+	mtx_lock(&pvgpu_host_mtx);
+	if (!pvgpu_host_attached) {
+		mtx_unlock(&pvgpu_host_mtx);
 		pvgpu_msg_free(s);
+		return;
+	}
+	s->seq = ++pvgpu_host_seq;
+	TAILQ_INSERT_TAIL(&pvgpu_pending, s, link);
+	wakeup(&pvgpu_pending);
+	if (s->wait == PVGPU_W_NONE) {
+		mtx_unlock(&pvgpu_host_mtx);
+		return;
+	}
+	while (s->wait != PVGPU_W_ANSWERED && error == 0)
+		error = msleep(s, &pvgpu_host_mtx, PCATCH, "pvgpum",
+		    PVGPU_METHOD_WAIT * hz);
+	/* not answered: take it back from wherever it is */
+	if (s->wait == PVGPU_W_PENDING)
+		TAILQ_REMOVE(&pvgpu_pending, s, link);
+	else if (s->wait == PVGPU_W_TAKEN)
+		TAILQ_REMOVE(&pvgpu_inflight, s, link);
+	mtx_unlock(&pvgpu_host_mtx);
+	if (error == EWOULDBLOCK)
+		printf("darwin: AppleParavirtGPU: pid %d: method %#x: no answer "
+		    "from the host in %d s\n", ac->pid, c->selector,
+		    PVGPU_METHOD_WAIT);
+	pvgpu_msg_free(s);
 }
 
 /* Anonymous zero-filled memory in the opener (the caller), read-write. */
@@ -1365,6 +1441,20 @@ darwin_pvgpu_accel_method(void *priv, struct iokit_call *c)
 	u_int i;
 
 	switch (c->selector) {
+	case PVGPU_UC_DEVICE_CONFIG: {
+		uint64_t mem = ptoa((uint64_t)physmem);
+
+		if (c->struct_out_size < PVGPU_CONFIG_SIZE)
+			break;
+		out = c->struct_out;
+		memset(out, 0, PVGPU_CONFIG_SIZE);
+		*(uint64_t *)(out + PVGPU_CONFIG_WORKING_SET) = mem / 4 * 3;
+		*(uint64_t *)(out + PVGPU_CONFIG_SHARED_MEM) = mem;
+		*(uint64_t *)(out + PVGPU_CONFIG_MAX_RESOURCE) = mem / 2;
+		c->struct_out_size = PVGPU_CONFIG_SIZE;
+		c->scalar_out_cnt = 0;
+		return (0);
+	}
 	case PVGPU_UC_GID_GROUP:
 		if (c->struct_out_size < 16)
 			break;
@@ -1484,10 +1574,23 @@ pvgpu_host_close(void *priv)
 {
 	struct pvgpu_host_conn *hc = priv;
 	struct pvgpu_submissions left = TAILQ_HEAD_INITIALIZER(left);
-	struct pvgpu_submission *s;
+	struct pvgpu_submission *s, *ns;
 
 	mtx_lock(&pvgpu_host_mtx);
 	pvgpu_host_attached = false;
+	/* methods waited for: unanswered, their waiters go on */
+	TAILQ_FOREACH_SAFE(s, &pvgpu_inflight, link, ns)
+		if (s->wait != PVGPU_W_NONE) {
+			TAILQ_REMOVE(&pvgpu_inflight, s, link);
+			s->wait = PVGPU_W_ANSWERED;
+			wakeup(s);
+		}
+	TAILQ_FOREACH_SAFE(s, &pvgpu_pending, link, ns)
+		if (s->wait != PVGPU_W_NONE) {
+			TAILQ_REMOVE(&pvgpu_pending, s, link);
+			s->wait = PVGPU_W_ANSWERED;
+			wakeup(s);
+		}
 	TAILQ_CONCAT(&left, &pvgpu_inflight, link);
 	TAILQ_CONCAT(&left, &pvgpu_pending, link);
 	mtx_unlock(&pvgpu_host_mtx);
@@ -1516,16 +1619,13 @@ pvgpu_host_wait(struct iokit_call *c)
 	while ((s = TAILQ_FIRST(&pvgpu_pending)) == NULL && error == 0)
 		error = msleep(&pvgpu_pending, &pvgpu_host_mtx, PCATCH,
 		    "pvgpuw", timo);
-	if (s != NULL) {
-		TAILQ_REMOVE(&pvgpu_pending, s, link);
-		/* only a submission waits for the host's answer */
-		if (s->kind == PVGPU_MSG_SUBMIT)
-			TAILQ_INSERT_TAIL(&pvgpu_inflight, s, link);
-	}
-	mtx_unlock(&pvgpu_host_mtx);
-	if (s == NULL)
+	if (s == NULL) {
+		mtx_unlock(&pvgpu_host_mtx);
 		return (error == EWOULDBLOCK ? 0xe00002d6 :	/* Timeout */
 		    0xe00002eb);			/* kIOReturnAborted */
+	}
+	TAILQ_REMOVE(&pvgpu_pending, s, link);
+	/* copied while held: a method's waiter may give up and free it */
 	out = c->struct_out;
 	memset(out, 0, PVGPU_HOST_HEADER);
 	*(uint64_t *)out = s->seq;
@@ -1538,7 +1638,15 @@ pvgpu_host_wait(struct iokit_call *c)
 	memcpy(out + PVGPU_HOST_HEADER, s->args, s->argsize);
 	c->struct_out_size = PVGPU_HOST_HEADER + s->argsize;
 	c->scalar_out_cnt = 0;
-	if (s->kind != PVGPU_MSG_SUBMIT)
+	/* a submission, or a method someone waits for, wants the answer */
+	if (s->kind == PVGPU_MSG_SUBMIT || s->wait != PVGPU_W_NONE) {
+		if (s->wait != PVGPU_W_NONE)
+			s->wait = PVGPU_W_TAKEN;
+		TAILQ_INSERT_TAIL(&pvgpu_inflight, s, link);
+		s = NULL;
+	}
+	mtx_unlock(&pvgpu_host_mtx);
+	if (s != NULL)
 		pvgpu_msg_free(s);
 	return (0);
 }
@@ -1556,6 +1664,15 @@ pvgpu_host_complete(struct iokit_call *c)
 			break;
 	if (s != NULL)
 		TAILQ_REMOVE(&pvgpu_inflight, s, link);
+	if (s != NULL && s->wait != PVGPU_W_NONE) {
+		/* a method: its waiter goes on (and frees it) */
+		s->wait = PVGPU_W_ANSWERED;
+		wakeup(s);
+		mtx_unlock(&pvgpu_host_mtx);
+		c->scalar_out_cnt = 0;
+		c->struct_out_size = 0;
+		return (0);
+	}
 	mtx_unlock(&pvgpu_host_mtx);
 	if (s == NULL)
 		return (0xe00002f0);		/* kIOReturnNotFound */

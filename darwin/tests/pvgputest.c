@@ -11,6 +11,7 @@
  */
 #define	IOKIT	1
 #include <mach/mach.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -94,6 +95,27 @@ call(mach_port_t conn, uint32_t sel, uint64_t *in, uint32_t nin,
 	if (nout != NULL)
 		*nout = oc;
 	return (kr);
+}
+
+/* a guest's method 0x10a (a compute pipeline), which waits for the host */
+struct waiter {
+	mach_port_t	guest;
+	kern_return_t	kr;
+	volatile int	done;
+};
+
+static void *
+call_10a(void *arg)
+{
+	struct waiter *w = arg;
+	uint8_t op[56];
+
+	memset(op, 0, sizeof(op));
+	*(uint32_t *)(op + 16) = 6;
+	w->kr = call(w->guest, 0x10a, NULL, 0, op, sizeof(op), NULL, NULL,
+	    NULL, NULL);
+	w->done = 1;
+	return (NULL);
 }
 
 /* libkern binary serialization: a dictionary of n numbers (32 bits) */
@@ -198,6 +220,21 @@ main(void)
 	kr |= io_connect_set_notification_port(guest, 0, np, nq);
 	expect(guest != MACH_PORT_NULL && kr == KERN_SUCCESS,
 	    "a guest: command queue, notification queue, port");
+
+	/* method 0, the device's config: working set, memory, largest buffer */
+	{
+		uint8_t cfg[64];
+		uint64_t ws, mem, maxres;
+
+		soutlen = sizeof(cfg);
+		kr = call(guest, 0, NULL, 0, NULL, 0, NULL, NULL, cfg, &soutlen);
+		ws = *(uint64_t *)(cfg + 16);
+		mem = *(uint64_t *)(cfg + 32);
+		maxres = *(uint64_t *)(cfg + 40);
+		expect(kr == KERN_SUCCESS && soutlen == 64 && mem >= (1ULL << 30) &&
+		    ws == mem / 4 * 3 && maxres == mem / 2,
+		    "method 0: working set 3/4 of memory, largest buffer 1/2");
+	}
 
 	/* with a host, a submission waits for it */
 	memset(sub, 0, sizeof(sub));
@@ -362,6 +399,51 @@ main(void)
 	    "host method 1: the guest's blocks posted, status 7, port woken");
 	expect(call(host, 1, in, 2, NULL, 0, NULL, NULL, NULL, NULL) ==
 	    (kern_return_t)0xe00002f0, "completed twice: kIOReturnNotFound");
+
+	/* method 0x10a: its caller waits until the host answers it */
+	{
+		struct waiter w = { guest, 0, 0 };
+		pthread_t t;
+		uint64_t mseq;
+
+		pthread_create(&t, NULL, call_10a, &w);
+		/* past what earlier cases left queued (a resource's 9) */
+		for (int i = 0; i < 8; i++) {
+			in[0] = 1000;
+			soutlen = sizeof(rec);
+			kr = call(host, 0, in, 1, NULL, 0, NULL, NULL, rec,
+			    &soutlen);
+			if (kr != KERN_SUCCESS || *(uint32_t *)(rec + 20) == 0x10a)
+				break;
+		}
+		mseq = *(uint64_t *)rec;
+		usleep(200000);
+		expect(kr == KERN_SUCCESS && *(uint32_t *)(rec + 16) == 2 &&
+		    *(uint32_t *)(rec + 20) == 0x10a &&
+		    *(uint32_t *)(rec + 24) == 1 && !w.done,
+		    "method 0x10a reaches the host to be answered (nq 1), its "
+		    "caller still waiting");
+		in[0] = mseq;
+		in[1] = 0;
+		kr = call(host, 1, in, 2, NULL, 0, NULL, NULL, NULL, NULL);
+		pthread_join(t, NULL);
+		expect(kr == KERN_SUCCESS && w.done && w.kr == KERN_SUCCESS,
+		    "host method 1 answers it: the call returns");
+
+		/* the host goes while one waits: the caller goes on */
+		w.done = 0;
+		pthread_create(&t, NULL, call_10a, &w);
+		in[0] = 1000;
+		soutlen = sizeof(rec);
+		(void)call(host, 0, in, 1, NULL, 0, NULL, NULL, rec, &soutlen);
+		io_service_close(host);
+		mach_port_deallocate(mach_task_self(), host);
+		pthread_join(t, NULL);
+		expect(w.done && w.kr == KERN_SUCCESS,
+		    "the host closes while a 0x10a waits: the call returns");
+		host = open_conn(hsvc, 0, &result);
+		expect(host != MACH_PORT_NULL, "and the host opens again");
+	}
 
 	/* a host that goes completes what it left, status 0 */
 	dq[1] = dq[2];		/* the reader took them */
