@@ -67,6 +67,8 @@ struct macho_image {
 	/* LC_CODE_SIGNATURE (darwin_cs.c); cs_size 0: none, or malformed */
 	uint32_t	cs_off;
 	uint32_t	cs_size;
+	/* LC_UUID; zero without one */
+	uint8_t		uuid[16];
 };
 
 static int
@@ -292,6 +294,14 @@ macho_load_headers(struct macho_image *mi, uint32_t filetype)
 				mi->cs_off = ld->dataoff;
 				mi->cs_size = ld->datasize;
 			}
+			break;
+		}
+		case MACHO_LC_UUID: {
+			const struct macho_uuid_command *uc = (const void *)lc;
+
+			/* xnu's load_machfile: a short one is ignored */
+			if (lc->cmdsize >= sizeof(*uc))
+				memcpy(mi->uuid, uc->uuid, sizeof(mi->uuid));
 			break;
 		}
 		default:
@@ -576,6 +586,7 @@ exec_macho_imgact(struct image_params *imgp)
 	darwin_pdata_set_cs(imgp->proc, csflags, cs, mi->slice_off);
 	cs = NULL;
 	darwin_pdata_set_apple(imgp->proc, apple);
+	darwin_pdata_set_uuid(imgp->proc, mi->uuid);
 
 	vmspace = imgp->proc->p_vmspace;
 	map = &vmspace->vm_map;

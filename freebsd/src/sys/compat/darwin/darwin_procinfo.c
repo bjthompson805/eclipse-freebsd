@@ -21,7 +21,8 @@
  * is the start time in microseconds since boot times 100000 plus the pid
  * (stable for a process, different for a reused pid), p_idversion its low
  * 32 bits, never 0 (mach.ko's mach_proc_uniqueid/idversion, which audit
- * tokens carry too); p_uuid (the executable's LC_UUID) is zero; e_tdev is FreeBSD's
+ * tokens carry too); p_uuid is the executable's LC_UUID, kept from exec
+ * (logd harvests its format strings by it); e_tdev is FreeBSD's
  * tty dev_t, NODEV without a tty; pbi_name is p_comm; pbi_pjobc is 0.
  * No exit reasons are kept (xnu's os_reason), so PROC_PIDEXITREASONBASICINFO
  * answers ENOENT, as xnu does for a process that exited without one.
@@ -449,6 +450,9 @@ darwin_pidinfo(struct thread *td, int pid, int flavor, uint64_t arg,
 	sx_sunlock(&proctree_lock);
 	/* the process control bits (PROC_FLAG_PC_*), kept by darwin.ko */
 	pcf = (uint32_t)darwin_pdata_pcontrol(p, 0, 0) << D_PROC_FLAG_PC_SHIFT;
+	/* and the executable's LC_UUID, kept from exec */
+	if (flavor != D_PROC_PIDPATHINFO)
+		darwin_pdata_uuid(p, pi.uniq.p_uuid);
 	if (flavor == D_PROC_PIDCOALITIONINFO) {
 		struct darwin_proc_pidcoalitioninfo pci;
 

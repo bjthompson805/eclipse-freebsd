@@ -7,6 +7,8 @@
  */
 #include <errno.h>
 #include <libproc.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #include <mach/mach_time.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -128,6 +130,28 @@ main(void)
 	    u1.p_uniqueid == u2.p_uniqueid && uc.p_uniqueid != u1.p_uniqueid &&
 	    uc.p_puniqueid == u1.p_uniqueid,
 	    "unique ids: stable, distinct, the child's parent is us");
+
+	/*
+	 * p_uuid: our executable's LC_UUID (logd harvests format strings by
+	 * it), and the forked child's the same image's.
+	 */
+	{
+		const struct mach_header_64 *mh =
+		    (const void *)_dyld_get_image_header(0);
+		const struct load_command *lc = (const void *)(mh + 1);
+		uint8_t mine[16] = { 0 }, zero[16] = { 0 };
+
+		for (uint32_t i = 0; i < mh->ncmds; i++) {
+			if (lc->cmd == LC_UUID)
+				memcpy(mine, ((const struct uuid_command *)lc)->uuid,
+				    16);
+			lc = (const void *)((const char *)lc + lc->cmdsize);
+		}
+		expect(memcmp(mine, zero, 16) != 0 &&
+		    memcmp(u1.p_uuid, mine, 16) == 0 &&
+		    memcmp(uc.p_uuid, mine, 16) == 0,
+		    "p_uuid: the executable's LC_UUID, the forked child's too");
+	}
 
 	memset(path, 0, sizeof(path));
 	n = proc_pidpath(child, path, sizeof(path));

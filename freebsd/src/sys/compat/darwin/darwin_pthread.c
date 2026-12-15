@@ -69,6 +69,11 @@ struct darwin_pdata {
 	uint64_t	textoff;
 	/* in the Apple root (darwin_apple.c) */
 	bool		apple;
+	/*
+	 * The executable's LC_UUID, xnu's p_uuid (proc_pidinfo's
+	 * PROC_PIDUNIQIDENTIFIERINFO); zero without one. Copied on fork.
+	 */
+	uint8_t		uuid[16];
 	/* the shared region (darwin_shared_region.c), held; mapped here */
 	struct darwin_sr *sr;
 	bool		sr_mapped;
@@ -419,6 +424,31 @@ darwin_pdata_set_apple(struct proc *p, bool apple)
 
 	pd = darwin_pdata_get(p);
 	pd->apple = apple;
+	mtx_unlock(&darwin_pmtx);
+}
+
+/* The new image's LC_UUID (imgact_macho.c), at exec. */
+void
+darwin_pdata_set_uuid(struct proc *p, const uint8_t uuid[16])
+{
+	struct darwin_pdata *pd;
+
+	pd = darwin_pdata_get(p);
+	memcpy(pd->uuid, uuid, sizeof(pd->uuid));
+	mtx_unlock(&darwin_pmtx);
+}
+
+/* p's executable's LC_UUID into uuid; zero if it has none. */
+void
+darwin_pdata_uuid(struct proc *p, uint8_t uuid[16])
+{
+	struct darwin_pdata *pd;
+
+	mtx_lock(&darwin_pmtx);
+	if ((pd = darwin_pdata_find(p)) != NULL)
+		memcpy(uuid, pd->uuid, sizeof(pd->uuid));
+	else
+		memset(uuid, 0, 16);
 	mtx_unlock(&darwin_pmtx);
 }
 
