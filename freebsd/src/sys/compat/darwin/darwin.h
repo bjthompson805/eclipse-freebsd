@@ -515,6 +515,7 @@ int	darwin_sigprocmask(struct thread *, void *);
 int	darwin_abort_with_payload(struct thread *, void *);
 int	darwin_terminate_with_payload(struct thread *, void *);
 int	darwin_proc_info(struct thread *, void *);
+int	darwin_proc_info_extended_id(struct thread *, void *);
 int	darwin_fork(struct thread *, void *);
 int	darwin_vfork(struct thread *, void *);
 int	darwin_wait4(struct thread *, void *);

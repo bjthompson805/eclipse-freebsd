@@ -9,6 +9,7 @@
 #include <libproc.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -50,6 +51,13 @@ struct proc_pidcoalitioninfo {
 	uint64_t	reserved3;
 };
 #define	PROC_PIDEXITREASONBASICINFO	25
+/* xnu bsd/sys/proc_info_private.h, libsyscall's __proc_info_extended_id */
+#define	PROC_INFO_CALL_PIDINFO		2
+#define	PIF_COMPARE_IDVERSION		0x01
+#define	PIF_COMPARE_UNIQUEID		0x02
+int __proc_info_extended_id(int32_t callnum, int32_t pid, uint32_t flavor,
+    uint32_t flags, uint64_t ext_id, uint64_t arg, void *buffer,
+    int32_t buffersize);
 
 static int passed, failed;
 
@@ -157,6 +165,45 @@ main(void)
 	n = proc_pidpath(child, path, sizeof(path));
 	snprintf(msg, sizeof(msg), "proc_pidpath of the child: %s", path);
 	expect(n > 0 && strstr(path, "/procinfotest") != NULL, msg);
+
+	/*
+	 * proc_info_extended_id (545): proc_pidpath_audittoken, by which
+	 * XPC services (airportd's CoreWiFi) name a peer; a token whose pid
+	 * version is stale names no process.
+	 */
+	{
+		audit_token_t tok;
+		mach_msg_type_number_t cnt = TASK_AUDIT_TOKEN_COUNT;
+
+		memset(path, 0, sizeof(path));
+		n = -1;
+		if (task_info(mach_task_self(), TASK_AUDIT_TOKEN,
+		    (task_info_t)&tok, &cnt) == KERN_SUCCESS)
+			n = proc_pidpath_audittoken(&tok, path, sizeof(path));
+		snprintf(msg, sizeof(msg), "proc_pidpath_audittoken of us: %s",
+		    path);
+		expect(n > 0 && strstr(path, "/procinfotest") != NULL, msg);
+		tok.val[7]++;
+		errno = 0;
+		n = proc_pidpath_audittoken(&tok, path, sizeof(path));
+		expect(n == 0 && errno == ESRCH,
+		    "proc_pidpath_audittoken, stale pid version: ESRCH");
+		errno = 0;
+		n = __proc_info_extended_id(PROC_INFO_CALL_PIDINFO, me,
+		    PROC_PIDPATHINFO, PIF_COMPARE_UNIQUEID, u1.p_uniqueid, 0,
+		    path, sizeof(path));
+		expect(n == 0, "proc_info_extended_id by unique id");
+		n = __proc_info_extended_id(PROC_INFO_CALL_PIDINFO, me,
+		    PROC_PIDPATHINFO, PIF_COMPARE_UNIQUEID, u1.p_uniqueid + 1, 0,
+		    path, sizeof(path));
+		expect(n == -1 && errno == ESRCH,
+		    "proc_info_extended_id, other unique id: ESRCH");
+		n = __proc_info_extended_id(PROC_INFO_CALL_PIDINFO, me,
+		    PROC_PIDPATHINFO, PIF_COMPARE_IDVERSION | PIF_COMPARE_UNIQUEID,
+		    0, 0, path, sizeof(path));
+		expect(n == -1 && errno == EINVAL,
+		    "proc_info_extended_id, both comparisons: EINVAL");
+	}
 
 	/* dirty tracking, on the child (we are its parent) */
 	dirty = 99;

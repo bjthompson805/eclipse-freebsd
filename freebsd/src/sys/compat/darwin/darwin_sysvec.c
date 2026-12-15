@@ -1093,6 +1093,8 @@ darwin_sysvec_init(void)
 	darwin_sysent_set(521, darwin_abort_with_payload, 6,
 	    "abort_with_payload");
 	darwin_sysent_set(336, darwin_proc_info, 6, "proc_info");
+	darwin_sysent_set(545, darwin_proc_info_extended_id, 8,
+	    "proc_info_extended_id");
 	darwin_sysent_set(2, darwin_fork, 0, "fork");
 	darwin_sysent_set(66, darwin_vfork, 0, "vfork");
 	darwin_sysent_set(7, darwin_wait4, 4, "wait4");

@@ -243,6 +243,62 @@ darwin_proc_info(struct thread *td, void *argp)
 	}
 }
 
+/*
+ * proc_info_extended_id (545): proc_info for a process named by pid and,
+ * with PIF_COMPARE_IDVERSION or PIF_COMPARE_UNIQUEID, its pid version or
+ * unique ID; ESRCH when the pid now names another process. libproc's
+ * proc_pidpath_audittoken and friends use it, so every XPC peer check by
+ * audit token (CoreWiFi's in airportd, for one) depends on it. xnu checks
+ * the ID under the same process reference it reads; here the pid is
+ * looked up again by proc_info, so a pid reused in between is not caught.
+ */
+#define	D_PIF_COMPARE_IDVERSION		0x01
+#define	D_PIF_COMPARE_UNIQUEID		0x02
+
+int
+darwin_proc_info_extended_id(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	int callnum = (int)a[0], pid = (int)a[1];
+	uint32_t flags = (uint32_t)a[3];
+	uint64_t ext_id = (uint64_t)a[4];
+	register_t pa[6];
+	struct proc *p;
+	int error;
+
+	if ((flags & (D_PIF_COMPARE_IDVERSION | D_PIF_COMPARE_UNIQUEID)) ==
+	    (D_PIF_COMPARE_IDVERSION | D_PIF_COMPARE_UNIQUEID))
+		return (EINVAL);
+	/* xnu compares only for PROC_INFO_CALL_PIDINFO */
+	if (callnum == D_PROC_INFO_CALL_PIDINFO &&
+	    (flags & (D_PIF_COMPARE_IDVERSION | D_PIF_COMPARE_UNIQUEID)) != 0) {
+		sx_slock(&proctree_lock);
+		p = pfind_any(pid);
+		sx_sunlock(&proctree_lock);
+		if (p == NULL)
+			return (ESRCH);
+		/* an int in xnu, sign-extended to 64 bits on both sides */
+		error = 0;
+		if ((flags & D_PIF_COMPARE_IDVERSION) != 0 && ext_id !=
+		    (uint64_t)(int64_t)mach_proc_idversion(p))
+			error = ESRCH;
+		if ((flags & D_PIF_COMPARE_UNIQUEID) != 0 &&
+		    ext_id != mach_proc_uniqueid(p))
+			error = ESRCH;
+		PROC_UNLOCK(p);
+		if (error != 0)
+			return (error);
+	}
+	/* proc_info's callnum, pid, flavor, arg, buffer, buffersize */
+	pa[0] = a[0];
+	pa[1] = a[1];
+	pa[2] = a[2];
+	pa[3] = a[5];
+	pa[4] = a[6];
+	pa[5] = a[7];
+	return (darwin_proc_info(td, pa));
+}
+
 /* ---- fork, vfork ---- */
 
 /*
