@@ -308,8 +308,8 @@ kern_return_t mach_vm_remap
 	vm_map_t src_task;
 	mach_vm_address_t src_address;
 	boolean_t copy;
-	vm_prot_t *cur_protection;
-	vm_prot_t *max_protection;
+	int *cur_protection;
+	int *max_protection;
 	vm_inherit_t inheritance;
 { return mach_vm_remap(target_task, target_address, size, mask, flags, src_task, src_address, copy, cur_protection, max_protection, inheritance); }
 #else
@@ -322,8 +322,8 @@ kern_return_t mach_vm_remap
 	vm_map_t src_task,
 	mach_vm_address_t src_address,
 	boolean_t copy,
-	vm_prot_t *cur_protection,
-	vm_prot_t *max_protection,
+	int *cur_protection,	/* Mach's vm_prot_t, an int */
+	int *max_protection,
 	vm_inherit_t inheritance
 );
 #endif	/* defined(LINTLIBRARY) */
@@ -975,8 +975,8 @@ union __RequestUnion__mach_vm_subsystem {
 		NDR_record_t NDR;
 		kern_return_t RetCode;
 		mach_vm_address_t target_address;
-		vm_prot_t cur_protection;
-		vm_prot_t max_protection;
+		int cur_protection;	/* Mach's vm_prot_t (an int), not FreeBSD's u_char */
+		int max_protection;
 	} __Reply__mach_vm_remap_t;
 #ifdef  __MigPackStructs
 #pragma pack()

@@ -50,6 +50,7 @@ __FBSDID("$FreeBSD$");
 #include <vm/vm_param.h>
 #include <vm/pmap.h>
 #include <vm/vm_map.h>
+#include <vm/vm_object.h>
 #include <vm/vm_extern.h>
 #include <vm/vm_kern.h>
 
@@ -933,7 +934,129 @@ mach_vm_mapped_pages_info(
 	return (KERN_NOT_SUPPORTED);
 }
 
-	
+/*
+ * mach_vm_remap (xnu's vm_map_remap): SIZE bytes at SRC_ADDRESS in
+ * SRC_TASK's map, mapped into TARGET_TASK's at *TARGET_ADDRESS (FIXED; with
+ * OVERWRITE, over what's there) or anywhere (ANYWHERE, aligned to MASK).
+ * COPY: a copy; else the same memory, shared. The new mapping has the
+ * source's protections, given back in CUR_PROTECTION and MAX_PROTECTION
+ * (the lowest over the range), and INHERITANCE.
+ *
+ * libobjc's block trampolines (imp_implementationWithBlock) remap its
+ * trampoline code page next to a data page with this, and abort without it
+ * ("vm_remap trampolines failed (46)": KERN_NOT_SUPPORTED, from the stub
+ * this was): loginwindow's pre-login banner and several daemons did.
+ *
+ * Each source map entry in the range is one piece:
+ *  - a copy of memory the source can't change in place (not writable, or
+ *    held copy-on-write already: the shared cache's code, private file
+ *    mappings) maps the source's object copy-on-write;
+ *  - a copy of writable memory the source owns is new memory with the
+ *    bytes copied in (the calling task's own memory only);
+ *  - sharing maps the source's object itself, as fork(2) shares an entry
+ *    (VM_INHERIT_SHARE): untouched memory gets an object first, and the
+ *    entry's swap charge moves to the object. Sharing memory the source
+ *    holds copy-on-write would need a shadow object first, with its charge:
+ *    not done (KERN_NOT_SUPPORTED, logged).
+ * Submaps aren't handled. (vm_remap, vm_map.defs's, comes here too: see
+ * below.)
+ *
+ * The protections go back as Mach's vm_prot_t, an int in the message:
+ * FreeBSD's vm_prot_t is a u_char, and with it the reply's two fields were
+ * bytes, the reply 54 bytes, and the client's check failed (MIG_TYPE_ERROR).
+ */
+#define	REMAP_MAX_PIECES	32
+
+struct mach_remap_piece {
+	vm_object_t	obj;		/* referenced; NULL: zero, or bytes */
+	vm_ooffset_t	off;
+	vm_offset_t	src;		/* the source address (bytes) */
+	vm_size_t	len;
+	vm_prot_t	prot, maxprot;
+	bool		bytes;		/* the bytes copied in */
+};
+
+static kern_return_t
+mach_remap_pieces(vm_map_t map, vm_offset_t start, vm_offset_t end,
+    boolean_t copy, struct mach_remap_piece *p, int *np)
+{
+	vm_map_entry_t entry;
+	vm_object_t obj;
+	vm_offset_t a;
+	kern_return_t kr = KERN_SUCCESS;
+	int n = 0;
+
+	vm_map_lock(map);
+	if (!vm_map_lookup_entry(map, start, &entry)) {
+		vm_map_unlock(map);
+		return (KERN_INVALID_ADDRESS);
+	}
+	for (a = start; a < end; entry = vm_map_entry_succ(entry)) {
+		if (entry == &map->header || entry->start > a) {
+			kr = KERN_INVALID_ADDRESS;	/* a hole */
+			break;
+		}
+		if ((entry->eflags & MAP_ENTRY_IS_SUB_MAP) != 0) {
+			kr = KERN_NOT_SUPPORTED;
+			break;
+		}
+		if (n == REMAP_MAX_PIECES) {
+			kr = KERN_RESOURCE_SHORTAGE;
+			break;
+		}
+		p[n] = (struct mach_remap_piece){ .src = a,
+		    .len = MIN(entry->end, end) - a,
+		    .prot = entry->protection,
+		    .maxprot = entry->max_protection };
+		obj = entry->object.vm_object;
+		if (copy) {
+			if (obj != NULL &&
+			    (entry->protection & VM_PROT_WRITE) != 0 &&
+			    (entry->eflags & MAP_ENTRY_NEEDS_COPY) == 0) {
+				p[n].bytes = true;
+			} else if (obj != NULL) {
+				vm_object_reference(obj);
+				p[n].obj = obj;
+				p[n].off = entry->offset + (a - entry->start);
+			}
+			/* else untouched, zero: zero memory */
+		} else {
+			if ((entry->eflags & MAP_ENTRY_NEEDS_COPY) != 0) {
+				printf("mach: vm_remap: pid %d shares "
+				    "copy-on-write memory at %#lx: not "
+				    "supported\n", curproc->p_pid, (u_long)a);
+				kr = KERN_NOT_SUPPORTED;
+				break;
+			}
+			if (obj == NULL) {
+				/* vm_map_entry_back, as a fault makes it */
+				obj = vm_object_allocate_anon(atop(entry->end -
+				    entry->start), NULL, entry->cred);
+				entry->object.vm_object = obj;
+				entry->offset = 0;
+				entry->cred = NULL;
+			} else {
+				/* as vmspace_fork's VM_INHERIT_SHARE */
+				VM_OBJECT_WLOCK(obj);
+				vm_object_clear_flag(obj, OBJ_ONEMAPPING);
+				if (entry->cred != NULL && obj->cred == NULL) {
+					obj->cred = entry->cred;
+					entry->cred = NULL;
+				}
+				VM_OBJECT_WUNLOCK(obj);
+			}
+			vm_object_reference(obj);
+			p[n].obj = obj;
+			p[n].off = entry->offset + (a - entry->start);
+		}
+		a += p[n].len;
+		n++;
+	}
+	vm_map_unlock(map);
+	*np = n;
+	return (kr);
+}
+
 int
 mach_vm_remap(
 	vm_map_t target_task,
@@ -944,12 +1067,130 @@ mach_vm_remap(
 	vm_map_t src_task,
 	mach_vm_address_t src_address,
 	boolean_t copy,
-	vm_prot_t *cur_protection,
-	vm_prot_t *max_protection,
+	int *cur_protection,		/* Mach's vm_prot_t, an int */
+	int *max_protection,
 	vm_inherit_t inheritance
 	)
 {
-	return (KERN_NOT_SUPPORTED);
+	struct mach_remap_piece *p;
+	vm_map_t own = &curproc->p_vmspace->vm_map;
+	vm_offset_t start, end, addr, a;
+	vm_prot_t cur = VM_PROT_ALL, max = VM_PROT_ALL;
+	kern_return_t kr;
+	int i, n = 0, rv, cow, excl;
+	char *buf;
+
+	if (target_task == VM_MAP_NULL || src_task == VM_MAP_NULL)
+		return (KERN_INVALID_ARGUMENT);
+	if (size == 0 || src_address + size < src_address ||
+	    inheritance > VM_INHERIT_DONATE_COPY)
+		return (KERN_INVALID_ARGUMENT);
+	if (inheritance == VM_INHERIT_DONATE_COPY)
+		inheritance = VM_INHERIT_COPY;
+	start = trunc_page(src_address);
+	end = round_page(src_address + size);
+
+	p = malloc(sizeof(*p) * REMAP_MAX_PIECES, M_TEMP, M_WAITOK | M_ZERO);
+	kr = mach_remap_pieces(src_task, start, end, copy, p, &n);
+	if (kr != KERN_SUCCESS)
+		goto release;
+	for (i = 0; i < n; i++) {
+		if (p[i].bytes && (src_task != own || target_task != own)) {
+			kr = KERN_NOT_SUPPORTED;	/* another task's */
+			goto release;
+		}
+		cur &= p[i].prot;
+		max &= p[i].maxprot;
+	}
+
+	/* where: room found first (ANYWHERE), or FIXED */
+	if ((flags & VM_FLAGS_ANYWHERE) != 0) {
+		addr = 0;
+		rv = vm_map_find(target_task, NULL, 0, &addr, end - start, 0,
+		    mask != 0 && (mask & (mask + 1)) == 0 && mask + 1 > PAGE_SIZE ?
+		    VMFS_ALIGNED_SPACE(flsll(mask)) : VMFS_ANY_SPACE,
+		    VM_PROT_NONE, VM_PROT_NONE, 0);
+		if (rv != KERN_SUCCESS) {
+			kr = KERN_NO_SPACE;
+			goto release;
+		}
+		excl = 0;		/* our placeholder, replaced */
+	} else {
+		addr = trunc_page(*target_address);
+		if (addr == 0 || addr < vm_map_min(target_task) ||
+		    addr + (end - start) > vm_map_max(target_task)) {
+			kr = KERN_INVALID_ADDRESS;
+			goto release;
+		}
+		excl = (flags & VM_FLAGS_OVERWRITE) != 0 ? 0 : MAP_CHECK_EXCL;
+	}
+
+	for (i = 0, a = addr; i < n; a += p[i].len, i++) {
+		cow = p[i].obj != NULL && copy ? MAP_COPY_ON_WRITE : 0;
+		rv = vm_map_fixed(target_task, p[i].obj, p[i].off, a, p[i].len,
+		    p[i].bytes ? VM_PROT_READ | VM_PROT_WRITE : p[i].prot,
+		    p[i].bytes ? VM_PROT_ALL : p[i].maxprot, cow | excl);
+		if (rv != KERN_SUCCESS) {
+			(void)vm_map_remove(target_task, addr,
+			    (flags & VM_FLAGS_ANYWHERE) != 0 ?
+			    addr + (end - start) : a);
+			kr = rv == KERN_NO_SPACE ? KERN_NO_SPACE :
+			    KERN_INVALID_ADDRESS;
+			goto release;
+		}
+		p[i].obj = NULL;	/* the mapping holds the reference */
+		if (p[i].bytes) {
+			/* the calling task's own memory, a page at a time */
+			buf = malloc(PAGE_SIZE, M_TEMP, M_WAITOK);
+			for (vm_size_t o = 0; o < p[i].len; o += PAGE_SIZE) {
+				if (copyin((void *)(p[i].src + o), buf,
+				    PAGE_SIZE) != 0 ||
+				    copyout(buf, (void *)(a + o),
+				    PAGE_SIZE) != 0) {
+					free(buf, M_TEMP);
+					(void)vm_map_remove(target_task, addr,
+					    (flags & VM_FLAGS_ANYWHERE) != 0 ?
+					    addr + (end - start) : a + p[i].len);
+					kr = KERN_INVALID_ADDRESS;
+					goto release;
+				}
+			}
+			free(buf, M_TEMP);
+			(void)vm_map_protect(target_task, a, a + p[i].len,
+			    p[i].prot, p[i].maxprot,
+			    VM_MAP_PROTECT_SET_PROT | VM_MAP_PROTECT_SET_MAXPROT);
+		}
+	}
+	(void)vm_map_inherit(target_task, addr, addr + (end - start),
+	    inheritance);
+	*target_address = addr + ((flags & VM_FLAGS_RETURN_DATA_ADDR) != 0 ?
+	    src_address - start : 0);
+	*cur_protection = cur;
+	*max_protection = max;
+	kr = KERN_SUCCESS;
+release:
+	for (i = 0; i < n; i++)
+		if (p[i].obj != NULL)
+			vm_object_deallocate(p[i].obj);
+	free(p, M_TEMP);
+	return (kr);
+}
+
+/* vm_remap (vm_map.defs, vm_map_server.c): with vm_address_t addresses. */
+int
+vm_remap(vm_map_t target_task, vm_address_t *target_address, vm_size_t size,
+    vm_address_t mask, int flags, vm_map_t src_task, vm_address_t src_address,
+    boolean_t copy, int *cur_protection, int *max_protection,
+    vm_inherit_t inheritance)
+{
+	mach_vm_address_t a = *target_address;
+	int kr;
+
+	kr = mach_vm_remap(target_task, &a, size, mask, flags, src_task,
+	    src_address, copy, cur_protection, max_protection, inheritance);
+	if (kr == KERN_SUCCESS)
+		*target_address = a;
+	return (kr);
 }
 
 int

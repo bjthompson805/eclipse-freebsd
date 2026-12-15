@@ -306,6 +306,107 @@ main(void)
 			mach_vm_deallocate(self, fb, fbsize);
 	}
 
+	/*
+	 * mach_vm_remap, as libobjc's block trampolines use it: two pages
+	 * allocated, a code page remapped copy-on-write over the second
+	 * (FIXED | OVERWRITE); then a byte copy of writable memory, and
+	 * sharing (copy false), touched and untouched.
+	 */
+	{
+		mach_vm_address_t tramp = 0, code, cp = 0, sh = 0, un, unt = 0;
+		vm_prot_t cur = 0, max = 0;
+		vm_address_t v = 0;
+		char *c, *w;
+
+		code = (mach_vm_address_t)(uintptr_t)&expect & ~(mach_vm_address_t)(pg - 1);
+		kr = mach_vm_allocate(self, &tramp, 2 * pg, VM_FLAGS_ANYWHERE);
+		if (kr == KERN_SUCCESS) {
+			mach_vm_address_t t = tramp + pg;
+
+			kr = mach_vm_remap(self, &t, pg, 0,
+			    VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, self, code, TRUE,
+			    &cur, &max, VM_INHERIT_SHARE);
+			expect(kr == KERN_SUCCESS && t == tramp + pg &&
+			    memcmp((void *)t, (void *)code, pg) == 0 &&
+			    (cur & VM_PROT_EXECUTE) != 0 &&
+			    (cur & VM_PROT_WRITE) == 0,
+			    "mach_vm_remap: a code page copied over the second "
+			    "of two (libobjc's trampolines), read-execute");
+			if (kr != KERN_SUCCESS || t != tramp + pg)
+				printf("  kr %#x, at %#llx (asked %#llx), cur %#x "
+				    "max %#x\n", kr, (unsigned long long)t,
+				    (unsigned long long)(tramp + pg), cur, max);
+			mach_vm_deallocate(self, tramp, 2 * pg);
+		}
+
+		/* its own source: earlier cases deallocated src */
+		{
+			mach_vm_address_t mem = 0;
+
+			(void)mach_vm_allocate(self, &mem, pg, VM_FLAGS_ANYWHERE);
+			src = mem;
+		}
+		c = (char *)src;
+		memset(c, 'a', pg);
+		strcpy(c, "before the copy");
+		kr = mach_vm_remap(self, &cp, pg, 0, VM_FLAGS_ANYWHERE, self,
+		    src, TRUE, &cur, &max, VM_INHERIT_COPY);
+		w = (char *)cp;
+		expect(kr == KERN_SUCCESS && cp != 0 &&
+		    strcmp(w, "before the copy") == 0 &&
+		    (cur & VM_PROT_WRITE) != 0,
+		    "a copy of writable memory, anywhere, with its bytes");
+		if (kr != KERN_SUCCESS)
+			printf("  kr %#x\n", kr);
+		if (kr == KERN_SUCCESS) {
+			strcpy(c, "source after");
+			strcpy(w + 64, "copy after");
+			expect(strcmp(w, "before the copy") == 0 &&
+			    c[64] == 'a',
+			    "and later writes stay on their side");
+			mach_vm_deallocate(self, cp, pg);
+		}
+
+		kr = mach_vm_remap(self, &sh, pg, 0, VM_FLAGS_ANYWHERE, self,
+		    src, FALSE, &cur, &max, VM_INHERIT_SHARE);
+		w = (char *)sh;
+		if (kr == KERN_SUCCESS) {
+			strcpy(w + 128, "through the share");
+			strcpy(c + 256, "through the source");
+		}
+		expect(kr == KERN_SUCCESS && sh != 0 &&
+		    strcmp(c + 128, "through the share") == 0 &&
+		    strcmp(w + 256, "through the source") == 0,
+		    "sharing (copy false): writes show both ways");
+		if (kr == KERN_SUCCESS)
+			mach_vm_deallocate(self, sh, pg);
+
+		/* untouched memory: an object made for it to share */
+		kr = mach_vm_allocate(self, &un, 2 * pg, VM_FLAGS_ANYWHERE);
+		if (kr == KERN_SUCCESS)
+			kr = mach_vm_remap(self, &unt, 2 * pg, 0,
+			    VM_FLAGS_ANYWHERE, self, un, FALSE, &cur, &max,
+			    VM_INHERIT_SHARE);
+		if (kr == KERN_SUCCESS)
+			strcpy((char *)unt + pg, "untouched, then shared");
+		expect(kr == KERN_SUCCESS && unt != 0 &&
+		    strcmp((char *)un + pg, "untouched, then shared") == 0,
+		    "sharing memory never touched: the source sees the write");
+		if (kr == KERN_SUCCESS) {
+			mach_vm_deallocate(self, unt, 2 * pg);
+			mach_vm_deallocate(self, un, 2 * pg);
+		}
+
+		/* vm_remap (vm_map.defs), the same with vm_address_t */
+		kr = vm_remap(self, &v, pg, 0, VM_FLAGS_ANYWHERE, self,
+		    (vm_address_t)code, TRUE, &cur, &max, VM_INHERIT_SHARE);
+		expect(kr == KERN_SUCCESS && v != 0 &&
+		    memcmp((void *)v, (void *)code, pg) == 0,
+		    "vm_remap: the same, through vm_map.defs");
+		if (kr == KERN_SUCCESS)
+			vm_deallocate(self, v, pg);
+	}
+
 	printf("memtest: %d/%d passed\n", passed, passed + failed);
 	return (failed != 0);
 }

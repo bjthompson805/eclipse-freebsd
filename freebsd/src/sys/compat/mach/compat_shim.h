@@ -10,6 +10,17 @@
 #ifndef	_MACH_KMOD_COMPAT_SHIM_H_
 #define	_MACH_KMOD_COMPAT_SHIM_H_
 
+/*
+ * MIG's message structs, packed to 4 bytes as xnu's osfmk/mach/mig.h has
+ * them (#define __MigPackStructs 1) and as every Darwin client's stubs
+ * are built: without it the servers here laid out naturally aligned
+ * structs, and a message with a 64-bit field after an odd number of
+ * 32-bit ones differed from the client's (mach_vm_remap's reply: 56 bytes
+ * here, 52 there, MIG_TYPE_ERROR in the client). Here, as this file comes
+ * before every other include.
+ */
+#define	__MigPackStructs	1
+
 #ifdef _KERNEL
 
 /*
