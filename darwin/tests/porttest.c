@@ -271,6 +271,27 @@ blocked_receiver(void *arg)
 }
 
 /*
+ * A thread blocked receiving on a port whose receive right another thread
+ * destroys: xnu wakes it with MACH_RCV_PORT_DIED.  libxpc fails a pending
+ * synchronous call that way (its reply port goes), and a receiver left
+ * waiting hung forever (bluetoothd's SecItemCopyMatching, 2026-12-15).
+ */
+static mach_port_t dying_port;
+static kern_return_t dying_kr;
+
+static void *
+dying_receiver(void *arg)
+{
+	rcv_t r;
+
+	(void)arg;
+	memset(&r, 0, sizeof(r));
+	dying_kr = mach_msg(&r.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0,
+	    sizeof(r), dying_port, 5000, MACH_PORT_NULL);
+	return (NULL);
+}
+
+/*
  * What launchd does with a service's port (xnu-12377): construct it
  * strictly guarded (type in flags), ask for its port-destroyed
  * notification, unguard it and pass the receive right on.  Here it goes to
@@ -475,6 +496,18 @@ main(void)
 	send_value(port, 3);
 	pthread_join(th, NULL);
 	expect(blocked_value == 3, "blocked receiver on B woken by a send");
+
+	/* a thread blocked on a port whose receive right goes */
+	kr = mach_port_allocate(self, MACH_PORT_RIGHT_RECEIVE, &dying_port);
+	expect_kr(kr, KERN_SUCCESS, "allocate a port to destroy");
+	dying_kr = 0;
+	pthread_create(&th, NULL, dying_receiver, NULL);
+	usleep(200 * 1000);
+	mach_port_mod_refs(self, dying_port, MACH_PORT_RIGHT_RECEIVE, -1);
+	pthread_join(th, NULL);
+	printf("  blocked receive on a destroyed port: 0x%x\n", dying_kr);
+	expect(dying_kr == MACH_RCV_PORT_DIED,
+	    "blocked receiver woken by its port's destruction (PORT_DIED)");
 
 	/* extract, move */
 	kr = mach_port_extract_member(self, port, setA);
