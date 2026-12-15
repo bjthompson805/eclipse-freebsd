@@ -85,6 +85,7 @@ enum {
 	DV_BOOTSESSION,		/* kern.bootsessionuuid, from kern.boot_id */
 	DV_WQ_MAX,		/* kern.wq_max_threads, darwin_workq.c's */
 	DV_WQ_MAX_CONSTRAINED,	/* kern.wq_max_constrained_threads */
+	DV_SANDBOX_SENTINEL,	/* security.mac.sandbox.sentinel */
 };
 
 struct darwin_sysctl_ent {
@@ -313,7 +314,29 @@ static const struct darwin_sysctl_ent darwin_sysctls[] = {
 	    DV_CONST, 0, NULL, -1 },
 	{ "security.mac.lockdown_mode_state_public", D_CTL_SECURITY, 0, DS_QUAD,
 	    DV_CONST, 0, NULL, -1 },
+	/*
+	 * Sandbox.kext's sentinel: a per-boot suffix (".sb-" and 8 hex digits
+	 * on a Mac) that libsystem_sandbox's _amkrtemp() puts in temporary
+	 * file names ("%s%s-XXXXXX": path, sentinel); without it _amkrtemp()
+	 * fails (ENOENT), and with it every AtomicTempFile in Security: no
+	 * file keychain (System.keychain, a login keychain) could be made.
+	 */
+	{ "security.mac.sandbox.sentinel", D_CTL_SECURITY, 0, DS_STR,
+	    DV_SANDBOX_SENTINEL, 0, NULL, -1 },
 };
+
+/* security.mac.sandbox.sentinel's value, made when the module loads */
+static char darwin_sandbox_sentinel[16];
+
+static void
+darwin_sandbox_sentinel_init(void *arg __unused)
+{
+
+	snprintf(darwin_sandbox_sentinel, sizeof(darwin_sandbox_sentinel),
+	    ".sb-%08x", arc4random());
+}
+SYSINIT(darwin_sandbox_sentinel, SI_SUB_DRIVERS, SI_ORDER_ANY,
+    darwin_sandbox_sentinel_init, NULL);
 
 #define	D_CAP_BIT_NB	80	/* xnu CAP_BIT_NB */
 
@@ -521,6 +544,10 @@ darwin_sysctl_answer(struct thread *td, const struct darwin_sysctl_ent *e,
 		}
 		if (e->src == DV_BOOTSESSION)
 			return (darwin_sysctl_bootsession(td, oldp, oldlenp));
+		if (e->src == DV_SANDBOX_SENTINEL)
+			return (darwin_sysctl_out(oldp, oldlenp,
+			    darwin_sandbox_sentinel,
+			    strlen(darwin_sandbox_sentinel) + 1));
 		return (darwin_sysctl_out(oldp, oldlenp, e->str,
 		    strlen(e->str) + 1));
 	case DS_OPAQUE:
