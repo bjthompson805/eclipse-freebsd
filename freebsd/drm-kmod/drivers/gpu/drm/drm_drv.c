@@ -216,8 +216,22 @@ static void drm_minor_unregister(struct drm_device *dev, enum drm_minor_type typ
 	struct drm_minor *minor;
 
 	minor = *drm_minor_get_slot(dev, type);
+#ifdef __FreeBSD__
+	/*
+	 * LinuxKPI's device_add never sets bsddev, which is what its
+	 * device_is_registered checks: a registered minor's kdev looks
+	 * unregistered, and this returned at once, leaving the minor in the
+	 * lookup table and its hw.dri sysctls (which point into the driver)
+	 * behind after the driver's module was unloaded; the next hw.dri read
+	 * or open of the node used freed memory. drm_minor_register stores
+	 * the minor in the table last: that is what registered means here.
+	 */
+	if (!minor || xa_load(drm_minor_get_xa(type), minor->index) != minor)
+		return;
+#else
 	if (!minor || !device_is_registered(minor->kdev))
 		return;
+#endif
 
 	/* replace @minor with NULL so lookups will fail from now on */
 	xa_store(drm_minor_get_xa(type), minor->index, NULL, GFP_KERNEL);

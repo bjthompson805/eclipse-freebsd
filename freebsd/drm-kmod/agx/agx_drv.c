@@ -2151,6 +2151,16 @@ agxdrm_exit(void)
 	if (agx_dev != NULL) {
 		sysctl_ctx_free(&agx_dev->sysctl);
 		drm_dev_unregister(&agx_dev->drm);
+		/*
+		 * devm_drm_dev_alloc's action (drm_dev_put) belongs to agx_ldev,
+		 * which no bus detaches: run it, so the DRM device goes with
+		 * the module (its minors and their dri/ aliases and dev.drm
+		 * sysctls, and agx_dev itself, drmm-allocated). Without it they
+		 * outlived the module: a reload got the next minors, and the
+		 * leftovers pointed into the unloaded code.
+		 */
+		lkpi_devres_release_free_list(&agx_ldev);
+		agx_dev = NULL;
 	}
 }
 
