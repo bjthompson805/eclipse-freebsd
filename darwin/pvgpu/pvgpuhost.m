@@ -22,7 +22,10 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <execinfo.h>
 #include <signal.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -49,6 +52,7 @@ extern kern_return_t host_get_io_master(host_t, mach_port_t *);
 #define	OBJ_TEXTURE_RELEASED 0x102
 #define	OBJ_FUNCTION	0x104
 #define	HOST_RES_DELETED 0x1001	/* darwin.ko's: a resource deleted (trap 1) */
+#define	HOST_GUEST_GONE	0x1002	/* darwin.ko's: a guest closed its device */
 
 static mach_port_t host;
 static id<MTLDevice> device;
@@ -64,6 +68,46 @@ on_signal(int sig)
 
 	(void)sig;
 	stop = 1;
+}
+
+/*
+ * The guest mappings removed last (PVResMap), and a fault's report: a
+ * fault in one of them is a use of guest memory after its last holder
+ * let go, which the report names.
+ */
+#define	NGONE	256
+static struct {
+	uint64_t	addr, size;
+} gone_maps[NGONE];
+static volatile unsigned gone_next;
+
+static void
+on_fault(int sig, siginfo_t *si, void *uc)
+{
+	void *frames[48];
+	char line[160];
+	uint64_t a = (uint64_t)(uintptr_t)si->si_addr;
+	int i, n;
+
+	(void)uc;
+	n = snprintf(line, sizeof(line), "pvgpuhost: signal %d at address "
+	    "%#llx\n", sig, (unsigned long long)a);
+	write(2, line, n);
+	for (i = 0; i < NGONE; i++)
+		if (gone_maps[i].size != 0 && a >= gone_maps[i].addr &&
+		    a - gone_maps[i].addr < gone_maps[i].size) {
+			n = snprintf(line, sizeof(line), "pvgpuhost: in a "
+			    "guest mapping let go (%#llx, %llu bytes; %u "
+			    "removed since)\n",
+			    (unsigned long long)gone_maps[i].addr,
+			    (unsigned long long)gone_maps[i].size,
+			    (gone_next - 1 - i) % NGONE);
+			write(2, line, n);
+		}
+	n = backtrace(frames, 48);
+	backtrace_symbols_fd(frames, n, 2);
+	signal(sig, SIG_DFL);
+	raise(sig);
 }
 
 static mach_msg_type_number_t
@@ -125,7 +169,7 @@ guest_bytes(uint32_t sel, uint32_t gid, uint32_t id, uint64_t off,
 		return (nil);
 	if (off <= msize && len <= msize - off)
 		d = [NSData dataWithBytes:(void *)(addr + off) length:len];
-	io_connect_unmap_memory_from_task(host, 0, mach_task_self(), addr);
+	(void)mach_vm_deallocate(mach_task_self(), addr, msize);
 	return (d);
 }
 
@@ -469,15 +513,40 @@ texture_descriptor(const uint8_t *p)
  */
 @interface PVResMap : NSObject
 @property mach_vm_address_t addr;
-@property mach_vm_size_t size;
+@property (nonatomic) mach_vm_size_t size;
 @end
 
+/* guest memory mapped now (any thread lets a mapping go), and in all */
+static volatile unsigned long maps_live, maps_made;
+static volatile uint64_t maps_bytes;
+
 @implementation PVResMap
+- (void)setSize:(mach_vm_size_t)size
+{
+	/* set once, when the mapping is made */
+	_size = size;
+	__sync_fetch_and_add(&maps_live, 1);
+	__sync_fetch_and_add(&maps_made, 1);
+	__sync_fetch_and_add(&maps_bytes, size);
+}
+
 - (void)dealloc
 {
-	if (self.addr != 0)
-		(void)io_connect_unmap_memory_from_task(host, 0,
-		    mach_task_self(), self.addr);
+	/*
+	 * Not io_connect_unmap_memory_from_task: it removes a mapping of
+	 * the connection's memory, which for the host is what it selected
+	 * LAST (something else by now), so it refused, and every mapping
+	 * stayed -- with the memory of resources the guest had deleted.
+	 */
+	if (self.addr != 0) {
+		unsigned i = __sync_fetch_and_add(&gone_next, 1) % NGONE;
+
+		gone_maps[i].addr = self.addr;
+		gone_maps[i].size = _size;
+		(void)mach_vm_deallocate(mach_task_self(), self.addr, _size);
+	}
+	__sync_fetch_and_sub(&maps_live, 1);
+	__sync_fetch_and_sub(&maps_bytes, _size);
 }
 @end
 
@@ -623,6 +692,22 @@ texture_made(uint32_t gid, uint32_t ref, MTLTextureDescriptor *td,
 	id<MTLTexture> tex = nil;
 	id<MTLBuffer> mem = nil;
 
+	/*
+	 * Memory that can't hold the texture isn't its memory: a copy made
+	 * from it read past the mapping (and faulted, once the mappings
+	 * around it were really removed).  Said, and the texture left
+	 * without guest memory.
+	 */
+	if (bytes != NULL && (offset > size ||
+	    bpr * td.height * td.depth > size - offset)) {
+		printf("pvgpuhost: texture %#x (%lux%lu, %llu bytes per row): "
+		    "its memory is %llu bytes at %llu: NOT USED\n", ref,
+		    (unsigned long)td.width, (unsigned long)td.height,
+		    (unsigned long long)bpr, (unsigned long long)size,
+		    (unsigned long long)offset);
+		bytes = NULL;
+		map = nil;
+	}
 	if (bytes != NULL) {
 		td.storageMode = MTLStorageModeShared;
 		/*
@@ -691,7 +776,7 @@ static bool trace;			/* PVGPU_TRACE (set in main) */
 #define	TEX_OP_PREFIX		0x40
 #define	TEX_OP_BPR		0x28
 
-static uint32_t last_rid;
+static uint32_t last_rid, last_gid;
 
 /* what each resource made, by (guest, resource ID): its (guest, ref) */
 static NSMutableDictionary *resobjs;
@@ -723,11 +808,19 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 	if (len < 16 + RES_ARGS)
 		return;
 	rid = *(const uint32_t *)p;
-	prev = last_rid;
+	/* "the resource made before it" is the guest's own */
+	prev = last_gid == gid ? last_rid : 0;
 	last_rid = rid;
+	last_gid = gid;
 	kind = *(const uint32_t *)(in + RES_ARG_DRIVER);
 	ref = *(const uint32_t *)(in + RES_ARG_DRIVER + 4);
 	length = *(const uint64_t *)(in + RES_ARG_DRIVER + 8);
+	if (trace)
+		printf("pvgpuhost: resource %u: type %#x, size %llu, kind %u, "
+		    "ref %#x, length %llu (the one before: %u)\n", rid,
+		    *(const uint32_t *)(p + 4),
+		    (unsigned long long)*(const uint64_t *)(in + 72), kind,
+		    ref, (unsigned long long)length, prev);
 	switch (kind) {
 	case RES_BUFFER:
 		if ((map = res_mapping(gid, rid)) == nil ||
@@ -767,9 +860,15 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 		mem = NULL;
 		map = nil;
 		/* private storage: no guest copy to follow */
+		/*
+		 * (kind 4: its own resource's memory when it has any --
+		 * type 0x80, seen with 98304 bytes for a 441x53 texture
+		 * while the one before had 32768 -- else the one before's)
+		 */
 		if (td.storageMode != MTLStorageModePrivate &&
-		    (map = res_mapping(gid, kind == RES_TEXTURE ? rid :
-		    prev)) != nil) {
+		    ((map = res_mapping(gid, rid)) != nil ||
+		    (kind == RES_TEXTURE_PREV && prev != 0 &&
+		    (map = res_mapping(gid, prev)) != nil))) {
 			mem = (uint8_t *)(uintptr_t)map.addr;
 			size = map.size;
 		}
@@ -807,6 +906,9 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 	    sout[5] + sout[3] * td.height > msize) {
 		fprintf(stderr, "pvgpuhost: texture %#x: surface %u plane %u "
 		    "not mapped\n", ref, sid, plane);
+		if (addr != 0)
+			(void)mach_vm_deallocate(mach_task_self(), addr,
+			    msize);
 		ntexfail++;
 		return;
 	}
@@ -852,6 +954,36 @@ resource_deleted(uint32_t gid, const uint8_t *p, uint32_t len)
 			[textures removeObjectForKey:ok];
 	}
 	nresdeleted++;
+}
+
+/*
+ * 0x1002 (darwin.ko's): guest gid closed its device (its process exited,
+ * or let the device go).  It deletes nothing on the way out, so all it
+ * made goes here: mappings of its memory, textures, buffers, pipelines,
+ * functions, samplers.  Without this a host kept every exited client's
+ * memory mapped, and so alive, for as long as it ran.
+ */
+static unsigned nguestsgone;
+
+static void
+guest_gone(uint32_t gid)
+{
+	NSNumber *g = @(gid);
+
+	for (NSMutableDictionary *d in @[resmaps, resobjs, buffers, textures,
+	    samplers, pipelines, cpipelines, functions]) {
+		NSMutableArray *keys = [NSMutableArray array];
+
+		for (NSArray *k in d)
+			if ([k[0] isEqual:g])
+				[keys addObject:k];
+		[d removeObjectsForKeys:keys];
+	}
+	nguestsgone++;
+	if (trace)
+		printf("pvgpuhost: guest %u gone; %lu mappings (%llu MB) "
+		    "held now\n", gid, maps_live,
+		    (unsigned long long)(maps_bytes >> 20));
 }
 
 /*
@@ -1730,7 +1862,11 @@ replay(uint32_t gid, uint32_t kcid, uint64_t seq)
 		}
 		off += csize;
 	}
-	io_connect_unmap_memory_from_task(host, 0, mach_task_self(), addr);
+	/*
+	 * (not io_connect_unmap_memory_from_task: the chunks' resources
+	 * were selected since, see PVResMap)
+	 */
+	(void)mach_vm_deallocate(mach_task_self(), addr, msize);
 	end_encoder();
 	{
 		NSSet *written = rwritten;
@@ -1849,6 +1985,8 @@ handle_message(const uint8_t *rec, bool early)
 		resource_made(gid, rec + HOST_HEADER, plen);
 	else if (kind == MSG_METHOD && a == HOST_RES_DELETED)
 		resource_deleted(gid, rec + HOST_HEADER, plen);
+	else if (kind == MSG_METHOD && a == HOST_GUEST_GONE)
+		guest_gone(gid);
 	else if (kind == MSG_METHOD && a == OBJ_TEXTURE_RELEASED &&
 	    plen >= 4) {
 		/* 0x102: a texture (0x100's) let go; the GPU keeps its own */
@@ -1954,6 +2092,15 @@ main(int argc, char **argv)
 	@autoreleasepool {
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
+	{
+		struct sigaction sa;
+
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_sigaction = on_fault;
+		sa.sa_flags = SA_SIGINFO;
+		sigaction(SIGSEGV, &sa, NULL);
+		sigaction(SIGBUS, &sa, NULL);
+	}
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	end = argc > 1 ? time(NULL) + atoi(argv[1]) : 0;
 	device = MTLCreateSystemDefaultDevice();
@@ -1988,6 +2135,18 @@ main(int argc, char **argv)
 	    device.name.UTF8String);
 	while (!stop && (end == 0 || time(NULL) < end)) {
 		@autoreleasepool {
+		static time_t said;
+
+		/* PVGPU_TRACE: what is held, every 10 s */
+		if (trace && time(NULL) >= said + 10) {
+			said = time(NULL);
+			printf("pvgpuhost: held: %lu mappings, %llu MB (%lu "
+			    "made); %lu textures, %lu buffers, %u submissions, "
+			    "%u pending\n", maps_live,
+			    (unsigned long long)(maps_bytes >> 20), maps_made,
+			    (unsigned long)textures.count,
+			    (unsigned long)buffers.count, nsubmits, rpending);
+		}
 		/* what look_ahead took first, in order */
 		if (ahead.count != 0) {
 			id m = ahead[0];
@@ -2022,9 +2181,13 @@ main(int argc, char **argv)
 	    ndispatches,
 	    ntexcopied, nbufcopied);
 	printf("pvgpuhost: let go: %u resources, %u textures; held now: %lu "
-	    "resource mappings, %lu textures, %lu buffers\n", nresdeleted,
+	    "resource mappings, %lu textures, %lu buffers; %u guests gone; "
+	    "guest memory mapped: %lu mappings, %llu MB (%lu made)\n",
+	    nresdeleted,
 	    ntexreleased, (unsigned long)resmaps.count,
-	    (unsigned long)textures.count, (unsigned long)buffers.count);
+	    (unsigned long)textures.count, (unsigned long)buffers.count,
+	    nguestsgone, maps_live, (unsigned long long)(maps_bytes >> 20),
+	    maps_made);
 	if (nreplayed + nreplayfail != 0)
 		printf("pvgpuhost: per submission (%s): encode %.3f ms, until "
 		    "done %.3f ms (max %.3f)\n", force_copy ? "PVGPU_COPY" :

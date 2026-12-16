@@ -816,6 +816,8 @@ struct pvgpu_submission {
 #define	PVGPU_HOST_RES_DELETED	0x1001
 #define	PVGPU_MSG_IS_RES_DELETED(s) ((s)->kind == PVGPU_MSG_METHOD && \
 				    (s)->queue == PVGPU_HOST_RES_DELETED)
+/* a pseudo-selector: the guest closed its device (no payload, no answer) */
+#define	PVGPU_HOST_GUEST_GONE	0x1002
 #define	PVGPU_HOST_HEADER	32
 #define	PVGPU_HOST_PAYLOAD_MAX	(4096 - PVGPU_HOST_HEADER)
 TAILQ_HEAD(pvgpu_submissions, pvgpu_submission);
@@ -1108,6 +1110,25 @@ darwin_pvgpu_accel_close(void *priv)
 			TAILQ_REMOVE(&pvgpu_inflight, s, link);
 			TAILQ_INSERT_TAIL(&gone, s, link);
 		}
+	/*
+	 * The host is told, after anything of this guest's it has already
+	 * taken: it holds mappings of the guest's resources and surfaces,
+	 * and the objects made on them, which nothing else would ever
+	 * release (a client that exits deletes nothing; its memory stayed
+	 * with the host until the host went).
+	 */
+	if (pvgpu_host_attached) {
+		s = malloc(sizeof(*s), M_TEMP, M_NOWAIT | M_ZERO);
+		if (s != NULL) {
+			s->kind = PVGPU_MSG_METHOD;
+			s->queue = PVGPU_HOST_GUEST_GONE;
+			s->gid = ac->gid;
+			s->pid = ac->pid;
+			s->seq = ++pvgpu_host_seq;
+			TAILQ_INSERT_TAIL(&pvgpu_pending, s, link);
+			wakeup(&pvgpu_pending);
+		}
+	}
 	mtx_unlock(&pvgpu_host_mtx);
 	while ((s = TAILQ_FIRST(&gone)) != NULL) {
 		TAILQ_REMOVE(&gone, s, link);
