@@ -247,8 +247,10 @@ bool
 agx_metal_blit_mipmaps(struct agx_metal_blit *b, const struct ail_layout *l, uint64_t base,
                        const char **why)
 {
-   if (l->format != PIPE_FORMAT_R8G8B8A8_UNORM && l->format != PIPE_FORMAT_B8G8R8A8_UNORM)
-      REFUSE("mipmaps of a format other than RGBA8Unorm and BGRA8Unorm are not handled yet");
+   const bool wide = l->format == PIPE_FORMAT_R16G16B16A16_UNORM;
+   if (!wide && l->format != PIPE_FORMAT_R8G8B8A8_UNORM &&
+       l->format != PIPE_FORMAT_B8G8R8A8_UNORM)
+      REFUSE("mipmaps of a format other than RGBA8Unorm, BGRA8Unorm and RGBA16Unorm are not handled yet");
    if (l->tiling != AIL_TILING_GPU || l->compressed || l->sample_count_sa != 1)
       REFUSE("mipmaps of an image that is not GPU-tiled, uncompressed, one sample");
    for (unsigned layer = 0; layer < l->depth_px; layer++) {
@@ -261,6 +263,26 @@ agx_metal_blit_mipmaps(struct agx_metal_blit *b, const struct ail_layout *l, uin
             REFUSE("the image's tiles");
          const uint64_t dst = base + ail_get_layer_level_B(l, layer, level);
          const uint64_t src = base + ail_get_layer_level_B(l, layer, level - 1);
+         /* RGBA16Unorm (the Language Chooser's wallpaper texture, 3840x2160
+          * with 12 levels, sampled from the small ones): one kernel for
+          * every halving, by the per-axis entries of the odd 8-bit one */
+         if (wide) {
+            void *cpu;
+            const uint64_t axis = b->alloc->alloc(b->alloc->ctx, AGX_METAL_MEM_DATA,
+                                                  (w + h) * sizeof(uint32_t), 4, &cpu);
+            if (!axis || !mip_axis(sw, w, cpu) || !mip_axis(sh, h, (uint32_t *)cpu + w))
+               REFUSE("out of memory, or a level that is not a halving");
+            const struct libagx_mipmap_unorm16x4_args args = {
+               .dest = dst, .src = src, .axis = axis,
+               .dest_width_px = w, .dest_height_px = h,
+               .dest_tiles_per_row = dtpr, .src_tiles_per_row = stpr,
+               .dest_tile_width_log2 = dwl, .dest_tile_height_log2 = dhl,
+               .src_tile_width_log2 = swl, .src_tile_height_log2 = shl,
+            };
+            if (!launch(b, LIBAGX_MIPMAP_UNORM16X4, w, h, &args, sizeof(args), why))
+               return false;
+            continue;
+         }
          /* hk_g17p_compute_blit (hk_cmd_meta.c:2662-2752) */
          if (sw == 2 * w + 1 || sh == 2 * h + 1) {
             void *cpu;

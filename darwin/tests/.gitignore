@@ -78,6 +78,7 @@ seventtest
 psetrace
 pvfreetest
 halftest
+miptest
 iokitXtraceMig.c
 *.core
 *.o

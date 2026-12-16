@@ -247,6 +247,71 @@ libagx_mipmap_unorm8x4_odd(global uint8_t *dest, global uint8_t *src,
 }
 
 /*
+ * A full-level downsample of a four-channel UNORM16 image, any halving (2n
+ * or 2n + 1 to n, and an axis already at 1): the CPU's per-axis entries as
+ * for libagx_mipmap_unorm8x4_odd -- the lower source texel and a Q8 weight,
+ * which for an exact halving is the midpoint of two texels.  Each channel
+ * is two bytes, read and written as bytes (little-endian), so no load or
+ * store here is of a kind the 8-bit kernels don't already use; the
+ * weighted sum of 16-bit values with weights adding to 65536 fits 32 bits
+ * exactly, and is rounded half up.
+ */
+KERNEL(32)
+libagx_mipmap_unorm16x4(global uint8_t *dest, global uint8_t *src,
+                        global uint *axis,
+                        uint dest_width_px, uint dest_height_px,
+                        uint dest_tiles_per_row, uint src_tiles_per_row,
+                        uint dest_tile_width_log2,
+                        uint dest_tile_height_log2,
+                        uint src_tile_width_log2,
+                        uint src_tile_height_log2)
+{
+   uint x = cl_global_id.x;
+   uint y = cl_global_id.y;
+   if (x >= dest_width_px || y >= dest_height_px)
+      return;
+
+   uint x_entry = axis[x];
+   uint y_entry = axis[dest_width_px + y];
+   uint src_x0 = x_entry & 0xffffu;
+   uint src_y0 = y_entry & 0xffffu;
+   uint wx = (x_entry >> 16) & 0xffu;
+   uint wy = (y_entry >> 16) & 0xffu;
+   uint src_x1 = src_x0 + (wx != 0u);
+   uint src_y1 = src_y0 + (wy != 0u);
+
+   uint dest_offset = libagx_copy_image_offset_pow2(
+      x, y, 0, dest_tiles_per_row, dest_tile_width_log2,
+      dest_tile_height_log2, 8, 1);
+   uint src00 = libagx_copy_image_offset_pow2(
+      src_x0, src_y0, 0, src_tiles_per_row, src_tile_width_log2,
+      src_tile_height_log2, 8, 1);
+   uint src10 = libagx_copy_image_offset_pow2(
+      src_x1, src_y0, 0, src_tiles_per_row, src_tile_width_log2,
+      src_tile_height_log2, 8, 1);
+   uint src01 = libagx_copy_image_offset_pow2(
+      src_x0, src_y1, 0, src_tiles_per_row, src_tile_width_log2,
+      src_tile_height_log2, 8, 1);
+   uint src11 = libagx_copy_image_offset_pow2(
+      src_x1, src_y1, 0, src_tiles_per_row, src_tile_width_log2,
+      src_tile_height_log2, 8, 1);
+   uint ix = 256u - wx;
+   uint iy = 256u - wy;
+
+   for (uint channel = 0; channel < 8; channel += 2) {
+      uint a = src[src00 + channel] | ((uint)src[src00 + channel + 1] << 8);
+      uint b = src[src10 + channel] | ((uint)src[src10 + channel + 1] << 8);
+      uint c = src[src01 + channel] | ((uint)src[src01 + channel + 1] << 8);
+      uint d = src[src11 + channel] | ((uint)src[src11 + channel + 1] << 8);
+      uint value = a * ix * iy + b * wx * iy + c * ix * wy + d * wx * wy;
+      uint out = (value + 32768u) >> 16;
+
+      dest[dest_offset + channel] = (uint8_t)(out & 0xffu);
+      dest[dest_offset + channel + 1] = (uint8_t)(out >> 8);
+   }
+}
+
+/*
  * Resolve an unorm8x4 multisample surface into a single-sample surface.
  * AIL tiles one logical pixel as a block containing every sample. Averaging
  * bytes is format-order agnostic for the four 8-bit UNORM channel formats
