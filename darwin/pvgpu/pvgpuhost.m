@@ -1362,6 +1362,16 @@ function_variant(uint32_t gid, const uint8_t *p, uint32_t len)
 
 		printf("pvgpuhost: function %#x: %s %s\n", ref,
 		    f != nil ? "made" : "NOT made", name.UTF8String);
+		/* PVGPU_DUMP: the library as the guest sent it (NAME.metallib;
+		 * CoreAnimation builds its shaders as it goes, they are in
+		 * no file), for air2nir --ll */
+		if (getenv("PVGPU_DUMP") != NULL) {
+			char path[512];
+
+			snprintf(path, sizeof(path), "%s/%s.metallib",
+			    getenv("PVGPU_DUMP"), name.UTF8String);
+			[code writeToFile:@(path) atomically:NO];
+		}
 		if (f != nil) {
 			functions[@[@(gid), @(ref)]] = f;
 			nfuncs++;
@@ -1417,6 +1427,18 @@ static uint32_t rgid;
 static id<MTLCommandBuffer> rcb;
 static id<MTLRenderCommandEncoder> renc;
 static bool rpipeline;
+/*
+ * PVGPU_FIRST=N: only the first N draws of each render pass are made (to
+ * see what the draws of a pass leave, one by one).
+ */
+static unsigned first_draws, rpass_draws;
+
+static bool
+draw_ok(void)
+{
+
+	return (first_draws == 0 || rpass_draws++ < first_draws);
+}
 static id<MTLComputeCommandEncoder> cenc;	/* or a compute encoder */
 static id<MTLComputePipelineState> cpipeline;
 static NSMutableSet *ruploaded, *rwritten;
@@ -1481,6 +1503,7 @@ render_pass(const uint8_t *p, uint32_t len)
 	unsigned i;
 
 	end_encoder();
+	rpass_draws = 0;
 	if (len < 0x248)
 		return;
 	rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -1941,7 +1964,7 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 			    alpha:((const float *)p)[3]];
 		break;
 	case PG_DRAW_INST:
-		if (rpipeline && len >= 8) {
+		if (rpipeline && draw_ok() && len >=8) {
 			const uint16_t *h = (const uint16_t *)p;
 
 			[renc drawPrimitives:h[3] vertexStart:h[0]
@@ -1950,7 +1973,7 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 		}
 		break;
 	case PG_DRAW_INST_WIDE:
-		if (rpipeline && len >= 26) {
+		if (rpipeline && draw_ok() && len >=26) {
 			const uint64_t *w = (const uint64_t *)p;
 
 			[renc drawPrimitives:*(const uint16_t *)(p + 24)
@@ -1960,7 +1983,7 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 		}
 		break;
 	case PG_DRAW:
-		if (rpipeline && len >= 8) {
+		if (rpipeline && draw_ok() && len >=8) {
 			[renc drawPrimitives:*(const uint32_t *)p
 			    vertexStart:*(const uint16_t *)(p + 4)
 			    vertexCount:*(const uint16_t *)(p + 6)];
@@ -1968,7 +1991,7 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 		}
 		break;
 	case PG_DRAW_WIDE:
-		if (rpipeline && len >= 20) {
+		if (rpipeline && draw_ok() && len >=20) {
 			[renc drawPrimitives:*(const uint32_t *)p
 			    vertexStart:*(const uint64_t *)(p + 4)
 			    vertexCount:*(const uint64_t *)(p + 12)];
@@ -1976,14 +1999,14 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 		}
 		break;
 	case PG_DRAW_IDX:
-		if (rpipeline && len >= 12)
+		if (rpipeline && draw_ok() && len >=12)
 			draw_indexed(*(const uint16_t *)p,
 			    *(const uint16_t *)(p + 2), *(const uint32_t *)(p + 4),
 			    *(const uint16_t *)(p + 8),
 			    *(const uint16_t *)(p + 10));
 		break;
 	case PG_DRAW_IDX_WIDE:
-		if (rpipeline && len >= 24)
+		if (rpipeline && draw_ok() && len >=24)
 			draw_indexed(*(const uint16_t *)p,
 			    *(const uint16_t *)(p + 2), *(const uint32_t *)(p + 4),
 			    *(const uint64_t *)(p + 8),
@@ -2509,6 +2532,8 @@ main(int argc, char **argv)
 	ahead = [NSMutableArray array];
 	pipelines = [NSMutableDictionary dictionary];
 	skip_draws = getenv("PVGPU_SKIP");
+	first_draws = getenv("PVGPU_FIRST") != NULL ?
+	    (unsigned)atoi(getenv("PVGPU_FIRST")) : 0;
 	cpipelines = [NSMutableDictionary dictionary];
 	textures = [NSMutableDictionary dictionary];
 	resmaps = [NSMutableDictionary dictionary];

@@ -231,6 +231,108 @@ main(void)
 	}
 
 	/*
+	 * Draws into the linear texture are painted in order, as
+	 * WindowServer composes a frame into a surface: the surface is
+	 * LOADED, a second color attachment is memoryless and unwritten
+	 * (RGBA16Float, write mask 0), and in one pass an opaque quad fills
+	 * the target, a second pipeline's opaque quad covers it, a third
+	 * draw covers the left half.
+	 */
+	if (tex != nil) {
+		NSError *err = nil;
+		id<MTLLibrary> lib = [dev newLibraryWithSource:
+		    @"#include <metal_stdlib>\nusing namespace metal;\n"
+		    "struct V { float4 p [[position]]; half4 c; };\n"
+		    "vertex V vs(uint vid [[vertex_id]], constant float4 *q "
+		    "[[buffer(0)]]) {\n"
+		    "  V v; float2 a = float2(vid & 1, vid >> 1);\n"
+		    "  v.p = float4(mix(q[0].xy, q[0].zw, a), 0.0, 1.0);\n"
+		    "  v.c = half4(q[1]); return v;\n"
+		    "}\n"
+		    "fragment half4 fs(V v [[stage_in]]) { return v.c; }\n"
+		    "fragment half4 fs2(V v [[stage_in]]) { return v.c.xyzw; }\n"
+		    options:nil error:&err];
+		MTLRenderPipelineDescriptor *pd =
+		    [MTLRenderPipelineDescriptor new];
+		MTLTextureDescriptor *md = [MTLTextureDescriptor
+		    texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+		    width:W height:H mipmapped:NO];
+		id<MTLRenderPipelineState> p1, p2;
+		id<MTLTexture> mt;
+		static const float quads[3][8] = {
+			{ -1, -1, 1, 1, 1, 1, 1, 1 },	/* white, all of it */
+			{ -1, -1, 1, 1, 0, 1, 0, 1 },	/* green over it */
+			{ -1, -1, 0, 1, 0, 0, 1, 1 },	/* blue, the left */
+		};
+		unsigned left = 0, right = 0;
+
+		md.usage = MTLTextureUsageRenderTarget;
+		/* (private: what pvgpuhost gives a guest's memoryless one) */
+		md.storageMode = MTLStorageModePrivate;
+		mt = [dev newTextureWithDescriptor:md];
+		pd.vertexFunction = [lib newFunctionWithName:@"vs"];
+		pd.fragmentFunction = [lib newFunctionWithName:@"fs"];
+		pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+		pd.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
+		pd.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
+		p1 = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+		pd.fragmentFunction = [lib newFunctionWithName:@"fs2"];
+		p2 = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+		expect(mt != nil && p1 != nil && p2 != nil, "two pipelines "
+		    "and a memoryless second attachment");
+		if (mt != nil && p1 != nil && p2 != nil) {
+			for (i = 0; i < SIZE / 4; i++)
+				px[i] = 0xff101010;
+			run(q, ^(id<MTLCommandBuffer> cb) {
+				MTLRenderPassDescriptor *rp =
+				    [MTLRenderPassDescriptor
+				    renderPassDescriptor];
+				id<MTLRenderCommandEncoder> e;
+				unsigned k;
+
+				rp.colorAttachments[0].texture = tex;
+				rp.colorAttachments[0].loadAction =
+				    MTLLoadActionLoad;
+				rp.colorAttachments[0].storeAction =
+				    MTLStoreActionStore;
+				rp.colorAttachments[1].texture = mt;
+				rp.colorAttachments[1].loadAction =
+				    MTLLoadActionDontCare;
+				rp.colorAttachments[1].storeAction =
+				    MTLStoreActionDontCare;
+				e = [cb renderCommandEncoderWithDescriptor:rp];
+				for (k = 0; k < 3; k++) {
+					id<MTLBuffer> b = [dev
+					    newBufferWithBytes:quads[k]
+					    length:sizeof(quads[k]) options:
+					    MTLResourceStorageModeShared];
+
+					[e setRenderPipelineState:k == 1 ? p2 :
+					    p1];
+					[e setVertexBuffer:b offset:0 atIndex:0];
+					[e drawPrimitives:
+					    MTLPrimitiveTypeTriangleStrip
+					    vertexStart:0 vertexCount:4];
+				}
+				[e endEncoding];
+			});
+			for (i = 0; i < SIZE / 4; i++) {
+				if (i % W < W / 2)
+					left += px[i] == 0xff0000ff;
+				else
+					right += px[i] == 0xff00ff00;
+			}
+			expect(left == SIZE / 8 && right == SIZE / 8, "three "
+			    "draws in a pass into the loaded surface: each "
+			    "pixel shows the last over it");
+			if (left != SIZE / 8 || right != SIZE / 8)
+				printf("  left blue %u of %u, right green %u of "
+				    "%u; px[4] %#x px[%u] %#x\n", left, SIZE / 8,
+				    right, SIZE / 8, px[4], W - 4, px[W - 4]);
+		}
+	}
+
+	/*
 	 * A linear R32Uint texture on it that a kernel writes (shader write:
 	 * its PBE descriptor; the Language Chooser's background pass writes
 	 * R32Uint and RGBA32Uint views of IOSurfaces): the texels land in
