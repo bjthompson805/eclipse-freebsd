@@ -16,8 +16,9 @@
  * Here selector 43 goes to apple_sep's apple_sep_sks_op, which sends only
  * "oskgp" (a system key's public half: mobileactivationd's verify_oic
  * reads the OIK, system key 6 generation 2) and refuses every other
- * operation before it reaches the enclave. Every other selector answers
- * kIOReturnUnsupported, logged once each.
+ * operation before it reaches the enclave. Selector 84
+ * (aks_fv_sidp_status) answers kIOReturnUnsupportedMode. Every other
+ * selector answers kIOReturnUnsupported, logged once each.
  */
 
 #include <sys/param.h>
@@ -47,9 +48,11 @@
 #define	kIOReturnNotReady	((int)0xe00002d8)
 #define	kIOReturnNoSpace	((int)0xe00002db)
 #define	kIOReturnNotPermitted	((int)0xe00002e2)
+#define	kIOReturnUnsupportedMode ((int)0xe00002e6)
 
 #define	AKS_SEL_PROBE		0
 #define	AKS_SEL_REF_KEY_OP	43
+#define	AKS_SEL_FV_SIDP_STATUS	84
 
 static darwin_seen_t darwin_aks_seen;
 static u_int darwin_aks_logged;
@@ -171,6 +174,18 @@ darwin_aks_method(void *priv __unused, struct iokit_call *c)
 		return (kIOReturnSuccess);
 	case AKS_SEL_REF_KEY_OP:
 		return (darwin_aks_ref_key_op(c));
+	case AKS_SEL_FV_SIDP_STATUS:
+		/*
+		 * aks_fv_sidp_status (4 scalars in): Setup Assistant asks
+		 * it at start (-[MacBuddyAppDelegate init], "SIPD check")
+		 * and puts up its security repair alert for any error but
+		 * this one, which it takes as "nothing to check here".
+		 * No state is made up for it (my choice).
+		 */
+		c->scalar_out_cnt = 0;
+		c->struct_out_size = 0;
+		c->ool_out_size = 0;
+		return (kIOReturnUnsupportedMode);
 	}
 	if (darwin_first_seen(darwin_aks_seen, sel))
 		darwin_log("darwin: AppleKeyStore: pid %d (%s) selector %u "
