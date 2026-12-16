@@ -503,6 +503,65 @@ texture_descriptor(const uint8_t *p)
 }
 
 /*
+ * The second texture descriptor (-[PGSerializer
+ * serializeTextureDescriptor2:textureDescriptor:]), which the driver sends
+ * when the host has supportsTextureDescriptor2 (darwin.ko says so): 39
+ * bytes, packed: {u8 type (low 4 bits) and flags, u16 pixel format, u32
+ * usage, u32 width, height, depth, u16 levels, samples, array length, u16
+ * storage and options, u64, u32 swizzle}.  Its operations have their own
+ * types: a texture 0x34 (0x34 bytes; the first descriptor's is 1, 0x2c),
+ * one on an IOSurface 0x39 (0x38; 0xc or 0x2f, 0x30), one on a buffer
+ * 0x37 (0x48; 9, 0x40), one in a heap 0x38 (0x44; 0x15, 0x3c).  The usage
+ * bits past the first eight are Metal's private ones; the host's texture
+ * gets the public ones.
+ */
+#define	TEXDESC2	39
+#define	OP_TEXTURE	1
+#define	OP_TEXTURE2	0x34
+#define	OP_TEXTURE2_SIZE 0x34
+
+static MTLTextureDescriptor *
+texture_descriptor2(const uint8_t *p)
+{
+	MTLTextureDescriptor *td = [MTLTextureDescriptor new];
+	uint16_t v16;
+	uint32_t v32;
+
+	td.textureType = p[0] & 0xf;
+	memcpy(&v16, p + 1, 2);
+	td.pixelFormat = v16;
+	memcpy(&v32, p + 3, 4);
+	td.usage = v32 & 0xff;
+	memcpy(&v32, p + 7, 4);
+	td.width = v32;
+	memcpy(&v32, p + 11, 4);
+	td.height = v32;
+	memcpy(&v32, p + 15, 4);
+	td.depth = v32;
+	memcpy(&v16, p + 19, 2);
+	td.mipmapLevelCount = v16;
+	memcpy(&v16, p + 21, 2);
+	td.sampleCount = v16;
+	memcpy(&v16, p + 23, 2);
+	td.arrayLength = v16;
+	memcpy(&v16, p + 25, 2);
+	td.storageMode = (v16 >> 4) & 0xf;
+	/* red, green, blue, alpha: 2, 3, 4, 5 is each channel its own */
+	memcpy(&v32, p + 35, 4);
+	if (v32 != 0x05040302 && v32 != 0) {
+		static bool said;
+
+		td.swizzle = MTLTextureSwizzleChannelsMake(p[35], p[36], p[37],
+		    p[38]);
+		if (!said)
+			printf("pvgpuhost: a swizzled texture (%u %u %u %u)\n",
+			    p[35], p[36], p[37], p[38]);
+		said = true;
+	}
+	return (td);
+}
+
+/*
  * Our mapping of guest memory (a resource or an IOSurface, host methods 3
  * and 4, then IOConnectMapMemory), unmapped when the last of its users
  * lets it go: the resource table until the guest deletes the resource,
@@ -773,6 +832,7 @@ static bool trace;			/* PVGPU_TRACE (set in main) */
 #define	RES_TEXTURE_PREV	4
 #define	RES_SURFACE_TEXTURE	6
 #define	OP_IOSURFACE_TEXTURE	0xc
+#define	OP_IOSURFACE_TEXTURE2	0x39	/* with the second descriptor */
 #define	TEX_OP_PREFIX		0x40
 #define	TEX_OP_BPR		0x28
 
@@ -855,8 +915,46 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 	case RES_TEXTURE_PREV:
 		if (len < 16 + RES_ARGS + TEX_OP_PREFIX + 8 + 32)
 			return;
-		ref = *(const uint32_t *)(op + TEX_OP_PREFIX + 4);
-		td = texture_descriptor(op + TEX_OP_PREFIX + 8);
+		/*
+		 * The prefix is 0x40 bytes for a texture of one level and
+		 * longer for more (a 128x128 one with all its levels: 0x90
+		 * more), so the texture operation is found by what it is:
+		 * {u32 size (0x2c: the first descriptor, 0x34: the
+		 * second), u32 the ref, the descriptor}.  Read at 0x40
+		 * regardless, such a texture came out as garbage, was not
+		 * made, and every pass drawing into it was dropped
+		 * (CoreAnimation's surface textures: the screen stayed
+		 * black).
+		 */
+		{
+			uint32_t o, oplen = len - 16 - RES_ARGS, sz;
+
+			td = nil;
+			for (o = TEX_OP_PREFIX; o + 8 + 32 <= oplen; o += 4) {
+				sz = *(const uint32_t *)(op + o);
+				if (*(const uint32_t *)(op + o + 4) != ref ||
+				    (sz != 0x2c && sz != OP_TEXTURE2_SIZE))
+					continue;
+				if (sz == OP_TEXTURE2_SIZE) {
+					if (o + 8 + TEXDESC2 > oplen)
+						break;
+					td = texture_descriptor2(op + o + 8);
+				} else
+					td = texture_descriptor(op + o + 8);
+				break;
+			}
+			if (td == nil) {
+				printf("pvgpuhost: texture %#x: no texture "
+				    "operation in its resource's %u bytes\n",
+				    ref, oplen);
+				if (trace)
+					hexdump("resource operation", ref, op,
+					    oplen);
+				return;
+			}
+			if (trace && o != TEX_OP_PREFIX)
+				hexdump("texture prefix", ref, op, o);
+		}
 		mem = NULL;
 		map = nil;
 		/* private storage: no guest copy to follow */
@@ -885,8 +983,10 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 		return;
 	}
 	if (*(const uint32_t *)(p + 4) != RES_IOSURFACE ||
-	    *(const uint32_t *)op != OP_IOSURFACE_TEXTURE ||
-	    len < 16 + RES_ARGS + 0x30)
+	    (*(const uint32_t *)op != OP_IOSURFACE_TEXTURE &&
+	    *(const uint32_t *)op != OP_IOSURFACE_TEXTURE2) ||
+	    len < 16 + RES_ARGS + (*(const uint32_t *)op ==
+	    OP_IOSURFACE_TEXTURE2 ? 0x38 : 0x30))
 		return;
 	ref = *(const uint32_t *)(op + 8);
 	/*
@@ -896,7 +996,8 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 	 */
 	sid = *(const uint32_t *)(in + RES_ARG_SURFACE);
 	plane = *(const uint32_t *)(in + RES_ARG_SURFACE + 4);
-	td = texture_descriptor(op + 12);
+	td = *(const uint32_t *)op == OP_IOSURFACE_TEXTURE2 ?
+	    texture_descriptor2(op + 12) : texture_descriptor(op + 12);
 	sin[0] = sid;
 	sin[1] = plane;
 	sout[5] = 0;
@@ -993,13 +1094,17 @@ guest_gone(uint32_t gid)
 static void
 texture_object(uint32_t gid, const uint8_t *p, uint32_t len)
 {
-	uint32_t ref;
+	uint32_t ref, type;
 
-	if (len < 16 + 32 || *(const uint32_t *)(p + 4) != 1)
+	if (len < 16 + 32)
+		return;
+	type = *(const uint32_t *)(p + 4);
+	if (type != OP_TEXTURE && (type != OP_TEXTURE2 || len < 16 + TEXDESC2))
 		return;
 	ref = *(const uint32_t *)p;
-	(void)texture_made(gid, ref, texture_descriptor(p + 16), NULL, 0, 0, 0,
-	    0, nil);
+	(void)texture_made(gid, ref, type == OP_TEXTURE2 ?
+	    texture_descriptor2(p + 16) : texture_descriptor(p + 16), NULL, 0,
+	    0, 0, 0, nil);
 }
 
 /*

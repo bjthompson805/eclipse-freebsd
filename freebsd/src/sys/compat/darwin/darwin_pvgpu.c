@@ -558,6 +558,8 @@ static const struct {
 #define	PVGPU_UC_DEVICE_INFO	265
 #define	PVGPU_DEVINFO_SIZE	236
 #define	PVGPU_FEATURES_SIZE	56
+#define	PVGPU_FEAT_TEXDESC2	0x32	/* supportsTextureDescriptor2 */
+#define	PVGPU_FEAT_SWIZZLE	0x1e	/* supportsSwizzledTextures */
 #define	PVGPU_DEVINFO_SHADER_MAJOR 0xe4
 #define	PVGPU_DEVINFO_SHADER_MINOR 0xe8
 
@@ -1858,6 +1860,25 @@ darwin_pvgpu_accel_method(void *priv, struct iokit_call *c)
 		*(uint32_t *)(out + PVGPU_DEVINFO_SHADER_MAJOR) = 3;
 		*(uint32_t *)(out + PVGPU_DEVINFO_SHADER_MINOR) = 2;
 		out[PVGPU_DEVINFO_SIZE + 0] = 1;	/* features: valid */
+		/*
+		 * supportsTextureDescriptor2: without it a texture's usage
+		 * must fit the first descriptor's 8 bits, and the plugin
+		 * refuses the others ("Cannot create a texture with this
+		 * usage on this host"): CoreAnimation's surface textures in
+		 * WindowServer, every frame.  With it the texture
+		 * operations carry the second descriptor (39 bytes, usage
+		 * 32 bits; pvgpuhost's texture_descriptor2).
+		 */
+		out[PVGPU_DEVINFO_SIZE + PVGPU_FEAT_TEXDESC2] = 1;
+		/*
+		 * supportsSwizzledTextures goes with it: a plain texture
+		 * (operation 0x34) carries the second descriptor only with
+		 * this; with the one above alone it is serialized into the
+		 * first, whose assertion on the usage aborts the process
+		 * (WindowServer).  The swizzle is the descriptor's last
+		 * four bytes.
+		 */
+		out[PVGPU_DEVINFO_SIZE + PVGPU_FEAT_SWIZZLE] = 1;
 		c->struct_out_size = PVGPU_DEVINFO_SIZE + PVGPU_FEATURES_SIZE;
 		c->scalar_out_cnt = 0;
 		return (0);
