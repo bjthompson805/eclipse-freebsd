@@ -81,6 +81,7 @@ pvfreetest
 halftest
 miptest
 ordertest
+fetchtest
 iokitXtraceMig.c
 *.core
 *.o

@@ -336,7 +336,7 @@ shader_cache_dir(void)
 
 static void
 shader_cache_path(char *path, size_t len, const char *dir, const void *bitcode, size_t size,
-                  bool no_cprog, unsigned samples)
+                  bool no_cprog, unsigned samples, const unsigned *colour_formats)
 {
    static char identity[1200];
    static bool have_identity;
@@ -361,6 +361,9 @@ shader_cache_path(char *path, size_t len, const char *dir, const void *bitcode, 
    _mesa_blake3_init(&ctx);
    _mesa_blake3_update(&ctx, identity, strlen(identity));
    _mesa_blake3_update(&ctx, options, sizeof(options));
+   if (colour_formats)
+      _mesa_blake3_update(&ctx, colour_formats,
+                          AGX_MAX_RENDER_TARGETS * sizeof(colour_formats[0]));
    _mesa_blake3_update(&ctx, bitcode, size);
    _mesa_blake3_final(&ctx, hash);
    char hex[BLAKE3_HEX_LEN];
@@ -431,16 +434,37 @@ shader_cache_store(const char *path, const struct agx_metal_shader *sh)
 
 static struct agx_metal_shader *
 shader_compile_uncached(const void *bitcode, size_t size, bool no_cprog, unsigned samples,
-                        enum agx_metal_stage *stage, char **why);
+                        const unsigned *colour_formats, enum agx_metal_stage *stage,
+                        char **why);
+
+static struct agx_metal_shader *
+shader_compile(const void *bitcode, size_t size, bool no_cprog, unsigned samples,
+               const unsigned *colour_formats, enum agx_metal_stage *stage, char **why);
 
 struct agx_metal_shader *
 agx_metal_shader_compile(const void *bitcode, size_t size, bool no_cprog, unsigned samples,
                          enum agx_metal_stage *stage, char **why)
 {
+   return shader_compile(bitcode, size, no_cprog, samples, NULL, stage, why);
+}
+
+struct agx_metal_shader *
+agx_metal_shader_compile_fragment(const void *bitcode, size_t size, unsigned samples,
+                                  const unsigned *colour_formats,
+                                  enum agx_metal_stage *stage, char **why)
+{
+   return shader_compile(bitcode, size, false, samples, colour_formats, stage, why);
+}
+
+static struct agx_metal_shader *
+shader_compile(const void *bitcode, size_t size, bool no_cprog, unsigned samples,
+               const unsigned *colour_formats, enum agx_metal_stage *stage, char **why)
+{
    const char *dir = shader_cache_dir();
    char path[1100];
    if (dir) {
-      shader_cache_path(path, sizeof(path), dir, bitcode, size, no_cprog, samples);
+      shader_cache_path(path, sizeof(path), dir, bitcode, size, no_cprog, samples,
+                        colour_formats);
       struct agx_metal_shader *sh = shader_cache_load(path);
       if (sh) {
          *why = NULL;
@@ -449,7 +473,7 @@ agx_metal_shader_compile(const void *bitcode, size_t size, bool no_cprog, unsign
       }
    }
    struct agx_metal_shader *sh =
-      shader_compile_uncached(bitcode, size, no_cprog, samples, stage, why);
+      shader_compile_uncached(bitcode, size, no_cprog, samples, colour_formats, stage, why);
    if (sh && dir)
       shader_cache_store(path, sh);
    return sh;
@@ -457,7 +481,8 @@ agx_metal_shader_compile(const void *bitcode, size_t size, bool no_cprog, unsign
 
 static struct agx_metal_shader *
 shader_compile_uncached(const void *bitcode, size_t size, bool no_cprog, unsigned samples,
-                        enum agx_metal_stage *stage, char **why)
+                        const unsigned *colour_formats, enum agx_metal_stage *stage,
+                        char **why)
 {
    *why = NULL;
    *stage = AGX_METAL_STAGE_OTHER;
@@ -470,7 +495,14 @@ shader_compile_uncached(const void *bitcode, size_t size, bool no_cprog, unsigne
       return NULL;
    }
    glsl_type_singleton_init_or_ref();
-   const struct agx_metal_compile_options opts = { .no_cprog = no_cprog, .samples = samples };
+   enum pipe_format formats[AGX_MAX_RENDER_TARGETS];
+   for (unsigned rt = 0; colour_formats && rt < AGX_MAX_RENDER_TARGETS; ++rt)
+      formats[rt] = (enum pipe_format)colour_formats[rt];
+   const struct agx_metal_compile_options opts = {
+      .no_cprog = no_cprog,
+      .samples = samples,
+      .colour_formats = colour_formats ? formats : NULL,
+   };
    const char *err = NULL;
    enum agx_metal_status status = agx_metal_compile(ctx, bitcode, size, &opts, sh, &err);
    glsl_type_singleton_decref();

@@ -963,6 +963,28 @@ Library::Compiled Library::compile(unsigned index, unsigned samples) {
    return *_compiled[index];
 }
 
+Library::Compiled Library::compile(unsigned index, unsigned samples, const std::array<unsigned, 8> &formats) {
+   std::lock_guard<std::mutex> lock(_compiledMutex);
+   const auto key = std::make_tuple(index, samples, formats);
+   auto it = _formatVariants.find(key);
+   if (it != _formatVariants.end())
+      return it->second;
+   Compiled entry;
+   const void *bitcode;
+   size_t size;
+   agx_metal_library_bitcode(_parsed, index, &bitcode, &size);
+   char *why = nullptr;
+   auto shader = std::make_shared<CompiledShader>();
+   shader->shader = agx_metal_shader_compile_fragment(bitcode, size, samples, formats.data(),
+                                                      &entry.stage, &why);
+   if (shader->shader)
+      entry.shader = std::move(shader);
+   else
+      entry.error = why ? why : "?";
+   free(why);
+   return _formatVariants.emplace(key, std::move(entry)).first->second;
+}
+
 std::shared_ptr<Indium::Function> Library::newFunction(const std::string &name) {
    const unsigned count = agx_metal_library_count(_parsed);
    for (unsigned i = 0; i < count; i++) {
@@ -1033,6 +1055,17 @@ std::shared_ptr<CompiledShader> Function::compiledFor(unsigned samples, std::str
       return _compiled;
    }
    Library::Compiled variant = _library->compile(_index, samples);
+   if (!variant.shader && error)
+      *error = variant.error;
+   return variant.shader;
+}
+
+std::shared_ptr<CompiledShader> Function::compiledFor(unsigned samples, const std::array<unsigned, 8> &formats,
+                                                      std::string *error) {
+   std::shared_ptr<CompiledShader> plain = compiledFor(samples, error);
+   if (plain || _type != Indium::FunctionType::Fragment)
+      return plain;
+   Library::Compiled variant = _library->compile(_index, std::max(samples, 1u), formats);
    if (!variant.shader && error)
       *error = variant.error;
    return variant.shader;

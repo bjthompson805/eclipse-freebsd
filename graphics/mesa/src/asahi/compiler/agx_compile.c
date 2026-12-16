@@ -12714,6 +12714,7 @@ agx_nir_fragment_output_temporaries(nir_shader *nir)
    } rt[8] = {0};
    nir_variable *exports[256] = {0};
    bool has_tile_store = false, has_export = false, needed = false;
+   bool has_tile_load = false;
    unsigned tile_writes[8] = {0}, export_writes[256] = {0};
    unsigned export_bits[256] = {0};
    nir_foreach_function_impl(impl, nir) {
@@ -12722,8 +12723,10 @@ agx_nir_fragment_output_temporaries(nir_shader *nir)
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic == nir_intrinsic_load_local_pixel_agx)
-               return false;
+            if (intr->intrinsic == nir_intrinsic_load_local_pixel_agx) {
+               has_tile_load = true;
+               continue;
+            }
             if (intr->intrinsic == nir_intrinsic_export_agx) {
                const unsigned bits = intr->src[0].ssa->bit_size;
                if ((bits != 32 && bits != 16) ||
@@ -12766,6 +12769,12 @@ agx_nir_fragment_output_temporaries(nir_shader *nir)
          }
       }
    }
+   /* A tile read sees the tile stores before it, so those keep their places.
+    * Exports are registers the epilog reads after the main part: a main part
+    * that reads the tile (framebuffer fetch) still exports once, at the exit,
+    * which is also where M5's final coverage update leaves them last. */
+   if (has_tile_load && has_tile_store)
+      return false;
    if ((!has_tile_store && !has_export) || !needed)
       return false;
 

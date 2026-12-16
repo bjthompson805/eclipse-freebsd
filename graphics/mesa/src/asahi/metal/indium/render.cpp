@@ -54,8 +54,8 @@ IndiumAgx::createRenderPipeline(std::shared_ptr<Device> device, const Indium::Re
           vsFunction ? ": " : "", vsFunction ? vsFunction->compileError().c_str() : "");
       return nullptr;
    }
-   if (!fsFunction || !fsFunction->compiled()) {
-      INDIUM_AGX_NOT_IMPLEMENTED("newRenderPipelineState without a compiled fragment function");
+   if (!fsFunction) {
+      INDIUM_AGX_NOT_IMPLEMENTED("newRenderPipelineState without a fragment function");
       return nullptr;
    }
    if (!d.rasterizationEnabled || d.alphaToCoverageEnabled ||
@@ -65,15 +65,7 @@ IndiumAgx::createRenderPipeline(std::shared_ptr<Device> device, const Indium::Re
                                  "alpha to coverage/one, linked functions or archives");
       return nullptr;
    }
-   /* the fragment function compiled for the raster sample count */
    const unsigned samples = unsigned(std::max<size_t>(d.rasterSampleCount, 1));
-   std::string fsError;
-   std::shared_ptr<CompiledShader> fsCompiled = fsFunction->compiledFor(samples, &fsError);
-   if (!fsCompiled) {
-      log("newRenderPipelineState: the fragment function at %u samples: %s", samples,
-          fsError.c_str());
-      return nullptr;
-   }
    /* the stencil attachment: Stencil8 or Depth32Float_Stencil8's stencil */
    const auto sf = d.stencilAttachmentPixelFormat;
    if (sf != Indium::PixelFormat::Invalid && sf != Indium::PixelFormat::Stencil8 &&
@@ -85,7 +77,6 @@ IndiumAgx::createRenderPipeline(std::shared_ptr<Device> device, const Indium::Re
 
    struct agx_metal_render_pipeline_desc desc {};
    desc.vs = vsFunction->compiled()->shader;
-   desc.fs = fsCompiled->shader;
    desc.samples = samples;
 
    /* the colour targets, by Metal index (the render API checks the layout
@@ -120,6 +111,20 @@ IndiumAgx::createRenderPipeline(std::shared_ptr<Device> device, const Indium::Re
          return nullptr;
       }
    }
+   /* the fragment function compiled for the raster sample count, and for the
+    * colour formats when it reads an attachment (framebuffer fetch) */
+   std::array<unsigned, 8> fsFormats {};
+   for (unsigned i = 0; i < AGX_METAL_MAX_COLOUR_TARGETS; ++i)
+      fsFormats[i] = unsigned(desc.colour_formats[i]);
+   std::string fsError;
+   std::shared_ptr<CompiledShader> fsCompiled = fsFunction->compiledFor(samples, fsFormats, &fsError);
+   if (!fsCompiled) {
+      log("newRenderPipelineState: the fragment function at %u samples: %s", samples,
+          fsError.c_str());
+      return nullptr;
+   }
+   desc.fs = fsCompiled->shader;
+
    /* no colour target: a depth or stencil only pipeline (agx_metal_render's
     * empty tile layout) */
    if (!targets && d.depthAttachmentPixelFormat == Indium::PixelFormat::Invalid &&

@@ -415,8 +415,10 @@ agx_metal_render_pipeline_create(struct agx_metal_render_context *ctx,
     * caller's view format here */
    enum pipe_format formats[AGX_MAX_RENDER_TARGETS] = {0};
    memcpy(formats, desc->colour_formats, nr_targets * sizeof(formats[0]));
-   p->tib = agx_build_tilebuffer_layout_resident(formats, nr_targets, samples, false,
-                                                 AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
+   p->tib = agx_metal_tilebuffer_layout(formats, samples);
+   /* a fragment function that reads the tile was compiled for a layout */
+   if (fs->reads_colour && memcmp(fs->colour_formats, formats, sizeof(formats)))
+      REFUSE("the fragment function reads the tile and was compiled for other colour formats");
    if (agx_tilebuffer_spills(&p->tib))
       REFUSE("spilled render targets are not handled yet");
    /* the tile layouts the M5's tile programs take (hk_cmd_draw.c:1062,

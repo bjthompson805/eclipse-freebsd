@@ -20,6 +20,7 @@
 
 #include <indium/indium.hpp>
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -534,6 +535,11 @@ namespace IndiumAgx {
       /* the function compiled for a raster sample count (a fragment
        * function's code depends on it, agx_metal_compile); null with *error */
       std::shared_ptr<CompiledShader> compiledFor(unsigned samples, std::string *error);
+      /* the same for a pipeline's colour formats (8 pipe formats by Metal
+       * index): a function that reads a colour attachment compiles only for
+       * them, any other is the one compiledFor(samples) gives */
+      std::shared_ptr<CompiledShader> compiledFor(unsigned samples, const std::array<unsigned, 8> &formats,
+                                                  std::string *error);
 
    private:
       std::shared_ptr<Device> _device;
@@ -567,6 +573,9 @@ namespace IndiumAgx {
          std::string error;
       };
       Compiled compile(unsigned index, unsigned samples = 1);
+      /* a fragment function for a pipeline's colour formats, once per
+       * (function, samples, formats) */
+      Compiled compile(unsigned index, unsigned samples, const std::array<unsigned, 8> &formats);
       /* function INDEX's AIR module, in the library's bytes */
       void bitcode(unsigned index, const void **bitcode, size_t *size) const;
 
@@ -578,6 +587,8 @@ namespace IndiumAgx {
       std::vector<std::unique_ptr<Compiled>> _compiled; /* by function index, one sample */
       /* fragment functions at 2, 4 or 8 samples, by (index, samples) */
       std::map<std::pair<unsigned, unsigned>, Compiled> _variants;
+      /* fragment functions that read the tile, by (index, samples, formats) */
+      std::map<std::tuple<unsigned, unsigned, std::array<unsigned, 8>>, Compiled> _formatVariants;
    };
 
    class ComputePipelineState : public Indium::ComputePipelineState {

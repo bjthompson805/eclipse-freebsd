@@ -45,6 +45,7 @@
 
 #include "agx_compile.h"
 #include "asahi/lib/agx_linker.h"
+#include "asahi/lib/agx_tilebuffer.h"
 #include "asahi/lib/agx_uvs.h"
 
 struct nir_shader;
@@ -55,7 +56,19 @@ struct agx_metal_compile_options {
    unsigned samples;
    /* kernel: compile without the native constant program */
    bool no_cprog;
+   /* fragment: the pipeline's colour formats by Metal index (PIPE_FORMAT_NONE
+    * without one), or NULL when no pipeline is known.  A function that reads
+    * a colour attachment ([[color(n)]] as an input, framebuffer fetch) reads
+    * the tile, whose layout the formats make: without them it does not
+    * compile (AGX_METAL_SKIP). */
+   const enum pipe_format *colour_formats;
 };
+
+/* The tile layout of a pipeline's colour formats (AGX_MAX_RENDER_TARGETS of
+ * them) at a sample count: hk_tilebuffer_layout's M5 branch.  The pipeline
+ * and a fragment function that reads the tile must agree on it. */
+struct agx_tilebuffer_layout
+agx_metal_tilebuffer_layout(const enum pipe_format *formats, unsigned samples);
 
 struct agx_metal_shader {
    unsigned stage; /* mesa_shader_stage */
@@ -80,6 +93,10 @@ struct agx_metal_shader {
    struct agx_fs_epilog_link_info epilog;
    /* fragment: the raster sample count it was compiled for (1, 2, 4, 8) */
    unsigned samples;
+   /* fragment: it reads the tile (framebuffer fetch), compiled for these
+    * colour formats: a pipeline with others needs its own compile */
+   bool reads_colour;
+   enum pipe_format colour_formats[AGX_MAX_RENDER_TARGETS];
    /* the shader's constant data (nir->constant_data, which air_to_nir fills
     * from the module's read-only globals), malloc'd (free it) or NULL: the
     * argument table's constant slot (AGX_METAL_CONSTANT_DATA_OFFSET) holds

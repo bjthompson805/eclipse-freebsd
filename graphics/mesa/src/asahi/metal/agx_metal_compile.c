@@ -46,6 +46,19 @@ fail(void *memctx, const char **why, const char *step, const char *detail)
    return AGX_METAL_FAIL;
 }
 
+struct agx_tilebuffer_layout
+agx_metal_tilebuffer_layout(const enum pipe_format *formats, unsigned samples)
+{
+   /* the colour targets: up to the last one given */
+   unsigned nr_targets = 0;
+   for (unsigned rt = 0; rt < AGX_MAX_RENDER_TARGETS; ++rt) {
+      if (formats[rt] != PIPE_FORMAT_NONE)
+         nr_targets = rt + 1;
+   }
+   return agx_build_tilebuffer_layout_resident(formats, nr_targets, samples, false,
+                                               AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
+}
+
 enum agx_metal_status
 agx_metal_compile(void *memctx, const void *bitcode, size_t size,
                   const struct agx_metal_compile_options *opts,
@@ -186,6 +199,36 @@ agx_metal_compile(void *memctx, const void *bitcode, size_t size,
       NIR_PASS(_, nir, agx_nir_lower_discard_zs_emit);
       NIR_PASS(_, nir, agx_nir_lower_fs_output_to_epilog_for_device, CHIP,
                &out->epilog);
+      /* [[color(n)]] as an input: air_to_nir's load_output with
+       * fb_fetch_output.  The stores went to the epilog above, so what is
+       * left for agx_nir_lower_tilebuffer are the reads, which it turns into
+       * tile loads at the pipeline's layout, with the conversions the epilog
+       * uses for its own (blend) reads.  The gallium driver does the same
+       * for GL's framebuffer fetch (agx_state.c, uses_fbfetch_output). */
+      if (nir->info.fs.uses_fbfetch_output) {
+         if (!opts->colour_formats) {
+            *why = "framebuffer fetch: compiled with the pipeline's colour formats";
+            ralloc_free(ctx);
+            return AGX_METAL_SKIP;
+         }
+         struct agx_tilebuffer_layout tib =
+            agx_metal_tilebuffer_layout(opts->colour_formats, samples);
+         if (agx_tilebuffer_spills(&tib)) {
+            *why = "framebuffer fetch from spilled render targets: not handled yet";
+            ralloc_free(ctx);
+            return AGX_METAL_SKIP;
+         }
+         struct agx_fs_epilog_key policy;
+         memset(&policy, 0, sizeof(policy));
+         policy.nr_samples = samples;
+         agx_fs_epilog_apply_device_policy(CHIP, &policy);
+         bool translucent = false;
+         NIR_PASS(_, nir, agx_nir_lower_tilebuffer_with_conversions, &tib, NULL, NULL,
+                  NULL, &translucent, false, policy.lower_srgb, policy.lower_r11g11b10,
+                  policy.g17p_tile_formats, policy.native_epilog);
+         out->reads_colour = true;
+         memcpy(out->colour_formats, opts->colour_formats, sizeof(out->colour_formats));
+      }
       NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_m5);
       NIR_PASS(_, nir, agx_nir_apply_api_mask_to_force_early, CHIP);
       /* M5 has no encoding for reading the sample count (SR samples_log2):

@@ -122,6 +122,15 @@ struct agx_metal_shader *agx_metal_shader_compile(const void *bitcode, size_t si
                                                   bool no_cprog, unsigned samples,
                                                   enum agx_metal_stage *stage,
                                                   char **why);
+/* A fragment function for a pipeline's colour attachments: COLOUR_FORMATS is
+ * 8 pipe formats by Metal index (0: none).  A function that reads a colour
+ * attachment ([[color(n)]] as an input) compiles only this way: its code
+ * depends on the tile layout the formats make. */
+struct agx_metal_shader *agx_metal_shader_compile_fragment(const void *bitcode, size_t size,
+                                                           unsigned samples,
+                                                           const unsigned *colour_formats,
+                                                           enum agx_metal_stage *stage,
+                                                           char **why);
 void agx_metal_shader_free(struct agx_metal_shader *shader);
 
 /* A function's arguments as Metal's pipeline reflection lists them, one
