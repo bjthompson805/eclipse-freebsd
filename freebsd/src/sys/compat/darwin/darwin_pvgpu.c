@@ -880,7 +880,13 @@ pvgpu_msg_free(struct pvgpu_submission *s)
 #define	PVGPU_HOST_SELECT	2
 #define	PVGPU_HOST_SELECT_RES	3
 #define	PVGPU_HOST_SELECT_SURFACE 4
+#define	PVGPU_HOST_INPUT	5
 #define	PVGPU_HOST_WAIT_MAX	1000	/* ms */
+
+/* PVGPU_HOST_INPUT's kinds (scalar 0); darwin_hidevent.c's events */
+#define	PVGPU_INPUT_POINTER	1	/* x, y (IOFixed, 0..1), buttons */
+#define	PVGPU_INPUT_SCROLL	2	/* dx, dy (IOFixed; y up) */
+#define	PVGPU_INPUT_KEY		3	/* usage page, usage, down */
 
 static struct sx pvgpu_sx;		/* the guest list; before ac->lock */
 static LIST_HEAD(, darwin_pvgpu_accel_conn) pvgpu_guests =
@@ -1360,51 +1366,16 @@ darwin_pvgpu_destroy_shmem(struct darwin_pvgpu_accel_conn *ac,
 }
 
 /*
- * Enqueue len bytes in notification queue m, as xnu's
- * IOSharedDataQueue::enqueue: entries {u32 size, data} at the tail, which
- * wraps to 0 when an entry doesn't fit before the end (a size left at the
- * old tail tells the reader).  0, or ENOSPC when full.  *wakep: whether
- * the reader may be waiting (the queue was empty, or emptied meanwhile),
- * so the notification port should be sent to.  ac->lock held.
+ * Enqueue len bytes in notification queue m (darwin_dataqueue_enqueue):
+ * 0, or ENOSPC when full.  *wakep: whether the reader may be waiting, so
+ * the notification port should be sent to.  ac->lock held.
  */
 static int
 pvgpu_dq_enqueue(struct pvgpu_shm *m, const void *data, uint32_t len,
     bool *wakep)
 {
-	volatile uint32_t *hdr = (volatile uint32_t *)m->kva;
-	char *q = m->kva + DQ_HEADER;
-	uint32_t qsize, head, tail, esize, ntail;
 
-	qsize = hdr[0];
-	head = atomic_load_acq_32(&hdr[1]);
-	tail = hdr[2];
-	esize = len + DQ_ENTRY_HEADER;
-	if (qsize > m->size - DQ_HEADER || tail > qsize || head > qsize)
-		return (EINVAL);		/* the caller broke it */
-	if (tail >= head) {
-		if (esize <= qsize - tail) {
-			*(uint32_t *)(q + tail) = len;
-			memcpy(q + tail + DQ_ENTRY_HEADER, data, len);
-			ntail = tail + esize;
-		} else if (head > esize) {
-			*(uint32_t *)q = len;
-			memcpy(q + DQ_ENTRY_HEADER, data, len);
-			if (qsize - tail >= DQ_ENTRY_HEADER)
-				*(uint32_t *)(q + tail) = len;
-			ntail = esize;
-		} else
-			return (ENOSPC);
-	} else {
-		if (head - tail > esize) {
-			*(uint32_t *)(q + tail) = len;
-			memcpy(q + tail + DQ_ENTRY_HEADER, data, len);
-			ntail = tail + esize;
-		} else
-			return (ENOSPC);
-	}
-	atomic_store_rel_32(&hdr[2], ntail);
-	*wakep = tail == head || atomic_load_acq_32(&hdr[1]) == ntail;
-	return (0);
+	return (darwin_dataqueue_enqueue(m->kva, m->size, data, len, wakep));
 }
 
 /*
@@ -2324,11 +2295,41 @@ pvgpu_host_select_surface(struct pvgpu_host_conn *hc, struct iokit_call *c)
 	return (0);
 }
 
+/*
+ * Method 5: input from the host's window, to the Apple root's pointer and
+ * keyboard (darwin_hidevent.c): scalars kind and its three values.
+ */
+static int
+pvgpu_host_input(struct iokit_call *c)
+{
+	const uint64_t *a = c->scalar_in;
+
+	if (c->scalar_in_cnt < 4)
+		return (0xe00002c2);
+	c->scalar_out_cnt = 0;
+	c->struct_out_size = 0;
+	switch (a[0]) {
+	case PVGPU_INPUT_POINTER:
+		darwin_hidevent_pointer((int32_t)a[1], (int32_t)a[2],
+		    (uint32_t)a[3]);
+		return (0);
+	case PVGPU_INPUT_SCROLL:
+		darwin_hidevent_scroll((int32_t)a[1], (int32_t)a[2]);
+		return (0);
+	case PVGPU_INPUT_KEY:
+		darwin_hidevent_key((uint32_t)a[1], (uint32_t)a[2], a[3] != 0);
+		return (0);
+	}
+	return (0xe00002c2);
+}
+
 static int
 pvgpu_host_method(void *priv, struct iokit_call *c)
 {
 
 	switch (c->selector) {
+	case PVGPU_HOST_INPUT:
+		return (pvgpu_host_input(c));
 	case PVGPU_HOST_WAIT:
 		return (pvgpu_host_wait(c));
 	case PVGPU_HOST_COMPLETE:

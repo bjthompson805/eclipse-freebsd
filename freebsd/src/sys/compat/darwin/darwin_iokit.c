@@ -211,6 +211,68 @@ darwin_first_seen(darwin_seen_t seen, u_int n)
 	return (atomic_testandset_64(&seen[n / 64], n % 64) == 0);
 }
 
+/*
+ * darwin.h: xnu's IOSharedDataQueue::enqueue on the queue memory at kva
+ * (IODataQueueShared.h: u32 queue size, head, tail, then the entries,
+ * each a u32 size and the data), size bytes of it mapped.  The client
+ * moves head, darwin.ko tail.  *wakep: the client may be waiting, so the
+ * queue's port gets a message.  Returns 0, EINVAL for a queue the client
+ * broke, or ENOSPC.
+ */
+int
+darwin_dataqueue_enqueue(char *kva, size_t size, const void *data,
+    uint32_t len, bool *wakep)
+{
+	volatile uint32_t *hdr = (volatile uint32_t *)kva;
+	char *q = kva + DARWIN_DQ_HEADER;
+	uint32_t qsize, head, tail, esize, ntail;
+
+	*wakep = false;
+	qsize = hdr[0];
+	head = atomic_load_acq_32(&hdr[1]);
+	tail = hdr[2];
+	if (len > UINT32_MAX - DARWIN_DQ_ENTRY_HEADER)
+		return (EINVAL);
+	esize = len + DARWIN_DQ_ENTRY_HEADER;
+	if (qsize > size - DARWIN_DQ_HEADER || tail > qsize || head > qsize)
+		return (EINVAL);
+	if (tail >= head) {
+		if (esize <= qsize - tail) {
+			*(uint32_t *)(q + tail) = len;
+			memcpy(q + tail + DARWIN_DQ_ENTRY_HEADER, data, len);
+			ntail = tail + esize;
+		} else if (head > esize) {
+			/* wraps; the size at the end too, if it fits */
+			*(uint32_t *)q = len;
+			memcpy(q + DARWIN_DQ_ENTRY_HEADER, data, len);
+			if (qsize - tail >= DARWIN_DQ_ENTRY_HEADER)
+				*(uint32_t *)(q + tail) = len;
+			ntail = esize;
+		} else
+			return (ENOSPC);
+	} else {
+		/* the tail never catches up with the head: '>' */
+		if (head - tail > esize) {
+			*(uint32_t *)(q + tail) = len;
+			memcpy(q + tail + DARWIN_DQ_ENTRY_HEADER, data, len);
+			ntail = tail + esize;
+		} else
+			return (ENOSPC);
+	}
+	atomic_store_rel_32(&hdr[2], ntail);
+	/*
+	 * The queue was empty, or the client emptied it while this was
+	 * added and may be asleep: xnu re-reads the head after a full
+	 * barrier and compares it with the tail it started from.
+	 */
+	if (tail != head) {
+		atomic_thread_fence_seq_cst();
+		head = atomic_load_32(&hdr[1]);
+	}
+	*wakep = head == tail;
+	return (0);
+}
+
 static int
 darwin_stub_open(void *arg, uint32_t type, struct proc *p, void **privp)
 {
@@ -517,6 +579,7 @@ darwin_iokit_init(void)
 	    iokit_value_string("IONetworkStackUserClient"));
 	iokit_entry_attach(stack, res, IOKIT_PLANE_SERVICE);
 	darwin_hid_init(res);
+	darwin_hidevent_init(res);
 	darwin_timesync_init(res);
 	darwin_bluetooth_init(res);
 	darwin_iosurface_init(res);
@@ -555,6 +618,7 @@ darwin_iokit_fini(void)
 	darwin_netif_fini();
 	iokit_registry_reset();
 	darwin_hid_fini();
+	darwin_hidevent_fini();
 	darwin_bluetooth_fini();
 	darwin_pvgpu_fini();
 	darwin_iosurface_fini();

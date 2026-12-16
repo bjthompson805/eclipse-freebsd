@@ -10,6 +10,7 @@ SRCS=	darwin_apple.c \
 	darwin_getattr.c \
 	darwin_iokit.c \
 	darwin_hid.c \
+	darwin_hidevent.c \
 	darwin_timesync.c \
 	darwin_bluetooth.c \
 	darwin_bootpolicy.c \

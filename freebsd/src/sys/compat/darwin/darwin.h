@@ -375,6 +375,17 @@ int	darwin_iokit_trap(struct thread *td, void *argp);	/* trap 100 */
 struct iokit_object;
 void	darwin_hid_init(struct iokit_object *res);
 void	darwin_hid_fini(void);
+/* darwin_hidevent.c: the pointer and keyboard (IOHIDEventService) */
+void	darwin_hidevent_init(struct iokit_object *res);
+void	darwin_hidevent_fini(void);
+void	darwin_hidevent_pointer(int32_t x, int32_t y, uint32_t buttons);
+void	darwin_hidevent_scroll(int32_t dx, int32_t dy);
+void	darwin_hidevent_key(uint32_t page, uint32_t usage, bool down);
+/* An IOSharedDataQueue's memory: header, entries' header (darwin_iokit.c) */
+#define	DARWIN_DQ_HEADER	12	/* queue size, head, tail */
+#define	DARWIN_DQ_ENTRY_HEADER	4	/* the entry's size */
+int	darwin_dataqueue_enqueue(char *kva, size_t size, const void *data,
+	    uint32_t len, bool *wakep);
 void	darwin_timesync_init(struct iokit_object *res);
 /* darwin_bluetooth.c: IOBluetoothHCIController (bluetoothd's HID shim) */
 void	darwin_bluetooth_init(struct iokit_object *res);
