@@ -155,7 +155,7 @@ darwin_sendsig(sig_t catcher, ksiginfo_t *ksi, sigset_t *mask)
 	mtx_assert(&psp->ps_mtx, MA_OWNED);
 
 	if (!darwin_sig_tramp(p, &tramp, &token)) {
-		printf("darwin: pid %d (%s): signal %d has a handler but no "
+		darwin_log("darwin: pid %d (%s): signal %d has a handler but no "
 		    "trampoline\n", p->p_pid, p->p_comm, sig);
 		mtx_unlock(&psp->ps_mtx);
 		sigexit(td, sig);

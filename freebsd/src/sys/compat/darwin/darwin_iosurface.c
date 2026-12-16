@@ -229,8 +229,8 @@ SX_SYSINIT(darwin_ios, &darwin_ios_sx, "darwin IOSurfaces");
 static LIST_HEAD(, darwin_surface) darwin_surfaces =
     LIST_HEAD_INITIALIZER(darwin_surfaces);
 static uint32_t darwin_ios_next_id = 1;
-static uint64_t darwin_ios_seen;		/* selectors logged */
-static uint64_t darwin_ios_traps_seen;
+static darwin_seen_t darwin_ios_seen;		/* selectors logged */
+static darwin_seen_t darwin_ios_traps_seen;
 
 static void darwin_ios_no_senders(void *port);
 static const struct mach_dobj_ops darwin_ios_port_ops = {
@@ -615,7 +615,7 @@ darwin_ios_create(struct darwin_ios_conn *ic, struct iokit_call *c)
 		bpr = dict_num(props, "IOSurfaceBytesPerRow", 0);
 		iokit_value_rele(props);
 		if (np < 0) {
-			printf("darwin: IOSurface: pid %d (%s): planar surface "
+			darwin_log("darwin: IOSurface: pid %d (%s): planar surface "
 			    "(%u planes, format %#x) refused: malformed, or "
 			    "more than %d planes\n", curproc->p_pid,
 			    curproc->p_comm, planes->count, format,
@@ -720,7 +720,6 @@ darwin_ios_method(void *priv, struct iokit_call *c)
 	struct iosurface_limits lim;
 	struct darwin_surface *s;
 	uint32_t name;
-	uint64_t bit;
 	int kr;
 
 	switch (c->selector) {
@@ -791,16 +790,13 @@ darwin_ios_method(void *priv, struct iokit_call *c)
 	/* IOSurfaceSharedEvent's (darwin_iosevent.c) */
 	if ((kr = darwin_iosev_method(ic->ev, c)) != -1)
 		return (kr);
-	bit = c->selector < 64 ? 1ULL << c->selector : 0;
-	if (bit == 0 || (atomic_fetchadd_64(&darwin_ios_seen, 0) & bit) == 0) {
-		atomic_set_64(&darwin_ios_seen, bit);
-		printf("darwin: IOSurfaceRootUserClient: pid %d (%s) method %u "
-		    "not implemented: scalars %u in %u out, struct %u in %u "
+	if (darwin_first_seen(darwin_ios_seen, c->selector))
+		darwin_log("darwin: IOSurfaceRootUserClient: pid %d (%s) method "
+		    "%u not implemented: scalars %u in %u out, struct %u in %u "
 		    "out, ool %ju in %ju out\n", curproc->p_pid,
 		    curproc->p_comm, c->selector, c->scalar_in_cnt,
 		    c->scalar_out_cnt, c->struct_in_size, c->struct_out_size,
 		    (uintmax_t)c->ool_in_size, (uintmax_t)c->ool_out_size);
-	}
 	return (kIOReturnUnsupported);
 }
 
@@ -811,7 +807,6 @@ darwin_ios_trap(void *priv, uint32_t index, const uint64_t *args)
 	struct darwin_surface_hold *h;
 	struct darwin_surface *s;
 	uint32_t seed;
-	uint64_t bit;
 	int kr;
 
 	switch (index) {
@@ -899,14 +894,10 @@ darwin_ios_trap(void *priv, uint32_t index, const uint64_t *args)
 	}
 	if ((kr = darwin_iosev_trap(ic->ev, index, args)) != -1)
 		return (kr);
-	bit = index < 64 ? 1ULL << index : 0;
-	if (bit == 0 ||
-	    (atomic_fetchadd_64(&darwin_ios_traps_seen, 0) & bit) == 0) {
-		atomic_set_64(&darwin_ios_traps_seen, bit);
-		printf("darwin: IOSurfaceRootUserClient: pid %d (%s) trap %u "
-		    "not implemented\n", curproc->p_pid, curproc->p_comm,
+	if (darwin_first_seen(darwin_ios_traps_seen, index))
+		darwin_log("darwin: IOSurfaceRootUserClient: pid %d (%s) trap "
+		    "%u not implemented\n", curproc->p_pid, curproc->p_comm,
 		    index);
-	}
 	return (kIOReturnUnsupported);
 }
 

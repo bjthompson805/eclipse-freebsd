@@ -59,7 +59,7 @@ static struct darwin_iokit_stub darwin_bt_stub = {
 	.cls = "IOBluetoothHCIUserClient",
 };
 static vm_object_t darwin_bt_obj[2];
-static uint64_t darwin_bt_traps_seen;
+static darwin_seen_t darwin_bt_traps_seen;
 
 static int
 darwin_bt_open(void *arg __unused, uint32_t type, struct proc *p,
@@ -67,7 +67,7 @@ darwin_bt_open(void *arg __unused, uint32_t type, struct proc *p,
 {
 
 	if (type != 0)
-		printf("darwin: IOBluetoothHCIController: pid %d (%s) opens "
+		darwin_log("darwin: IOBluetoothHCIController: pid %d (%s) opens "
 		    "connect type %u\n", p->p_pid, p->p_comm, type);
 	*privp = (void *)(uintptr_t)type;
 	return (kIOReturnSuccess);
@@ -93,7 +93,7 @@ darwin_bt_memory(void *priv __unused, uint32_t type, vm_object_t *objp,
 	vm_object_t obj;
 
 	if (type != BT_SHMEM_TYPE0 && type != BT_SHMEM_TYPE0 + 1) {
-		printf("darwin: IOBluetoothHCIController: pid %d: memory type "
+		darwin_log("darwin: IOBluetoothHCIController: pid %d: memory type "
 		    "%#x\n", curproc->p_pid, type);
 		return (kIOReturnBadArgument);
 	}
@@ -107,15 +107,11 @@ darwin_bt_memory(void *priv __unused, uint32_t type, vm_object_t *objp,
 static int
 darwin_bt_trap(void *priv __unused, uint32_t index, const uint64_t *args)
 {
-	uint64_t bit = index < 64 ? 1ULL << index : 0;
 
-	if (bit == 0 || (atomic_fetchadd_64(&darwin_bt_traps_seen, 0) &
-	    bit) == 0) {
-		atomic_set_64(&darwin_bt_traps_seen, bit);
-		printf("darwin: IOBluetoothHCIController: pid %d (%s) trap %u "
-		    "(%#jx)\n", curproc->p_pid, curproc->p_comm, index,
+	if (darwin_first_seen(darwin_bt_traps_seen, index))
+		darwin_log("darwin: IOBluetoothHCIController: pid %d (%s) trap "
+		    "%u (%#jx)\n", curproc->p_pid, curproc->p_comm, index,
 		    (uintmax_t)args[0]);
-	}
 	return (kIOReturnSuccess);
 }
 
@@ -137,7 +133,7 @@ darwin_bluetooth_init(struct iokit_object *res)
 	for (i = 0; i < 2; i++)
 		darwin_bt_obj[i] = vm_pager_allocate(OBJT_SWAP, NULL,
 		    BT_SHMEM_SIZE, VM_PROT_DEFAULT, 0, NULL);
-	darwin_bt_traps_seen = 0;
+	memset(darwin_bt_traps_seen, 0, sizeof(darwin_bt_traps_seen));
 	e = iokit_entry_create(ENTRY_CLASSES("IOBluetoothHCIController"),
 	    "IOBluetoothHCIController");
 	iokit_entry_set_userclient(e, darwin_bt_stub.cls, &darwin_bt_ops,

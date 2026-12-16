@@ -50,9 +50,8 @@
 
 #define	AKS_SEL_PROBE		0
 #define	AKS_SEL_REF_KEY_OP	43
-#define	AKS_NSEL		192
 
-static uint64_t darwin_aks_seen[AKS_NSEL / 64];
+static darwin_seen_t darwin_aks_seen;
 static u_int darwin_aks_logged;
 
 static int
@@ -61,7 +60,7 @@ darwin_aks_open(void *arg __unused, uint32_t type, struct proc *p,
 {
 
 	if (type != 0)
-		printf("darwin: AppleKeyStore: pid %d (%s) opens connect type "
+		darwin_log("darwin: AppleKeyStore: pid %d (%s) opens connect type "
 		    "%u\n", p->p_pid, p->p_comm, type);
 	*privp = NULL;
 	return (kIOReturnSuccess);
@@ -138,7 +137,7 @@ darwin_aks_ref_key_op(struct iokit_call *c)
 	if (ret != kIOReturnSuccess) {
 		out_len = 0;
 		if (atomic_fetchadd_int(&darwin_aks_logged, 1) < 32)
-			printf("darwin: AppleKeyStore: pid %d (%s) ref-key "
+			darwin_log("darwin: AppleKeyStore: pid %d (%s) ref-key "
 			    "operation on keybag %d: error %d, status %d -> "
 			    "%#x\n", curproc->p_pid, curproc->p_comm,
 			    (int32_t)c->scalar_in[0], error, status, ret);
@@ -162,7 +161,6 @@ done:
 static int
 darwin_aks_method(void *priv __unused, struct iokit_call *c)
 {
-	uint64_t bit;
 	u_int sel = c->selector;
 
 	switch (sel) {
@@ -174,16 +172,11 @@ darwin_aks_method(void *priv __unused, struct iokit_call *c)
 	case AKS_SEL_REF_KEY_OP:
 		return (darwin_aks_ref_key_op(c));
 	}
-	bit = sel < AKS_NSEL ? 1ULL << (sel % 64) : 0;
-	if (bit == 0 || (atomic_fetchadd_64(&darwin_aks_seen[sel / 64], 0) &
-	    bit) == 0) {
-		if (bit != 0)
-			atomic_set_64(&darwin_aks_seen[sel / 64], bit);
-		printf("darwin: AppleKeyStore: pid %d (%s) selector %u "
+	if (darwin_first_seen(darwin_aks_seen, sel))
+		darwin_log("darwin: AppleKeyStore: pid %d (%s) selector %u "
 		    "(%u scalars, %u+%ju bytes in): unsupported\n",
 		    curproc->p_pid, curproc->p_comm, sel, c->scalar_in_cnt,
 		    c->struct_in_size, (uintmax_t)c->ool_in_size);
-	}
 	c->scalar_out_cnt = 0;
 	c->struct_out_size = 0;
 	c->ool_out_size = 0;

@@ -325,7 +325,7 @@ darwin_pvgpu_fb_notify_port(void *priv, uint32_t type, void *port,
 	struct darwin_pvgpu_conn *pc = priv;
 	void *old = port;
 
-	printf("darwin: IOMobileFramebuffer: pid %d: notification port, type "
+	darwin_log("darwin: IOMobileFramebuffer: pid %d: notification port, type "
 	    "%u\n", curproc->p_pid, type);
 	sx_xlock(&pvgpu_fb_sx);
 	if (type < IOMFB_NOTIFY_TYPES) {
@@ -935,7 +935,7 @@ pvgpu_post(struct darwin_pvgpu_accel_conn *ac, uint32_t nq,
 	if (wake)
 		(void)iokit_port_notify(m->port, 0);
 	if (error != 0)
-		printf("darwin: AppleParavirtGPU: pid %d: notification queue "
+		darwin_log("darwin: AppleParavirtGPU: pid %d: notification queue "
 		    "%u: %d\n", ac->pid, nq, error);
 	return (error);
 }
@@ -1231,7 +1231,7 @@ darwin_pvgpu_dirty_setup(struct darwin_pvgpu_accel_conn *ac,
 	return (0);
 }
 
-static uint64_t pvgpu_traps_seen;
+static darwin_seen_t pvgpu_traps_seen;
 static int darwin_pvgpu_submit(struct darwin_pvgpu_accel_conn *ac,
     const uint64_t *args);
 static int darwin_pvgpu_delete_resource(struct darwin_pvgpu_accel_conn *ac,
@@ -1242,7 +1242,6 @@ darwin_pvgpu_accel_trap(void *priv, uint32_t index, const uint64_t *args)
 {
 	struct darwin_pvgpu_accel_conn *ac = priv;
 	struct pvgpu_shm *m;
-	uint64_t bit;
 
 	switch (index) {
 	case 0:		/* PVGPU_T_SUBMIT, below */
@@ -1262,15 +1261,10 @@ darwin_pvgpu_accel_trap(void *priv, uint32_t index, const uint64_t *args)
 		    PVGPU_DIRTY_RW)));
 		return (0);
 	}
-	/* logged once per trap below 64 */
-	bit = index < 64 ? 1ULL << index : 0;
-	if (bit == 0 ||
-	    (atomic_fetchadd_64(&pvgpu_traps_seen, 0) & bit) == 0) {
-		atomic_set_64(&pvgpu_traps_seen, bit);
-		printf("darwin: AppleParavirtDeviceUserClient: pid %d (%s) "
+	if (darwin_first_seen(pvgpu_traps_seen, index))
+		darwin_log("darwin: AppleParavirtDeviceUserClient: pid %d (%s) "
 		    "trap %#x not implemented\n", curproc->p_pid,
 		    curproc->p_comm, index);
-	}
 	return (0xe00002c7);			/* kIOReturnUnsupported */
 }
 
@@ -1567,7 +1561,7 @@ pvgpu_forward_method(struct darwin_pvgpu_accel_conn *ac,
 		return;
 	len = MIN(c->struct_in_size, PVGPU_HOST_PAYLOAD_MAX - plen);
 	if (len < c->struct_in_size)
-		printf("darwin: AppleParavirtGPU: pid %d: method %#x's input "
+		darwin_log("darwin: AppleParavirtGPU: pid %d: method %#x's input "
 		    "(%u bytes) cut to %u for the host\n", ac->pid,
 		    c->selector, c->struct_in_size, len);
 	s = malloc(sizeof(*s), M_TEMP, M_WAITOK | M_ZERO);
@@ -1607,7 +1601,7 @@ pvgpu_forward_method(struct darwin_pvgpu_accel_conn *ac,
 		TAILQ_REMOVE(&pvgpu_inflight, s, link);
 	mtx_unlock(&pvgpu_host_mtx);
 	if (error == EWOULDBLOCK)
-		printf("darwin: AppleParavirtGPU: pid %d: method %#x: no answer "
+		darwin_log("darwin: AppleParavirtGPU: pid %d: method %#x: no answer "
 		    "from the host in %d s\n", ac->pid, c->selector,
 		    PVGPU_METHOD_WAIT);
 	pvgpu_msg_free(s);
@@ -1793,7 +1787,7 @@ darwin_pvgpu_create_resource(struct darwin_pvgpu_accel_conn *ac,
 	*(uint64_t *)(out + RES_OUT_GPU_VA_LEN) = round_page(size);
 	c->scalar_out_cnt = 0;
 	if (ppsratecheck(&lastlog, &curlog, 5))
-		printf("darwin: AppleParavirtGPU: pid %d resource %u type %#x "
+		darwin_log("darwin: AppleParavirtGPU: pid %d resource %u type %#x "
 		    "size %ju\n", curproc->p_pid, id, type, (uintmax_t)size);
 	/* the host: {u32 ID, u32 type, u64 GPU address}, then the input */
 	{

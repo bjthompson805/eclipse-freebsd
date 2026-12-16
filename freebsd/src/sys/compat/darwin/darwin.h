@@ -7,6 +7,8 @@
 #ifndef _COMPAT_DARWIN_DARWIN_H_
 #define	_COMPAT_DARWIN_DARWIN_H_
 
+#include <sys/syslog.h>		/* darwin_log()'s LOG_INFO */
+
 /*
  * One syscall table. Darwin puts BSD calls at x16 >= 0 and Mach traps at
  * x16 < 0; trap -n lives at DARWIN_MACH_BASE + n. Platform calls (x16 =
@@ -326,6 +328,7 @@ bool	darwin_proc_set_pthhash(struct proc *p, void *h);
 bool	darwin_wq_params(struct proc *p, uint64_t *wqthreadp, int *pthsizep,
 	    uint32_t *tsd_offsetp);
 void	*darwin_proc_get_wq(struct proc *p);
+bool	darwin_proc_first_nosys(struct proc *p, u_int code);
 bool	darwin_proc_set_wq(struct proc *p, void *wq);
 
 /* darwin_kevent.c */
@@ -386,11 +389,19 @@ void	darwin_keystore_init(struct iokit_object *res);
 void	darwin_pvgpu_init(struct iokit_object *pe);
 void	darwin_pvgpu_fini(void);
 void	darwin_iosurface_init(struct iokit_object *res);
+/*
+ * A set of call numbers already logged (selectors, traps), so each is
+ * logged once: darwin_first_seen(set, n) is true the first time.  Numbers
+ * past the set are logged at most once a second (darwin_iokit.c).
+ */
+#define	DARWIN_SEEN_MAX		512
+typedef uint64_t darwin_seen_t[DARWIN_SEEN_MAX / 64];
+bool	darwin_first_seen(darwin_seen_t seen, u_int n);
 /* darwin_iokit.c's stub user client; one per service, static */
 struct darwin_iokit_stub {
 	const char	*cls;		/* its IOUserClientClass */
-	uint64_t	types;		/* connect types logged */
-	uint64_t	seen;		/* selectors logged */
+	darwin_seen_t	types;		/* connect types logged */
+	darwin_seen_t	seen;		/* selectors logged */
 };
 void	darwin_iokit_stub_userclient(struct iokit_object *e,
 	    struct darwin_iokit_stub *stub);
@@ -602,9 +613,22 @@ int	darwin_commpage_init(void);
 void	darwin_commpage_fini(void);
 int	darwin_commpage_map(struct vm_map *map);
 
+/*
+ * What Darwin processes do that darwin.ko doesn't (calls not implemented,
+ * options not translated, methods stubbed) goes to the system log only:
+ * kern.info, which syslogd writes to /var/log/messages and not the console
+ * (syslog.conf's console line takes kern.warning and up).  The Apple jail
+ * runs ~100 processes and logged hundreds of lines a second; on the console
+ * that scrolled the TTY past use, so a crashed compositor could not be
+ * restarted from it.  The module's own load and unload messages, and real
+ * trouble, stay printf.  (Until syslogd opens /dev/klog at boot, log() goes
+ * to the console too.)
+ */
+#define	darwin_log(...)		log(LOG_INFO, __VA_ARGS__)
+
 #define	DARWIN_DPRINTF(...) do {					\
 	if (darwin_debug)						\
-		printf("darwin: " __VA_ARGS__);				\
+		darwin_log("darwin: " __VA_ARGS__);			\
 } while (0)
 
 #endif /* !_COMPAT_DARWIN_DARWIN_H_ */

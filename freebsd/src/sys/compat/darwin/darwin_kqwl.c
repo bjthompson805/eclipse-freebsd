@@ -283,7 +283,7 @@ kqwl_destroy(struct thread *td, struct darwin_kqwl *kqwl)
 	sx_xunlock(&wq->kq_sx);
 	if (error != 0) {
 		/* still on its kqueue's note list: closing it would panic */
-		printf("darwin: pid %d: workloop %#jx kept, its monitor "
+		darwin_log("darwin: pid %d: workloop %#jx kept, its monitor "
 		    "knote stays (%d)\n", wq->p->p_pid, (uintmax_t)kqwl->id,
 		    error);
 		return;

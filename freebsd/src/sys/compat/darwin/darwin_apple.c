@@ -139,7 +139,7 @@ darwin_apple_exec(struct image_params *imgp, bool apple)
 		darwin_apple_launchd_proc = NULL;	/* became something else */
 	mtx_unlock(&darwin_apple_mtx);
 	if (error != 0)
-		printf("darwin: pid %d: %s refused: the Apple root has a "
+		darwin_log("darwin: pid %d: %s refused: the Apple root has a "
 		    "launchd (pid %d)\n", p->p_pid, D_LAUNCHD_PATH,
 		    darwin_apple_launchd_pid);
 	return (error);
@@ -249,7 +249,7 @@ darwin_apple_exec_vars(struct image_params *imgp)
 		    darwin_exec_has_var(imgp->args, sp))
 			continue;
 		if (exec_args_add_env(imgp->args, sp, UIO_SYSSPACE) != 0)
-			printf("darwin: %s: no room for %s\n", path, sp);
+			darwin_log("darwin: %s: no room for %s\n", path, sp);
 	}
 	free(buf, M_TEMP);
 }

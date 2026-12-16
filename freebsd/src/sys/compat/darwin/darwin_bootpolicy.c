@@ -63,12 +63,12 @@ darwin_bp_open(void *arg __unused, uint32_t type, struct proc *p,
 {
 
 	if (p->p_ucred->cr_uid != 0) {
-		printf("darwin: BootPolicy: pid %d (%s) isn't root\n",
+		darwin_log("darwin: BootPolicy: pid %d (%s) isn't root\n",
 		    p->p_pid, p->p_comm);
 		return (kIOReturnNotPrivileged);
 	}
 	if (type != 0)
-		printf("darwin: BootPolicy: pid %d (%s) opens connect type "
+		darwin_log("darwin: BootPolicy: pid %d (%s) opens connect type "
 		    "%u\n", p->p_pid, p->p_comm, type);
 	*privp = NULL;
 	return (kIOReturnSuccess);
@@ -143,7 +143,7 @@ darwin_bp_method(void *priv __unused, struct iokit_call *c)
 	int error, ret;
 
 	if (c->selector != 0 || c->scalar_in_cnt != 0) {
-		printf("darwin: BootPolicy: pid %d (%s) selector %u "
+		darwin_log("darwin: BootPolicy: pid %d (%s) selector %u "
 		    "(%u scalars in)\n", curproc->p_pid, curproc->p_comm,
 		    c->selector, c->scalar_in_cnt);
 		return (kIOReturnUnsupported);
@@ -199,7 +199,7 @@ darwin_bp_method(void *priv __unused, struct iokit_call *c)
 		out_len = 0;
 	if (ret != kIOReturnSuccess &&
 	    atomic_fetchadd_int(&darwin_bp_logged, 1) < 32)
-		printf("darwin: BootPolicy: pid %d (%s) operation %#x: error "
+		darwin_log("darwin: BootPolicy: pid %d (%s) operation %#x: error "
 		    "%d, status %u -> %#x\n", curproc->p_pid, curproc->p_comm,
 		    le32dec(in + 4), error, status, ret);
 

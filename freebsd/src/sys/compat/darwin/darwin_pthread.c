@@ -88,6 +88,8 @@ struct darwin_pdata {
 	 */
 	pid_t		responsible;
 	uint64_t	responsible_uid;
+	/* the unimplemented calls logged for this image (darwin_nosys) */
+	uint64_t	nosys_seen[howmany(DARWIN_SYS_SIZE, 64)];
 	/* threads with any of xnu's uthread flags below set */
 	LIST_HEAD(, darwin_tdata) tdata;
 };
@@ -537,6 +539,31 @@ darwin_proc_apple(struct proc *p)
 		apple = pd->apple;
 	mtx_unlock(&darwin_pmtx);
 	return (apple);
+}
+
+/*
+ * darwin_nosys: whether p's unimplemented call code is logged for the first
+ * time in this image (a fork inherits what its parent logged).
+ */
+bool
+darwin_proc_first_nosys(struct proc *p, u_int code)
+{
+	struct darwin_pdata *pd;
+	uint64_t bit;
+	bool first;
+
+	if (code >= DARWIN_SYS_SIZE)
+		return (false);
+	bit = 1ULL << (code % 64);
+	mtx_lock(&darwin_pmtx);
+	if ((pd = darwin_pdata_find(p)) == NULL) {
+		mtx_unlock(&darwin_pmtx);
+		pd = darwin_pdata_get(p);	/* returns with it held */
+	}
+	first = (pd->nosys_seen[code / 64] & bit) == 0;
+	pd->nosys_seen[code / 64] |= bit;
+	mtx_unlock(&darwin_pmtx);
+	return (first);
 }
 
 /* fork: the child keeps the registration (and the trampoline), as in xnu. */

@@ -333,7 +333,7 @@ necp_log(struct thread *td, const char *what, u_int n)
 	static int count;
 
 	if (ppsratecheck(&last, &count, 20))
-		printf("darwin: pid %d (%s): %s %u not implemented\n",
+		darwin_log("darwin: pid %d (%s): %s %u not implemented\n",
 		    td->td_proc->p_pid, td->td_proc->p_comm, what, n);
 }
 

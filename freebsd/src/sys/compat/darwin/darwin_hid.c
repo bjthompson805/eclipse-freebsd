@@ -270,7 +270,7 @@ darwin_hid_uc_method(void *priv, struct iokit_call *c)
 	}
 unknown:
 	if (ppsratecheck(&lasterr, &curerr, 5))
-		printf("darwin: IOHIDSystem: pid %d: connect type %u method "
+		darwin_log("darwin: IOHIDSystem: pid %d: connect type %u method "
 		    "%u not implemented\n", curproc->p_pid, hc->type,
 		    c->selector);
 	return (kIOReturnUnsupported);

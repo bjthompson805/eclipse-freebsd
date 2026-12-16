@@ -104,18 +104,19 @@ darwin_errno(int error)
 static int
 darwin_nosys(struct thread *td, void *args __unused)
 {
-	static struct timeval last;
-	static int count;
 	u_int code = td->td_sa.code;
 
-	/* With compat.darwin.debug every call is logged, else 20 a second. */
-	if (darwin_debug || ppsratecheck(&last, &count, 20)) {
+	/*
+	 * Each call once per process image; with compat.darwin.debug, every
+	 * one.  (A rate limit of 20 a second still scrolled the console.)
+	 */
+	if (darwin_debug || darwin_proc_first_nosys(td->td_proc, code)) {
 		if (code >= DARWIN_MACH_BASE && code < DARWIN_SYS_SIZE)
-			printf("darwin: pid %d (%s): unimplemented Mach trap "
-			    "-%u\n", td->td_proc->p_pid, td->td_proc->p_comm,
-			    code - DARWIN_MACH_BASE);
+			darwin_log("darwin: pid %d (%s): unimplemented Mach "
+			    "trap -%u\n", td->td_proc->p_pid,
+			    td->td_proc->p_comm, code - DARWIN_MACH_BASE);
 		else
-			printf("darwin: pid %d (%s): unimplemented syscall "
+			darwin_log("darwin: pid %d (%s): unimplemented syscall "
 			    "%d\n", td->td_proc->p_pid, td->td_proc->p_comm,
 			    (int)td->td_sa.original_code);
 	}

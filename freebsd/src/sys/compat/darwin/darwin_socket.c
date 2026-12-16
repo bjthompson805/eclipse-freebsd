@@ -89,7 +89,7 @@ darwin_sock_log(struct thread *td, const char *what, int a, int b)
 	static int count;
 
 	if (darwin_debug || ppsratecheck(&last, &count, 20))
-		printf("darwin: pid %d (%s): %s %d/%#x not translated\n",
+		darwin_log("darwin: pid %d (%s): %s %d/%#x not translated\n",
 		    td->td_proc->p_pid, td->td_proc->p_comm, what, a, b);
 }
 

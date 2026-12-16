@@ -198,18 +198,28 @@ struct darwin_stub_conn {
 	uint32_t	type;
 };
 
+/* darwin.h.  (A 64-bit mask with no bit for 256 logged AppleParavirt's
+ * per-frame methods 256 and 258 on every call: the console flood.) */
+bool
+darwin_first_seen(darwin_seen_t seen, u_int n)
+{
+	static struct timeval last;
+	static int count;
+
+	if (n >= DARWIN_SEEN_MAX)
+		return (ppsratecheck(&last, &count, 1));
+	return (atomic_testandset_64(&seen[n / 64], n % 64) == 0);
+}
+
 static int
 darwin_stub_open(void *arg, uint32_t type, struct proc *p, void **privp)
 {
 	struct darwin_iokit_stub *stub = arg;
 	struct darwin_stub_conn *sc;
 
-	if (type < 64 && (atomic_fetchadd_64(&stub->types, 0) &
-	    (1ULL << type)) == 0) {
-		atomic_set_64(&stub->types, 1ULL << type);
-		printf("darwin: %s: pid %d (%s) opens connect type %u\n",
+	if (darwin_first_seen(stub->types, type))
+		darwin_log("darwin: %s: pid %d (%s) opens connect type %u\n",
 		    stub->cls, p->p_pid, p->p_comm, type);
-	}
 	sc = malloc(sizeof(*sc), M_DARWIN_IOKIT, M_WAITOK | M_ZERO);
 	sc->stub = stub;
 	sc->type = type;
@@ -240,19 +250,15 @@ int
 darwin_iokit_stub_method(struct darwin_iokit_stub *stub, uint32_t type,
     struct iokit_call *c)
 {
-	uint64_t bit;
 
-	bit = c->selector < 64 ? 1ULL << c->selector : 0;
-	if (bit == 0 || (atomic_fetchadd_64(&stub->seen, 0) & bit) == 0) {
-		atomic_set_64(&stub->seen, bit);
-		printf("darwin: %s: pid %d (%s) type %u %smethod %u: scalars "
-		    "%u in %u out, struct %u in %u out, ool %ju in %ju out\n",
-		    stub->cls, curproc->p_pid, curproc->p_comm, type,
+	if (darwin_first_seen(stub->seen, c->selector))
+		darwin_log("darwin: %s: pid %d (%s) type %u %smethod %u: "
+		    "scalars %u in %u out, struct %u in %u out, ool %ju in %ju "
+		    "out\n", stub->cls, curproc->p_pid, curproc->p_comm, type,
 		    c->wake != NULL ? "async " : "", c->selector,
 		    c->scalar_in_cnt, c->scalar_out_cnt, c->struct_in_size,
 		    c->struct_out_size, (uintmax_t)c->ool_in_size,
 		    (uintmax_t)c->ool_out_size);
-	}
 	memset(c->scalar_out, 0, c->scalar_out_cnt * sizeof(uint64_t));
 	memset(c->struct_out, 0, c->struct_out_size);
 	c->ool_out_size = 0;

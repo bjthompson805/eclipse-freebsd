@@ -36,12 +36,15 @@
  * The xnu interfaces it uses come from darwin_psynch_shim.h and
  * darwin_psynch_glue.c.  APSL 2.0, as the notice above says.
  */
+#include <sys/syslog.h>
+
 #include <compat/darwin/darwin_psynch_shim.h>
 #include <compat/darwin/darwin_synch_internal.h>
 
 //#define __FAILEDUSERTEST__(s) do { panic(s); } while (0)
-#define __FAILEDUSERTEST__(s) do { printf("PSYNCH: pid[%d]: %s\n", proc_pid(current_proc()), s); } while (0)
-#define __FAILEDUSERTEST2__(s, x...) do { printf("PSYNCH: pid[%d]: " s "\n", proc_pid(current_proc()), x); } while (0)
+/* to the system log, not the console, as darwin.h's darwin_log() */
+#define __FAILEDUSERTEST__(s) do { log(LOG_INFO, "PSYNCH: pid[%d]: %s\n", proc_pid(current_proc()), s); } while (0)
+#define __FAILEDUSERTEST2__(s, x...) do { log(LOG_INFO, "PSYNCH: pid[%d]: " s "\n", proc_pid(current_proc()), x); } while (0)
 
 lck_mtx_t *pthread_list_mlock;
 

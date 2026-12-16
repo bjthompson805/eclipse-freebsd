@@ -80,7 +80,7 @@ darwin_log_reason(struct thread *td, const char *what, uint32_t ns,
 
 	if (ustr == NULL || copyinstr(ustr, msg, 1024, NULL) != 0)
 		strlcpy(msg, "", 1024);
-	printf("darwin: pid %d (%s): %s, namespace %u code %#jx: %s\n",
+	darwin_log("darwin: pid %d (%s): %s, namespace %u code %#jx: %s\n",
 	    td->td_proc->p_pid, td->td_proc->p_comm, what, ns,
 	    (uintmax_t)code, msg);
 	free(msg, M_TEMP);
@@ -367,7 +367,7 @@ darwin_reboot(struct thread *td, void *argp)
 		msg = malloc(1024, M_TEMP, M_WAITOK | M_ZERO);
 		if (copyinstr((void *)a[1], msg, 1024, NULL) != 0)
 			msg[0] = '\0';
-		printf("darwin: pid %d (%s): reboot(%#lx) refused: %s\n",
+		darwin_log("darwin: pid %d (%s): reboot(%#lx) refused: %s\n",
 		    td->td_proc->p_pid, td->td_proc->p_comm, (u_long)a[0],
 		    msg);
 		free(msg, M_TEMP);

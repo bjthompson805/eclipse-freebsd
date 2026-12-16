@@ -638,7 +638,7 @@ darwin_sr_build(struct thread *td, struct darwin_sr *sr,
 	sr->nmaps = n;
 	sr->start = maps[0].start;
 	sr->built = true;
-	printf("darwin: shared region at %#jx (slide %#x): %d mappings, "
+	darwin_log("darwin: shared region at %#jx (slide %#x): %d mappings, "
 	    "%lu pages slid\n", (uintmax_t)sr->start, slide, n, nslid);
 	return (0);
 }

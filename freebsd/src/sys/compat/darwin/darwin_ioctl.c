@@ -347,7 +347,7 @@ darwin_ioctl(struct thread *td, void *argp)
 	}
 
 	if (darwin_debug || ppsratecheck(&last, &count, 20))
-		printf("darwin: pid %d (%s): ioctl %#x ('%c', %u, len %u) "
+		darwin_log("darwin: pid %d (%s): ioctl %#x ('%c', %u, len %u) "
 		    "not translated\n", td->td_proc->p_pid,
 		    td->td_proc->p_comm, com, (int)IOCGROUP(com) & 0x7f,
 		    com & 0xff, IOCPARM_LEN(com));
