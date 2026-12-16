@@ -513,6 +513,17 @@ ipc_mqueue_run(thread_act_t receiver, ipc_mqueue_t mqueue, ipc_kmsg_t kmsg, ipc_
 	    receiver, kmsg, port, receiver->ith_state);
 	receiver->ith_state = MACH_MSG_SUCCESS;
 	receiver->ith_kmsg = kmsg;
+	/*
+	 * A receiver that waited on a port set holds the set, not this
+	 * port: the port is referenced for it here, while locked.  It used
+	 * to take its reference itself once awake (ipc_mqueue_receive), and
+	 * a port destroyed in between (another thread of its task) was
+	 * freed memory by then: its lock taken and released in whatever
+	 * the memory had become (a panic in turnstile_broadcast, from
+	 * WindowServer's receive, 2026-12-15).
+	 */
+	if (receiver->ith_object != (ipc_object_t)port)
+		ip_reference(port);
 	receiver->ith_object = (ipc_object_t)port;
 	receiver->ith_seqno = port->ip_seqno++;
 	ip_unlock(port);
@@ -989,6 +1000,11 @@ restart:
 		    port, port->ip_msgcount, scan_count);
 		mtx_assert(&port->port_comm.rcd_io_lock_data, MA_OWNED);
 		ipc_mqueue_post_on_thread(port, option, max_size, thread);
+		/* held for the caller, which locks it again (see
+		 * ipc_mqueue_run) */
+		if (thread->ith_state != MACH_RCV_TIMED_OUT &&
+		    thread->ith_state != MACH_RCV_TOO_LARGE)
+			ip_reference(port);
 		ip_unlock(port);
 		thread->ith_object = (ipc_object_t)port;
 		return (THREAD_NOT_WAITING);
@@ -1081,8 +1097,8 @@ ipc_mqueue_receive(
 				ips_release(pset);
 				pset = NULL;
 
+				/* referenced by ipc_mqueue_pset_receive */
 				io_lock(thread->ith_object);
-				io_reference(thread->ith_object);
 				goto rx_done;
 			}
 		}
@@ -1155,7 +1171,7 @@ ipc_mqueue_receive(
 	if (pset) {
 		ips_unlock(pset);
 		ips_release(pset);
-		io_reference(self->ith_object);
+		/* the port: referenced for us by ipc_mqueue_run */
 		io_lock(self->ith_object);
 	}
 
