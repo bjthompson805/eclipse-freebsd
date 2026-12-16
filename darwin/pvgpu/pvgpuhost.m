@@ -300,6 +300,7 @@ static NSMutableDictionary *pipelines;
 static bool trace;			/* PVGPU_TRACE (set in main) */
 static const char *skip_draws;		/* PVGPU_SKIP (set in main) */
 static NSMutableSet *skipped;		/* (guest, ref) of its pipelines */
+static NSMutableDictionary *pstrides;	/* PVGPU_TRACE: vertex buffer 1's */
 static NSMutableDictionary *cpipelines;	/* (guest, ref): compute pipeline */
 static unsigned npipes, npipefail;
 
@@ -492,6 +493,24 @@ state_object(uint32_t gid, const uint8_t *p, uint32_t len)
 		return;
 	}
 	pipelines[@[@(gid), @(ref)]] = ps;
+	if (trace) {
+		MTLVertexDescriptor *vd = rp.vertexDescriptor;
+
+		if (pstrides == nil)
+			pstrides = [NSMutableDictionary dictionary];
+		pstrides[@[@(gid), @(ref)]] = @(vd.layouts[1].stride);
+		for (unsigned i = 0; i < 31; i++)
+			if (vd.attributes[i].format != MTLVertexFormatInvalid)
+				printf("pvgpuhost:   attribute %u: format %lu, "
+				    "buffer %lu + %lu (stride %lu, step %lu)\n", i,
+				    (unsigned long)vd.attributes[i].format,
+				    (unsigned long)vd.attributes[i].bufferIndex,
+				    (unsigned long)vd.attributes[i].offset,
+				    (unsigned long)vd.layouts[
+				    vd.attributes[i].bufferIndex].stride,
+				    (unsigned long)vd.layouts[
+				    vd.attributes[i].bufferIndex].stepFunction);
+	}
 	/* PVGPU_SKIP=text: draws with a pipeline whose label or fragment
 	 * function has the text aren't made (to find which draw paints
 	 * what) */
@@ -1194,6 +1213,17 @@ texture_object(uint32_t gid, const uint8_t *p, uint32_t len)
 		return;
 	}
 	ref = *(const uint32_t *)p;
+	if (trace) {
+		MTLTextureDescriptor *td = type == OP_TEXTURE2 ?
+		    texture_descriptor2(p + 16) : texture_descriptor(p + 16);
+
+		printf("pvgpuhost: texture %#x: %lux%lu, format %lu, %lu levels, "
+		    "storage %lu, usage %#lx\n", ref, (unsigned long)td.width,
+		    (unsigned long)td.height, (unsigned long)td.pixelFormat,
+		    (unsigned long)td.mipmapLevelCount,
+		    (unsigned long)td.storageMode, (unsigned long)td.usage);
+		hexdump("texture made", ref, p, MIN(len, 80));
+	}
 	(void)texture_made(gid, ref, type == OP_TEXTURE2 ?
 	    texture_descriptor2(p + 16) : texture_descriptor(p + 16), NULL, 0,
 	    0, 0, 0, nil);
@@ -1387,7 +1417,8 @@ function_variant(uint32_t gid, const uint8_t *p, uint32_t len)
  * type, u32 size, ...}.  Type 0x10000, an exec: {u32 count}, then {u32
  * resource ID, u32 length} each: PG command bytes in that resource, a
  * chunk {u32 total, u32 0} then commands {u32 opcode, u32 size (with this
- * header), payload}, in order.
+ * header), payload}, in order.  Where the commands end is in the
+ * submit's second shmem, the segment list (commands_end()).
  */
 #define	KC_EXEC		0x10000
 
@@ -1427,6 +1458,8 @@ static uint32_t rgid;
 static id<MTLCommandBuffer> rcb;
 static id<MTLRenderCommandEncoder> renc;
 static bool rpipeline;
+static uint32_t rvb1;			/* PVGPU_TRACE: vertex buffer 1, */
+static uint64_t rvb1_off, rstride;	/* its offset, the pipeline's stride */
 /*
  * PVGPU_FIRST=N: only the first N draws of each render pass are made (to
  * see what the draws of a pass leave, one by one).
@@ -1621,6 +1654,10 @@ bind_buffers(bool vertex, const uint8_t *p, uint32_t len)
 		id<MTLBuffer> b = use_buffer(*(const uint32_t *)e);
 		uint64_t off = *(const uint64_t *)(e + 4);
 
+		if (vertex && first + i == 1) {
+			rvb1 = *(const uint32_t *)e;
+			rvb1_off = off;
+		}
 		if (vertex)
 			[renc setVertexBuffer:b offset:off atIndex:first + i];
 		else
@@ -1648,6 +1685,40 @@ draw_indexed(uint32_t type, uint32_t itype, uint32_t ref, uint64_t count,
 
 	if (b == nil)
 		return;
+	/*
+	 * PVGPU_TRACE: where the draw's vertices are (CoreAnimation's: float4
+	 * positions first in vertex buffer 1, pixels), and the attributes
+	 * that follow the first one's position.
+	 */
+	if (trace && itype == MTLIndexTypeUInt16) {
+		PVBuffer *ib = lookup(buffers, rgid, ref);
+		PVBuffer *vb = lookup(buffers, rgid, rvb1);
+		float lo[2] = { 1e30f, 1e30f }, hi[2] = { -1e30f, -1e30f }, v[12];
+		uint64_t i, n = 0;
+		uint16_t ix;
+
+		for (i = 0; ib != nil && vb != nil && rstride >= 16 &&
+		    i < count && off + 2 * (i + 1) <= ib.length; i++) {
+			memcpy(&ix, ib.bytes + off + 2 * i, 2);
+			if (rvb1_off + (uint64_t)ix * rstride + 16 > vb.length)
+				continue;
+			memcpy(v, vb.bytes + rvb1_off + (uint64_t)ix * rstride, 16);
+			lo[0] = MIN(lo[0], v[0]), hi[0] = MAX(hi[0], v[0]);
+			lo[1] = MIN(lo[1], v[1]), hi[1] = MAX(hi[1], v[1]);
+			n++;
+		}
+		if (n != 0) {
+			printf("pvgpuhost:   draw: %llu indices, x %g..%g, y "
+			    "%g..%g; vertex 0:", (unsigned long long)count,
+			    lo[0], hi[0], lo[1], hi[1]);
+			if (rvb1_off + MIN(rstride, 48) <= vb.length) {
+				memcpy(v, vb.bytes + rvb1_off, MIN(rstride, 48));
+				for (i = 0; i < MIN(rstride, 48) / 4; i++)
+					printf(" %g", v[i]);
+			}
+			printf("\n");
+		}
+	}
 	[renc drawIndexedPrimitives:type indexCount:count indexType:itype
 	    indexBuffer:b indexBufferOffset:off];
 	ndraws++;
@@ -1921,6 +1992,9 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 		rpipeline = ps != nil;
 		if (ps != nil)
 			[renc setRenderPipelineState:ps];
+		if (trace && len >= 4)
+			rstride = [pstrides[@[@(rgid), @(*(const uint32_t *)p)]]
+			    unsignedLongLongValue];
 		if (skipped != nil && len >= 4 && [skipped containsObject:
 		    @[@(rgid), @(*(const uint32_t *)p)]])
 			rpipeline = false;
@@ -1934,6 +2008,8 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 	case PG_FRAG_BUFFER_OFFSET:
 		if (len < 12)
 			break;
+		if (op == PG_VERT_BUFFER_OFFSET && *(const uint32_t *)p == 1)
+			rvb1_off = *(const uint64_t *)(p + 4);
 		if (op == PG_VERT_BUFFER_OFFSET)
 			[renc setVertexBufferOffset:*(const uint64_t *)(p + 4)
 			    atIndex:*(const uint32_t *)p];
@@ -2240,14 +2316,55 @@ now_ns(void)
  * this one runs.  False (nothing committed; the caller completes it) if
  * kc can't be read.
  */
-static bool
-replay(uint32_t gid, uint32_t kcid, uint64_t seq)
+static unsigned nseglistbad;		/* segment lists not understood */
+
+/*
+ * Where a submission's commands end in its kernel command buffer, from
+ * IOGPU's segment list (the submit's second shmem), or 0 if the list
+ * isn't what is known of it:
+ *	{u64 stamp, u32 1, u32 flags, u32 0, u32 the first command's
+ *	offset, u64 stamp, u32 segments, u32 0x80000000 | the list's
+ *	length}, 40 bytes, then each segment:
+ *	{u64 stamp, u32 start, u32 end (offsets in the command buffer),
+ *	u32 0, u32 0, u32 resources, u32 blocks}, 32 bytes, and its
+ *	blocks, 64 bytes each: 6 resource IDs, 6 u32, 6 u16, {u16 0, u16
+ *	the block's count}.
+ * The command buffer itself has no end mark, and the guest writes each
+ * submission over the last one from the same offset: what follows a
+ * shorter submission's commands is the rest of an earlier, longer one.
+ */
+static uint32_t
+commands_end(const uint8_t *sl, uint64_t len, uint32_t first)
 {
-	uint64_t in[2] = { gid, kcid }, size = 0;
-	mach_vm_address_t addr = 0;
-	mach_vm_size_t msize = 0;
+	uint32_t n, i, off = 40, start, end, last = first, blocks;
+
+	if (len < 40 || first == 0 || *(const uint32_t *)(sl + 20) != first)
+		return (0);
+	/* (no segments: a submission with nothing to run) */
+	n = *(const uint32_t *)(sl + 32);
+	for (i = 0; i < n; i++) {
+		if (off + 32 > len)
+			return (0);
+		start = *(const uint32_t *)(sl + off + 8);
+		end = *(const uint32_t *)(sl + off + 12);
+		blocks = *(const uint32_t *)(sl + off + 28);
+		/* one after another, from the first command on */
+		if (start != last || end <= start || blocks > 64)
+			return (0);
+		last = end;
+		off += 32 + 64 * blocks;
+	}
+	return (last);
+}
+
+static bool
+replay(uint32_t gid, uint32_t kcid, uint32_t slid, uint64_t seq)
+{
+	uint64_t in[2] = { gid, kcid }, sin[2] = { gid, slid }, size = 0;
+	mach_vm_address_t addr = 0, saddr = 0;
+	mach_vm_size_t msize = 0, smsize = 0, limit;
 	const uint8_t *kc;
-	uint32_t off, type, csize, count, i;
+	uint32_t off, type, csize, count, i, end = 0;
 	uint64_t t0 = now_ns();
 
 	if (host_call(HOST_SELECT, in, 2, &size, 1, NULL, NULL) !=
@@ -2255,15 +2372,39 @@ replay(uint32_t gid, uint32_t kcid, uint64_t seq)
 	    mach_task_self(), &addr, &msize, 1) != KERN_SUCCESS)
 		return (false);
 	kc = (const uint8_t *)addr;
+	off = msize >= 8 ? *(const uint32_t *)(kc + 4) : (uint32_t)msize;
+	if (trace && msize >= 64)
+		hexdump("kernel command buffer", kcid, kc,
+		    (uint32_t)MIN(msize, 384));
+	if (host_call(HOST_SELECT, sin, 2, &size, 1, NULL, NULL) ==
+	    KERN_SUCCESS && io_connect_map_memory_into_task(host, 0,
+	    mach_task_self(), &saddr, &smsize, 1) == KERN_SUCCESS) {
+		end = commands_end((const uint8_t *)saddr, smsize, off);
+		if (trace)
+			hexdump("segment list", slid, (const uint8_t *)saddr,
+			    (uint32_t)MIN(smsize, end == 0 ? 512 : 96));
+		(void)mach_vm_deallocate(mach_task_self(), saddr, smsize);
+	}
+	if (end == 0 || end > msize) {
+		/* as before: every command that parses, stale ones too */
+		if (nseglistbad++ == 0)
+			printf("pvgpuhost: guest %u: segment list %#x of "
+			    "command buffer %#x not understood\n", gid, slid,
+			    kcid);
+		limit = msize;
+	} else
+		limit = end;
+	if (trace)
+		printf("pvgpuhost:  commands %#x..%#llx\n", off,
+		    (unsigned long long)limit);
 	rgid = gid;
 	rcb = [queue commandBuffer];
 	ruploaded = [NSMutableSet set];
 	rwritten = [NSMutableSet set];
-	off = msize >= 8 ? *(const uint32_t *)(kc + 4) : (uint32_t)msize;
-	while (off + 8 <= msize) {
+	while (off + 8 <= limit) {
 		type = *(const uint32_t *)(kc + off);
 		csize = *(const uint32_t *)(kc + off + 4);
-		if (type == 0 || csize < 8 || off + csize > msize)
+		if (type == 0 || csize < 8 || off + csize > limit)
 			break;
 		if (type == KC_EXEC && csize >= 12) {
 			count = *(const uint32_t *)(kc + off + 8);
@@ -2276,6 +2417,16 @@ replay(uint32_t gid, uint32_t kcid, uint64_t seq)
 				uint64_t rsize;
 				uint8_t *d = res_map(gid, rid, &rsize);
 
+				if (trace)
+					printf("pvgpuhost:  exec %u of %u (command "
+					    "at %#x, %u bytes): resource %u, "
+					    "length %u of %llu, chunk %#x %#x\n",
+					    i, count, off, csize, rid, rlen,
+					    (unsigned long long)(d != NULL ?
+					    rsize : 0), d != NULL && rsize >= 8 ?
+					    *(const uint32_t *)d : 0,
+					    d != NULL && rsize >= 8 ?
+					    *(const uint32_t *)(d + 4) : 0);
 				if (d != NULL)
 					replay_chunk(d, MIN(rlen, rsize));
 			}
@@ -2410,6 +2561,9 @@ handle_message(const uint8_t *rec, bool early)
 	else if (kind == MSG_METHOD && a == OBJ_TEXTURE_RELEASED &&
 	    plen >= 4) {
 		/* 0x102: a texture (0x100's) let go; the GPU keeps its own */
+		if (trace)
+			hexdump("texture released", MSG_REF(rec),
+			    rec + HOST_HEADER, MIN(plen, 64));
 		[textures removeObjectForKey:@[@(gid), @(MSG_REF(rec))]];
 		ntexreleased++;
 	}
@@ -2427,13 +2581,19 @@ handle_message(const uint8_t *rec, bool early)
 		(void)host_call(HOST_COMPLETE, in, 2, NULL, 0, NULL, NULL);
 	}
 	else if (kind == MSG_SUBMIT) {
+		/* the kernel command buffer and IOGPU's segment list: the
+		 * submit's first two u32 (shmem IDs) */
+		uint32_t kcid = plen >= 4 ? *(const uint32_t *)(rec +
+		    HOST_HEADER) : 0;
+		uint32_t slid = plen >= 8 ? *(const uint32_t *)(rec +
+		    HOST_HEADER + 4) : 0;
+		uint64_t seq = MSG_SEQ(rec);
+
 		nsubmits++;
 		look_ahead(gid);
-		/* the kernel command buffer: the submit's first u32;
-		 * the replay completes it when the GPU is done */
-		if (plen < 4 || !replay(gid,
-		    *(const uint32_t *)(rec + HOST_HEADER), MSG_SEQ(rec))) {
-			in[0] = MSG_SEQ(rec);
+		/* the replay completes it when the GPU is done */
+		if (plen < 4 || !replay(gid, kcid, slid, seq)) {
+			in[0] = seq;
 			in[1] = 0;
 			(void)host_call(HOST_COMPLETE, in, 2, NULL, 0, NULL,
 			    NULL);
@@ -2594,6 +2754,10 @@ main(int argc, char **argv)
 	/* what the GPU still runs completes before the host goes */
 	for (int i = 0; rpending != 0 && i < 500; i++)
 		usleep(10000);
+	if (nseglistbad != 0)
+		printf("pvgpuhost: %u submissions' segment lists not "
+		    "understood: all the commands in their buffers were "
+		    "replayed\n", nseglistbad);
 	printf("pvgpuhost: %u metallibs loaded (%u failed), %u functions, "
 	    "%u render pipelines (%u failed), %u textures (%u failed), %u "
 	    "buffers, %u samplers; %u submissions: %u replayed (%u failed), "
