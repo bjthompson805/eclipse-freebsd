@@ -698,6 +698,8 @@ static unsigned big_limit = 24;
 static volatile unsigned big_live;
 static unsigned big_most, big_waits;
 static bool big_log;			/* PVGPU_BIG: each one said (set in main) */
+/* those the guest let go, and of them those gone (not held by GPU work) */
+static volatile unsigned big_dropped, big_gone;
 
 /* upload/download: only for a copied texture; the others are the memory */
 @implementation PVTexture
@@ -705,11 +707,14 @@ static bool big_log;			/* PVGPU_BIG: each one said (set in main) */
 {
 	if (self.big != 0) {
 		__sync_fetch_and_sub(&big_live, 1);
+		__sync_fetch_and_add(&big_gone, 1);
 		if (big_log)
 			printf("pvgpuhost: big: %.1f s: guest %u's %lux%lu let go; "
-			    "%u held\n", clock_gettime_nsec_np(CLOCK_MONOTONIC) /
+			    "%u held, %u of them let go by the guest\n",
+			    clock_gettime_nsec_np(CLOCK_MONOTONIC) /
 			    1e9, self.big - 1, (unsigned long)self.texture.width,
-			    (unsigned long)self.texture.height, big_live);
+			    (unsigned long)self.texture.height, big_live,
+			    big_dropped - big_gone);
 	}
 }
 
@@ -746,6 +751,17 @@ static bool big_log;			/* PVGPU_BIG: each one said (set in main) */
 @end
 
 static NSMutableDictionary *textures;	/* (guest, ref): PVTexture */
+
+/* the texture at key k is the guest's no longer */
+static void
+texture_dropped(NSArray *k)
+{
+	PVTexture *t = textures[k];
+
+	if (t != nil && t.big != 0)
+		__sync_fetch_and_add(&big_dropped, 1);
+	[textures removeObjectForKey:k];
+}
 static unsigned ntextures, ntexfail, ntexreleased;
 
 /*
@@ -919,6 +935,7 @@ texture_made(uint32_t gid, uint32_t ref, MTLTextureDescriptor *td,
 			    (unsigned long)td.mipmapLevelCount,
 			    t.copied ? " (copied)" : "", big_live);
 	}
+	texture_dropped(@[@(gid), @(ref)]);
 	textures[@[@(gid), @(ref)]] = t;
 	ntextures++;
 	return (tex);
@@ -1192,7 +1209,7 @@ resource_deleted(uint32_t gid, const uint8_t *p, uint32_t len)
 		if ((b = buffers[ok]) != nil && b.rid == [rk[1] unsignedIntValue])
 			[buffers removeObjectForKey:ok];
 		if ((t = textures[ok]) != nil && t.rid == [rk[1] unsignedIntValue])
-			[textures removeObjectForKey:ok];
+			texture_dropped(ok);
 	}
 	nresdeleted++;
 }
@@ -2824,7 +2841,7 @@ handle_message(const uint8_t *rec, bool early)
 		if (trace)
 			hexdump("texture released", MSG_REF(rec),
 			    rec + HOST_HEADER, MIN(plen, 64));
-		[textures removeObjectForKey:@[@(gid), @(MSG_REF(rec))]];
+		texture_dropped(@[@(gid), @(MSG_REF(rec))]);
 		ntexreleased++;
 	}
 	else if (kind == MSG_METHOD && a == 0x10a) {
