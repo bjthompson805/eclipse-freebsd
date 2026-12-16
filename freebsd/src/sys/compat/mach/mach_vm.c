@@ -388,39 +388,22 @@ int
 mach_vm_read(vm_map_t map, mach_vm_address_t addr, mach_vm_size_t size,
 			 vm_offset_t *data, mach_msg_type_number_t *dataCnt)
 {
-	caddr_t tbuf;
-	vm_offset_t dstaddr;
-	int error;
+	vm_map_copy_t copy;
 
 	/* convert_port_to_map() gives VM_MAP_NULL for a bad port (#300). */
 	if (map == VM_MAP_NULL)
 		return (KERN_INVALID_ARGUMENT);
-	size = round_page(size);
-
-	if ((error = mach_vm_allocate(map, &dstaddr, size, 0)))
-		return (KERN_NO_SPACE);
 	/*
-	 * Copy the data from the target process to the current process
-	 * This is reasonable for small chunk of data, but we should
-	 * remap COW for areas bigger than a page.
+	 * As xnu's: the range of the target map, exactly size bytes, as a
+	 * copy object. The reply's out-of-line descriptor carries it and
+	 * the message's receipt maps it into the caller (ipc_kmsg.c), as
+	 * for any other out-of-line data.
 	 */
-	tbuf = malloc(size, M_MACH_TMP, M_WAITOK);
-#ifdef notyet
-	if ((error = copyin_vm_map(map, (caddr_t)addr, tbuf, size)) != 0) {
-		printf("copyin_proc error = %d, addr = %lx, size = %zx\n", error, addr, size);
-		free(tbuf, M_MACH_TMP);
-		return (KERN_PROTECTION_FAILURE);
-	}
-#endif
-	if ((error = copyout(tbuf, (void *)dstaddr, size)) != 0) {
-		if (mach_debug_enable)
-			printf("copyout error = %d\n", error);
-		free(tbuf, M_MACH_TMP);
-		return (KERN_PROTECTION_FAILURE);
-	}
-
-	free(tbuf, M_MACH_TMP);
-	return (0);
+	if (vm_map_copyin(map, addr, size, FALSE, &copy) != KERN_SUCCESS)
+		return (KERN_INVALID_ADDRESS);
+	*data = (vm_offset_t)copy;
+	*dataCnt = size;
+	return (KERN_SUCCESS);
 }
 
 
