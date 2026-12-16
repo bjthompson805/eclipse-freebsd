@@ -560,6 +560,7 @@ static const struct {
 #define	PVGPU_FEATURES_SIZE	56
 #define	PVGPU_FEAT_TEXDESC2	0x32	/* supportsTextureDescriptor2 */
 #define	PVGPU_FEAT_SWIZZLE	0x1e	/* supportsSwizzledTextures */
+#define	PVGPU_FEAT_SHARED_HEAPS	0x25	/* supportsSharedStorageHeaps */
 #define	PVGPU_DEVINFO_SHADER_MAJOR 0xe4
 #define	PVGPU_DEVINFO_SHADER_MINOR 0xe8
 
@@ -1879,6 +1880,17 @@ darwin_pvgpu_accel_method(void *priv, struct iokit_call *c)
 		 * four bytes.
 		 */
 		out[PVGPU_DEVINFO_SIZE + PVGPU_FEAT_SWIZZLE] = 1;
+		/*
+		 * supportsSharedStorageHeaps: -[AppleParavirtHeap
+		 * initWithDevice:descriptor:] makes a heap of shared storage
+		 * only with it.  CoreAnimation's transient surface heap is
+		 * one (8 MB): "Context 1 failed to allocate 8388608-byte
+		 * transient surface heap", 48 times a run, and the layers
+		 * that go through it (the Language Chooser's background)
+		 * never reached a frame.  A heap is a resource (kind 5); its
+		 * textures are operations 0x15 and 0x38 (pvgpuhost).
+		 */
+		out[PVGPU_DEVINFO_SIZE + PVGPU_FEAT_SHARED_HEAPS] = 1;
 		c->struct_out_size = PVGPU_DEVINFO_SIZE + PVGPU_FEATURES_SIZE;
 		c->scalar_out_cnt = 0;
 		return (0);

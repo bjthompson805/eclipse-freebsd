@@ -297,6 +297,9 @@ lookup(NSDictionary *dict, uint32_t gid, uint32_t ref)
 }
 
 static NSMutableDictionary *pipelines;
+static bool trace;			/* PVGPU_TRACE (set in main) */
+static const char *skip_draws;		/* PVGPU_SKIP (set in main) */
+static NSMutableSet *skipped;		/* (guest, ref) of its pipelines */
 static NSMutableDictionary *cpipelines;	/* (guest, ref): compute pipeline */
 static unsigned npipes, npipefail;
 
@@ -379,6 +382,22 @@ render_descriptor(uint32_t gid, const uint8_t *d, size_t len)
 			c.alphaBlendOperation = e.v[8];
 		if (ser_has(&e, 9))
 			c.writeMask = e.v[9];
+		if (trace)
+			printf("pvgpuhost:   attachment %llu: format %llu, keys "
+			    "%#llx, blending %llu (rgb %llu %llu op %llu, alpha "
+			    "%llu %llu op %llu), write mask %s%llu\n",
+			    (unsigned long long)e.v[0],
+			    (unsigned long long)e.v[1],
+			    (unsigned long long)e.have,
+			    (unsigned long long)e.v[2],
+			    (unsigned long long)e.v[3],
+			    (unsigned long long)e.v[4],
+			    (unsigned long long)e.v[5],
+			    (unsigned long long)e.v[6],
+			    (unsigned long long)e.v[7],
+			    (unsigned long long)e.v[8],
+			    ser_has(&e, 9) ? "" : "(absent) ",
+			    (unsigned long long)e.v[9]);
 	}
 	if (ser_has(&root, 9))
 		rp.depthAttachmentPixelFormat = root.v[9];
@@ -473,6 +492,17 @@ state_object(uint32_t gid, const uint8_t *p, uint32_t len)
 		return;
 	}
 	pipelines[@[@(gid), @(ref)]] = ps;
+	/* PVGPU_SKIP=text: draws with a pipeline whose label or fragment
+	 * function has the text aren't made (to find which draw paints
+	 * what) */
+	if (skip_draws != NULL && ([rp.label containsString:@(skip_draws)] ||
+	    [rp.fragmentFunction.name containsString:@(skip_draws)])) {
+		if (skipped == nil)
+			skipped = [NSMutableSet set];
+		[skipped addObject:@[@(gid), @(ref)]];
+		printf("pvgpuhost: pipeline %#x: its draws are SKIPPED "
+		    "(PVGPU_SKIP)\n", ref);
+	}
 	npipes++;
 }
 
@@ -519,6 +549,8 @@ texture_descriptor(const uint8_t *p)
 #define	OP_TEXTURE	1
 #define	OP_TEXTURE2	0x34
 #define	OP_TEXTURE2_SIZE 0x34
+#define	OP_HEAP_TEXTURE	0x15
+#define	OP_HEAP_TEXTURE2 0x38
 
 static MTLTextureDescriptor *
 texture_descriptor2(const uint8_t *p)
@@ -634,10 +666,25 @@ static volatile uint64_t maps_bytes;
 @implementation PVTexture
 - (void)upload
 {
-	if (self.copied)
+	if (self.copied) {
 		[self.texture replaceRegion:MTLRegionMake2D(0, 0,
 		    self.texture.width, self.texture.height) mipmapLevel:0
 		    withBytes:self.bytes bytesPerRow:self.bytesPerRow];
+		/* PVGPU_TRACE: whether the guest's memory holds anything */
+		if (trace && self.texture.width >= 256) {
+			uint64_t n = 0, i, total = self.bytesPerRow *
+			    self.texture.height;
+
+			for (i = 0; i + 8 <= total; i += total / 4096 & ~7ULL)
+				n += *(const uint64_t *)(self.bytes + i) != 0;
+			printf("pvgpuhost:   uploaded %lux%lu (format %lu) "
+			    "from the guest: %llu of 4096 samples not 0\n",
+			    (unsigned long)self.texture.width,
+			    (unsigned long)self.texture.height,
+			    (unsigned long)self.texture.pixelFormat,
+			    (unsigned long long)n);
+		}
+	}
 }
 
 - (void)download
@@ -1110,8 +1157,42 @@ texture_object(uint32_t gid, const uint8_t *p, uint32_t len)
 	if (len < 16 + 32)
 		return;
 	type = *(const uint32_t *)(p + 4);
-	if (type != OP_TEXTURE && (type != OP_TEXTURE2 || len < 16 + TEXDESC2))
+	/*
+	 * A texture in a heap (-[PGSerializer newTextureWithDescriptor:heap:
+	 * offset:useOffset:allocator:]): {u32 0x15 or 0x38, u32 size, u32
+	 * ref, u32 the heap's ref, the first or second descriptor, u32
+	 * flags, u64 offset}.  The host's own texture, private: what a heap
+	 * is for here is render targets (CoreAnimation's transient
+	 * surfaces), which only the GPU touches.
+	 */
+	if ((type == OP_HEAP_TEXTURE && len >= 4 + 0x3c) ||
+	    (type == OP_HEAP_TEXTURE2 && len >= 4 + 0x44)) {
+		MTLTextureDescriptor *td = type == OP_HEAP_TEXTURE2 ?
+		    texture_descriptor2(p + 20) : texture_descriptor(p + 20);
+
+		ref = *(const uint32_t *)p;
+		if (trace)
+			printf("pvgpuhost: texture %#x in heap %#x: %lux%lu, "
+			    "format %lu, %lu levels\n", ref,
+			    *(const uint32_t *)(p + 16), (unsigned long)td.width,
+			    (unsigned long)td.height,
+			    (unsigned long)td.pixelFormat,
+			    (unsigned long)td.mipmapLevelCount);
+		(void)texture_made(gid, ref, td, NULL, 0, 0, 0, 0, nil);
 		return;
+	}
+	if (type != OP_TEXTURE && (type != OP_TEXTURE2 || len < 16 + TEXDESC2)) {
+		static uint64_t said;
+
+		if (type < 64 && (said & (1ULL << type)) == 0) {
+			said |= 1ULL << type;
+			printf("pvgpuhost: texture operation %#x not handled\n",
+			    type);
+			hexdump("texture operation", *(const uint32_t *)p, p,
+			    MIN(len, 96));
+		}
+		return;
+	}
 	ref = *(const uint32_t *)p;
 	(void)texture_made(gid, ref, type == OP_TEXTURE2 ?
 	    texture_descriptor2(p + 16) : texture_descriptor(p + 16), NULL, 0,
@@ -1328,7 +1409,7 @@ function_variant(uint32_t gid, const uint8_t *p, uint32_t len)
 static id<MTLCommandQueue> queue;
 static const char *dumpdir;		/* PVGPU_DUMP: surfaces drawn, as PPM */
 static bool trace;			/* PVGPU_TRACE: each command */
-static unsigned nreplayed, nreplayfail, ndraws, ndispatches;
+static unsigned nreplayed, nreplayfail, ndraws, ndispatches, nmipmaps;
 static uint64_t ops_unknown[8];		/* opcodes < 512, noted once */
 
 /* the submission being replayed */
@@ -1521,6 +1602,18 @@ bind_buffers(bool vertex, const uint8_t *p, uint32_t len)
 			[renc setVertexBuffer:b offset:off atIndex:first + i];
 		else
 			[renc setFragmentBuffer:b offset:off atIndex:first + i];
+		/* PVGPU_TRACE: the start of what a draw is given there (a
+		 * fill's color, a layer's matrix), as the GPU will read it */
+		if (trace) {
+			PVBuffer *pb = lookup(buffers, rgid,
+			    *(const uint32_t *)e);
+
+			if (pb != nil && off < pb.length)
+				hexdump(vertex ? "vertex buffer" :
+				    "fragment buffer", first + i,
+				    pb.bytes + off, (uint32_t)MIN(
+				    pb.length - off, 64));
+		}
 	}
 }
 
@@ -1754,6 +1847,31 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 		compute_pipeline_info(p, len);
 		return (true);
 	}
+	/*
+	 * 0x133, -[PGSerializerBlitCommandEncoder generateMipmapsForTexture:]
+	 * {u32 texture ref}: a blit encoder of its own.  WindowServer makes
+	 * the smaller levels of a layer's texture so (the Language Chooser's
+	 * background, 3840 wide, 12 levels); skipped, the levels it then
+	 * samples were empty.
+	 */
+	if (op == 0x133 && len >= 4) {
+		PVTexture *t;
+		id<MTLBlitCommandEncoder> be;
+
+		end_encoder();
+		t = use_texture(*(const uint32_t *)p);
+		if (t != nil && t.texture.mipmapLevelCount > 1 &&
+		    (be = [rcb blitCommandEncoder]) != nil) {
+			[be generateMipmapsForTexture:t.texture];
+			[be endEncoding];
+			[rwritten addObject:t];
+			nmipmaps++;
+		} else if (trace)
+			printf("pvgpuhost:   (no mipmaps made: texture %#x %s)\n",
+			    *(const uint32_t *)p, t == nil ? "unknown" :
+			    "has one level");
+		return (true);
+	}
 	if (renc == nil) {
 		note_op(op, "outside a render pass: skipped");
 		return (true);
@@ -1780,6 +1898,9 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 		rpipeline = ps != nil;
 		if (ps != nil)
 			[renc setRenderPipelineState:ps];
+		if (skipped != nil && len >= 4 && [skipped containsObject:
+		    @[@(rgid), @(*(const uint32_t *)p)]])
+			rpipeline = false;
 		break;
 	}
 	case PG_VERT_BUFFERS:
@@ -2387,6 +2508,7 @@ main(int argc, char **argv)
 	functions = [NSMutableDictionary dictionary];
 	ahead = [NSMutableArray array];
 	pipelines = [NSMutableDictionary dictionary];
+	skip_draws = getenv("PVGPU_SKIP");
 	cpipelines = [NSMutableDictionary dictionary];
 	textures = [NSMutableDictionary dictionary];
 	resmaps = [NSMutableDictionary dictionary];
