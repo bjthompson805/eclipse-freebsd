@@ -901,6 +901,7 @@ static bool trace;			/* PVGPU_TRACE (set in main) */
 #define	OP_IOSURFACE_TEXTURE	0xc
 #define	OP_IOSURFACE_TEXTURE2	0x39	/* with the second descriptor */
 #define	TEX_OP_PREFIX		0x40
+#define	TEX_OP_OFFSET		0x4	/* u32: where in its memory it starts */
 #define	TEX_OP_BPR		0x28
 
 static uint32_t last_rid, last_gid;
@@ -1043,7 +1044,14 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 			mem = (uint8_t *)(uintptr_t)map.addr;
 			size = map.size;
 		}
-		if (texture_made(gid, ref, td, mem, size, 0,
+		/*
+		 * The texture starts TEX_OP_OFFSET bytes into its memory:
+		 * 256 for CoreAnimation's text on its own memory (read
+		 * from 0, the text was 64 pixels to the right and its last
+		 * letter cut), 0 for the others seen.
+		 */
+		if (texture_made(gid, ref, td, mem, size,
+		    mem != NULL ? *(const uint32_t *)(op + TEX_OP_OFFSET) : 0,
 		    *(const uint64_t *)(op + TEX_OP_BPR), 0, map) == nil)
 			fprintf(stderr, "pvgpuhost: texture %#x NOT made\n",
 			    ref);
