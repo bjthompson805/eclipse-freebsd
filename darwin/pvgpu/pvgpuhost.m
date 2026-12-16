@@ -948,6 +948,11 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 		    *(const uint32_t *)(p + 4),
 		    (unsigned long long)*(const uint64_t *)(in + 72), kind,
 		    ref, (unsigned long long)length, prev);
+	/* a type neither plain nor an IOSurface's: IOGPU's arguments */
+	if (trace && *(const uint32_t *)(p + 4) != 0 &&
+	    *(const uint32_t *)(p + 4) != RES_IOSURFACE)
+		hexdump("resource arguments", rid, p, MIN(len, 16 + RES_ARGS +
+		    0x80));
 	switch (kind) {
 	case RES_BUFFER:
 		if ((map = res_mapping(gid, rid)) == nil ||
@@ -1027,8 +1032,9 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 		/* private storage: no guest copy to follow */
 		/*
 		 * (kind 4: its own resource's memory when it has any --
-		 * type 0x80, seen with 98304 bytes for a 441x53 texture
-		 * while the one before had 32768 -- else the one before's)
+		 * type 0x80, the client's own memory, which the kernel
+		 * puts the resource on: CoreAnimation's text, 98304 bytes
+		 * for a 441x53 texture -- else the one before's)
 		 */
 		if (td.storageMode != MTLStorageModePrivate &&
 		    ((map = res_mapping(gid, rid)) != nil ||
@@ -1501,6 +1507,68 @@ use_buffer(uint32_t ref)
 	return (b.buffer);
 }
 
+/*
+ * PVGPU_DUMP: what a small texture the guest's CPU fills (text, images:
+ * its own memory, no surface) holds as a pass uses it, as
+ * guest-GID-REF.ppm (its colors) and guest-GID-REF-a.pgm (its alpha, or
+ * its one channel); once a second each.
+ */
+static void
+dump_guest_texture(PVTexture *t, uint32_t ref)
+{
+	static time_t last[4096];
+	const uint64_t w = t.texture.width, h = t.texture.height;
+	const MTLPixelFormat fmt = t.texture.pixelFormat;
+	const bool one = fmt == MTLPixelFormatA8Unorm ||
+	    fmt == MTLPixelFormatR8Unorm;
+	const bool bgra = fmt == MTLPixelFormatBGRA8Unorm ||
+	    fmt == MTLPixelFormatBGRA8Unorm_sRGB;
+	const bool rgba = fmt == MTLPixelFormatRGBA8Unorm ||
+	    fmt == MTLPixelFormatRGBA8Unorm_sRGB;
+	uint64_t x, y, lit = 0, solid = 0;
+	time_t now = time(NULL);
+	char path[512];
+	FILE *f, *fa;
+
+	if (t.bytes == NULL || t.surface != 0 || w * h > 1024 * 1024 ||
+	    (!one && !bgra && !rgba) || last[ref % 4096] == now)
+		return;
+	last[ref % 4096] = now;
+	snprintf(path, sizeof(path), "%s/guest-%u-%#x-a.pgm", dumpdir, rgid,
+	    ref);
+	if ((fa = fopen(path, "w")) == NULL)
+		return;
+	fprintf(fa, "P5\n%llu %llu\n255\n", w, h);
+	f = NULL;
+	if (!one) {
+		snprintf(path, sizeof(path), "%s/guest-%u-%#x.ppm", dumpdir,
+		    rgid, ref);
+		if ((f = fopen(path, "w")) != NULL)
+			fprintf(f, "P6\n%llu %llu\n255\n", w, h);
+	}
+	for (y = 0; y < h; y++)
+		for (x = 0; x < w; x++) {
+			const uint8_t *px = t.bytes + y * t.bytesPerRow +
+			    (one ? 1 : 4) * x;
+			uint8_t rgb[3] = { px[bgra ? 2 : 0], px[1],
+			    px[bgra ? 0 : 2] };
+			uint8_t a = one ? px[0] : px[3];
+
+			lit += one ? a != 0 : (rgb[0] | rgb[1] | rgb[2]) != 0;
+			solid += a != 0;
+			fwrite(&a, 1, 1, fa);
+			if (f != NULL)
+				fwrite(rgb, 1, 3, f);
+		}
+	fclose(fa);
+	if (f != NULL)
+		fclose(f);
+	printf("pvgpuhost: guest %u texture %#x (%llux%llu, format %lu, rows "
+	    "%llu%s): %llu pixels with color, %llu with alpha\n", rgid, ref, w,
+	    h, (unsigned long)fmt, (unsigned long long)t.bytesPerRow,
+	    t.copied ? ", copied" : "", lit, solid);
+}
+
 static PVTexture *
 use_texture(uint32_t ref)
 {
@@ -1510,6 +1578,8 @@ use_texture(uint32_t ref)
 		[t upload];
 		[ruploaded addObject:t];
 	}
+	if (t != nil && dumpdir != NULL)
+		dump_guest_texture(t, ref);
 	return (t);
 }
 

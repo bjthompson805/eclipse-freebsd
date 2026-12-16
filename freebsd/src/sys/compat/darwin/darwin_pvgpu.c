@@ -687,7 +687,9 @@ static uint64_t darwin_pvgpu_next_gid = PVGPU_GID_GROUP_SIZE;
  * freed until the caller exits (the release method isn't known yet).
  */
 #define	RES_ARG_TYPE		0
+#define	RES_ARG_CLIENT		56	/* u64: the client's memory (0x80) */
 #define	RES_ARG_SIZE		72
+#define	RES_TYPE_CLIENT		0x80
 #define	RES_OUT_GPU_VA		0
 #define	RES_OUT_CPU		8
 #define	RES_OUT_SHARED		16
@@ -733,6 +735,7 @@ struct pvgpu_res {
 	vm_object_t	obj;
 	vm_size_t	size;
 	vm_offset_t	uaddr;		/* its mapping in the opener */
+	bool		client;		/* on the client's own range (0x80) */
 	bool		dying;		/* deleted; until the host is done */
 };
 
@@ -1626,6 +1629,46 @@ pvgpu_obj_map(struct darwin_pvgpu_accel_conn *ac, vm_object_t obj,
 	return (0);
 }
 
+/*
+ * A resource on the client's own memory (type 0x80: its address at 56 of
+ * the arguments; CoreAnimation's text and images, drawn by the CPU into
+ * memory it allocated, are textures made this way).  xnu wires the
+ * client's pages and gives them to the GPU.  Here the resource's object,
+ * which the host maps and its GPU uses in place, takes the range over: it
+ * is given what the range holds, then mapped there in place of what was.
+ * What the client writes there afterwards, the host's GPU samples.  The
+ * object's first mapping (at tmp) goes.  The range stays mapped when the
+ * resource is deleted: the client allocated it and frees it.
+ */
+static int
+pvgpu_client_range(struct darwin_pvgpu_accel_conn *ac, vm_object_t obj,
+    vm_size_t objsize, vm_offset_t tmp, vm_offset_t addr, vm_size_t len)
+{
+	vm_map_t map = &ac->vm->vm_map;
+	const vm_size_t chunk = 16 * PAGE_SIZE;
+	vm_size_t o, n;
+	char *buf;
+	int rv;
+
+	buf = malloc(chunk, M_TEMP, M_WAITOK);
+	for (o = 0; o < len; o += n) {
+		n = MIN(chunk, len - o);
+		/* what isn't there to read is left zero */
+		if (copyin((const void *)(addr + o), buf, n) == 0)
+			(void)copyout(buf, (void *)(tmp + o), n);
+	}
+	free(buf, M_TEMP);
+	(void)vm_map_remove(map, tmp, tmp + objsize);
+	vm_object_reference(obj);
+	rv = vm_map_fixed(map, obj, 0, addr, len, VM_PROT_READ | VM_PROT_WRITE,
+	    VM_PROT_READ | VM_PROT_WRITE, 0);
+	if (rv != KERN_SUCCESS) {
+		vm_object_deallocate(obj);
+		return (0xe00002bd);		/* kIOReturnNoMemory */
+	}
+	return (0);
+}
+
 static int
 darwin_pvgpu_create_resource(struct darwin_pvgpu_accel_conn *ac,
     struct iokit_call *c)
@@ -1634,7 +1677,7 @@ darwin_pvgpu_create_resource(struct darwin_pvgpu_accel_conn *ac,
 	static int curlog;
 	struct pvgpu_res *r = NULL;
 	vm_offset_t data = 0, shared;
-	uint64_t size, gpu_va;
+	uint64_t size, gpu_va, caddr;
 	uint32_t type, id;
 	uint8_t *out;
 	int kr;
@@ -1680,6 +1723,20 @@ darwin_pvgpu_create_resource(struct darwin_pvgpu_accel_conn *ac,
 			vm_object_deallocate(r->obj);
 			free(r, M_TEMP);
 			return (kr);
+		}
+		caddr = *(const uint64_t *)((const char *)c->struct_in +
+		    RES_ARG_CLIENT);
+		if (type == RES_TYPE_CLIENT && caddr != 0 &&
+		    (caddr & PAGE_MASK) == 0) {
+			if ((kr = pvgpu_client_range(ac, r->obj, r->size, data,
+			    caddr, round_page(size))) != 0) {
+				sx_xunlock(&ac->lock);
+				vm_object_deallocate(r->obj);
+				free(r, M_TEMP);
+				return (kr);
+			}
+			data = caddr;
+			r->client = true;
 		}
 	}
 	id = ++ac->next_res;
@@ -1756,7 +1813,8 @@ darwin_pvgpu_delete_resource(struct darwin_pvgpu_accel_conn *ac, uint32_t id)
 			break;
 	if (r != NULL) {
 		r->dying = true;
-		uaddr = r->uaddr;
+		/* the client's own range stays the client's */
+		uaddr = r->client ? 0 : r->uaddr;
 		size = r->size;
 		r->uaddr = 0;
 	}
