@@ -504,8 +504,25 @@ int	tr_ipc_mqueue_deliver = 0;
 #endif	/* TRACE_BUFFER */
 
 
+/*
+ * Hands kmsg to receiver, which ipc_mqueue_find_receiver() took from a
+ * pool.  The port is locked and is unlocked here; so is pset, the set the
+ * receiver waited on (NULL: it waited on the port), which is locked since
+ * the receiver left its pool.
+ *
+ * The receiver's own way out of its sleep (a timeout, a signal) goes
+ * through the lock of what it waits on.  For a port that is the port's
+ * lock, held all along.  The set's lock used to be dropped once the
+ * receiver was out of the pool: one whose timeout fired just then gave up
+ * (state still "in progress"), returned, and had its ith_kmsg and
+ * ith_object written here afterwards, perhaps inside its next receive,
+ * which then unlocked this port instead of the object it had locked: a
+ * mutex it didn't own (the panic in turnstile_broadcast from
+ * WindowServer's main thread, twice on 2026-12-15).
+ */
 static void
-ipc_mqueue_run(thread_act_t receiver, ipc_mqueue_t mqueue, ipc_kmsg_t kmsg, ipc_port_t port)
+ipc_mqueue_run(thread_act_t receiver, ipc_mqueue_t mqueue, ipc_kmsg_t kmsg,
+    ipc_port_t port, ipc_pset_t pset)
 {
 	MPASS(receiver->ith_state == MACH_RCV_IN_PROGRESS ||
 		  receiver->ith_state == MACH_RCV_IN_PROGRESS_TIMED);
@@ -528,6 +545,8 @@ ipc_mqueue_run(thread_act_t receiver, ipc_mqueue_t mqueue, ipc_kmsg_t kmsg, ipc_
 	receiver->ith_seqno = port->ip_seqno++;
 	ip_unlock(port);
 	thread_go(receiver);
+	if (pset != NULL)
+		ips_unlock(pset);
 	LAUNCHD_TRACE("mqueue_run thread_go returned");
 }
 
@@ -540,10 +559,12 @@ ipc_mqueue_run(thread_act_t receiver, ipc_mqueue_t mqueue, ipc_kmsg_t kmsg, ipc_
  *		A thread waiting to receive from one of the port sets the
  *		port is in, else one waiting on the port itself.
  *	Conditions:
- *		The port is locked.
+ *		The port is locked.  The set of a receiver found on one is
+ *		returned in *psetp, LOCKED, for ipc_mqueue_run(): the
+ *		receiver can't wake and give up before it has its message.
  */
 static ipc_thread_t
-ipc_mqueue_find_receiver(ipc_port_t port)
+ipc_mqueue_find_receiver(ipc_port_t port, ipc_pset_t *psetp)
 {
 	struct ipc_pset_member *m;
 	ipc_thread_t receiver;
@@ -551,10 +572,13 @@ ipc_mqueue_find_receiver(ipc_port_t port)
 	TAILQ_FOREACH(m, &port->ip_psets, ipm_port_link) {
 		ips_lock(m->ipm_pset);
 		receiver = thread_pool_get_act((ipc_object_t)m->ipm_pset, 0);
-		ips_unlock(m->ipm_pset);
-		if (receiver != NULL)
+		if (receiver != NULL) {
+			*psetp = m->ipm_pset;
 			return (receiver);
+		}
+		ips_unlock(m->ipm_pset);
 	}
+	*psetp = NULL;
 	return (thread_pool_get_act((ipc_object_t)port, 0));
 }
 
@@ -567,7 +591,7 @@ ipc_mqueue_deliver(
 	ipc_mqueue_t mqueue;
 	ipc_thread_t receiver;
 	struct ipc_pset_member *m;
-	ipc_pset_t sigbuf[IPC_MQUEUE_SIGNAL_SETS], *sig;
+	ipc_pset_t sigbuf[IPC_MQUEUE_SIGNAL_SETS], *sig, rpset;
 	int i, nsets, nsig, pnote;
 	TR_DECL("ipc_mqueue_deliver");
 
@@ -611,13 +635,13 @@ ipc_mqueue_deliver(
 	 * any of them will do, then one on the port itself.
 	 */
 	/* port lock is held from entry until the ip_unlock below */
-	receiver = ipc_mqueue_find_receiver(port);
+	receiver = ipc_mqueue_find_receiver(port, &rpset);
 	LAUNCHD_TRACE("deliver port=%p receiver=%p msgcount=%d qlimit=%d msgh_id=%d",
 	    port, receiver, port->ip_msgcount, port->ip_qlimit,
 	    kmsg->ikm_header->msgh_id);
 	/* we have a receiver - we're done */
 	if (receiver != NULL) {
-		ipc_mqueue_run(receiver, mqueue, kmsg, port);
+		ipc_mqueue_run(receiver, mqueue, kmsg, port, rpset);
 		return (MACH_MSG_SUCCESS);
 	}
 
@@ -644,7 +668,7 @@ ipc_mqueue_deliver(
 	 * a set member is re-checked too, or the #369 window stays open for
 	 * exactly the case that motivated this block.)
 	 */
-	receiver = ipc_mqueue_find_receiver(port);
+	receiver = ipc_mqueue_find_receiver(port, &rpset);
 	if (receiver != NULL) {
 		kmsg = ipc_kmsg_queue_first(&mqueue->imq_messages);
 		assert(kmsg != IKM_NULL);
@@ -652,7 +676,7 @@ ipc_mqueue_deliver(
 		port->ip_msgcount--;
 		LAUNCHD_TRACE("deliver late receiver=%p kmsg=%p msgcount=%d",
 		    receiver, kmsg, port->ip_msgcount);
-		ipc_mqueue_run(receiver, mqueue, kmsg, port);
+		ipc_mqueue_run(receiver, mqueue, kmsg, port, rpset);
 		return (MACH_MSG_SUCCESS);
 	}
 	/*
