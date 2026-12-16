@@ -52,6 +52,12 @@ static int drm_fd;
  * the buffer.  IMPORTTEST_RDONLY=1 exports read-only, to see that.
  */
 static int export_flags = DRM_CLOEXEC | DRM_RDWR;
+/*
+ * The buffers' format: XRGB8888 (the display's), or with IMPORTTEST_ARGB=1
+ * ARGB8888 (the pointer layer's; the pattern's alpha is opaque, so the
+ * same pixels come back)
+ */
+static EGLint fourcc = DRM_FORMAT_XRGB8888;
 static struct gbm_device *gbm;
 static EGLDisplay dpy;
 static PFNEGLCREATEIMAGEKHRPROC create_image;
@@ -151,7 +157,7 @@ check(const char *name, int fd)
 {
 	EGLint attr[] = {
 		EGL_WIDTH, W, EGL_HEIGHT, H,
-		EGL_LINUX_DRM_FOURCC_EXT, DRM_FORMAT_XRGB8888,
+		EGL_LINUX_DRM_FOURCC_EXT, fourcc,
 		EGL_DMA_BUF_PLANE0_FD_EXT, fd,
 		EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
 		EGL_DMA_BUF_PLANE0_PITCH_EXT, STRIDE,
@@ -440,6 +446,8 @@ main(int argc, char **argv)
 	setvbuf(stdout, NULL, _IONBF, 0);
 	if (getenv("IMPORTTEST_RDONLY") != NULL)
 		export_flags = DRM_CLOEXEC;
+	if (getenv("IMPORTTEST_ARGB") != NULL)
+		fourcc = DRM_FORMAT_ARGB8888;
 	if (setup() != 0)
 		return (2);
 	if (argc < 2)

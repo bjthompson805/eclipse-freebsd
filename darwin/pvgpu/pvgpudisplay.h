@@ -14,19 +14,40 @@
 extern "C" {
 #endif
 
-/* A window of the display's size on the Wayland compositor; 0 if made */
-int	pvd_open(uint32_t width, uint32_t height);
+/*
+ * Input in the window, for the guest (darwin_pvgpu.c's PVGPU_INPUT_*):
+ * the pointer at x, y (IOFixed, 0..1 across the display) with buttons
+ * (bit 0 left, 1 right, 2 middle); scrolling by dx, dy (IOFixed lines, y
+ * up); a key as a HID keyboard usage (page 7), down or up.  Called on the
+ * display's event thread.
+ */
+#define	PVD_INPUT_POINTER	1	/* x, y, buttons */
+#define	PVD_INPUT_SCROLL	2	/* dx, dy, 0 */
+#define	PVD_INPUT_KEY		3	/* usage page, usage, down */
+typedef void pvd_input_fn(uint32_t kind, int64_t a, int64_t b, int64_t c);
+
+/*
+ * A window of the display's size on the Wayland compositor, its input to
+ * input (or nowhere, if NULL); 0 if made
+ */
+int	pvd_open(uint32_t width, uint32_t height, pvd_input_fn *input);
 /* Whether IOSurface sid has a buffer already */
 bool	pvd_has(uint32_t sid);
 /*
  * IOSurface sid as a buffer: its memory (the host's mapping, 16K-aligned,
  * a multiple of 16K; needed only during the call), its pixels at offset,
- * stride bytes a row, BGRA.  0 if made.
+ * stride bytes a row, BGRA (premultiplied alpha if alpha, else none).
+ * 0 if made.
  */
 int	pvd_surface(uint32_t sid, void *mem, uint64_t size, uint64_t offset,
-	    uint32_t stride, uint32_t width, uint32_t height);
+	    uint32_t stride, uint32_t width, uint32_t height, bool alpha);
 /* Shows sid's buffer (pvd_surface's) */
 void	pvd_show(uint32_t sid);
+/*
+ * The pointer: sid's buffer (an alpha one) over the display at x, y, w by h
+ * display pixels; sid 0 hides it
+ */
+void	pvd_pointer(uint32_t sid, int32_t x, int32_t y, uint32_t w, uint32_t h);
 /* How many frames were shown */
 uint64_t pvd_shown(void);
 

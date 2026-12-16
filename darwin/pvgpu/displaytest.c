@@ -4,7 +4,10 @@
  * 16K-aligned anonymous memory stand for WindowServer's two display
  * IOSurfaces; each gets a pattern, is made a buffer once (GEM_USERPTR,
  * dma-buf, linux-dmabuf) and the two are shown in turn at about 60 Hz,
- * the second one's pattern moving, so a stuck frame shows.
+ * the second one's pattern moving, so a stuck frame shows.  A 128x128
+ * pointer surface with alpha (a ring, premultiplied) circles over it, as
+ * WindowServer's layer 1.  The window's input (pointer, buttons,
+ * scrolling, keys as HID usages) is printed.
  *
  * Run it against a nested compositor first (a failure there takes down
  * only that one): WAYLAND_DISPLAY=... ./displaytest [seconds]
@@ -42,15 +45,79 @@ fill(uint8_t *p, int shift, int band)
 		}
 }
 
+#define	PW	128		/* the pointer surface */
+#define	PSIZE	LARGEPAGE	/* PW * PW * 4, one large page */
+
+/* A ring, premultiplied BGRA: white inside a black edge, clear elsewhere. */
+static void
+fill_pointer(uint8_t *p)
+{
+	for (int y = 0; y < PW; y++)
+		for (int x = 0; x < PW; x++) {
+			int dx = x - PW / 2, dy = y - PW / 2;
+			int r2 = dx * dx + dy * dy;
+			uint32_t c = r2 > 40 * 40 ? 0 :
+			    r2 > 34 * 34 ? 0xff000000u : r2 > 24 * 24 ?
+			    0xffffffffu : 0;
+
+			*(uint32_t *)(p + y * PW * 4 + x * 4) = c;
+		}
+}
+
+static uint8_t *
+largepage(size_t len)
+{
+	int fd = shm_create_largepage(SHM_ANON, O_RDWR, 1,
+	    SHM_LARGEPAGE_ALLOC_DEFAULT, 0);
+	uint8_t *p;
+
+	len = (len + LARGEPAGE - 1) & ~(size_t)(LARGEPAGE - 1);
+	if (fd < 0 || ftruncate(fd, len) != 0 || (p = mmap(NULL, len,
+	    PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)) == MAP_FAILED) {
+		perror("displaytest: large-page memory");
+		exit(1);
+	}
+	close(fd);
+	return (p);
+}
+
+/* The window's input, as pvgpuhost would send it to the guest. */
+static void
+print_input(uint32_t kind, int64_t a, int64_t b, int64_t c)
+{
+	static int64_t lastx = -1, lasty = -1;
+
+	switch (kind) {
+	case PVD_INPUT_POINTER:
+		/* motion only every 1/16 of the window, to keep it short */
+		if (a / 4096 == lastx / 4096 && b / 4096 == lasty / 4096 &&
+		    c == 0)
+			return;
+		lastx = a;
+		lasty = b;
+		printf("displaytest: pointer %.3f %.3f buttons 0x%jx\n",
+		    a / 65536.0, b / 65536.0, (uintmax_t)c);
+		break;
+	case PVD_INPUT_SCROLL:
+		printf("displaytest: scroll %.2f %.2f lines\n", a / 65536.0,
+		    b / 65536.0);
+		break;
+	case PVD_INPUT_KEY:
+		printf("displaytest: key usage %jd/0x%02jx %s\n", (intmax_t)a,
+		    (intmax_t)b, c ? "down" : "up");
+		break;
+	}
+}
+
 int
 main(int argc, char **argv)
 {
 	int seconds = argc > 1 ? atoi(argv[1]) : 5;
-	uint8_t *mem[2];
+	uint8_t *mem[2], *pmem;
 	int frames = seconds * 60;
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
-	if (pvd_open(W, H) != 0) {
+	if (pvd_open(W, H, print_input) != 0) {
 		fprintf(stderr, "displaytest: pvd_open failed\n");
 		return (1);
 	}
@@ -60,31 +127,35 @@ main(int argc, char **argv)
 		 * darwin.ko's surfaces are; anonymous memory usually is not.
 		 * Large-page shared memory (64K pages) is.
 		 */
-		size_t len = (SIZE + LARGEPAGE - 1) & ~(size_t)(LARGEPAGE - 1);
-		int fd = shm_create_largepage(SHM_ANON, O_RDWR, 1,
-		    SHM_LARGEPAGE_ALLOC_DEFAULT, 0);
-
-		if (fd < 0 || ftruncate(fd, len) != 0 ||
-		    (mem[i] = mmap(NULL, len, PROT_READ | PROT_WRITE,
-		    MAP_SHARED, fd, 0)) == MAP_FAILED) {
-			perror("displaytest: large-page memory");
-			return (1);
-		}
-		close(fd);
+		mem[i] = largepage(SIZE);
 		fill(mem[i], 0, i);
 		/* surface IDs as WindowServer's display pair */
-		if (pvd_surface(0x61 + i, mem[i], SIZE, 0, STRIDE, W, H) != 0) {
+		if (pvd_surface(0x61 + i, mem[i], SIZE, 0, STRIDE, W, H,
+		    false) != 0) {
 			fprintf(stderr, "displaytest: surface %d failed\n", i);
 			return (1);
 		}
 	}
-	printf("displaytest: two buffers made; showing %d frames\n", frames);
+	pmem = largepage(PSIZE);
+	fill_pointer(pmem);
+	if (pvd_surface(0x25, pmem, PSIZE, 0, PW * 4, PW, PW, true) != 0) {
+		fprintf(stderr, "displaytest: pointer surface failed\n");
+		return (1);
+	}
+	printf("displaytest: three buffers made; showing %d frames\n", frames);
 	for (int f = 0; f < frames; f++) {
 		int i = f & 1;
+		/* a circle of radius 400 around the middle, in 4 s */
+		static const int8_t cs[16] = { 0, 38, 71, 92, 100, 92, 71, 38,
+		    0, -38, -71, -92, -100, -92, -71, -38 };
+		int k = f / 15 % 16;
 
 		/* draw into the one not on screen, as WindowServer does */
 		fill(mem[i], f * 4, i);
 		pvd_show(0x61 + i);
+		pvd_pointer(f / 60 % 4 == 3 ? 0 : 0x25,	/* hidden 1 s in 4 */
+		    W / 2 - PW / 2 + cs[k] * 4, H / 2 - PW / 2 +
+		    cs[(k + 4) % 16] * 4, PW, PW);
 		nanosleep(&(struct timespec){ 0, 16666667 }, NULL);
 	}
 	printf("displaytest: %ju frames shown\n", (uintmax_t)pvd_shown());

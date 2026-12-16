@@ -45,6 +45,7 @@ extern kern_return_t host_get_io_master(host_t, mach_port_t *);
 #define	HOST_HEADER	32
 
 #define	HOST_SELECT_SURFACE 4
+#define	HOST_INPUT	5	/* kind, three values: pvgpudisplay.h's */
 
 /* IOGPU's resource create, and the driver's object methods */
 #define	DEV_CREATE_RESOURCE 9
@@ -1187,9 +1188,11 @@ guest_gone(uint32_t gid)
  * Layer 0 is the display: its IOSurface is made a buffer of the window once
  * (pvgpudisplay.c; the guest's own memory, no copy) and shown when the GPU
  * work submitted before the swap is done -- an empty command buffer behind
- * it on the queue says when.  The pointer (layer 1) isn't shown yet.
+ * it on the queue says when.  The pointer (layer 1, WindowServer's
+ * hardware cursor) is a buffer with alpha over it, shown at its rect.
  */
 #define	SWAP_SURFACES	4
+#define	SWAP_DST	0x74	/* rects {x, y, w, h}, a layer each */
 #define	SWAP_SET	0xb4
 #define	SWAP_LEN	0xb8
 #define	SURFACE_BGRA	0x42475241
@@ -1197,59 +1200,109 @@ guest_gone(uint32_t gid)
 static id<MTLCommandQueue> queue;	/* all GPU work, in order */
 static bool display_on;			/* a window (not PVGPU_NODISPLAY) */
 static unsigned nswaps, nswapsurfaces, nswapfail;
+static unsigned ninput, ninputfail;
+
+/* The window's input, to the guest's pointer and keyboard (darwin.ko). */
+static void
+display_input(uint32_t kind, int64_t a, int64_t b, int64_t c)
+{
+	uint64_t in[4] = { kind, (uint64_t)a, (uint64_t)b, (uint64_t)c };
+	kern_return_t kr;
+
+	kr = host_call(HOST_INPUT, in, 4, NULL, 0, NULL, NULL);
+	ninput++;
+	if (kr != KERN_SUCCESS && ninputfail++ == 0)
+		fprintf(stderr, "pvgpuhost: display: input to the guest: 0x%x "
+		    "(an older darwin.ko?)\n", kr);
+}
+
+/* IOSurface sid a buffer of the window's (once); false if it can't be */
+static bool
+display_buffer(uint32_t sid, bool alpha)
+{
+	uint64_t sin[2], sout[6];
+	uint32_t n = 6;
+	mach_vm_address_t addr = 0;
+	mach_vm_size_t msize = 0;
+
+	if (pvd_has(sid))
+		return (true);
+	sin[0] = sid;
+	sin[1] = 0;
+	sout[5] = 0;
+	if (host_call(HOST_SELECT_SURFACE, sin, 2, sout, n, NULL, NULL) !=
+	    KERN_SUCCESS || io_connect_map_memory_into_task(host, 0,
+	    mach_task_self(), &addr, &msize, 1) != KERN_SUCCESS) {
+		if (nswapfail++ == 0)
+			fprintf(stderr, "pvgpuhost: display: surface %u not "
+			    "mapped\n", sid);
+		return (false);
+	}
+	if (sout[4] != SURFACE_BGRA || sout[5] + sout[3] * sout[2] > msize ||
+	    pvd_surface(sid, (void *)addr, msize, sout[5], (uint32_t)sout[3],
+	    (uint32_t)sout[1], (uint32_t)sout[2], alpha) != 0) {
+		if (nswapfail++ == 0)
+			fprintf(stderr, "pvgpuhost: display: surface %u (%llux%llu, "
+			    "format %#llx, rows %llu, at %#llx of %llu bytes) not "
+			    "shown\n", sid, sout[1], sout[2], sout[4], sout[3],
+			    sout[5], (unsigned long long)msize);
+		(void)mach_vm_deallocate(mach_task_self(), addr, msize);
+		return (false);
+	}
+	/* the buffer holds the pages; our mapping isn't needed */
+	(void)mach_vm_deallocate(mach_task_self(), addr, msize);
+	nswapsurfaces++;
+	if (trace)
+		printf("pvgpuhost: display: surface %u (%llux%llu%s) is a "
+		    "buffer\n", sid, sout[1], sout[2], alpha ? ", alpha" : "");
+	return (true);
+}
 
 static void
 display_swap(const uint8_t *p, uint32_t len)
 {
-	uint64_t sin[2], sout[6];
-	uint32_t n = 6, sid;
-	mach_vm_address_t addr = 0;
-	mach_vm_size_t msize = 0;
+	uint32_t set, sid, psid;
+	int32_t px, py, pw, ph;
+	bool ptr;
 	id<MTLCommandBuffer> cb;
 
 	if (!display_on || len < SWAP_LEN)
 		return;
 	nswaps++;
-	sid = *(const uint32_t *)(p + 4);
-	/* layer 0 not set: what is shown stays */
-	if ((*(const uint32_t *)(p + SWAP_SET) & 1) == 0 || sid == 0)
-		return;
-	if (!pvd_has(sid)) {
-		sin[0] = sid;
-		sin[1] = 0;
-		sout[5] = 0;
-		if (host_call(HOST_SELECT_SURFACE, sin, 2, sout, n, NULL,
-		    NULL) != KERN_SUCCESS || io_connect_map_memory_into_task(host,
-		    0, mach_task_self(), &addr, &msize, 1) != KERN_SUCCESS) {
-			if (nswapfail++ == 0)
-				fprintf(stderr, "pvgpuhost: display: surface %u "
-				    "not mapped\n", sid);
-			return;
+	set = *(const uint32_t *)(p + SWAP_SET);
+	/* a layer not set: what it shows stays */
+	sid = (set & 1) != 0 ? *(const uint32_t *)(p + SWAP_SURFACES) : 0;
+	if (sid != 0 && !display_buffer(sid, false))
+		sid = 0;
+	/* the pointer (layer 1): surface 0 hides it */
+	ptr = (set & 2) != 0;
+	psid = *(const uint32_t *)(p + SWAP_SURFACES + 4);
+	px = *(const int32_t *)(p + SWAP_DST + 16);
+	py = *(const int32_t *)(p + SWAP_DST + 20);
+	pw = *(const int32_t *)(p + SWAP_DST + 24);
+	ph = *(const int32_t *)(p + SWAP_DST + 28);
+	if (ptr && psid != 0 && !display_buffer(psid, true))
+		ptr = false;
+	/* PVGPU_TRACE: the pointer layer, as WindowServer moves it */
+	if (trace && ptr) {
+		static int32_t last[5];
+		int32_t now[5] = { (int32_t)psid, px, py, pw, ph };
+
+		if (memcmp(now, last, sizeof(now)) != 0) {
+			memcpy(last, now, sizeof(now));
+			printf("pvgpuhost: display: pointer layer: surface %u at "
+			    "%d,%d %dx%d\n", psid, px, py, pw, ph);
 		}
-		if (sout[4] != SURFACE_BGRA || sout[5] + sout[3] * sout[2] >
-		    msize || pvd_surface(sid, (void *)addr, msize, sout[5],
-		    (uint32_t)sout[3], (uint32_t)sout[1], (uint32_t)sout[2]) !=
-		    0) {
-			if (nswapfail++ == 0)
-				fprintf(stderr, "pvgpuhost: display: surface %u "
-				    "(%llux%llu, format %#llx, rows %llu, at %#llx "
-				    "of %llu bytes) not shown\n", sid, sout[1],
-				    sout[2], sout[4], sout[3], sout[5],
-				    (unsigned long long)msize);
-			(void)mach_vm_deallocate(mach_task_self(), addr, msize);
-			return;
-		}
-		/* the buffer holds the pages; our mapping isn't needed */
-		(void)mach_vm_deallocate(mach_task_self(), addr, msize);
-		nswapsurfaces++;
-		if (trace)
-			printf("pvgpuhost: display: surface %u (%llux%llu) is a "
-			    "buffer\n", sid, sout[1], sout[2]);
 	}
+	if (sid == 0 && !ptr)
+		return;
 	cb = [queue commandBuffer];
 	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
 		(void)done;
-		pvd_show(sid);
+		if (sid != 0)
+			pvd_show(sid);
+		if (ptr)
+			pvd_pointer(psid, px, py, (uint32_t)pw, (uint32_t)ph);
 	}];
 	[cb commit];
 }
@@ -2873,7 +2926,7 @@ main(int argc, char **argv)
 	    device.name.UTF8String);
 	/* the display's window (darwin_pvgpu.c's one mode: 1920x1080) */
 	display_on = getenv("PVGPU_NODISPLAY") == NULL &&
-	    pvd_open(1920, 1080) == 0;
+	    pvd_open(1920, 1080, display_input) == 0;
 	while (!stop && (end == 0 || time(NULL) < end)) {
 		@autoreleasepool {
 		static time_t said;
@@ -2935,8 +2988,9 @@ main(int argc, char **argv)
 	    maps_made);
 	if (display_on)
 		printf("pvgpuhost: display: %u swaps, %u surfaces made buffers "
-		    "(%u failed), %llu frames shown\n", nswaps, nswapsurfaces,
-		    nswapfail, (unsigned long long)pvd_shown());
+		    "(%u failed), %llu frames shown; %u input events (%u "
+		    "failed)\n", nswaps, nswapsurfaces, nswapfail,
+		    (unsigned long long)pvd_shown(), ninput, ninputfail);
 	if (nreplayed + nreplayfail != 0)
 		printf("pvgpuhost: per submission (%s): encode %.3f ms, until "
 		    "done %.3f ms (max %.3f)\n", force_copy ? "PVGPU_COPY" :
