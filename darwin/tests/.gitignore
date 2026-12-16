@@ -82,6 +82,8 @@ halftest
 miptest
 ordertest
 fetchtest
+readtest
+vmreadtest
 iokitXtraceMig.c
 *.core
 *.o

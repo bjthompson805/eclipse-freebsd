@@ -1370,9 +1370,19 @@ build_graphics_program(struct agx_metal_pass *pass, const struct agx_linked_shad
                        const char **why)
 {
    const struct agx_shader_part *main = &sh->part;
-   if (main->info.has_preamble || main->info.texture_state_count ||
-       main->info.sampler_state_count || main->info.uses_sampler_heap || linked->uses_txf)
-      REFUSE("preamble or bound texture state (hk_cmd_buffer.c:2236-2247)");
+   if (main->info.has_preamble)
+      REFUSE("a shader with a preamble (hk_cmd_buffer.c:2236-2247)");
+   /* a texel fetch (texture.read) of a shader that reads through the heaps
+    * counts one sampler state: the texel-fetch sampler, which is entry 0 of
+    * the device's sampler heap (agx_nir_lower_g17g_indexed_reads; hk admits
+    * the same with agx3_indexed_sampler_valid) */
+   if (main->info.texture_state_count ||
+       (main->info.sampler_state_count && !(sh->indexed && main->info.sampler_state_count == 1)))
+      REFUSE("bound texture or sampler state (hk_cmd_buffer.c:2236-2247)");
+   if (main->info.uses_sampler_heap)
+      REFUSE("the sampler heap (hk_cmd_buffer.c:2236-2247)");
+   if (linked->uses_txf && !sh->indexed)
+      REFUSE("a texel fetch not through the heaps (hk_cmd_buffer.c:2236-2247)");
    if (main->info.rodata.size_16) {
       const struct agx_rodata *rodata = &main->info.rodata;
       const uint32_t loaded_halfs = ((uint32_t)rodata->size_16 + 1) & ~1u;
