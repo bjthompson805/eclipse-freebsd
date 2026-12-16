@@ -304,8 +304,9 @@ uint32_t darwin_cs_flags(const struct darwin_csblob *cs);
 #define	D_CS_APPLE_STRLEN	64	/* "executable_boothash=" + 40 + NUL */
 bool	darwin_cs_apple_strings(const struct darwin_csblob *cs, char *cdhash,
 	    char *boothash);
+bool	darwin_cs_platform(struct proc *p);
 uint32_t darwin_cs_exec_flags(uint32_t oldflags,
-	    const struct darwin_csblob *cs);
+	    const struct darwin_csblob *cs, bool apple);
 void	darwin_cs_hold(struct darwin_csblob *cs);
 void	darwin_cs_rele(struct darwin_csblob *cs);
 /* darwin_procinfo.c: proc_info beyond the caller's own path and regions */

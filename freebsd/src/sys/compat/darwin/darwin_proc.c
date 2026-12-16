@@ -749,8 +749,8 @@ struct d_iopol_param {		/* xnu struct _iopol_param_t */
 /*
  * The VFS policy types, as xnu's iopolicysys_vfs_*() take them: the
  * highest policy, whether the thread scope is allowed, whether setting
- * needs root or an entitlement (root here: darwin.ko doesn't parse
- * entitlements), whether only "on" can be set and never cleared, and
+ * needs root or an entitlement (root or a platform binary here: darwin.ko
+ * doesn't parse entitlements), whether only "on" can be set and never cleared, and
  * whether any non-zero policy means "on".
  */
 #define	IOPF_THREAD	0x01
@@ -861,7 +861,13 @@ d_iopol_vfs_cmd(struct thread *td, int cmd, int type,
 		return (EINVAL);
 	if ((flags & IOPF_ONCE) != 0 && policy != d_iopol_vfs[type].max)
 		return (EINVAL);
-	if ((flags & IOPF_PRIV) != 0 && td->td_ucred->cr_uid != 0)
+	/*
+	 * A platform binary stands for the entitlement, like root (my
+	 * choice): UserEventAgent runs as the logged-in user and aborts
+	 * when it can't allow itself low-space writes.
+	 */
+	if ((flags & IOPF_PRIV) != 0 && td->td_ucred->cr_uid != 0 &&
+	    !darwin_cs_platform(td->td_proc))
 		return (EPERM);
 	darwin_pdata_iopol(td->td_proc, tid, type, policy);
 	return (0);

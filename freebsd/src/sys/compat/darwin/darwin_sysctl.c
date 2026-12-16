@@ -136,6 +136,12 @@ static const struct darwin_sysctl_ent darwin_sysctls[] = {
 	K("maxfiles",		7,  DS_INT,  DV_MAXFILES, 0, NULL),
 	K("argmax",		8,  DS_INT,  DV_ARGMAX, 0, NULL),
 	K("hostname",		10, DS_STR,  DV_HOSTNAME, 0, NULL),
+	/*
+	 * 0 unless set (sethostid), as on a Mac.  libbsm's
+	 * audit_set_terminal_id reads it by number: loginwindow gives up
+	 * the login ("Error calling set terminal") when it fails.
+	 */
+	K("hostid",		11, DS_INT,  DV_CONST, 0, NULL),
 	K("boottime",		21, DS_OPAQUE, DV_BOOTTIME, 0, NULL),
 	K("bootsessionuuid",	0,  DS_STR,  DV_BOOTSESSION, 0, NULL),
 	K("maxfilesperproc",	29, DS_INT,  DV_MAXFILESPERPROC, 0, NULL),

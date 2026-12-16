@@ -21,8 +21,8 @@
  * My choices:
  *  - Page hashes aren't checked (xnu checks each page as it faults in and
  *    marks the process invalid, or kills it with CS_KILL); nor is the CMS
- *    signature or a trust cache (AMFI's work): no CS_PLATFORM_BINARY, no
- *    CS_DYLD_PLATFORM.
+ *    signature or a trust cache (AMFI's work): no CS_DYLD_PLATFORM, and
+ *    CS_PLATFORM_BINARY by darwin_cs_exec_flags's rule.
  *  - The signature is copied per exec, not cached on the vnode; at most
  *    16 MiB.
  *  - CS_OPS_CLEAR_LV is EPERM: entitlements aren't parsed.
@@ -82,6 +82,7 @@ static MALLOC_DEFINE(M_DARWIN_CS, "darwin_cs", "Darwin code signatures");
 #define	D_CS_EXEC_INHERIT_SIP		0x00800000
 #define	D_CS_KILLED			0x01000000
 #define	D_CS_DYLD_PLATFORM		0x02000000
+#define	D_CS_PLATFORM_BINARY		0x04000000
 #define	D_CS_DEBUGGED			0x10000000
 #define	D_CS_SIGNED			0x20000000
 #define	D_CS_DEV_CODE			0x40000000
@@ -172,6 +173,7 @@ struct d_cs_cd {
 struct darwin_csblob {
 	u_int		refs;
 	uint32_t	flags;		/* the image's csflags */
+	bool		platform;	/* the CodeDirectory names a platform */
 	uint8_t		cdhash[D_CS_CDHASH_LEN];
 	char		*mem;		/* the whole signature (CS_OPS_BLOB) */
 	size_t		memlen;
@@ -493,6 +495,7 @@ darwin_cs_load(struct vnode *vp, struct ucred *cred, uint64_t off,
 	cs->memlen = size;
 	cs->flags = (be32toh(cd->flags) & D_CS_ALLOWED_MACHO) | D_CS_VALID |
 	    D_CS_SIGNED;
+	cs->platform = cd->platform != 0;
 	cs_digest(cd->hashType, cd, be32toh(cd->length), hash);
 	memcpy(cs->cdhash, hash, D_CS_CDHASH_LEN);
 	cd0 = (const void *)cs_find_blob((const uint8_t *)mem, size,
@@ -585,12 +588,34 @@ darwin_cs_apple_strings(const struct darwin_csblob *cs, char *cdhash,
  * The csflags of a new image (kern_exec.c exec_mach_imgact): the
  * signature's when it is valid, plus what the old image asked for every
  * exec (CS_EXEC_SET_*) and the SIP-inherited bits.
+ *
+ * CS_PLATFORM_BINARY is AMFI's on a Mac, for code in a trust cache: the
+ * system's own.  Security answers "anchor apple" for a running process
+ * from it (authd and SecurityAgent ask it of each other, and the setup
+ * user's login fails without it).  No trust cache is read here (my choice,
+ * as the validation category below): an Apple root executable whose
+ * CodeDirectory carries a platform identifier, which Apple's system code
+ * does and what a linker or codesign signs does not, is a platform binary.
  */
+/* Whether p runs a platform binary (CS_PLATFORM_BINARY, as set below). */
+bool
+darwin_cs_platform(struct proc *p)
+{
+	uint32_t flags;
+
+	darwin_pdata_csflags(p, 0, 0, &flags);
+	return ((flags & D_CS_PLATFORM_BINARY) != 0);
+}
+
 uint32_t
-darwin_cs_exec_flags(uint32_t oldflags, const struct darwin_csblob *cs)
+darwin_cs_exec_flags(uint32_t oldflags, const struct darwin_csblob *cs,
+    bool apple)
 {
 	uint32_t f = 0;
 
+	if (apple && cs != NULL && (cs->flags & D_CS_VALID) != 0 &&
+	    cs->platform)
+		f |= D_CS_PLATFORM_BINARY;
 	if (cs != NULL && (cs->flags & D_CS_VALID) != 0)
 		f |= cs->flags & (D_CS_VALID | D_CS_SIGNED | D_CS_DEV_CODE |
 		    D_CS_LINKER_SIGNED | D_CS_HARD | D_CS_KILL | D_CS_RESTRICT |

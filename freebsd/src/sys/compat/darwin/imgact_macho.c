@@ -566,7 +566,7 @@ exec_macho_imgact(struct image_params *imgp)
 	/* the old image's flags carry CS_EXEC_SET_* over (before the drop) */
 	csflags = darwin_pdata_cs(imgp->proc, &ocs, &textoff);
 	darwin_cs_rele(ocs);
-	csflags = darwin_cs_exec_flags(csflags, cs);
+	csflags = darwin_cs_exec_flags(csflags, cs, apple);
 
 	use_dyld = !mi->has_thread && mi->dylinker != NULL && !darwin_nodyld;
 	if (!mi->has_thread && !use_dyld && mi->dylinker != NULL)
