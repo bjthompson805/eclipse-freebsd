@@ -2022,6 +2022,47 @@ pvgpu_host_wait(struct iokit_call *c)
 	return (0);
 }
 
+/*
+ * The GPU work submitted until now is done (or the host went, or half a
+ * second passed, or a signal came): for a CPU about to touch memory the
+ * GPU uses.  The host's GPU works on the guest's memory itself, with no
+ * copy taken when a command buffer is submitted, as a host that copies
+ * dirty resources takes one: a CPU that reads what the GPU was asked to
+ * draw, or writes what it was asked to read, waits for it here.
+ * IOSurfaceLock's trap calls this (darwin_iosurface.c): the lock is where
+ * a client's CPU access begins.  (Not every lock traps; what keeps a
+ * client from REUSING a surface the GPU still needs is the surface's use
+ * count, darwin_ios_use.)
+ */
+void
+darwin_pvgpu_cpu_access(void)
+{
+	struct pvgpu_submission *s;
+	uint64_t until;
+	int error = 0, left = hz / 2;
+	bool busy;
+
+	mtx_lock(&pvgpu_host_mtx);
+	until = pvgpu_host_seq;
+	while (pvgpu_host_attached && error == 0 && left > 0) {
+		busy = false;
+		TAILQ_FOREACH(s, &pvgpu_inflight, link)
+			if (s->kind == PVGPU_MSG_SUBMIT && s->seq <= until)
+				busy = true;
+		TAILQ_FOREACH(s, &pvgpu_pending, link)
+			if (s->kind == PVGPU_MSG_SUBMIT && s->seq <= until)
+				busy = true;
+		if (!busy)
+			break;
+		error = msleep(&pvgpu_inflight, &pvgpu_host_mtx, PCATCH,
+		    "pvgpuc", MAX(1, hz / 100));
+		left -= MAX(1, hz / 100);
+		if (error == EWOULDBLOCK)
+			error = 0;
+	}
+	mtx_unlock(&pvgpu_host_mtx);
+}
+
 static int
 pvgpu_host_complete(struct iokit_call *c)
 {
@@ -2033,8 +2074,10 @@ pvgpu_host_complete(struct iokit_call *c)
 	TAILQ_FOREACH(s, &pvgpu_inflight, link)
 		if (s->seq == c->scalar_in[0])
 			break;
-	if (s != NULL)
+	if (s != NULL) {
 		TAILQ_REMOVE(&pvgpu_inflight, s, link);
+		wakeup(&pvgpu_inflight);	/* darwin_pvgpu_cpu_access */
+	}
 	if (s != NULL && s->wait != PVGPU_W_NONE) {
 		/* a method: its waiter goes on (and frees it) */
 		s->wait = PVGPU_W_ANSWERED;

@@ -377,8 +377,11 @@ main(void)
 				[e setComputePipelineState:cp];
 				[e setTexture:rt atIndex:0];
 				[e setTexture:ot atIndex:1];
-				[e dispatchThreads:MTLSizeMake(512, SIZE / 512,
-				    1) threadsPerThreadgroup:MTLSizeMake(8, 8,
+				/* 32x32 groups, as VideoToolbox's (the
+				 * largest a group can be) */
+				[e dispatchThreadgroups:MTLSizeMake(512 / 32,
+				    SIZE / 512 / 32, 1)
+				    threadsPerThreadgroup:MTLSizeMake(32, 32,
 				    1)];
 				[e endEncoding];
 			});

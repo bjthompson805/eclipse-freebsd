@@ -1531,6 +1531,8 @@ draw_indexed(uint32_t type, uint32_t itype, uint32_t ref, uint64_t count,
  * first, n, u32 refs}; 0xd0 the pipeline {u32 ref}; 0xc8/0xca dispatch
  * {u64 groups or threads w, h, d; u64 threads per group w, h, d}.
  */
+static PVTexture *csource;	/* the compute encoder's texture 0 */
+
 static void
 replay_compute(uint32_t op, const uint8_t *p, uint32_t len)
 {
@@ -1561,6 +1563,19 @@ replay_compute(uint32_t op, const uint8_t *p, uint32_t len)
 
 			[cenc setBuffer:use_buffer(*(const uint32_t *)e)
 			    offset:*(const uint64_t *)(e + 4) atIndex:first + i];
+			/* PVGPU_TRACE: what a small one holds (a kernel's
+			 * parameters), as the GPU will read it */
+			if (trace) {
+				PVBuffer *b = lookup(buffers, rgid,
+				    *(const uint32_t *)e);
+				uint64_t off = *(const uint64_t *)(e + 4);
+
+				if (b != nil && b.length <= 4096 &&
+				    off < b.length)
+					hexdump("compute buffer", first + i,
+					    b.bytes + off, (uint32_t)MIN(
+					    b.length - off, 96));
+			}
 		}
 		break;
 	case 0xcf:
@@ -1584,6 +1599,8 @@ replay_compute(uint32_t op, const uint8_t *p, uint32_t len)
 			}
 			PVTexture *t = use_texture(ref);
 
+			if (first + i == 0)
+				csource = t;
 			[cenc setTexture:t.texture atIndex:first + i];
 			/* a kernel may write it: a copy comes back */
 			if (t != nil)
@@ -1604,6 +1621,34 @@ replay_compute(uint32_t op, const uint8_t *p, uint32_t len)
 			    (unsigned long long)w[2], (unsigned long long)w[3],
 			    (unsigned long long)w[4], (unsigned long long)w[5]);
 			break;
+		}
+		/*
+		 * PVGPU_DUMP: what a kernel's first texture, an 8-bit plane
+		 * on a surface, holds in the guest's memory as its dispatch
+		 * is encoded (dispatch-N.pgm, an eighth of its size): which
+		 * of a client's CPU writes the GPU work is given.
+		 */
+		if (dumpdir != NULL && csource != nil && csource.surface != 0 &&
+		    csource.bytes != NULL && csource.texture.pixelFormat ==
+		    MTLPixelFormatR8Unorm) {
+			static unsigned nth;
+			char path[512];
+			FILE *f;
+			uint64_t x, y, tw = csource.texture.width,
+			    th = csource.texture.height;
+
+			snprintf(path, sizeof(path), "%s/dispatch-%04u.pgm",
+			    dumpdir, nth++);
+			if ((f = fopen(path, "w")) != NULL) {
+				fprintf(f, "P5\n%llu %llu\n255\n", tw / 8,
+				    th / 8);
+				for (y = 0; y + 8 <= th; y += 8)
+					for (x = 0; x + 8 <= tw; x += 8)
+						fputc(csource.bytes[y *
+						    csource.bytesPerRow + x],
+						    f);
+				fclose(f);
+			}
 		}
 		if (op == 0xc8)
 			[cenc dispatchThreadgroups:MTLSizeMake(w[0], w[1], w[2])

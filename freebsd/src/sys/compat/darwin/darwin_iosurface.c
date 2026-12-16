@@ -156,6 +156,7 @@ CTASSERT(R_PLANE0 + 20 * R_PLANE_SIZE == IOS_REPLY_SIZE);
 /* the state page */
 #define	STATE_REGID		0	/* u64 */
 #define	STATE_SEED		12	/* u32 */
+#define	STATE_USE_COUNTS	24	/* u32 for category 0, then 1 */
 /*
  * u8, IOSurfaceClientAllowsPixelSizeCasting: whether a Metal texture may
  * view the pixels with another bytes per pixel (IOGPUMetalTexture refuses
@@ -212,6 +213,7 @@ struct darwin_surface_hold {
 	struct darwin_surface *s;
 	u_int		count;
 	vm_offset_t	addr;		/* where it is mapped, or 0 */
+	uint32_t	uses[2];	/* its use counts, by category */
 };
 
 struct darwin_ios_conn {
@@ -244,6 +246,29 @@ darwin_ios_find(uint32_t id)
 		if (s->id == id)
 			return (s);
 	return (NULL);
+}
+
+/*
+ * The surface's use counts: two 32-bit words of its state page, one for
+ * each category (IOSurfaceIncrementUseCount is category 0), the number of
+ * clients using it.  IOSurfaceIsInUse is whether they are not both 0, and
+ * it is what keeps a pool from handing out a surface someone still needs:
+ * a CVPixelBufferPool recycles only surfaces not in use.  With the counts
+ * left at 0, CMPhoto decoded every tile of a HEIC wallpaper into ONE
+ * surface while the GPU conversions of the tiles before were still to run
+ * on it, and the picture came out with its tiles in the wrong places.
+ */
+static void
+darwin_ios_use(struct darwin_surface *s, u_int category, int n)
+{
+	volatile uint32_t *p = (volatile uint32_t *)(s->state +
+	    STATE_USE_COUNTS + 4 * category);
+
+	sx_assert(&darwin_ios_sx, SA_XLOCKED);
+	if (n < 0 && *p < (uint32_t)-n)
+		*p = 0;
+	else
+		atomic_add_32(p, n);
 }
 
 static void
@@ -485,6 +510,9 @@ darwin_ios_drop_hold(struct darwin_ios_conn *ic, struct darwin_surface_hold *h,
 	sx_assert(&darwin_ios_sx, SA_XLOCKED);
 	if (unmap)
 		darwin_ios_unmap(ic, h);
+	/* a client that goes while using it uses it no more */
+	darwin_ios_use(h->s, 0, -(int)h->uses[0]);
+	darwin_ios_use(h->s, 1, -(int)h->uses[1]);
 	LIST_REMOVE(h, link);
 	darwin_ios_rele(h->s);
 	free(h, M_DARWIN_IOSURFACE);
@@ -787,9 +815,36 @@ darwin_ios_trap(void *priv, uint32_t index, const uint64_t *args)
 	switch (index) {
 	case IOS_T_USE_INC:
 	case IOS_T_USE_DEC:
-		return (kIOReturnSuccess);
+		/*
+		 * (surface ID, category 0 or 1): the client's own count of
+		 * the category went from 0 to 1, or back to 0.  The
+		 * surface's counts, over all clients, are in its state
+		 * page, where IOSurfaceIsInUse reads them.
+		 */
+		if (args[1] > 1)
+			return (kIOReturnBadArgument);
+		sx_xlock(&darwin_ios_sx);
+		kr = kIOReturnNotFound;
+		if ((s = darwin_ios_find((uint32_t)args[0])) != NULL &&
+		    (h = darwin_ios_hold_find(ic, s)) != NULL) {
+			kr = kIOReturnSuccess;
+			if (index == IOS_T_USE_INC) {
+				h->uses[args[1]]++;
+				darwin_ios_use(s, args[1], 1);
+			} else if (h->uses[args[1]] != 0) {
+				h->uses[args[1]]--;
+				darwin_ios_use(s, args[1], -1);
+			}
+		}
+		sx_xunlock(&darwin_ios_sx);
+		return (kr);
 	case IOS_T_LOCK:
 	case IOS_T_UNLOCK:
+		/* the GPU's work on it (the paravirtual host draws into and
+		 * reads the surface's own memory) ends before the CPU's
+		 * begins */
+		if (index == IOS_T_LOCK)
+			darwin_pvgpu_cpu_access();
 		sx_xlock(&darwin_ios_sx);
 		s = darwin_ios_find((uint32_t)args[0]);
 		if (s == NULL) {
