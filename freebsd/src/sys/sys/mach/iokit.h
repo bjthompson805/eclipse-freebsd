@@ -68,6 +68,9 @@ const char *iokit_value_cstr(const struct iokit_value *v);
 int	iokit_value_serialize(const struct iokit_value *v, char **bufp,
 	    size_t *lenp);
 struct iokit_value *iokit_value_unserialize(const void *buf, size_t len);
+/* libkern's XML (OSSerialize), NUL-terminated, likewise in M_MACH_VM */
+int	iokit_value_serialize_xml(const struct iokit_value *v, char **bufp,
+	    size_t *lenp);
 
 /* ---- the registry, for darwin.ko ---- */
 
@@ -150,6 +153,14 @@ struct iokit_call {
 	void		*wake;
 	const uint64_t	*ref;
 	uint32_t	ref_cnt;
+	/*
+	 * io_connect_method_var_output (IOConnectCallMethod with a
+	 * variable-size struct output): var_out_ok is set, and the method
+	 * may answer an object in var_out (its reference passes to the
+	 * caller; serialized, as xnu's structureVariableOutputData).
+	 */
+	bool		var_out_ok;
+	struct iokit_value *var_out;
 };
 
 /*

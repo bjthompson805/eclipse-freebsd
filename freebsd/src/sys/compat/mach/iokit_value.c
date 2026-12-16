@@ -399,6 +399,147 @@ iokit_value_serialize(const struct iokit_value *v, char **bufp, size_t *lenp)
 	return (0);
 }
 
+/*
+ * ---- writing XML (OSSerialize::withCapacity's form) ----
+ *
+ * What xnu's io_connect_method_var_output answers (its callers read it
+ * with IOCFUnserialize): libkern's tags, numbers in hex with their size,
+ * no ID references, and a NUL at the end, counted.
+ */
+
+static void
+xob_put(struct iov_buf *b, const char *p, size_t len)
+{
+	size_t cap;
+	char *nbuf;
+
+	if (b->len + len > b->cap) {
+		cap = MAX(b->len + len, 2 * b->cap);
+		cap = MAX(cap, 256);
+		nbuf = malloc(cap, M_MACH_VM, M_WAITOK | M_ZERO);
+		if (b->buf != NULL)
+			memcpy(nbuf, b->buf, b->len);
+		free(b->buf, M_MACH_VM);
+		b->buf = nbuf;
+		b->cap = cap;
+	}
+	memcpy(b->buf + b->len, p, len);
+	b->len += len;
+}
+
+static void
+xob_cstr(struct iov_buf *b, const char *s)
+{
+
+	xob_put(b, s, strlen(s));
+}
+
+/* text, with OSString::serialize's escapes */
+static void
+xob_text(struct iov_buf *b, const char *s, size_t len)
+{
+	size_t i;
+
+	for (i = 0; i < len; i++) {
+		switch (s[i]) {
+		case '<':
+			xob_cstr(b, "&lt;");
+			break;
+		case '>':
+			xob_cstr(b, "&gt;");
+			break;
+		case '&':
+			xob_cstr(b, "&amp;");
+			break;
+		default:
+			xob_put(b, &s[i], 1);
+		}
+	}
+}
+
+static void
+xob_base64(struct iov_buf *b, const uint8_t *p, size_t len)
+{
+	static const char tab[] =
+	    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	char q[4];
+	uint32_t w;
+	size_t i;
+
+	for (i = 0; i < len; i += 3) {
+		w = (uint32_t)p[i] << 16;
+		if (i + 1 < len)
+			w |= (uint32_t)p[i + 1] << 8;
+		if (i + 2 < len)
+			w |= p[i + 2];
+		q[0] = tab[(w >> 18) & 63];
+		q[1] = tab[(w >> 12) & 63];
+		q[2] = i + 1 < len ? tab[(w >> 6) & 63] : '=';
+		q[3] = i + 2 < len ? tab[w & 63] : '=';
+		xob_put(b, q, 4);
+	}
+}
+
+static void
+xov_write(struct iov_buf *b, const struct iokit_value *v)
+{
+	char num[48];
+	uint32_t i;
+
+	switch (v->type) {
+	case IOV_DICT:
+		xob_cstr(b, "<dict>");
+		for (i = 0; i < v->count; i++) {
+			xob_cstr(b, "<key>");
+			xob_text(b, v->items[2 * i]->str,
+			    v->items[2 * i]->count);
+			xob_cstr(b, "</key>");
+			xov_write(b, v->items[2 * i + 1]);
+		}
+		xob_cstr(b, "</dict>");
+		break;
+	case IOV_ARRAY:
+	case IOV_SET:
+		xob_cstr(b, v->type == IOV_SET ? "<set>" : "<array>");
+		for (i = 0; i < v->count; i++)
+			xov_write(b, v->items[i]);
+		xob_cstr(b, v->type == IOV_SET ? "</set>" : "</array>");
+		break;
+	case IOV_NUMBER:
+		snprintf(num, sizeof(num), "<integer size=\"%u\">0x%jx</integer>",
+		    v->bits, (uintmax_t)v->num);
+		xob_cstr(b, num);
+		break;
+	case IOV_SYMBOL:
+	case IOV_STRING:
+		xob_cstr(b, "<string>");
+		xob_text(b, v->str, v->count);
+		xob_cstr(b, "</string>");
+		break;
+	case IOV_DATA:
+		xob_cstr(b, "<data>");
+		xob_base64(b, v->data, v->count);
+		xob_cstr(b, "</data>");
+		break;
+	case IOV_BOOL:
+		xob_cstr(b, v->b ? "<true/>" : "<false/>");
+		break;
+	}
+}
+
+int
+iokit_value_serialize_xml(const struct iokit_value *v, char **bufp,
+    size_t *lenp)
+{
+	struct iov_buf b = { NULL, 0, 0 };
+
+	xov_write(&b, v);
+	xob_put(&b, "", 1);
+	*bufp = b.buf;
+	*lenp = b.len;
+	return (0);
+}
+
 /* ---- reading (OSUnserializeBinary) ---- */
 
 struct iokit_value *

@@ -50,7 +50,9 @@
  *    unmaps it or exits, where xnu's would go with the connection.  When
  *    darwin.ko unloads, its connections are closed and later calls on them
  *    are kIOReturnNotOpen.
- *    Async methods go to it too, with the wake port and reference.
+ *    Async methods go to it too, with the wake port and reference, and
+ *    io_connect_method_var_output, whose object the method answers in
+ *    the call (var_out) and which goes back in XML, as xnu's, out of line.
  *  - Routines for catalogue changes and property setting are
  *    kIOReturnUnsupported, as xnu's for a service or user client that
  *    doesn't implement them.
@@ -1545,28 +1547,59 @@ is_io_registry_iterator_enter_entry(io_object_t iterator)
 		return (kIOReturnNoMemory);
 	}
 	it->it.f[it->it.depth++] = nf;
+	/* a recursive iterator must not enter it a second time (iok_next) */
+	last = NULL;
+	if ((it->it.options & kIORegistryIterateRecursively) != 0) {
+		last = it->it.last;
+		it->it.last = NULL;
+	}
 	mtx_unlock(&it->it.mtx);
+	iok_rele(last);
 	return (kIOReturnSuccess);
 }
 
+/*
+ * xnu's recursive iterator enters each entry as it returns it, and
+ * exitEntry leaves the newest level: the one of the entry just returned,
+ * whose relatives are then skipped.  Here the entering waits for the next
+ * call (iok_next descends into it->it.last), so that level is not there
+ * yet: exiting it is not entering it.  DiskArbitration walks an IOMedia's
+ * parents that way and exits at the IOBlockStorageDevice; popping the
+ * level above and making its entry current again had iok_next enter that
+ * one again and return the device again, for ever (diskarbitrationd spun
+ * and the Apple root stalled behind it).
+ */
 kern_return_t
 is_io_registry_iterator_exit_entry(io_object_t iterator)
 {
 	struct iokit_object *it = iterator, *last;
 	struct iok_frame f;
+	bool recursive;
 
 	if (it == NULL || it->type != IOK_ITERATOR || it->it.plane < 0)
 		return (kIOReturnBadArgument);
+	recursive = (it->it.options & kIORegistryIterateRecursively) != 0;
 	mtx_lock(&it->it.mtx);
+	if (recursive && it->it.last != NULL) {
+		/* the level not entered yet: skip it */
+		last = it->it.last;
+		it->it.last = NULL;
+		mtx_unlock(&it->it.mtx);
+		iok_rele(last);
+		return (kIOReturnSuccess);
+	}
 	if (it->it.depth <= 1) {
 		mtx_unlock(&it->it.mtx);
 		return (kIOReturnNoDevice);
 	}
 	f = it->it.f[--it->it.depth];
 	memset(&it->it.f[it->it.depth], 0, sizeof(f));
-	/* the entry entered is current again */
+	/*
+	 * Without recursion the entry entered is current again (to enter it
+	 * again); with it, the walk goes on after it, not into it.
+	 */
 	last = it->it.last;
-	it->it.last = iok_hold(f.parent);
+	it->it.last = recursive ? NULL : iok_hold(f.parent);
 	mtx_unlock(&it->it.mtx);
 	iok_rele(last);
 	while (f.n > 0)
@@ -2650,11 +2683,14 @@ iok_uc_method(io_connect_t connection, ipc_port_t wake,
     mach_vm_address_t ool_input, mach_vm_size_t ool_input_size,
     void *inband_output, mach_msg_type_number_t *inband_outputCnt,
     uint64_t *scalar_output, mach_msg_type_number_t *scalar_outputCnt,
-    mach_vm_address_t ool_output, mach_vm_size_t *ool_output_size)
+    mach_vm_address_t ool_output, mach_vm_size_t *ool_output_size,
+    struct iokit_value **var_out)
 {
 	struct iokit_call call;
 	kern_return_t kr;
 
+	if (var_out != NULL)
+		*var_out = NULL;
 	if ((kr = iok_uc_enter(connection)) != kIOReturnSuccess) {
 		if (IP_VALID(wake))
 			ipc_port_release_send(wake);
@@ -2676,10 +2712,16 @@ iok_uc_method(io_connect_t connection, ipc_port_t wake,
 	call.wake = IP_VALID(wake) ? wake : NULL;
 	call.ref = ref;
 	call.ref_cnt = refcnt;
+	call.var_out_ok = var_out != NULL;
+	call.var_out = NULL;
 	kr = connection->c.ops->method(connection->c.priv, &call);
 	sx_sunlock(&iokit_uc_sx);
 	if (call.wake != NULL)
 		ipc_port_release_send((ipc_port_t)call.wake);
+	if (var_out != NULL && kr == kIOReturnSuccess)
+		*var_out = call.var_out;
+	else if (call.var_out != NULL)
+		iokit_value_rele(call.var_out);
 	*scalar_outputCnt = MIN(call.scalar_out_cnt, *scalar_outputCnt);
 	*inband_outputCnt = MIN(call.struct_out_size, *inband_outputCnt);
 	if (ool_output_size != NULL)
@@ -2701,7 +2743,8 @@ is_io_connect_method(io_connect_t connection, uint32_t selector,
 	return (iok_uc_method(connection, IP_NULL, NULL, 0, selector,
 	    scalar_input, scalar_inputCnt, inband_input, inband_inputCnt,
 	    ool_input, ool_input_size, inband_output, inband_outputCnt,
-	    scalar_output, scalar_outputCnt, ool_output, ool_output_size));
+	    scalar_output, scalar_outputCnt, ool_output, ool_output_size,
+	    NULL));
 }
 
 kern_return_t
@@ -2721,7 +2764,7 @@ is_io_connect_async_method(io_connect_t connection, mach_port_t wake_port,
 	    referenceCnt, selector, scalar_input, scalar_inputCnt,
 	    inband_input, inband_inputCnt, ool_input, ool_input_size,
 	    inband_output, inband_outputCnt, scalar_output, scalar_outputCnt,
-	    ool_output, ool_output_size));
+	    ool_output, ool_output_size, NULL));
 }
 
 kern_return_t
@@ -2734,12 +2777,23 @@ is_io_connect_method_var_output(io_connect_t connection, uint32_t selector,
     mach_msg_type_number_t *scalar_outputCnt, io_buf_ptr_t *var_output,
     mach_msg_type_number_t *var_outputCnt)
 {
+	struct iokit_value *v;
+	kern_return_t kr;
+	char *s;
+	size_t len;
 
 	*var_output = NULL;
 	*var_outputCnt = 0;
-	if (connection == NULL || connection->type != IOK_CONNECT)
-		return (kIOReturnBadArgument);
-	return (kIOReturnUnsupported);
+	kr = iok_uc_method(connection, IP_NULL, NULL, 0, selector,
+	    scalar_input, scalar_inputCnt, inband_input, inband_inputCnt,
+	    ool_input, ool_input_size, inband_output, inband_outputCnt,
+	    scalar_output, scalar_outputCnt, 0, NULL, &v);
+	if (kr != kIOReturnSuccess || v == NULL)
+		return (kr);
+	/* xnu: the object in XML (OSSerialize::withCapacity), out of line */
+	iokit_value_serialize_xml(v, &s, &len);
+	iokit_value_rele(v);
+	return (iok_ool_out(s, len, var_output, var_outputCnt));
 }
 
 /* ---- what no service here implements ---- */
