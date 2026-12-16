@@ -89,6 +89,12 @@ struct iokit_object *iokit_entry_create(const char *classes,
 	    const char *name);
 void	iokit_entry_attach(struct iokit_object *child,
 	    struct iokit_object *parent, int plane);
+/*
+ * e, made after the registry was built, is attached and has its
+ * properties: the matching notifications waiting for one like it get it
+ * (IOService::registerService).
+ */
+void	iokit_entry_publish(struct iokit_object *e);
 /* Its registry entry ID (IORegistryEntryGetRegistryEntryID's). */
 uint64_t iokit_entry_id(const struct iokit_object *e);
 void	iokit_entry_set_location(struct iokit_object *e, const char *loc);

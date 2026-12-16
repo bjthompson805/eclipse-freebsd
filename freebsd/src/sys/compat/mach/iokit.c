@@ -36,8 +36,10 @@
  *    20210810).  The XML routines (the oldest interfaces) are
  *    kIOReturnUnsupported.
  *  - Notifications: a matching notification is an iterator over what
- *    matches now; nothing is published later, so its port is never sent
- *    to.  Interest notifications likewise never fire.
+ *    matches now, and over what darwin.ko publishes later
+ *    (iokit_entry_publish), for which its port gets xnu's message when
+ *    the client has read all before it.  Terminations are not told, and
+ *    interest notifications never fire.
  *  - User clients: IOServiceOpen on an entry with an IOUserClientClass
  *    property (xnu's default IOService::newUserClient) makes a connection of
  *    that class.  If darwin.ko gave the entry a user client
@@ -159,6 +161,17 @@ struct iokit_object {
 			int		depth;	/* frames in use */
 			bool		valid;
 			ipc_port_t	wake;	/* notification's send right */
+			/*
+			 * A matching notification (match != NULL): what it
+			 * waits for, the type and reference its message
+			 * carries, and whether the client has read to the
+			 * end since the last message (iokit_note_sx's list).
+			 */
+			struct iokit_value *match;
+			uint32_t	ntype;
+			uint64_t	nref[8];
+			bool		narmed;
+			TAILQ_ENTRY(iokit_object) nlink;
 		} it;
 		struct {			/* IOK_NOTIFY */
 			ipc_port_t	wake;
@@ -193,6 +206,11 @@ MTX_SYSINIT(iokit_uc_list, &iokit_uc_mtx, "iokit user client list", MTX_DEF);
 static LIST_HEAD(, iokit_object) iokit_ucs = LIST_HEAD_INITIALIZER(iokit_ucs);
 static uint64_t iokit_next_id = 0x100000100ULL;
 static ipc_port_t iokit_main_port;
+/* the matching notifications for services that are published later */
+static struct sx iokit_note_sx;
+SX_SYSINIT(iokit_notes, &iokit_note_sx, "iokit notifications");
+static TAILQ_HEAD(, iokit_object) iokit_notes =
+    TAILQ_HEAD_INITIALIZER(iokit_notes);
 
 static void iokit_obj_free(struct iokit_object *o);
 static void iok_uc_close(struct iokit_object *c);
@@ -276,6 +294,15 @@ iokit_obj_free(struct iokit_object *o)
 {
 	int p;
 
+	/*
+	 * A matching notification leaves the list first: a publisher, which
+	 * has the list's lock, may be looking at it and its port.
+	 */
+	if (o->type == IOK_ITERATOR && o->it.match != NULL) {
+		sx_xlock(&iokit_note_sx);
+		TAILQ_REMOVE(&iokit_notes, o, it.nlink);
+		sx_xunlock(&iokit_note_sx);
+	}
 	iok_port_drop(o);
 	switch (o->type) {
 	case IOK_ENTRY:
@@ -284,6 +311,8 @@ iokit_obj_free(struct iokit_object *o)
 			free(o->e.pname[p], M_IOKIT);
 		break;
 	case IOK_ITERATOR:
+		if (o->it.match != NULL)
+			iokit_value_rele(o->it.match);
 		iok_frames_clear(o);
 		iok_rele(o->it.root);
 		iok_rele(o->it.last);
@@ -1237,8 +1266,17 @@ is_io_iterator_next(io_object_t iterator, io_object_t *object)
 
 	if (iterator == NULL || iterator->type != IOK_ITERATOR)
 		return (kIOReturnBadArgument);
-	if ((o = iok_next(iterator)) == NULL)
+	if ((o = iok_next(iterator)) == NULL) {
+		/* read to the end: the next arrival sends a message again
+		   (IOServiceUserNotification::getNextObject's armed) */
+		if (iterator->it.match != NULL) {
+			mtx_lock(&iterator->it.mtx);
+			iterator->it.narmed = iterator->it.f[0].pos >=
+			    iterator->it.f[0].n;
+			mtx_unlock(&iterator->it.mtx);
+		}
 		return (kIOReturnNoDevice);
+	}
 	*object = o;
 	return (kIOReturnSuccess);
 }
@@ -2012,14 +2050,125 @@ is_io_server_version(mach_port_t main_port, uint64_t *version)
 
 /* notifications */
 
+#define	IOK_NOTIFICATION_MSG_ID		53	/* kOSNotificationMessageID */
+#define	IOK_PUBLISH_TYPE		100	/* kIOServicePublishNotificationType */
+#define	IOK_MATCHED_TYPE		101	/* kIOServiceMatchedNotificationType */
+#define	IOK_ASYNC_REF64_COUNT		8	/* kOSAsyncRef64Count */
+
+/*
+ * IOServiceUserNotification's ping: a header and an OSNotificationHeader64
+ * {size 0, the type, the reference}, with a send right to the notification
+ * (the iterator) as the message's reply port: IOKitLib's
+ * IODispatchCalloutFromCFMessage calls the client's callback with that
+ * name, if the client still has a right to it besides the message's.
+ * The caller holds it.  Not sent when the port's queue is full.
+ */
+static void
+iok_note_ping(struct iokit_object *it)
+{
+	mach_msg_header_t *h;
+	ipc_kmsg_t kmsg;
+	mach_port_t self;
+	uint8_t *b;
+	uint32_t size;
+
+	if (!IP_VALID(it->it.wake))
+		return;
+	size = sizeof(*h) + 8 + 8 * IOK_ASYNC_REF64_COUNT;
+	kmsg = ipc_kmsg_alloc(size + MAX_TRAILER_SIZE);
+	if (kmsg == IKM_NULL)
+		return;
+	self = iok_make_port(iok_hold(it));
+	h = kmsg->ikm_header;
+	h->msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_PORT_SEND,
+	    IP_VALID((ipc_port_t)self) ? MACH_MSG_TYPE_PORT_SEND : 0);
+	h->msgh_size = size;
+	h->msgh_remote_port = (mach_port_t)ipc_port_copy_send(it->it.wake);
+	h->msgh_local_port = self;
+	h->msgh_voucher_port = 0;
+	h->msgh_id = IOK_NOTIFICATION_MSG_ID;
+	if (!IP_VALID((ipc_port_t)h->msgh_remote_port)) {
+		if (IP_VALID((ipc_port_t)self))
+			ipc_port_release_send((ipc_port_t)self);
+		ipc_kmsg_free(kmsg);
+		return;
+	}
+	b = (uint8_t *)(h + 1);
+	*(uint32_t *)b = 0;
+	*(uint32_t *)(b + 4) = it->it.ntype;
+	memcpy(b + 8, it->it.nref, 8 * IOK_ASYNC_REF64_COUNT);
+	ipc_kmsg_init_kernel_trailer(kmsg);
+	if (ipc_mqueue_send(kmsg, MACH_SEND_TIMEOUT, 0) != MACH_MSG_SUCCESS)
+		ipc_kmsg_destroy(kmsg);
+}
+
+/*
+ * e, attached and with its properties set, is published
+ * (IOService::registerService): each matching notification that waits
+ * for one like it has it added, and its port a message if the client has
+ * read all that came before.  darwin.ko calls this for what it adds after
+ * the registry was built; what is there when a notification is made is
+ * in it from the start.
+ */
+void
+iokit_entry_publish(struct iokit_object *e)
+{
+	struct iokit_object *it, **nl, **ol, **pings;
+	struct iok_frame *f;
+	u_int i, npings = 0;
+	bool match, ping;
+
+	sx_xlock(&iokit_note_sx);
+	i = 0;
+	TAILQ_FOREACH(it, &iokit_notes, it.nlink)
+		i++;
+	pings = malloc((i + 1) * sizeof(*pings), M_IOKIT, M_WAITOK);
+	TAILQ_FOREACH(it, &iokit_notes, it.nlink) {
+		sx_slock(&iokit_sx);
+		match = e->e.live && iok_is_service(e) &&
+		    iok_match(e, it->it.match);
+		sx_sunlock(&iokit_sx);
+		/* one on its way out (iokit_obj_free waits for the lock) */
+		if (!match || !refcount_acquire_if_not_zero(&it->refs))
+			continue;
+		pings[npings++] = it;
+		/* only publishers change the list, and they are one here */
+		f = &it->it.f[0];
+		nl = malloc((f->n + 1) * sizeof(*nl), M_IOKIT, M_WAITOK);
+		mtx_lock(&it->it.mtx);
+		ol = f->list;
+		if (f->n != 0)
+			memcpy(nl, ol, f->n * sizeof(*nl));
+		nl[f->n] = iok_hold(e);
+		f->list = nl;
+		f->n++;
+		ping = it->it.narmed;
+		it->it.narmed = false;
+		mtx_unlock(&it->it.mtx);
+		free(ol, M_IOKIT);
+		if (!ping)
+			pings[npings - 1] = (void *)((uintptr_t)it | 1);
+	}
+	sx_xunlock(&iokit_note_sx);
+	/* without the lock, which freeing the last reference takes */
+	for (i = 0; i < npings; i++) {
+		it = (void *)((uintptr_t)pings[i] & ~(uintptr_t)1);
+		if (((uintptr_t)pings[i] & 1) == 0)
+			iok_note_ping(it);
+		iok_rele(it);
+	}
+	free(pings, M_IOKIT);
+}
+
 static kern_return_t
 iok_add_notification(mach_port_t main_port, const char *type,
     const void *buf, size_t len, mach_port_t wake_port,
-    io_object_t *notification)
+    const uint64_t *ref, u_int nref, io_object_t *notification)
 {
 	struct iokit_value *m;
 	struct iokit_object **list = NULL, *it;
 	u_int n = 0;
+	uint32_t ntype = 0;
 
 	*notification = NULL;
 	if (!iok_is_main(main_port)) {
@@ -2032,15 +2181,35 @@ iok_add_notification(mach_port_t main_port, const char *type,
 			ipc_port_release_send((ipc_port_t)wake_port);
 		return (kIOReturnBadArgument);
 	}
-	/* what is published already; nothing terminates */
+	/*
+	 * What is published already, and then what iokit_entry_publish
+	 * says; nothing is told of a termination yet.  On the list before
+	 * the look, under the publishers' lock, so that none is missed.
+	 */
 	if (strcmp(type, "IOServicePublish") == 0 ||
-	    strcmp(type, "IOServiceFirstPublish") == 0 ||
-	    strcmp(type, "IOServiceMatched") == 0 ||
+	    strcmp(type, "IOServiceFirstPublish") == 0)
+		ntype = IOK_PUBLISH_TYPE;
+	else if (strcmp(type, "IOServiceMatched") == 0 ||
 	    strcmp(type, "IOServiceFirstMatch") == 0)
-		iok_matching(m, &list, &n, false);
-	iokit_value_rele(m);
+		ntype = IOK_MATCHED_TYPE;
+	if (ntype == 0) {
+		iokit_value_rele(m);
+		it = iok_iterator(NULL, 0);
+		it->it.wake = (ipc_port_t)wake_port;
+		*notification = it;
+		return (kIOReturnSuccess);
+	}
+	sx_xlock(&iokit_note_sx);
+	iok_matching(m, &list, &n, false);
 	it = iok_iterator(list, n);
 	it->it.wake = (ipc_port_t)wake_port;
+	it->it.match = m;
+	it->it.ntype = ntype;
+	if (ref != NULL)
+		memcpy(it->it.nref, ref, MIN(nref, IOK_ASYNC_REF64_COUNT) *
+		    sizeof(uint64_t));
+	TAILQ_INSERT_TAIL(&iokit_notes, it, it.nlink);
+	sx_xunlock(&iokit_note_sx);
 	*notification = it;
 	return (kIOReturnSuccess);
 }
@@ -2056,7 +2225,7 @@ is_io_service_add_notification_bin_64(mach_port_t main_port,
 	kern_return_t kr;
 
 	kr = iok_add_notification(main_port, notification_type, p,
-	    matchingCnt, wake_port, notification);
+	    matchingCnt, wake_port, reference, referenceCnt, notification);
 	free(f, M_IOKIT);
 	return (kr);
 }
@@ -2072,7 +2241,7 @@ is_io_service_add_notification_bin(mach_port_t main_port,
 	kern_return_t kr;
 
 	kr = iok_add_notification(main_port, notification_type, p,
-	    matchingCnt, wake_port, notification);
+	    matchingCnt, wake_port, NULL, 0, notification);
 	free(f, M_IOKIT);
 	return (kr);
 }
@@ -2080,7 +2249,8 @@ is_io_service_add_notification_bin(mach_port_t main_port,
 static kern_return_t
 iok_add_notification_ool(mach_port_t main_port, const char *type,
     io_buf_ptr_t matching, mach_msg_type_number_t matchingCnt,
-    mach_port_t wake_port, kern_return_t *result, io_object_t *notification)
+    mach_port_t wake_port, const uint64_t *ref, u_int nref,
+    kern_return_t *result, io_object_t *notification)
 {
 	size_t len;
 	void *p;
@@ -2092,7 +2262,7 @@ iok_add_notification_ool(mach_port_t main_port, const char *type,
 		return (kIOReturnBadArgument);
 	}
 	*result = iok_add_notification(main_port, type, p, len, wake_port,
-	    notification);
+	    ref, nref, notification);
 	iok_ool_done(matching);
 	return (kIOReturnSuccess);
 }
@@ -2106,7 +2276,8 @@ is_io_service_add_notification_ool_64(mach_port_t main_port,
 {
 
 	return (iok_add_notification_ool(main_port, notification_type,
-	    matching, matchingCnt, wake_port, result, notification));
+	    matching, matchingCnt, wake_port, reference, referenceCnt,
+	    result, notification));
 }
 
 kern_return_t
@@ -2118,7 +2289,8 @@ is_io_service_add_notification_ool(mach_port_t main_port,
 {
 
 	return (iok_add_notification_ool(main_port, notification_type,
-	    matching, matchingCnt, wake_port, result, notification));
+	    matching, matchingCnt, wake_port, NULL, 0, result,
+	    notification));
 }
 
 /* The XML forms. */
@@ -2409,9 +2581,7 @@ iokit_port_notify(void *p, int32_t id)
 	return (mr);
 }
 
-#define	IOK_NOTIFICATION_MSG_ID		53	/* kOSNotificationMessageID */
 #define	IOK_ASYNC_COMPLETION_TYPE	150	/* kIOAsyncCompletionNotificationType */
-#define	IOK_ASYNC_REF64_COUNT		8	/* kOSAsyncRef64Count */
 #define	IOK_ASYNC_ARGS_MAX		16	/* kMaxAsyncArgs */
 
 int
