@@ -1019,8 +1019,12 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 	map.size = msize;
 	if (trace)
 		printf("pvgpuhost: texture %#x: surface %u%s, %llux%llu, "
-		    "format %lu\n", ref, sid, plane != 0 ? " plane 1+" : "",
-		    sout[1], sout[2], (unsigned long)td.pixelFormat);
+		    "format %lu; the texture %lux%lu, the surface's rows %llu "
+		    "bytes, format %#llx\n", ref, sid,
+		    plane != 0 ? " plane 1+" : "",
+		    sout[1], sout[2], (unsigned long)td.pixelFormat,
+		    (unsigned long)td.width, (unsigned long)td.height,
+		    sout[3], sout[4]);
 	if (texture_made(gid, ref, td, (uint8_t *)addr, msize, sout[5],
 	    sout[3], sid, map) == nil)
 		fprintf(stderr, "pvgpuhost: texture %#x NOT made\n", ref);
@@ -1843,6 +1847,56 @@ dumpable(PVTexture *t)
  * WindowServer's intermediate composites), from READBACK, a shared buffer
  * the submission blitted it into (rows of 4 * width bytes).
  */
+/* a half float as 0..255, clamped (no transfer function: a look, not more) */
+static uint8_t
+half8(uint16_t h)
+{
+	int e = (h >> 10) & 0x1f, m = h & 0x3ff;
+	float v;
+
+	if (e == 0)
+		v = m / 1024.0f / 16384.0f;
+	else if (e == 31)
+		v = m != 0 ? 0 : 1;
+	else
+		v = (1 + m / 1024.0f) * (e >= 15 ? (float)(1 << (e - 15)) :
+		    1.0f / (1 << (15 - e)));
+	if (h & 0x8000)
+		v = 0;
+	return (v >= 1 ? 255 : (uint8_t)(v * 255 + 0.5f));
+}
+
+/*
+ * PVGPU_DUMP: an RGBA16Float render target on an IOSurface (what
+ * WindowServer composites into), as surfaceN.ppm.
+ */
+static void
+dump_half(PVTexture *t)
+{
+	char path[512];
+	FILE *f;
+	uint64_t x, y, w = t.texture.width, h = t.texture.height;
+	uint64_t lit = 0;
+
+	snprintf(path, sizeof(path), "%s/surface%u.ppm", dumpdir, t.surface);
+	if ((f = fopen(path, "w")) == NULL)
+		return;
+	fprintf(f, "P6\n%llu %llu\n255\n", w, h);
+	for (y = 0; y < h; y++)
+		for (x = 0; x < w; x++) {
+			const uint16_t *px = (const uint16_t *)(t.bytes +
+			    y * t.bytesPerRow + 8 * x);
+			uint8_t rgb[3] = { half8(px[0]), half8(px[1]),
+			    half8(px[2]) };
+
+			lit += (rgb[0] | rgb[1] | rgb[2]) > 2;
+			fwrite(rgb, 1, 3, f);
+		}
+	fclose(f);
+	printf("pvgpuhost: surface %u (%llux%llu, half float): %llu pixels "
+	    "lit\n", t.surface, w, h, lit);
+}
+
 static void
 dump_texture(PVTexture *t, id<MTLBuffer> readback)
 {
@@ -1853,6 +1907,11 @@ dump_texture(PVTexture *t, id<MTLBuffer> readback)
 	    t.texture.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB;
 	const uint8_t *bytes;
 
+	if (dumpdir != NULL && t.surface != 0 && t.bytes != NULL &&
+	    t.texture.pixelFormat == MTLPixelFormatRGBA16Float) {
+		dump_half(t);
+		return;
+	}
 	if (dumpdir == NULL || !dumpable(t))
 		return;
 	if (t.surface != 0 && t.bytes != NULL) {
