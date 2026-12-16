@@ -545,11 +545,22 @@ static const struct {
 	{ 3, 1024 },		/* MaxThreadsPerThreadgroupH */
 	{ 4, 1024 },		/* MaxThreadsPerThreadgroupD */
 	{ 5, 32768 },		/* MaxThreadgroupMemoryLength */
+	/*
+	 * IsFramebufferReadSupported: without it CoreAnimation still builds
+	 * its backdrop shaders (BvcmA2Xh, TimgBvcmA2Xh_Isup: a color matrix
+	 * on what the target holds), but with nothing to read: the functions
+	 * came out as "return NaN", and the Language Chooser's glass panel
+	 * was a black rectangle.
+	 */
+	{ 6, 1 },		/* IsFramebufferReadSupported */
 	{ 8, 1 },		/* SupportsNativeHardwareFP16 */
 	{ 12, 16 },		/* LinearTextureAlignment */
+	{ 13, 1 },		/* HeapBuffers */
+	{ 15, 1 },		/* HeapTextures */
 	{ 28, 1024 },		/* MaxTotalComputeThreadsPerThreadgroup */
 	{ 30, 32768 },		/* MaxComputeThreadgroupMemory */
 	{ 31, 16 },		/* MaxComputeThreadgroupMemoryAlignmentBytes */
+	{ 32, 0x10 },		/* SupportFlags2024: SupportsSharedMemoryHeap */
 	{ 33, 8 },		/* GpuCoreCount */
 	{ 34, 2048 },		/* MaxTextureLayers */
 	{ 38, 16 },		/* ArgumentBuffersMaxSamplerCount */
@@ -560,6 +571,7 @@ static const struct {
 #define	PVGPU_FEATURES_SIZE	56
 #define	PVGPU_FEAT_TEXDESC2	0x32	/* supportsTextureDescriptor2 */
 #define	PVGPU_FEAT_SWIZZLE	0x1e	/* supportsSwizzledTextures */
+#define	PVGPU_FEAT_HEAPS	0x9	/* metalHeaps */
 #define	PVGPU_FEAT_SHARED_HEAPS	0x25	/* supportsSharedStorageHeaps */
 #define	PVGPU_DEVINFO_SHADER_MAJOR 0xe4
 #define	PVGPU_DEVINFO_SHADER_MINOR 0xe8
@@ -1889,7 +1901,15 @@ darwin_pvgpu_accel_method(void *priv, struct iokit_call *c)
 		 * that go through it (the Language Chooser's background)
 		 * never reached a frame.  A heap is a resource (kind 5); its
 		 * textures are operations 0x15 and 0x38 (pvgpuhost).
+		 *
+		 * This flag alone changed nothing: -[AppleParavirtDevice
+		 * newHeapWithDescriptor:] first asks supportsResourceHeaps,
+		 * which is the metalHeaps feature and the device info's
+		 * HeapBuffers and HeapTextures, and a heap of shared storage
+		 * also needs SupportsSharedMemoryHeap in SupportFlags2024
+		 * (pvgpu_devinfo[]).
 		 */
+		out[PVGPU_DEVINFO_SIZE + PVGPU_FEAT_HEAPS] = 1;
 		out[PVGPU_DEVINFO_SIZE + PVGPU_FEAT_SHARED_HEAPS] = 1;
 		c->struct_out_size = PVGPU_DEVINFO_SIZE + PVGPU_FEATURES_SIZE;
 		c->scalar_out_cnt = 0;
