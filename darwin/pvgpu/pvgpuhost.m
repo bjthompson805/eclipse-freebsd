@@ -2924,9 +2924,9 @@ main(int argc, char **argv)
 	}
 	printf("pvgpuhost: attached; Metal device %s\n",
 	    device.name.UTF8String);
-	/* the display's window (darwin_pvgpu.c's one mode: 1920x1080) */
+	/* the display's window (darwin_pvgpu.c's mode: 2880x1800) */
 	display_on = getenv("PVGPU_NODISPLAY") == NULL &&
-	    pvd_open(1920, 1080, display_input) == 0;
+	    pvd_open(2880, 1800, display_input) == 0;
 	while (!stop && (end == 0 || time(NULL) < end)) {
 		@autoreleasepool {
 		static time_t said;

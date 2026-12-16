@@ -23,7 +23,7 @@
  * The framebuffer's user client answers what IOMobileFramebufferOpen
  * needs first: the display size (8), the layer's default surface (83,
  * GetLayerDefaultSurface: a send right to an IOSurface darwin.ko owns,
- * 1920x1080 BGRA, which IOMFB then looks up with
+ * the display's size, BGRA, which IOMFB then looks up with
  * IOSurfaceLookupFromMachPort), the current mode (79, GetBlock's
  * block 0x41) and the digital out state (25, on).  Every other method
  * is the stub's.  The supported modes
@@ -94,9 +94,12 @@ static struct darwin_iokit_stub darwin_pvgpu_fb = {
 /*
  * The display: one mode, and its framebuffer, an IOSurface darwin.ko
  * owns (the layer's default surface).
+ * WindowServer draws on it at two pixels a point, so 2880x1800 is a
+ * 1440x900 desktop (a MacBook Air's); on 1920x1080 it had 960x540 points
+ * and the first-boot panels did not fit.
  */
-#define	PVGPU_WIDTH	1920
-#define	PVGPU_HEIGHT	1080
+#define	PVGPU_WIDTH	2880
+#define	PVGPU_HEIGHT	1800
 #define	PVGPU_FORMAT	0x42475241	/* 'BGRA' */
 
 /* IOMobileFramebufferUserClient's methods (IOMobileFramebuffer.framework) */
@@ -163,7 +166,7 @@ static const char *const pvgpu_frame_info_names[] = {
  *	0xfc	u32 [4], not known
  *	0x10c	the destination rectangles [4], {u32 x, y, w, h}
  *	0x14c	u32 the layers the swap sets (bit per layer)
- * WindowServer's layer 0 is the display (1920x1080, two IOSurfaces taken
+ * WindowServer's layer 0 is the display (its size, two IOSurfaces taken
  * in turn), layer 1 the pointer (128x128 at its place).  The host gets
  * 0x98..0x150 as message PVGPU_HOST_SWAP, to show the layers.
  */
@@ -464,11 +467,11 @@ mode_attrs(uint32_t active, uint32_t front, uint32_t sync, uint32_t back)
 /*
  * The framebuffer's modes, as IOMobileFramebufferGetSupported-
  * DigitalOutModes reads them (its properties TimingElements and
- * ColorElements) and QuartzCore parses them: 1920x1080 at 60 Hz, the
- * preferred one, and 1280x720 (CEA-861's timings, rates 16.16), with
- * one color mode, 8-bit RGB, SDR.
+ * ColorElements) and QuartzCore parses them: the display's size at
+ * 60 Hz (reduced blanking), the preferred one, and 1280x720 (CEA-861's
+ * timing; rates 16.16), with one color mode, 8-bit RGB, SDR.
  */
-/* A TimingElements entry: one CEA-861 timing at 60 Hz, color mode 1. */
+/* A TimingElements entry: one timing at 60 Hz, color mode 1. */
 static struct iokit_value *
 mode_timing(uint32_t id, uint32_t w, uint32_t hfp, uint32_t hsync,
     uint32_t hbp, uint32_t h, uint32_t vfp, uint32_t vsync, uint32_t vbp,
@@ -511,7 +514,8 @@ darwin_pvgpu_modes(struct iokit_object *fb)
 
 	timings = iokit_value_array();
 	iokit_value_array_add(timings, mode_timing(PVGPU_TIMING_ID,
-	    PVGPU_WIDTH, 88, 44, 148, PVGPU_HEIGHT, 4, 5, 36, 148500000,
+	    PVGPU_WIDTH, 48, 32, 80, PVGPU_HEIGHT, 3, 6, 43,
+	    (PVGPU_WIDTH + 48 + 32 + 80) * (PVGPU_HEIGHT + 3 + 6 + 43) * 60,
 	    true, 100));
 	iokit_value_array_add(timings, mode_timing(PVGPU_TIMING_ID + 1,
 	    1280, 110, 40, 220, 720, 5, 5, 20, 74250000, false, 50));
