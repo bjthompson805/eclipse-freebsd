@@ -76,6 +76,7 @@ pactest-fbsd
 sodietest
 seventtest
 psetrace
+psettimeo
 pvfreetest
 halftest
 miptest
