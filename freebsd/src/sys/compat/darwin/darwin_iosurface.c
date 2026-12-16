@@ -112,6 +112,8 @@ static MALLOC_DEFINE(M_DARWIN_IOSURFACE, "darwin_iosurface",
 #define	IOS_T_UNLOCK		3
 #define	IOS_T_RELEASE		4
 #define	IOS_T_RELEASE2		5
+#define	IOS_T_SIGNAL_EVENT	10
+#define	IOSEV_T_SET_VALUE	7	/* darwin_iosevent.c's */
 
 #define	kIOSurfaceLockReadOnly	0x00000001
 
@@ -872,6 +874,28 @@ darwin_ios_trap(void *priv, uint32_t index, const uint64_t *args)
 		}
 		sx_xunlock(&darwin_ios_sx);
 		return (kr);
+	case IOS_T_SIGNAL_EVENT: {
+		/*
+		 * IOSurfaceSignalEvent(surface, event, value, options):
+		 * (surface ID, options, the event's port name, value).
+		 * The shared event gets the value when the surface's
+		 * pending work is done: CoreAnimation tells whoever waits
+		 * for a layer's surface so (the Language Chooser logged
+		 * "IOSurfaceSignalEvent err=0xe00002c7" for each).  The
+		 * work is the GPU's, which is waited for here; then the
+		 * event is signaled as setSignaledValue: does.
+		 */
+		uint64_t ev[2] = { args[2], args[3] };
+
+		sx_xlock(&darwin_ios_sx);
+		s = darwin_ios_find((uint32_t)args[0]);
+		sx_xunlock(&darwin_ios_sx);
+		if (s == NULL)
+			return (kIOReturnNotFound);
+		darwin_pvgpu_cpu_access();
+		kr = darwin_iosev_trap(ic->ev, IOSEV_T_SET_VALUE, ev);
+		return (kr == -1 ? kIOReturnUnsupported : kr);
+	}
 	}
 	if ((kr = darwin_iosev_trap(ic->ev, index, args)) != -1)
 		return (kr);
