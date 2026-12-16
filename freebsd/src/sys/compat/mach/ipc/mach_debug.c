@@ -95,6 +95,15 @@
 #include <sys/kernel.h>
 #include <sys/malloc.h>
 #include <sys/rwlock.h>
+#include <sys/lock.h>
+#include <sys/mutex.h>
+#include <sys/priv.h>
+#include <sys/proc.h>
+#include <sys/sbuf.h>
+#include <sys/sx.h>
+#include <sys/sysctl.h>
+#include <sys/mach/mach_types.h>
+#include <sys/mach/message.h>
 #include <sys/mach/kern_return.h>
 #include <sys/mach/port.h>
 #include <sys/mach/vm_types.h>
@@ -111,6 +120,11 @@
 #include <sys/mach/ipc/ipc_hash.h>
 #include <sys/mach/ipc/ipc_table.h>
 #include <sys/mach/ipc/ipc_right.h>
+#include <sys/mach/ipc/ipc_entry.h>
+#include <sys/mach/ipc/ipc_kmsg.h>
+#include <sys/mach/ipc/ipc_pset.h>
+#include <sys/mach/task.h>
+#include <sys/mach/thread.h>
 #include <sys/mach/mach_port_server.h>
 
 #include <vm/vm.h>
@@ -551,3 +565,331 @@ mach_port_kobject(
         return KERN_FAILURE;
 }
 #endif
+
+/*
+ * mach.port_info: what the kernel knows of a process's port names, for
+ * finding where a message or a reply went when a receive never returns
+ * (lsmp does not run in the Apple jail).  Root writes "PID NAME" and reads
+ * the answer back:
+ *
+ *	sysctl mach.port_info="71292 0x6107"; sysctl -n mach.port_info
+ *
+ * NAME 0 (or left out) lists every name of the process.  A name gives the
+ * port behind it: who receives it, the messages queued on it (each with
+ * the port its reply goes to), and every process that holds a right to it.
+ * Ports are named by the keyed hash mach_port_space_info reports, never by
+ * address.
+ */
+#define	PORT_INFO_BUF		(256 * 1024)
+#define	PORT_INFO_REPLIES	8
+
+static struct sx port_info_sx;
+SX_SYSINIT(mach_port_info, &port_info_sx, "mach port info");
+static pid_t port_info_pid;
+static mach_port_name_t port_info_name;
+
+/* Who receives the port.  The port is locked. */
+static void
+port_info_receiver(struct sbuf *sb, ipc_port_t port)
+{
+	ipc_space_t space;
+	struct proc *p;
+
+	if (!ip_active(port)) {
+		sbuf_cat(sb, "dead");
+	} else if (port->ip_receiver_name == MACH_PORT_NAME_NULL) {
+		sbuf_cat(sb, port->ip_destination != IP_NULL ?
+		    "in transit" : "in limbo");
+	} else if ((space = port->ip_receiver) == ipc_space_kernel) {
+		sbuf_printf(sb, "kernel (kobject type %u)", ip_kotype(port));
+	} else if (space == ipc_space_reply) {
+		sbuf_cat(sb, "reply space");
+	} else if (space != IS_NULL && space->is_task != NULL &&
+	    (p = space->is_task->itk_p) != NULL) {
+		sbuf_printf(sb, "pid %d name 0x%x", p->p_pid,
+		    port->ip_receiver_name);
+	} else {
+		sbuf_printf(sb, "a space without a process, name 0x%x",
+		    port->ip_receiver_name);
+	}
+}
+
+/*
+ * One port.  With replies, its queued messages too, and a reference to
+ * the reply port of the first few for the caller to describe and release.
+ * Takes the port lock; the caller may hold a space lock.
+ */
+static void
+port_info_port(struct sbuf *sb, ipc_port_t port, ipc_port_t *replies,
+    int *nrepliesp)
+{
+	struct ipc_pset_member *m;
+	ipc_kmsg_queue_t queue;
+	ipc_kmsg_t kmsg;
+	mach_msg_header_t *hdr;
+	ipc_port_t reply;
+	int n;
+
+	ip_lock(port);
+	sbuf_printf(sb, "port %08x: ", ipc_info_objid(port));
+	port_info_receiver(sb, port);
+	if (!ip_active(port)) {
+		sbuf_printf(sb, ", refs %u\n", port->ip_references);
+		ip_unlock(port);
+		return;
+	}
+	sbuf_printf(sb, ", queued %u of %u, seqno %u, send rights %u, "
+	    "send-once %u, mscount %u, refs %u", port->ip_msgcount,
+	    port->ip_qlimit, port->ip_seqno, port->ip_srights,
+	    port->ip_sorights, port->ip_mscount, port->ip_references);
+	if (port->ip_thread_pool.thr_acts != NULL)
+		sbuf_cat(sb, ", a receiver waits");
+	if (port->ip_blocked.ithq_base != NULL)
+		sbuf_cat(sb, ", senders blocked");
+	if (port->ip_nknotes != 0)
+		sbuf_printf(sb, ", %d knotes", port->ip_nknotes);
+	TAILQ_FOREACH(m, &port->ip_psets, ipm_port_link)
+		sbuf_printf(sb, ", in set %08x%s",
+		    ipc_info_objid(m->ipm_pset),
+		    m->ipm_pset->ips_thread_pool.thr_acts != NULL ?
+		    " (a receiver waits)" : "");
+	sbuf_putc(sb, '\n');
+
+	if (replies != NULL) {
+		queue = &port->ip_messages.imq_messages;
+		n = 0;
+		for (kmsg = ipc_kmsg_queue_first(queue); kmsg != IKM_NULL;
+		    kmsg = ipc_kmsg_queue_next(queue, kmsg)) {
+			hdr = kmsg->ikm_header;
+			reply = (ipc_port_t)hdr->msgh_local_port;
+			sbuf_printf(sb, "  message %d: id %d (0x%x), size %u, "
+			    "bits 0x%x, reply port %08x\n", n, hdr->msgh_id,
+			    hdr->msgh_id, hdr->msgh_size, hdr->msgh_bits,
+			    IP_VALID(reply) ? ipc_info_objid(reply) : 0);
+			if (IP_VALID(reply) &&
+			    *nrepliesp < PORT_INFO_REPLIES) {
+				ip_reference(reply);
+				replies[(*nrepliesp)++] = reply;
+			}
+			if (++n == 64) {
+				sbuf_cat(sb, "  ...\n");
+				break;
+			}
+		}
+	}
+	ip_unlock(port);
+}
+
+/* One name of a space.  The space is read-locked. */
+static void
+port_info_entry(struct sbuf *sb, ipc_entry_t entry, boolean_t with_port)
+{
+	ipc_entry_bits_t bits = entry->ie_bits;
+
+	sbuf_printf(sb, "name 0x%x:%s%s%s%s%s urefs %u", entry->ie_name,
+	    (bits & MACH_PORT_TYPE_RECEIVE) ? " receive" : "",
+	    (bits & MACH_PORT_TYPE_SEND) ? " send" : "",
+	    (bits & MACH_PORT_TYPE_SEND_ONCE) ? " send-once" : "",
+	    (bits & MACH_PORT_TYPE_PORT_SET) ? " set" : "",
+	    (bits & MACH_PORT_TYPE_DEAD_NAME) ? " dead-name" : "",
+	    IE_BITS_UREFS(bits));
+	if ((bits & MACH_PORT_TYPE_PORT_RIGHTS) != 0 && entry->ie_request != 0)
+		sbuf_cat(sb, " dnrequest");
+	if (bits & MACH_PORT_TYPE_PORT_SET) {
+		sbuf_printf(sb, ", set %08x%s\n",
+		    ipc_info_objid(entry->ie_object),
+		    entry->ie_object != IO_NULL &&
+		    ((ipc_pset_t)entry->ie_object)->ips_thread_pool.thr_acts !=
+		    NULL ? " (a receiver waits)" : "");
+	} else if (with_port && (bits & MACH_PORT_TYPE_PORT_RIGHTS) != 0 &&
+	    entry->ie_object != IO_NULL) {
+		sbuf_cat(sb, ", ");
+		port_info_port(sb, (ipc_port_t)entry->ie_object, NULL, NULL);
+	} else {
+		sbuf_putc(sb, '\n');
+	}
+}
+
+/* Every process that names the port.  allproc is locked. */
+static void
+port_info_holders(struct sbuf *sb, ipc_port_t port)
+{
+	struct proc *p;
+	ipc_space_t space;
+	ipc_entry_t entry;
+	task_t task;
+	mach_port_index_t index;
+
+	FOREACH_PROC_IN_SYSTEM(p) {
+		if (p->p_state != PRS_NORMAL ||
+		    (task = mach_proc_task(p)) == TASK_NULL ||
+		    (space = task->itk_space) == IS_NULL)
+			continue;
+		is_read_lock(space);
+		if (space->is_active) {
+			for (index = 0; index < space->is_table_size;
+			    index++) {
+				entry = space->is_table[index].ies_entry;
+				if (entry == IE_NULL || entry->ie_object !=
+				    (ipc_object_t)port)
+					continue;
+				sbuf_printf(sb, "  pid %d (%s) ", p->p_pid,
+				    p->p_comm);
+				port_info_entry(sb, entry, FALSE);
+			}
+		}
+		is_read_unlock(space);
+	}
+}
+
+static void
+port_info_report(struct sbuf *sb, pid_t pid, mach_port_name_t name)
+{
+	ipc_port_t replies[PORT_INFO_REPLIES], port;
+	struct proc *p;
+	struct thread *td;
+	thread_t thread;
+	ipc_space_t space;
+	ipc_entry_t entry;
+	task_t task;
+	mach_port_index_t index;
+	int i, nreplies;
+
+	sx_slock(&allproc_lock);
+	/* allproc keeps the process, and so its task's space, in place */
+	p = pfind(pid);
+	if (p == NULL) {
+		sbuf_printf(sb, "pid %d: no such process\n", pid);
+		goto out;
+	}
+	task = mach_proc_task(p);
+	sbuf_printf(sb, "pid %d (%s)\n", pid, p->p_comm);
+	if (name == MACH_PORT_NAME_NULL) {
+		/*
+		 * What each thread last waited for in Mach IPC (read
+		 * unlocked: a hint).  "in progress" with an object no port
+		 * or set below says a receiver waits on is a thread that
+		 * left its wait list and was never woken.
+		 */
+		FOREACH_THREAD_IN_PROC(p, td) {
+			thread = mach_td_thread(td);
+			if (thread == THREAD_NULL)
+				continue;
+			sbuf_printf(sb, "thread %d (%s): state 0x%x%s, "
+			    "object %08x, listed %d, timeout %u, kmsg %d\n",
+			    td->td_tid, td->td_wmesg != NULL && TD_IS_SLEEPING(td) ?
+			    td->td_wmesg : "-", thread->ith_state,
+			    thread->ith_state == MACH_RCV_IN_PROGRESS ||
+			    thread->ith_state == MACH_RCV_IN_PROGRESS_TIMED ?
+			    " (receive in progress)" :
+			    thread->ith_state == MACH_SEND_IN_PROGRESS ?
+			    " (send in progress)" : "",
+			    ipc_info_objid(thread->ith_object),
+			    thread->ith_active, thread->timeout,
+			    thread->ith_kmsg != IKM_NULL);
+		}
+	}
+	PROC_UNLOCK(p);
+	if (task == TASK_NULL || (space = task->itk_space) == IS_NULL) {
+		sbuf_cat(sb, "no Mach task\n");
+		goto out;
+	}
+
+	port = IP_NULL;
+	is_read_lock(space);
+	if (!space->is_active) {
+		sbuf_cat(sb, "its space is dead\n");
+	} else if (name == MACH_PORT_NAME_NULL) {
+		for (index = 0; index < space->is_table_size; index++) {
+			entry = space->is_table[index].ies_entry;
+			if (entry != IE_NULL)
+				port_info_entry(sb, entry, TRUE);
+		}
+	} else if ((entry = ipc_entry_lookup(space, name)) == IE_NULL) {
+		sbuf_printf(sb, "name 0x%x: not a right\n", name);
+	} else {
+		port_info_entry(sb, entry, FALSE);
+		if ((entry->ie_bits & MACH_PORT_TYPE_PORT_RIGHTS) != 0 &&
+		    entry->ie_object != IO_NULL) {
+			port = (ipc_port_t)entry->ie_object;
+			ip_reference(port);
+		}
+	}
+	is_read_unlock(space);
+
+	if (port != IP_NULL) {
+		nreplies = 0;
+		port_info_port(sb, port, replies, &nreplies);
+		sbuf_cat(sb, "held by:\n");
+		port_info_holders(sb, port);
+		for (i = 0; i < nreplies; i++) {
+			sbuf_cat(sb, "reply ");
+			port_info_port(sb, replies[i], NULL, NULL);
+			port_info_holders(sb, replies[i]);
+		}
+		sx_sunlock(&allproc_lock);
+		for (i = 0; i < nreplies; i++)
+			ip_release(replies[i]);
+		ip_release(port);
+		return;
+	}
+out:
+	sx_sunlock(&allproc_lock);
+}
+
+static int
+sysctl_mach_port_info(SYSCTL_HANDLER_ARGS)
+{
+	char in[64], *end, *buf;
+	struct sbuf sb;
+	unsigned long pid, name;
+	int error;
+
+	error = priv_check(req->td, PRIV_SYSCTL_DEBUG);
+	if (error != 0)
+		return (error);
+
+	if (req->newptr != NULL) {
+		if (req->newlen >= sizeof(in))
+			return (EINVAL);
+		error = SYSCTL_IN(req, in, req->newlen);
+		if (error != 0)
+			return (error);
+		in[req->newlen] = '\0';
+		pid = strtoul(in, &end, 0);
+		if (end == in)
+			return (EINVAL);
+		name = strtoul(end, NULL, 0);
+		sx_xlock(&port_info_sx);
+		port_info_pid = (pid_t)pid;
+		port_info_name = (mach_port_name_t)name;
+		sx_xunlock(&port_info_sx);
+		return (0);
+	}
+	if (req->oldptr == NULL)
+		return (SYSCTL_OUT(req, NULL, PORT_INFO_BUF));
+
+	/* a fixed buffer: the report is made under mutexes */
+	buf = malloc(PORT_INFO_BUF, M_MACH_VM, M_WAITOK);
+	sbuf_new(&sb, buf, PORT_INFO_BUF, SBUF_FIXEDLEN);
+	sx_slock(&port_info_sx);
+	pid = port_info_pid;
+	name = port_info_name;
+	sx_sunlock(&port_info_sx);
+	if (pid == 0)
+		sbuf_cat(&sb, "write \"PID NAME\" first (NAME 0: all)\n");
+	else
+		port_info_report(&sb, (pid_t)pid, (mach_port_name_t)name);
+	if (sbuf_finish(&sb) != 0)
+		sbuf_cat(&sb, "");	/* truncated: give what fits */
+	error = SYSCTL_OUT(req, sbuf_data(&sb), sbuf_len(&sb) + 1);
+	sbuf_delete(&sb);
+	free(buf, M_MACH_VM);
+	return (error);
+}
+
+SYSCTL_DECL(_mach);
+SYSCTL_PROC(_mach, OID_AUTO, port_info,
+    CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_MPSAFE, NULL, 0,
+    sysctl_mach_port_info, "A",
+    "write \"PID NAME\", read what the kernel knows of that port");

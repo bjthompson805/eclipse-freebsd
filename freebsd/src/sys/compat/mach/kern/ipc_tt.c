@@ -1777,6 +1777,8 @@ task_set_exception_ports(
 	}
 
 	if (exception_mask & ~EXC_MASK_VALID) {
+		log(LOG_INFO, "mach: task_set_exception_ports: mask 0x%x "
+		    "not valid\n", exception_mask);
 		return KERN_INVALID_ARGUMENT;
 	}
 
@@ -1787,7 +1789,16 @@ task_set_exception_ports(
 		case EXCEPTION_STATE:
 		case EXCEPTION_STATE_IDENTITY:
 			break;
+		case EXCEPTION_IDENTITY_PROTECTED:
+		case EXCEPTION_STATE_IDENTITY_PROTECTED:
+			/* xnu: these come with 64-bit codes only */
+			if (new_behavior & MACH_EXCEPTION_CODES)
+				break;
+			/* FALLTHROUGH */
 		default:
+			log(LOG_INFO, "mach: task_set_exception_ports: "
+			    "behavior 0x%x not valid (mask 0x%x)\n",
+			    new_behavior, exception_mask);
 			return KERN_INVALID_ARGUMENT;
 		}
 	}

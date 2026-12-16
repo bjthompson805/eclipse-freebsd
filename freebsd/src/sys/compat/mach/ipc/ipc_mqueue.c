@@ -1104,6 +1104,27 @@ ipc_mqueue_receive(
 		goto rx_done;
 	}
 
+	/*
+	 * ipc_mqueue_copyin() found the object by name and returned it
+	 * referenced but unlocked.  Another thread of the task can have
+	 * destroyed the right, or sent the receive right away, before the
+	 * lock above: its wakeup of the waiting receivers
+	 * (ipc_port_clear_receiver, ipc_pset_destroy) is over, and a thread
+	 * that went to sleep here would wait on an object no space names,
+	 * so for a message nobody can send (bluetoothd and storagekitd,
+	 * with their clients stuck in synchronous XPC, 2026-12-16).  The
+	 * answer is the one that wakeup gives.
+	 */
+	if (!io_active(thread->ith_object) ||
+	    ((bits & MACH_PORT_TYPE_PORT_SET) == 0 &&
+	    ((ipc_port_t)thread->ith_object)->ip_receiver_name ==
+	    MACH_PORT_NAME_NULL)) {
+		thread->ith_state = MACH_RCV_PORT_DIED;
+		io_unlock(thread->ith_object);
+		io_release(thread->ith_object);
+		return (MACH_RCV_PORT_DIED);
+	}
+
 	if (bits & MACH_PORT_TYPE_PORT_SET) {
 		pset = (ipc_pset_t)thread->ith_object;
 

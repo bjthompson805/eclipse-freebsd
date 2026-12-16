@@ -96,8 +96,23 @@
 #define MACH_EXCEPTION_CODES            0x80000000
 /*      Send 64-bit code and subcode in the exception header */
 
-#define MACH_EXCEPTION_MASK             MACH_EXCEPTION_CODES
-/*      Behavior modifier bits (nextbsd-userland#93; XNU ORs in more) */
+/*
+ * xnu's later behaviors: the handler gets the thread's id and a task
+ * identity token in place of the thread and task ports.  Exception ports
+ * can be set with them (loginwindow does for its session; launchd passes
+ * them on to what it spawns there, and the spawn failed with EINVAL), but
+ * mach_exception_deliver() has no message for them yet: such a handler is
+ * passed over, as one that didn't handle the exception (my choice).
+ */
+#define EXCEPTION_IDENTITY_PROTECTED		4
+#define EXCEPTION_STATE_IDENTITY_PROTECTED	5
+
+#define MACH_EXCEPTION_BACKTRACE_PREFERRED      0x20000000
+#define MACH_EXCEPTION_ERRORS                   0x40000000
+#define MACH_EXCEPTION_MASK             (MACH_EXCEPTION_CODES |		\
+					 MACH_EXCEPTION_ERRORS |	\
+					 MACH_EXCEPTION_BACKTRACE_PREFERRED)
+/*      Behavior modifier bits, as xnu's (nextbsd-userland#93) */
 
 #define FIRST_EXCEPTION		1	/* ZERO is illegal */
 
