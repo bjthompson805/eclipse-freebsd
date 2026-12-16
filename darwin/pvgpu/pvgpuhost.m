@@ -1178,7 +1178,22 @@ compute_pipeline(uint32_t gid, const uint8_t *p, uint32_t len)
 	if (len < 56)
 		return;
 	ref = *(const uint32_t *)(p + 20);
-	memcpy(&fref, p + 51, 3);
+	/*
+	 * The descriptor, serialized as a render pipeline's (ser_node), at
+	 * 48: key 0 the function's ref, 2 the label (a string), 1 and 10
+	 * options.  With only the function it is {1, 0, 4, ref}, and the
+	 * ref was read at 51; a descriptor with a label has other fields
+	 * first, and the Language Chooser's kernels (CoreImage's, labelled)
+	 * were all "function 0x19 unknown": its window was never drawn.
+	 */
+	{
+		struct ser_node n;
+
+		if (ser_node(p, len, 48, &n) && ser_has(&n, 0))
+			fref = (uint32_t)n.v[0];
+		else
+			memcpy(&fref, p + 51, 3);
+	}
 	/* the reply area, zeroed first: no answer reads as zeros, not junk */
 	roff = *(const uint64_t *)(p + 8);
 	reply = (uint32_t *)res_map(gid, *(const uint32_t *)p, &rsize);
@@ -1959,6 +1974,21 @@ dump_texture(PVTexture *t, id<MTLBuffer> readback)
 	    t.texture.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB;
 	const uint8_t *bytes;
 
+	/*
+	 * One dump of a target a second: writing megabytes for every
+	 * submission (in the completion handler) slowed a client many
+	 * times over, and it never got as far as it does undisturbed.
+	 */
+	if (dumpdir != NULL) {
+		static time_t last[4096];
+		unsigned slot = (t.surface != 0 ? t.surface :
+		    (unsigned)((uintptr_t)(__bridge void *)t >> 4)) % 4096;
+		time_t now = time(NULL);
+
+		if (last[slot] == now)
+			return;
+		last[slot] = now;
+	}
 	if (dumpdir != NULL && t.surface != 0 && t.bytes != NULL &&
 	    t.texture.pixelFormat == MTLPixelFormatRGBA16Float) {
 		dump_half(t);
