@@ -901,6 +901,7 @@ static unsigned nbuffers, nsamplers;
  * newBufferNoCopy, agxdrm's GEM_USERPTR.
  */
 static bool force_copy;		/* PVGPU_COPY: the copying path, to compare */
+static bool own_memoryless;	/* PVGPU_OWN_MEMORYLESS: none shared, to compare */
 
 static id<MTLBuffer>
 guest_buffer(uint8_t *bytes, uint64_t size, PVResMap *map)
@@ -952,7 +953,8 @@ texture_made(uint32_t gid, uint32_t ref, MTLTextureDescriptor *td,
 		bytes = NULL;
 		map = nil;
 	}
-	if (bytes == NULL && td.storageMode == MTLStorageModeMemoryless) {
+	if (bytes == NULL && td.storageMode == MTLStorageModeMemoryless &&
+	    !own_memoryless) {
 		t.pool = memoryless_pool(td);
 		[t.pool users:1];
 		texture_dropped(@[@(gid), @(ref)]);
@@ -3099,6 +3101,7 @@ main(int argc, char **argv)
 	queue = [device newCommandQueue];
 	dumpdir = getenv("PVGPU_DUMP");
 	force_copy = getenv("PVGPU_COPY") != NULL;
+	own_memoryless = getenv("PVGPU_OWN_MEMORYLESS") != NULL;
 	trace = getenv("PVGPU_TRACE") != NULL;
 	big_log = getenv("PVGPU_BIG") != NULL;
 	if (getenv("PVGPU_BIG_LIMIT") != NULL)
