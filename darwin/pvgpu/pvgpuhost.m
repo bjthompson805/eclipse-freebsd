@@ -682,10 +682,37 @@ static volatile uint64_t maps_bytes;
 @property uint8_t *bytes;		/* the guest's memory, or NULL */
 @property uint64_t bytesPerRow;
 @property BOOL copied;			/* a copy of it (see texture_made) */
+@property uint32_t big;			/* host-owned and large: its guest + 1 */
 @end
+
+/*
+ * Host-owned textures of a million pixels or more held now (let go on any
+ * thread), and the most.  WindowServer makes two the size of the display
+ * for nearly every frame, and a texture the guest has let go lives until
+ * the GPU work that uses it is done: with the GPU behind, 70 of 40 MB each
+ * were held within ten seconds and the machine ran out of memory.  So
+ * past big_limit (PVGPU_BIG_LIMIT) the host waits for that work
+ * (replay_submission) before it takes the guest's next message.
+ */
+static unsigned big_limit = 24;
+static volatile unsigned big_live;
+static unsigned big_most, big_waits;
+static bool big_log;			/* PVGPU_BIG: each one said (set in main) */
 
 /* upload/download: only for a copied texture; the others are the memory */
 @implementation PVTexture
+- (void)dealloc
+{
+	if (self.big != 0) {
+		__sync_fetch_and_sub(&big_live, 1);
+		if (big_log)
+			printf("pvgpuhost: big: %.1f s: guest %u's %lux%lu let go; "
+			    "%u held\n", clock_gettime_nsec_np(CLOCK_MONOTONIC) /
+			    1e9, self.big - 1, (unsigned long)self.texture.width,
+			    (unsigned long)self.texture.height, big_live);
+	}
+}
+
 - (void)upload
 {
 	if (self.copied) {
@@ -873,6 +900,25 @@ texture_made(uint32_t gid, uint32_t ref, MTLTextureDescriptor *td,
 	t.surface = surface;
 	t.bytes = bytes != NULL ? bytes + offset : NULL;	/* the plane's */
 	t.bytesPerRow = bpr;
+	if (mem == nil && td.width * td.height >= 1000000) {
+		unsigned live = __sync_add_and_fetch(&big_live, 1);
+
+		t.big = gid + 1;
+		if (live > big_most)
+			big_most = live;
+		if (big_log)
+			printf("pvgpuhost: big: %.1f s: guest %u texture %#x "
+			    "%lux%lu format %lu usage %#lx samples %lu levels "
+			    "%lu%s; %u held\n",
+			    clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1e9, gid,
+			    ref, (unsigned long)td.width,
+			    (unsigned long)td.height,
+			    (unsigned long)td.pixelFormat,
+			    (unsigned long)td.usage,
+			    (unsigned long)td.sampleCount,
+			    (unsigned long)td.mipmapLevelCount,
+			    t.copied ? " (copied)" : "", big_live);
+	}
 	textures[@[@(gid), @(ref)]] = t;
 	ntextures++;
 	return (tex);
@@ -2711,6 +2757,12 @@ replay(uint32_t gid, uint32_t kcid, uint32_t slid, uint64_t seq)
 	__sync_fetch_and_add(&t_encode, now_ns() - t0);
 	rcb = nil;
 	ruploaded = rwritten = nil;
+	/* too many large textures waiting on the GPU: wait for it (big_limit) */
+	if (big_live > big_limit && rpending > 0) {
+		big_waits++;
+		while (big_live > big_limit && rpending > 0)
+			usleep(200);
+	}
 	return (true);
 }
 
@@ -2912,6 +2964,9 @@ main(int argc, char **argv)
 	dumpdir = getenv("PVGPU_DUMP");
 	force_copy = getenv("PVGPU_COPY") != NULL;
 	trace = getenv("PVGPU_TRACE") != NULL;
+	big_log = getenv("PVGPU_BIG") != NULL;
+	if (getenv("PVGPU_BIG_LIMIT") != NULL)
+		big_limit = (unsigned)atoi(getenv("PVGPU_BIG_LIMIT"));
 	host_get_io_master(mach_host_self(), &main_port);
 	io_service_get_matching_service_bin(main_port, m,
 	    match1(m, "IOProviderClass", "AppleParavirtGPUHost"), &svc);
@@ -2986,6 +3041,9 @@ main(int argc, char **argv)
 	    (unsigned long)textures.count, (unsigned long)buffers.count,
 	    nguestsgone, maps_live, (unsigned long long)(maps_bytes >> 20),
 	    maps_made);
+	printf("pvgpuhost: host-owned textures of a million pixels or more: "
+	    "%u held at most, the GPU waited for %u times\n", big_most,
+	    big_waits);
 	if (display_on)
 		printf("pvgpuhost: display: %u swaps, %u surfaces made buffers "
 		    "(%u failed), %llu frames shown; %u input events (%u "
