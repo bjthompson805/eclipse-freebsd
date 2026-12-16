@@ -19,7 +19,8 @@
  * - SETPGROUP, SETSID, SETSIGMASK and SETSIGDEF are applied before the
  *   exec, not after it; the process that results is the same.
  * - RESETIDS is setgid(rgid) then setuid(ruid).
- * - POSIX_SPAWN_START_SUSPENDED is ENOTSUP: mach.ko has no task_suspend.
+ * - POSIX_SPAWN_START_SUSPENDED stops the new image as SIGSTOP does, and
+ *   a SIGCONT resumes it: mach.ko has no task suspension.
  * - Persona and posix_cred info: EPERM unless root (as xnu), ENOTSUP for
  *   root (not implemented).
  * - Coalitions are darwin_coalition.c's: the named ones are checked and
@@ -240,8 +241,9 @@ darwin_spawn_file_actions(struct thread *td, struct darwin_psfa *fa,
 			break;
 		case D_PSFA_FILEPORT_DUP2:
 			/* fileports are not implemented (fileport_makeport) */
-			DARWIN_DPRINTF("pid %d: posix_spawn fileport action "
-			    "not supported\n", td->td_proc->p_pid);
+			darwin_log("darwin: pid %d (%s): posix_spawn fileport "
+			    "action not supported\n", td->td_proc->p_pid,
+			    td->td_proc->p_comm);
 			error = ENOTSUP;
 			break;
 		default:
@@ -355,6 +357,21 @@ darwin_spawn_exec(struct thread *td, struct darwin_spawn *sp)
 		darwin_memstat_spawn(td, (uint16_t)sa->psa_jetsam_flags,
 		    sa->psa_priority, sa->psa_memlimit_active,
 		    sa->psa_memlimit_inactive);
+	/*
+	 * START_SUSPENDED: the new image is stopped before its first
+	 * instruction, as by SIGSTOP (xnu: p_stat = SSTOP and a task
+	 * suspension), until a SIGCONT.
+	 */
+	if (error == 0 && sp->have_sa &&
+	    (sa->psa_flags & D_POSIX_SPAWN_START_SUSPENDED) != 0) {
+		struct proc *p = td->td_proc;
+
+		darwin_log("darwin: pid %d (%s): started suspended\n",
+		    p->p_pid, p->p_comm);
+		PROC_LOCK(p);
+		kern_psignal(p, SIGSTOP);
+		PROC_UNLOCK(p);
+	}
 	return (error);
 }
 
@@ -473,15 +490,10 @@ darwin_posix_spawn(struct thread *td, void *argp)
 	}
 	if (ad.persona_info_size != 0 || ad.posix_cred_info_size != 0) {
 		error = td->td_ucred->cr_uid == 0 ? ENOTSUP : EPERM;
-		DARWIN_DPRINTF("pid %d: posix_spawn persona/cred info: %d\n",
-		    p->p_pid, error);
-		goto out;
-	}
-	if (sp->have_sa &&
-	    (sp->sa.psa_flags & D_POSIX_SPAWN_START_SUSPENDED)) {
-		DARWIN_DPRINTF("pid %d: posix_spawn START_SUSPENDED not "
-		    "supported\n", p->p_pid);
-		error = ENOTSUP;
+		darwin_log("darwin: pid %d (%s): posix_spawn persona info "
+		    "(%ju bytes) or cred info (%ju bytes) not supported: %d\n",
+		    p->p_pid, p->p_comm, (uintmax_t)ad.persona_info_size,
+		    (uintmax_t)ad.posix_cred_info_size, error);
 		goto out;
 	}
 
