@@ -672,8 +672,11 @@ static volatile uint64_t maps_bytes;
  * uses it and back after one that draws into it.  A private one has no
  * guest memory: only the GPU writes it.
  */
+@class PVPool;
+
 @interface PVTexture : NSObject
 @property (strong) id<MTLTexture> texture;
+@property (strong) PVPool *pool;	/* memoryless: no texture of its own */
 @property (strong) id<MTLBuffer> memory; /* the no-copy buffer it's on */
 @property (strong) PVResMap *map;	/* the guest memory it's on, or nil */
 @property uint32_t rid;			/* the resource that made it, or 0 */
@@ -686,9 +689,76 @@ static volatile uint64_t maps_bytes;
 @end
 
 /*
+ * A memoryless texture has no memory on a Mac: it is a render pass's
+ * attachment that is neither loaded nor stored, and lives in the GPU's
+ * tile memory.  So a guest keeps as many as it likes: WindowServer makes
+ * one the size of the display (RGBA16Float, 40 MB if it had memory) for
+ * nearly every frame and lets them go some 80 at a time.  Here an
+ * attachment needs a texture, but nothing in it outlives its pass, so all
+ * the memoryless textures of one description share the host's: a pool of
+ * as many as one pass names at once (pass_texture), nearly always one.
+ * A pool lasts as long as a guest texture of its description does; its
+ * users are counted on any thread (a texture goes when the GPU work that
+ * uses it is done), and it is found and let go on the main one only.
+ */
+@interface PVPool : NSObject {
+	volatile int _users;
+}
+@property (strong) MTLTextureDescriptor *desc;	/* the host's: private */
+@property (strong) NSMutableArray *backing;	/* id<MTLTexture>, made in use */
+- (void)users:(int)d;
+- (int)users;
+@end
+
+@implementation PVPool
+- (void)users:(int)d
+{
+	__sync_fetch_and_add(&_users, d);
+}
+
+- (int)users
+{
+	return (_users);
+}
+@end
+
+static NSMutableDictionary *pools;	/* description: PVPool */
+static unsigned nmemoryless, npooled, npooled_most;
+
+/* the pool for memoryless textures as td describes, made if there is none */
+static PVPool *
+memoryless_pool(MTLTextureDescriptor *td)
+{
+	NSString *k = [NSString stringWithFormat:@"%lu %lux%lux%lu %lu %lu %lu "
+	    "%lu %#lx", (unsigned long)td.textureType, (unsigned long)td.width,
+	    (unsigned long)td.height, (unsigned long)td.depth,
+	    (unsigned long)td.pixelFormat, (unsigned long)td.sampleCount,
+	    (unsigned long)td.mipmapLevelCount, (unsigned long)td.arrayLength,
+	    (unsigned long)td.usage];
+	PVPool *p;
+
+	/* those no guest texture uses any more go, with their textures */
+	for (NSString *o in pools.allKeys) {
+		p = pools[o];
+		if (p.users == 0 && ![o isEqual:k]) {
+			npooled -= (unsigned)p.backing.count;
+			[pools removeObjectForKey:o];
+		}
+	}
+	if ((p = pools[k]) == nil) {
+		p = [PVPool new];
+		td.storageMode = MTLStorageModePrivate;
+		p.desc = td;
+		p.backing = [NSMutableArray array];
+		pools[k] = p;
+	}
+	return (p);
+}
+
+/*
  * Host-owned textures of a million pixels or more held now (let go on any
- * thread), and the most.  WindowServer makes two the size of the display
- * for nearly every frame, and a texture the guest has let go lives until
+ * thread), and the most.  Guests make them the size of the display for
+ * nearly every frame, and a texture the guest has let go lives until
  * the GPU work that uses it is done: with the GPU behind, 70 of 40 MB each
  * were held within ten seconds and the machine ran out of memory.  So
  * past big_limit (PVGPU_BIG_LIMIT) the host waits for that work
@@ -705,6 +775,7 @@ static volatile unsigned big_dropped, big_gone;
 @implementation PVTexture
 - (void)dealloc
 {
+	[self.pool users:-1];
 	if (self.big != 0) {
 		__sync_fetch_and_sub(&big_live, 1);
 		__sync_fetch_and_add(&big_gone, 1);
@@ -852,10 +923,11 @@ static unsigned ntexcopied, nbufcopied;
  * guest's surface, what the guest's CPU writes is what the GPU samples.
  * Only when Indium can't make that (more than one level, say) is it the
  * host's own texture, copied in before and out after each command buffer
- * that uses it, and said so.  One without guest memory (private,
- * memoryless) is the host's own, private.
+ * that uses it, and said so.  One without guest memory is the host's own,
+ * private, if the guest's is private; a memoryless one has no texture but
+ * its pool's (PVPool).  False if it could not be made.
  */
-static id<MTLTexture>
+static bool
 texture_made(uint32_t gid, uint32_t ref, MTLTextureDescriptor *td,
     uint8_t *bytes, uint64_t size, uint64_t offset, uint64_t bpr,
     uint32_t surface, PVResMap *map)
@@ -879,6 +951,15 @@ texture_made(uint32_t gid, uint32_t ref, MTLTextureDescriptor *td,
 		    (unsigned long long)offset);
 		bytes = NULL;
 		map = nil;
+	}
+	if (bytes == NULL && td.storageMode == MTLStorageModeMemoryless) {
+		t.pool = memoryless_pool(td);
+		[t.pool users:1];
+		texture_dropped(@[@(gid), @(ref)]);
+		textures[@[@(gid), @(ref)]] = t;
+		ntextures++;
+		nmemoryless++;
+		return (true);
 	}
 	if (bytes != NULL) {
 		td.storageMode = MTLStorageModeShared;
@@ -908,7 +989,7 @@ texture_made(uint32_t gid, uint32_t ref, MTLTextureDescriptor *td,
 		tex = [device newTextureWithDescriptor:td];
 	if (tex == nil) {
 		ntexfail++;
-		return (nil);
+		return (false);
 	}
 	t.texture = tex;
 	t.memory = mem;
@@ -938,7 +1019,7 @@ texture_made(uint32_t gid, uint32_t ref, MTLTextureDescriptor *td,
 	texture_dropped(@[@(gid), @(ref)]);
 	textures[@[@(gid), @(ref)]] = t;
 	ntextures++;
-	return (tex);
+	return (true);
 }
 
 /*
@@ -1116,9 +1197,9 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 		 * from 0, the text was 64 pixels to the right and its last
 		 * letter cut), 0 for the others seen.
 		 */
-		if (texture_made(gid, ref, td, mem, size,
+		if (!texture_made(gid, ref, td, mem, size,
 		    mem != NULL ? *(const uint32_t *)(op + TEX_OP_OFFSET) : 0,
-		    *(const uint64_t *)(op + TEX_OP_BPR), 0, map) == nil)
+		    *(const uint64_t *)(op + TEX_OP_BPR), 0, map))
 			fprintf(stderr, "pvgpuhost: texture %#x NOT made\n",
 			    ref);
 		else
@@ -1172,8 +1253,8 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 		    sout[1], sout[2], (unsigned long)td.pixelFormat,
 		    (unsigned long)td.width, (unsigned long)td.height,
 		    sout[3], sout[4]);
-	if (texture_made(gid, ref, td, (uint8_t *)addr, msize, sout[5],
-	    sout[3], sid, map) == nil)
+	if (!texture_made(gid, ref, td, (uint8_t *)addr, msize, sout[5],
+	    sout[3], sid, map))
 		fprintf(stderr, "pvgpuhost: texture %#x NOT made\n", ref);
 	else {
 		PVTexture *t = textures[@[@(gid), @(ref)]];
@@ -1796,10 +1877,46 @@ end_encoder(void)
 	cpipeline = nil;
 }
 
+/*
+ * The texture a pass attaches for t: its own, or for a memoryless one its
+ * pool's -- the first for the pass's first of that description, the second
+ * for another one, and so on (seen: the pass's memoryless textures so far).
+ */
+static id<MTLTexture>
+pass_texture(PVTexture *t, NSMutableArray *seen)
+{
+	PVPool *pool = t.pool;
+	NSUInteger n = 0;
+
+	if (pool == nil)
+		return (t.texture);
+	for (PVTexture *o in seen) {
+		if (o == t)
+			break;
+		if (o.pool == pool)
+			n++;
+	}
+	if (![seen containsObject:t])
+		[seen addObject:t];
+	while (pool.backing.count <= n) {
+		id<MTLTexture> tex = [device newTextureWithDescriptor:pool.desc];
+
+		if (tex == nil) {
+			ntexfail++;
+			return (nil);
+		}
+		[pool.backing addObject:tex];
+		if (++npooled > npooled_most)
+			npooled_most = npooled;
+	}
+	return (pool.backing[n]);
+}
+
 /* 0x1a: the render pass, its encoder begun */
 static void
 render_pass(const uint8_t *p, uint32_t len)
 {
+	NSMutableArray *seen = [NSMutableArray array];
 	MTLRenderPassDescriptor *rp;
 	PVTexture *t;
 	unsigned i;
@@ -1821,8 +1938,9 @@ render_pass(const uint8_t *p, uint32_t len)
 			continue;
 		}
 		c = rp.colorAttachments[i];
-		c.texture = t.texture;
-		if (*(const uint16_t *)(a + 0x16) == MTLStoreActionStore)
+		c.texture = pass_texture(t, seen);
+		if (*(const uint16_t *)(a + 0x16) == MTLStoreActionStore &&
+		    t.pool == nil)
 			[rwritten addObject:t];
 		c.level = *(const uint16_t *)(a + 8);
 		c.slice = *(const uint16_t *)(a + 10);
@@ -1836,9 +1954,9 @@ render_pass(const uint8_t *p, uint32_t len)
 			printf("pvgpuhost:   color %u: texture %#x (surface %u, "
 			    "%lux%lu, format %lu), load %u, store %u, clear "
 			    "(%g %g %g %g)\n", i, *(const uint32_t *)a,
-			    t.surface, (unsigned long)t.texture.width,
-			    (unsigned long)t.texture.height,
-			    (unsigned long)t.texture.pixelFormat,
+			    t.surface, (unsigned long)c.texture.width,
+			    (unsigned long)c.texture.height,
+			    (unsigned long)c.texture.pixelFormat,
 			    *(const uint16_t *)(a + 0x14),
 			    *(const uint16_t *)(a + 0x16), c.clearColor.red,
 			    c.clearColor.green, c.clearColor.blue,
@@ -1853,14 +1971,14 @@ render_pass(const uint8_t *p, uint32_t len)
 	}
 	if (*(const uint32_t *)p != 0 &&
 	    (t = use_texture(*(const uint32_t *)p)) != nil) {
-		rp.depthAttachment.texture = t.texture;
+		rp.depthAttachment.texture = pass_texture(t, seen);
 		rp.depthAttachment.loadAction = *(const uint16_t *)(p + 0x14);
 		rp.depthAttachment.storeAction = *(const uint16_t *)(p + 0x16);
 		rp.depthAttachment.clearDepth = *(const double *)(p + 0x1c);
 	}
 	if (*(const uint32_t *)(p + 0x28) != 0 &&
 	    (t = use_texture(*(const uint32_t *)(p + 0x28))) != nil) {
-		rp.stencilAttachment.texture = t.texture;
+		rp.stencilAttachment.texture = pass_texture(t, seen);
 		rp.stencilAttachment.loadAction = *(const uint16_t *)(p + 0x3c);
 		rp.stencilAttachment.storeAction = *(const uint16_t *)(p + 0x3e);
 		rp.stencilAttachment.clearStencil =
@@ -2973,6 +3091,7 @@ main(int argc, char **argv)
 	    (unsigned)atoi(getenv("PVGPU_FIRST")) : 0;
 	cpipelines = [NSMutableDictionary dictionary];
 	textures = [NSMutableDictionary dictionary];
+	pools = [NSMutableDictionary dictionary];
 	resmaps = [NSMutableDictionary dictionary];
 	resobjs = [NSMutableDictionary dictionary];
 	buffers = [NSMutableDictionary dictionary];
@@ -3059,8 +3178,9 @@ main(int argc, char **argv)
 	    nguestsgone, maps_live, (unsigned long long)(maps_bytes >> 20),
 	    maps_made);
 	printf("pvgpuhost: host-owned textures of a million pixels or more: "
-	    "%u held at most, the GPU waited for %u times\n", big_most,
-	    big_waits);
+	    "%u held at most, the GPU waited for %u times; %u memoryless "
+	    "textures shared %u of the host's at most\n", big_most,
+	    big_waits, nmemoryless, npooled_most);
 	if (display_on)
 		printf("pvgpuhost: display: %u swaps, %u surfaces made buffers "
 		    "(%u failed), %llu frames shown; %u input events (%u "
