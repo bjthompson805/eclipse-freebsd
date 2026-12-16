@@ -640,7 +640,16 @@ agx_metal_image_texture(const struct agx_metal_image *image, uint64_t va, bool s
    cfg.unk_mipmapped = layout->levels > 1;                      /* 402 */
    cfg.srgb_2_channel = cfg.srgb && util_format_colormask(desc) == 0x3; /* 403 */
    cfg.depth = layers;                                          /* 423 */
-   cfg.page_aligned_layers = layout->page_aligned_layers;       /* 438 */
+   /* A linear image (a texture on a buffer: the paravirtual GPU's host
+    * samples guest surfaces so) has a row stride where a tiled one has its
+    * layers' alignment (430-438).  Without it the descriptor said 16 bytes:
+    * every row read began 16 bytes after the one before (a HEIC
+    * wallpaper's tiles decoded into stripes, and whatever WindowServer
+    * sampled from a surface). */
+   if (layout->tiling == AIL_TILING_LINEAR)
+      cfg.stride = ail_get_linear_stride_B(layout, 0) - 16;
+   else
+      cfg.page_aligned_layers = layout->page_aligned_layers;    /* 438 */
    return hk_pack_native_texture(agx_chip_descriptor_generation(CHIP),
                                  (struct hk_native_texture_descriptor *)out, &cfg);
 }

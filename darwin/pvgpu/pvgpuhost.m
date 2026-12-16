@@ -624,6 +624,7 @@ static volatile uint64_t maps_bytes;
 @property (strong) PVResMap *map;	/* the guest memory it's on, or nil */
 @property uint32_t rid;			/* the resource that made it, or 0 */
 @property uint32_t surface;		/* IOSurface ID, or 0 */
+@property uint32_t surfWidth, surfHeight, surfFormat; /* the surface's own */
 @property uint8_t *bytes;		/* the guest's memory, or NULL */
 @property uint64_t bytesPerRow;
 @property BOOL copied;			/* a copy of it (see texture_made) */
@@ -1028,8 +1029,14 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 	if (texture_made(gid, ref, td, (uint8_t *)addr, msize, sout[5],
 	    sout[3], sid, map) == nil)
 		fprintf(stderr, "pvgpuhost: texture %#x NOT made\n", ref);
-	else
+	else {
+		PVTexture *t = textures[@[@(gid), @(ref)]];
+
+		t.surfWidth = (uint32_t)sout[1];
+		t.surfHeight = (uint32_t)sout[2];
+		t.surfFormat = (uint32_t)sout[4];
 		texture_of_resource(gid, ref, rid);
+	}
 }
 
 /*
@@ -1910,6 +1917,36 @@ dump_texture(PVTexture *t, id<MTLBuffer> readback)
 	if (dumpdir != NULL && t.surface != 0 && t.bytes != NULL &&
 	    t.texture.pixelFormat == MTLPixelFormatRGBA16Float) {
 		dump_half(t);
+		return;
+	}
+	/*
+	 * A BGRA surface written through a texture of another shape (a
+	 * kernel's RGBA32Uint view, a quarter as wide): by the surface's own
+	 * size and rows, as surfaceN-as-bgra.ppm.
+	 */
+	if (dumpdir != NULL && t.surface != 0 && t.bytes != NULL &&
+	    t.surfFormat == 0x42475241 && !dumpable(t) && t.surfWidth != 0) {
+		snprintf(path, sizeof(path), "%s/surface%u-as-bgra.ppm",
+		    dumpdir, t.surface);
+		if ((f = fopen(path, "w")) == NULL)
+			return;
+		fprintf(f, "P6\n%u %u\n255\n", t.surfWidth, t.surfHeight);
+		for (y = 0; y < t.surfHeight; y++)
+			for (x = 0; x < t.surfWidth; x++) {
+				const uint8_t *px = t.bytes +
+				    y * t.bytesPerRow + 4 * x;
+				uint8_t rgb[3] = { px[2], px[1], px[0] };
+
+				fwrite(rgb, 1, 3, f);
+			}
+		fclose(f);
+		printf("pvgpuhost: surface %u (%ux%u BGRA, rows %llu) written "
+		    "through a %lux%lu texture of format %lu\n", t.surface,
+		    t.surfWidth, t.surfHeight,
+		    (unsigned long long)t.bytesPerRow,
+		    (unsigned long)t.texture.width,
+		    (unsigned long)t.texture.height,
+		    (unsigned long)t.texture.pixelFormat);
 		return;
 	}
 	if (dumpdir == NULL || !dumpable(t))

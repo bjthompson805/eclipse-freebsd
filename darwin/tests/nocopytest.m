@@ -279,6 +279,126 @@ main(void)
 			printf("  no kernel: %s\n",
 			    err.localizedDescription.UTF8String);
 	}
+	/*
+	 * The same through an RGBA32Uint view a quarter as wide (16 bytes
+	 * a texel: four of the surface's pixels), as VideoToolbox's kernels
+	 * write the tiles of a HEIC wallpaper into BGRA surfaces: each
+	 * texel's four words land in its four pixels.
+	 */
+	{
+		MTLTextureDescriptor *wd = [MTLTextureDescriptor
+		    texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Uint
+		    width:W / 4 height:H mipmapped:NO];
+		NSError *err = nil;
+		id<MTLLibrary> lib = [dev newLibraryWithSource:
+		    @"#include <metal_stdlib>\nusing namespace metal;\n"
+		    "kernel void fill4(texture2d<uint, access::write> t "
+		    "[[texture(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+		    "  uint b = 0x44000000u + p.y * 4096u + p.x * 4u;\n"
+		    "  t.write(uint4(b, b + 1u, b + 2u, b + 3u), p);\n"
+		    "}\n" options:nil error:&err];
+		id<MTLComputePipelineState> cp = lib == nil ? nil :
+		    [dev newComputePipelineStateWithFunction:
+		    [lib newFunctionWithName:@"fill4"] error:&err];
+		id<MTLTexture> wt;
+
+		wd.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+		wd.storageMode = MTLStorageModeShared;
+		wt = [buf newTextureWithDescriptor:wd offset:0 bytesPerRow:BPR];
+		expect(wt != nil, "a linear RGBA32Uint texture a quarter as "
+		    "wide, on it");
+		if (wt != nil && cp != nil) {
+			memset(px, 0, SIZE);
+			run(q, ^(id<MTLCommandBuffer> cb) {
+				id<MTLComputeCommandEncoder> e =
+				    [cb computeCommandEncoder];
+				[e setComputePipelineState:cp];
+				[e setTexture:wt atIndex:0];
+				[e dispatchThreads:MTLSizeMake(W / 4, H, 1)
+				    threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+				[e endEncoding];
+			});
+			for (bad = 0, i = 0; i < SIZE / 4; i++)
+				bad += px[i] != 0x44000000u + (i / W) * 4096u +
+				    i % W;
+			expect(bad == 0, "a kernel's RGBA32Uint texels are "
+			    "four pixels each in the memory");
+			if (bad)
+				printf("  %u words wrong; px[0..7] %#x %#x %#x "
+				    "%#x %#x %#x %#x %#x; px[%u] %#x\n", bad,
+				    px[0], px[1], px[2], px[3], px[4], px[5],
+				    px[6], px[7], W, px[W]);
+		} else if (cp == nil)
+			printf("  no kernel: %s\n",
+			    err.localizedDescription.UTF8String);
+	}
+	/*
+	 * A kernel READS a linear R8 texture on the memory (512x128, rows
+	 * 512 bytes: the luma plane of a HEIC tile is such a texture) and
+	 * writes what it read into an ordinary texture: each texel is the
+	 * byte at y * 512 + x.
+	 */
+	{
+		MTLTextureDescriptor *rd = [MTLTextureDescriptor
+		    texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+		    width:512 height:SIZE / 512 mipmapped:NO];
+		MTLTextureDescriptor *od = [MTLTextureDescriptor
+		    texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+		    width:512 height:SIZE / 512 mipmapped:NO];
+		NSError *err = nil;
+		id<MTLLibrary> lib = [dev newLibraryWithSource:
+		    @"#include <metal_stdlib>\nusing namespace metal;\n"
+		    "kernel void rd8(texture2d<float, access::read> s "
+		    "[[texture(0)]], texture2d<uint, access::write> t "
+		    "[[texture(1)]], uint2 p [[thread_position_in_grid]]) {\n"
+		    "  t.write(uint4(uint(s.read(p).x * 255.0 + 0.5)), p);\n"
+		    "}\n" options:nil error:&err];
+		id<MTLComputePipelineState> cp = lib == nil ? nil :
+		    [dev newComputePipelineStateWithFunction:
+		    [lib newFunctionWithName:@"rd8"] error:&err];
+		id<MTLTexture> rt, ot;
+		uint8_t *b8 = (uint8_t *)px;
+		uint32_t *o32 = malloc(SIZE * 4);
+
+		rd.usage = MTLTextureUsageShaderRead;
+		rd.storageMode = MTLStorageModeShared;
+		od.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+		od.storageMode = MTLStorageModeShared;
+		for (i = 0; i < SIZE; i++)
+			b8[i] = (uint8_t)(i * 7 + (i >> 9) * 13);
+		rt = [buf newTextureWithDescriptor:rd offset:0 bytesPerRow:512];
+		ot = [dev newTextureWithDescriptor:od];
+		expect(rt != nil && ot != nil, "a linear R8 texture (512 "
+		    "wide, rows 512 bytes) on it");
+		if (rt != nil && ot != nil && cp != nil) {
+			run(q, ^(id<MTLCommandBuffer> cb) {
+				id<MTLComputeCommandEncoder> e =
+				    [cb computeCommandEncoder];
+				[e setComputePipelineState:cp];
+				[e setTexture:rt atIndex:0];
+				[e setTexture:ot atIndex:1];
+				[e dispatchThreads:MTLSizeMake(512, SIZE / 512,
+				    1) threadsPerThreadgroup:MTLSizeMake(8, 8,
+				    1)];
+				[e endEncoding];
+			});
+			[ot getBytes:o32 bytesPerRow:512 * 4
+			    fromRegion:MTLRegionMake2D(0, 0, 512, SIZE / 512)
+			    mipmapLevel:0];
+			for (bad = 0, i = 0; i < SIZE; i++)
+				bad += o32[i] != b8[i];
+			expect(bad == 0, "a kernel reads its texels: the "
+			    "bytes, row after row");
+			if (bad)
+				printf("  %u texels wrong; row 1 reads %u %u %u "
+				    "(memory there %u %u %u; at 16: %u %u %u)\n",
+				    bad, o32[512], o32[513], o32[514], b8[512],
+				    b8[513], b8[514], b8[16], b8[17], b8[18]);
+		} else if (cp == nil)
+			printf("  no kernel: %s\n",
+			    err.localizedDescription.UTF8String);
+		free(o32);
+	}
 	tex = nil;
 	buf = nil;
 	copy = nil;
