@@ -20581,13 +20581,46 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             if (!agx3_src_is_register(dst) || dst.memory || dst.size != AGX_SIZE_16 ||
                 agx_channels(dst) != 1)
                AGX3_REFUSE(I);
+            bool any_neg = false;
             for (unsigned i=0;i<2;i++) {
                agx_index x=I->src[i];
                if (!agx3_src_is_register(x) || x.memory || x.size != AGX_SIZE_16 ||
-                   agx_channels(x) != 1 || x.neg || x.kill ||
+                   agx_channels(x) != 1 || x.kill ||
                    (x.cache && x.discard))
                   AGX3_REFUSE(I);
+               any_neg |= x.neg;
                src[i]=x.value; hints[i]=agx3_post_ra_hint(x);
+            }
+            /* A negated half operand has no compact half-multiply form.  On
+             * G17G the modifier-bearing multiply takes half registers in
+             * either slot, each with its own negate, and narrows its result
+             * into a half (the path FMUL takes for such operands): the
+             * product of two halves is exact in 32 bits, so the one rounding
+             * into the half destination is the half multiply's own.
+             * (CoreAnimation's glass_background shaders have -a * b on
+             * halves and were refused whole.) */
+            if (any_neg) {
+               if (enc != AGX_ISA_ENCODING_AGX3C || wait > 0xff)
+                  AGX3_REFUSE(I);
+               const struct agx3_falu_mods m = {
+                  .src0_abs = I->src[0].abs, .src0_neg = I->src[0].neg,
+                  .src0_16 = true,
+                  .src1_abs = I->src[1].abs, .src1_neg = I->src[1].neg,
+                  .src1_16 = true,
+                  .saturate = I->saturate,
+               };
+               const struct agx3_falu_runtime runtime = {
+                  .cache = {I->src[0].cache, I->src[1].cache},
+                  .discard = {I->src[0].discard, I->src[1].discard},
+                  .dest_cache = dst.cache,
+                  .wait_mask = wait,
+               };
+               uint8_t mb[AGX3_FALU_MOD_MAX_LENGTH], ml = 0;
+               if (!agx3_falu_mul_narrow_m5(dst.value, src[0], src[1], &m,
+                                            &runtime, mb, &ml) ||
+                   !agx3_append(emission, mb, ml))
+                  AGX3_REFUSE(I);
+               continue;
             }
             uint8_t bytes[AGX3_ALU_MAX_LENGTH],len;
             const bool src_abs[2] = {I->src[0].abs, I->src[1].abs};
