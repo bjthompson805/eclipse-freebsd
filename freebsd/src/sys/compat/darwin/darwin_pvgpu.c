@@ -101,7 +101,7 @@ static struct darwin_iokit_stub darwin_pvgpu_fb = {
 
 /* IOMobileFramebufferUserClient's methods (IOMobileFramebuffer.framework) */
 #define	IOMFB_M_SWAP_BEGIN	4	/* -> the swap's ID */
-#define	IOMFB_M_SWAP_END	5	/* the swap record (1760 bytes) */
+#define	IOMFB_M_SWAP_END	5	/* the swap record (1760 bytes; below) */
 #define	IOMFB_M_SWAP_WAIT	6	/* ID, ... */
 #define	IOMFB_M_DISPLAY_SIZE	8	/* -> width, height */
 #define	IOMFB_M_DIGITAL_OUT_STATE 25	/* -> state; 0 is off */
@@ -152,6 +152,25 @@ static const char *const pvgpu_frame_info_names[] = {
 #define	PVGPU_FRAME_INFO_NAMES	nitems(pvgpu_frame_info_names)
 #define	PVGPU_VSYNC_HZ		60
 #define	PVGPU_SWAPS_PENDING	8
+
+/*
+ * SwapEnd's record (WindowServer's, read in a run), from the swap's ID on
+ * as Asahi's DCP driver has the swap (struct dcp_swap) after its swap_id:
+ *	0x98	u32 the swap's ID (SwapBegin's)
+ *	0x9c	u32 each layer's IOSurface ID [4] (0: none)
+ *	0xac	the source rectangles [4], {u32 x, y, w, h}
+ *	0xec	u32 the layers' flags [4]
+ *	0xfc	u32 [4], not known
+ *	0x10c	the destination rectangles [4], {u32 x, y, w, h}
+ *	0x14c	u32 the layers the swap sets (bit per layer)
+ * WindowServer's layer 0 is the display (1920x1080, two IOSurfaces taken
+ * in turn), layer 1 the pointer (128x128 at its place).  The host gets
+ * 0x98..0x150 as message PVGPU_HOST_SWAP, to show the layers.
+ */
+#define	IOMFB_SWAP_FIRST	0x98
+#define	IOMFB_SWAP_END		0x150
+
+static void pvgpu_host_swap(const uint8_t *rec, uint32_t len);
 
 /*
  * GetBlock's block 0x41 (44 bytes), IOMobileFramebufferGetDigitalOutMode's:
@@ -395,7 +414,10 @@ darwin_pvgpu_fb_method(void *priv, struct iokit_call *c)
 		c->struct_out_size = 0;
 		return (0);
 	case IOMFB_M_SWAP_END:
-		/* done on the next vblank (pvgpu_vsync) */
+		/* to the host, to show; done on the next vblank (pvgpu_vsync) */
+		if (c->struct_in_size >= IOMFB_SWAP_END)
+			pvgpu_host_swap((const uint8_t *)c->struct_in +
+			    IOMFB_SWAP_FIRST, IOMFB_SWAP_END - IOMFB_SWAP_FIRST);
 		sx_xlock(&pvgpu_fb_sx);
 		if (pc->nswaps < PVGPU_SWAPS_PENDING)
 			pc->swaps[pc->nswaps++] = pc->swap_next;
@@ -836,6 +858,11 @@ struct pvgpu_submission {
 				    (s)->queue == PVGPU_HOST_RES_DELETED)
 /* a pseudo-selector: the guest closed its device (no payload, no answer) */
 #define	PVGPU_HOST_GUEST_GONE	0x1002
+/*
+ * a pseudo-selector: a display swap (IOMFB SwapEnd's layers, see
+ * IOMFB_SWAP_FIRST; guest 0, no answer), after the submissions before it
+ */
+#define	PVGPU_HOST_SWAP		0x1003
 #define	PVGPU_HOST_HEADER	32
 #define	PVGPU_HOST_PAYLOAD_MAX	(4096 - PVGPU_HOST_HEADER)
 TAILQ_HEAD(pvgpu_submissions, pvgpu_submission);
@@ -1847,6 +1874,37 @@ darwin_pvgpu_delete_resource(struct darwin_pvgpu_accel_conn *ac, uint32_t id)
 	if (!queued)
 		pvgpu_finish(s, 0);
 	return (0);
+}
+
+/*
+ * A display swap, to the host (PVGPU_HOST_SWAP): it shows the layers'
+ * surfaces once the GPU work submitted before is done.  Nothing without a
+ * host; the swap completes on the vblank either way.
+ */
+static void
+pvgpu_host_swap(const uint8_t *rec, uint32_t len)
+{
+	struct pvgpu_submission *s;
+
+	if (!atomic_load_bool(&pvgpu_host_attached))
+		return;
+	s = malloc(sizeof(*s), M_TEMP, M_WAITOK | M_ZERO);
+	s->args = malloc(len, M_TEMP, M_WAITOK);
+	memcpy(s->args, rec, len);
+	s->argsize = len;
+	s->kind = PVGPU_MSG_METHOD;
+	s->queue = PVGPU_HOST_SWAP;
+	s->pid = curproc->p_pid;
+	mtx_lock(&pvgpu_host_mtx);
+	if (pvgpu_host_attached) {
+		s->seq = ++pvgpu_host_seq;
+		TAILQ_INSERT_TAIL(&pvgpu_pending, s, link);
+		wakeup(&pvgpu_pending);
+		s = NULL;
+	}
+	mtx_unlock(&pvgpu_host_mtx);
+	if (s != NULL)
+		pvgpu_msg_free(s);
 }
 
 static int

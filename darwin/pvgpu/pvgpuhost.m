@@ -31,6 +31,7 @@
 #include <time.h>
 
 #include "iokit_user.c"
+#include "pvgpudisplay.h"
 
 extern kern_return_t host_get_io_master(host_t, mach_port_t *);
 
@@ -53,6 +54,7 @@ extern kern_return_t host_get_io_master(host_t, mach_port_t *);
 #define	OBJ_FUNCTION	0x104
 #define	HOST_RES_DELETED 0x1001	/* darwin.ko's: a resource deleted (trap 1) */
 #define	HOST_GUEST_GONE	0x1002	/* darwin.ko's: a guest closed its device */
+#define	HOST_SWAP	0x1003	/* darwin.ko's: a display swap (IOMFB) */
 
 static mach_port_t host;
 static id<MTLDevice> device;
@@ -1179,6 +1181,80 @@ guest_gone(uint32_t gid)
 }
 
 /*
+ * 0x1003 (darwin.ko's): a display swap, IOMFB SwapEnd's layers (darwin_
+ * pvgpu.c, IOMFB_SWAP_FIRST): {u32 swap ID, u32 surface IDs[4], source
+ * rects[4], u32 flags[4], u32[4], destination rects[4], u32 the layers set}.
+ * Layer 0 is the display: its IOSurface is made a buffer of the window once
+ * (pvgpudisplay.c; the guest's own memory, no copy) and shown when the GPU
+ * work submitted before the swap is done -- an empty command buffer behind
+ * it on the queue says when.  The pointer (layer 1) isn't shown yet.
+ */
+#define	SWAP_SURFACES	4
+#define	SWAP_SET	0xb4
+#define	SWAP_LEN	0xb8
+#define	SURFACE_BGRA	0x42475241
+
+static id<MTLCommandQueue> queue;	/* all GPU work, in order */
+static bool display_on;			/* a window (not PVGPU_NODISPLAY) */
+static unsigned nswaps, nswapsurfaces, nswapfail;
+
+static void
+display_swap(const uint8_t *p, uint32_t len)
+{
+	uint64_t sin[2], sout[6];
+	uint32_t n = 6, sid;
+	mach_vm_address_t addr = 0;
+	mach_vm_size_t msize = 0;
+	id<MTLCommandBuffer> cb;
+
+	if (!display_on || len < SWAP_LEN)
+		return;
+	nswaps++;
+	sid = *(const uint32_t *)(p + 4);
+	/* layer 0 not set: what is shown stays */
+	if ((*(const uint32_t *)(p + SWAP_SET) & 1) == 0 || sid == 0)
+		return;
+	if (!pvd_has(sid)) {
+		sin[0] = sid;
+		sin[1] = 0;
+		sout[5] = 0;
+		if (host_call(HOST_SELECT_SURFACE, sin, 2, sout, n, NULL,
+		    NULL) != KERN_SUCCESS || io_connect_map_memory_into_task(host,
+		    0, mach_task_self(), &addr, &msize, 1) != KERN_SUCCESS) {
+			if (nswapfail++ == 0)
+				fprintf(stderr, "pvgpuhost: display: surface %u "
+				    "not mapped\n", sid);
+			return;
+		}
+		if (sout[4] != SURFACE_BGRA || sout[5] + sout[3] * sout[2] >
+		    msize || pvd_surface(sid, (void *)addr, msize, sout[5],
+		    (uint32_t)sout[3], (uint32_t)sout[1], (uint32_t)sout[2]) !=
+		    0) {
+			if (nswapfail++ == 0)
+				fprintf(stderr, "pvgpuhost: display: surface %u "
+				    "(%llux%llu, format %#llx, rows %llu, at %#llx "
+				    "of %llu bytes) not shown\n", sid, sout[1],
+				    sout[2], sout[4], sout[3], sout[5],
+				    (unsigned long long)msize);
+			(void)mach_vm_deallocate(mach_task_self(), addr, msize);
+			return;
+		}
+		/* the buffer holds the pages; our mapping isn't needed */
+		(void)mach_vm_deallocate(mach_task_self(), addr, msize);
+		nswapsurfaces++;
+		if (trace)
+			printf("pvgpuhost: display: surface %u (%llux%llu) is a "
+			    "buffer\n", sid, sout[1], sout[2]);
+	}
+	cb = [queue commandBuffer];
+	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+		(void)done;
+		pvd_show(sid);
+	}];
+	[cb commit];
+}
+
+/*
  * 0x100, a texture with no memory of its own (memoryless or private):
  * {u32 ref, then {u32 1, u32 0x2c, u32 ref, the texture descriptor}}.
  */
@@ -1461,7 +1537,6 @@ function_variant(uint32_t gid, const uint8_t *p, uint32_t len)
 #define	PG_VERT_TEXTURES	0x81
 #define	PG_VIEWPORT		0x82	/* doubles x, y, w, h, znear, zfar */
 
-static id<MTLCommandQueue> queue;
 static const char *dumpdir;		/* PVGPU_DUMP: surfaces drawn, as PPM */
 static bool trace;			/* PVGPU_TRACE: each command */
 static unsigned nreplayed, nreplayfail, ndraws, ndispatches, nmipmaps;
@@ -2636,6 +2711,8 @@ handle_message(const uint8_t *rec, bool early)
 		resource_deleted(gid, rec + HOST_HEADER, plen);
 	else if (kind == MSG_METHOD && a == HOST_GUEST_GONE)
 		guest_gone(gid);
+	else if (kind == MSG_METHOD && a == HOST_SWAP)
+		display_swap(rec + HOST_HEADER, plen);
 	else if (kind == MSG_METHOD && a == OBJ_TEXTURE_RELEASED &&
 	    plen >= 4) {
 		/* 0x102: a texture (0x100's) let go; the GPU keeps its own */
@@ -2794,6 +2871,9 @@ main(int argc, char **argv)
 	}
 	printf("pvgpuhost: attached; Metal device %s\n",
 	    device.name.UTF8String);
+	/* the display's window (darwin_pvgpu.c's one mode: 1920x1080) */
+	display_on = getenv("PVGPU_NODISPLAY") == NULL &&
+	    pvd_open(1920, 1080) == 0;
 	while (!stop && (end == 0 || time(NULL) < end)) {
 		@autoreleasepool {
 		static time_t said;
@@ -2853,6 +2933,10 @@ main(int argc, char **argv)
 	    (unsigned long)textures.count, (unsigned long)buffers.count,
 	    nguestsgone, maps_live, (unsigned long long)(maps_bytes >> 20),
 	    maps_made);
+	if (display_on)
+		printf("pvgpuhost: display: %u swaps, %u surfaces made buffers "
+		    "(%u failed), %llu frames shown\n", nswaps, nswapsurfaces,
+		    nswapfail, (unsigned long long)pvd_shown());
 	if (nreplayed + nreplayfail != 0)
 		printf("pvgpuhost: per submission (%s): encode %.3f ms, until "
 		    "done %.3f ms (max %.3f)\n", force_copy ? "PVGPU_COPY" :
