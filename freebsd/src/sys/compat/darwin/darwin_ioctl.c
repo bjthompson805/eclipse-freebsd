@@ -323,6 +323,17 @@ darwin_ioctl(struct thread *td, void *argp)
 		return (sys_ioctl(td, &ia));
 	}
 
+	/*
+	 * A disk image's nodes (darwin_diskimage.c): sys/disk.h's commands,
+	 * group 'd', which it takes as Darwin's.
+	 */
+	if (IOCGROUP(com) == 'd' && darwin_is_diskimage_fd(td, fd)) {
+		ia.fd = fd;
+		ia.com = com;
+		ia.data = uaddr;
+		return (sys_ioctl(td, &ia));
+	}
+
 	if (IOCGROUP(com) == 'd' && darwin_is_drm_fd(td, fd)) {
 		if (com == D_DRM_IOCTL_PRIME_HANDLE_TO_FD)
 			return (darwin_drm_prime_handle_to_fd(td, fd, uaddr));

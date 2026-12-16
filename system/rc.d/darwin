@@ -396,6 +396,10 @@ apple_start()
 	devfs rule -s "$darwin_apple_ruleset" add include 4
 	devfs rule -s "$darwin_apple_ruleset" add path console unhide
 	devfs rule -s "$darwin_apple_ruleset" add path fsevents unhide
+	# disk images' (darwin.ko's); not "disk*", which is the host's
+	# diskid too
+	devfs rule -s "$darwin_apple_ruleset" add path 'disk[0-9]*' unhide
+	devfs rule -s "$darwin_apple_ruleset" add path 'rdisk[0-9]*' unhide
 	apple_firmlinks mount || { apple_firmlinks unmount; return 1; }
 	# allow.set_hostname: launchd sets kern.hostname (the jail's own).
 	# allow.chflags: system file flags, which macOS's root sets

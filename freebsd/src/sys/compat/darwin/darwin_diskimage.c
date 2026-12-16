@@ -26,31 +26,85 @@
  * Client; methods 0 to 8 seen in it, none decoded) and serves the disk's
  * reads and writes on a Mac.
  *
- * THIS IS THE FIRST STAGE: the controller and the device are in the
- * registry, method 0 makes a device and answers with its ID, and every
- * call is logged (once a selector and process image) so that the rest can
- * be read from a run.  The device has no disk behind it yet.
+ * THE DISK.  On a Mac the device is an IOBlockStorageDevice whose reads
+ * and writes the kernel hands to diskimagesiod, which has the image.  Here
+ * the kernel keeps the blocks itself, in a swap-backed object: the one
+ * image asked for is a RAM disk, which has no file, and so the daemon is
+ * left idle on the ports it was given (MY CHOICE; an image from a file
+ * would need the daemon's protocol, or the file opened here).  Under the
+ * device are the entries IOKit's storage family makes, IOBlockStorageDriver
+ * and the IOMedia for the whole disk, and in /dev its nodes, diskN and
+ * rdiskN (both character devices: FreeBSD has no block ones), which take
+ * Darwin's disk ioctls (sys/disk.h) as they are, the numbers encoded as
+ * FreeBSD's.  N starts at 4: a Mac's own disks have the lower ones.
+ *
+ * Every call is logged (once a selector and process image) so that the
+ * rest can be read from a run.
  */
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/capsicum.h>
+#include <sys/conf.h>
 #include <sys/endian.h>
+#include <sys/file.h>
+#include <sys/ioccom.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/proc.h>
 #include <sys/queue.h>
+#include <sys/rwlock.h>
 #include <sys/sx.h>
+#include <sys/uio.h>
+#include <sys/vnode.h>
 
 #include <machine/atomic.h>
+
+#include <vm/vm.h>
+#include <vm/vm_object.h>
+#include <vm/vm_page.h>
+#include <vm/vm_pager.h>
 
 #include <sys/mach/iokit.h>
 
 #include <compat/darwin/darwin.h>
 
 #define	ENTRY_CLASSES(c)	c "\0IOService\0IORegistryEntry\0"
+#define	STORAGE_CLASSES(c)	c "\0IOStorage\0IOService\0IORegistryEntry\0"
+
+/* Darwin's sys/disk.h */
+#define	D_DKIOCEJECT			_IO('d', 21)
+#define	D_DKIOCSYNCHRONIZECACHE		_IO('d', 22)
+#define	D_DKIOCISFORMATTED		_IOR('d', 23, uint32_t)
+#define	D_DKIOCGETBLOCKSIZE		_IOR('d', 24, uint32_t)
+#define	D_DKIOCGETBLOCKCOUNT		_IOR('d', 25, uint64_t)
+#define	D_DKIOCGETBSDUNIT		_IOR('d', 27, uint32_t)
+#define	D_DKIOCISWRITABLE		_IOR('d', 29, uint32_t)
+#define	D_DKIOCREQUESTIDLE		_IO('d', 30)
+#define	D_DKIOCGETMAXBLOCKCOUNTREAD	_IOR('d', 64, uint64_t)
+#define	D_DKIOCGETMAXBLOCKCOUNTWRITE	_IOR('d', 65, uint64_t)
+#define	D_DKIOCGETMAXSEGMENTCOUNTREAD	_IOR('d', 66, uint64_t)
+#define	D_DKIOCGETMAXSEGMENTCOUNTWRITE	_IOR('d', 67, uint64_t)
+#define	D_DKIOCGETMAXSEGMENTBYTECOUNTREAD _IOR('d', 68, uint64_t)
+#define	D_DKIOCGETMAXSEGMENTBYTECOUNTWRITE _IOR('d', 69, uint64_t)
+#define	D_DKIOCGETMAXBYTECOUNTREAD	_IOR('d', 70, uint64_t)
+#define	D_DKIOCGETMAXBYTECOUNTWRITE	_IOR('d', 71, uint64_t)
+#define	D_DKIOCISVIRTUAL		_IOR('d', 72, uint32_t)
+#define	D_DKIOCGETBASE			_IOR('d', 73, uint64_t)
+#define	D_DKIOCGETMINSEGMENTALIGNMENTBYTECOUNT _IOR('d', 74, uint64_t)
+#define	D_DKIOCGETMAXSEGMENTADDRESSABLEBITCOUNT _IOR('d', 75, uint64_t)
+#define	D_DKIOCGETFEATURES		_IOR('d', 76, uint32_t)
+#define	D_DKIOCGETPHYSICALBLOCKSIZE	_IOR('d', 77, uint32_t)
+#define	D_DKIOCGETCOMMANDPOOLSIZE	_IOR('d', 78, uint32_t)
+#define	D_DKIOCISSOLIDSTATE		_IOR('d', 79, uint32_t)
+
+#define	DI_FIRST_UNIT		4
+#define	DI_MAX_BYTES		(4ULL << 30)	/* an image's size, at most */
+#define	DI_IO_MAX		(1ULL << 20)	/* a transfer's, as told */
 
 #define	kIOReturnSuccess	0
+#define	kIOReturnNoMemory	((int)0xe00002bd)
 #define	kIOReturnBadArgument	((int)0xe00002c2)
 #define	kIOReturnUnsupported	((int)0xe00002c7)
 
@@ -76,11 +130,222 @@ struct di_device {
 	uint64_t	blocks;
 	uint32_t	block_size;
 	uint8_t		uuid[16];
+	u_int		unit;		/* disk<unit> */
+	uint64_t	size;		/* bytes */
+	vm_object_t	obj;		/* the blocks */
+	struct cdev	*dev, *rdev;	/* disk<unit>, rdisk<unit> */
 };
 
 static struct sx di_sx;
 static LIST_HEAD(, di_device) di_devices;
 static struct iokit_object *di_controller;
+static u_int di_next_unit;
+
+/* ---- the disk's nodes ---- */
+
+static int
+di_disk_rw(struct cdev *dev, struct uio *uio, int ioflag __unused)
+{
+	struct di_device *d = dev->si_drv1;
+
+	if (uio->uio_offset < 0)
+		return (EINVAL);
+	if ((uint64_t)uio->uio_offset >= d->size)
+		return (uio->uio_rw == UIO_WRITE && uio->uio_resid != 0 ?
+		    ENOSPC : 0);
+	/* to the end of the disk, and a short count there */
+	return (uiomove_object(d->obj, d->size, uio));
+}
+
+static int
+di_disk_ioctl(struct cdev *dev, u_long cmd, caddr_t data, int fflag __unused,
+    struct thread *td)
+{
+	struct di_device *d = dev->si_drv1;
+	static u_int said[8];
+	u_int n = cmd & 0xff;
+
+	switch (cmd) {
+	case D_DKIOCGETBLOCKSIZE:
+	case D_DKIOCGETPHYSICALBLOCKSIZE:
+		*(uint32_t *)data = d->block_size;
+		return (0);
+	case D_DKIOCGETBLOCKCOUNT:
+		*(uint64_t *)data = d->blocks;
+		return (0);
+	case D_DKIOCGETBSDUNIT:
+		*(uint32_t *)data = d->unit;
+		return (0);
+	case D_DKIOCISFORMATTED:
+	case D_DKIOCISWRITABLE:
+	case D_DKIOCISVIRTUAL:
+	case D_DKIOCISSOLIDSTATE:
+		*(uint32_t *)data = 1;
+		return (0);
+	case D_DKIOCGETFEATURES:		/* no unmap, no barrier */
+		*(uint32_t *)data = 0;
+		return (0);
+	case D_DKIOCGETCOMMANDPOOLSIZE:
+		*(uint32_t *)data = 32;
+		return (0);
+	case D_DKIOCGETBASE:
+		*(uint64_t *)data = 0;
+		return (0);
+	case D_DKIOCGETMAXBLOCKCOUNTREAD:
+	case D_DKIOCGETMAXBLOCKCOUNTWRITE:
+		*(uint64_t *)data = DI_IO_MAX / d->block_size;
+		return (0);
+	case D_DKIOCGETMAXBYTECOUNTREAD:
+	case D_DKIOCGETMAXBYTECOUNTWRITE:
+	case D_DKIOCGETMAXSEGMENTBYTECOUNTREAD:
+	case D_DKIOCGETMAXSEGMENTBYTECOUNTWRITE:
+		*(uint64_t *)data = DI_IO_MAX;
+		return (0);
+	case D_DKIOCGETMAXSEGMENTCOUNTREAD:
+	case D_DKIOCGETMAXSEGMENTCOUNTWRITE:
+		*(uint64_t *)data = DI_IO_MAX / PAGE_SIZE;
+		return (0);
+	case D_DKIOCGETMINSEGMENTALIGNMENTBYTECOUNT:
+		*(uint64_t *)data = 4;
+		return (0);
+	case D_DKIOCGETMAXSEGMENTADDRESSABLEBITCOUNT:
+		*(uint64_t *)data = 64;
+		return (0);
+	case D_DKIOCSYNCHRONIZECACHE:
+	case D_DKIOCREQUESTIDLE:
+	case D_DKIOCEJECT:
+		return (0);
+	}
+	/* DKIOCSYNCHRONIZE (22 with a range) and DKIOCUNMAP (31): nothing
+	   to do for memory; the blocks an unmap names are kept */
+	if (IOCGROUP(cmd) == 'd' && (n == 22 || n == 31))
+		return (0);
+	if (n / 32 < nitems(said) && (said[n / 32] & (1u << (n % 32))) == 0) {
+		atomic_set_int(&said[n / 32], 1u << (n % 32));
+		darwin_log("darwin: disk%u: pid %d (%s): ioctl %#lx ('%c', "
+		    "%u, len %lu) not known\n", d->unit, td->td_proc->p_pid,
+		    td->td_proc->p_comm, cmd, (int)IOCGROUP(cmd) & 0x7f, n,
+		    (u_long)IOCPARM_LEN(cmd));
+	}
+	return (ENOTTY);
+}
+
+static struct cdevsw di_cdevsw = {
+	.d_version =	D_VERSION,
+	.d_flags =	D_DISK,
+	.d_read =	di_disk_rw,
+	.d_write =	di_disk_rw,
+	.d_ioctl =	di_disk_ioctl,
+	.d_name =	"darwin_disk",
+};
+
+/* Whether fd is one of the disks here: its ioctls are Darwin's (darwin_ioctl). */
+bool
+darwin_is_diskimage_fd(struct thread *td, int fd)
+{
+	struct file *fp;
+	struct vnode *vp;
+	bool disk = false;
+
+	if (fget(td, fd, &cap_ioctl_rights, &fp) != 0)
+		return (false);
+	vp = fp->f_vnode;
+	if (fp->f_type == DTYPE_VNODE && vp != NULL && vp->v_type == VCHR &&
+	    vp->v_rdev != NULL)
+		disk = vp->v_rdev->si_devsw == &di_cdevsw;
+	fdrop(fp, td);
+	return (disk);
+}
+
+static int
+di_disk_make(struct di_device *d)
+{
+	struct make_dev_args mda;
+	int error;
+
+	d->obj = vm_pager_allocate(OBJT_SWAP, NULL, d->size, VM_PROT_DEFAULT,
+	    0, NULL);
+	if (d->obj == NULL)
+		return (ENOMEM);
+	make_dev_args_init(&mda);
+	mda.mda_devsw = &di_cdevsw;
+	mda.mda_uid = UID_ROOT;
+	mda.mda_gid = GID_OPERATOR;
+	mda.mda_mode = 0640;
+	mda.mda_si_drv1 = d;
+	error = make_dev_s(&mda, &d->dev, "disk%u", d->unit);
+	if (error == 0)
+		error = make_dev_s(&mda, &d->rdev, "rdisk%u", d->unit);
+	return (error);
+}
+
+static void
+di_disk_free(struct di_device *d)
+{
+
+	if (d->dev != NULL)
+		destroy_dev(d->dev);
+	if (d->rdev != NULL)
+		destroy_dev(d->rdev);
+	if (d->obj != NULL)
+		vm_object_deallocate(d->obj);
+	free(d, M_DARWIN_DI);
+}
+
+/*
+ * What IOKit's storage family puts under an IOBlockStorageDevice: its
+ * driver and the whole disk's IOMedia, with the properties DiskImages2
+ * and DiskArbitration read.
+ */
+static void
+di_disk_publish(struct di_device *d)
+{
+	struct iokit_object *drv, *media;
+	char name[16];
+
+	drv = iokit_entry_create(STORAGE_CLASSES("IOBlockStorageDriver"),
+	    "IOBlockStorageDriver");
+	iokit_entry_set_property(drv, "IOClass",
+	    iokit_value_string("IOBlockStorageDriver"));
+	iokit_entry_set_property(drv, "IOProviderClass",
+	    iokit_value_string("IOBlockStorageDevice"));
+	iokit_entry_set_property(drv, "CFBundleIdentifier",
+	    iokit_value_string("com.apple.iokit.IOStorageFamily"));
+	iokit_entry_attach(drv, d->entry, IOKIT_PLANE_SERVICE);
+
+	media = iokit_entry_create(STORAGE_CLASSES("IOMedia"),
+	    "Apple Disk Image Media");
+	snprintf(name, sizeof(name), "disk%u", d->unit);
+	iokit_entry_set_property(media, "IOClass",
+	    iokit_value_string("IOMedia"));
+	iokit_entry_set_property(media, "CFBundleIdentifier",
+	    iokit_value_string("com.apple.iokit.IOStorageFamily"));
+	iokit_entry_set_property(media, "BSD Name", iokit_value_string(name));
+	iokit_entry_set_property(media, "BSD Unit",
+	    iokit_value_number(d->unit, 32));
+	iokit_entry_set_property(media, "BSD Major",
+	    iokit_value_number(1, 32));
+	iokit_entry_set_property(media, "BSD Minor",
+	    iokit_value_number(d->unit, 32));
+	iokit_entry_set_property(media, "Size",
+	    iokit_value_number(d->size, 64));
+	iokit_entry_set_property(media, "Preferred Block Size",
+	    iokit_value_number(d->block_size, 64));
+	iokit_entry_set_property(media, "Whole", iokit_value_bool(true));
+	iokit_entry_set_property(media, "Leaf", iokit_value_bool(true));
+	iokit_entry_set_property(media, "Writable", iokit_value_bool(true));
+	iokit_entry_set_property(media, "Removable", iokit_value_bool(true));
+	iokit_entry_set_property(media, "Ejectable", iokit_value_bool(true));
+	iokit_entry_set_property(media, "Open", iokit_value_bool(false));
+	iokit_entry_set_property(media, "Content", iokit_value_string(""));
+	iokit_entry_set_property(media, "Content Hint",
+	    iokit_value_string(""));
+	iokit_entry_attach(media, drv, IOKIT_PLANE_SERVICE);
+
+	iokit_entry_publish(d->entry);
+	iokit_entry_publish(drv);
+	iokit_entry_publish(media);
+}
 
 /* What a call carries, for the log: the selector's first use says most. */
 static void
@@ -192,8 +457,11 @@ di_create(struct iokit_call *c)
 {
 	const uint8_t *in = c->struct_in;
 	struct di_device *d;
+	struct iokit_value *v;
 	uint8_t out[DI_CREATE_OUT];
+	char url[128], uuid[40];
 	uint64_t ids;
+	const uint8_t *u;
 
 	if (in == NULL || c->struct_in_size < DI_CREATE_SIZE ||
 	    c->struct_out == NULL || c->struct_out_size < DI_CREATE_OUT)
@@ -204,20 +472,60 @@ di_create(struct iokit_call *c)
 	    sizeof(d->block_size));
 	memcpy(d->uuid, in + DI_CREATE_UUID, sizeof(d->uuid));
 	memcpy(&ids, in + DI_CREATE_IDS, sizeof(ids));
+	if (d->block_size < 512 || d->block_size > PAGE_SIZE ||
+	    !powerof2(d->block_size) || d->blocks == 0 ||
+	    d->blocks > DI_MAX_BYTES / d->block_size) {
+		free(d, M_DARWIN_DI);
+		return (kIOReturnBadArgument);
+	}
+	d->size = d->blocks * d->block_size;
+	sx_xlock(&di_sx);
+	d->unit = di_next_unit++;
+	sx_xunlock(&di_sx);
+	if (di_disk_make(d) != 0) {
+		di_disk_free(d);
+		return (kIOReturnNoMemory);
+	}
+	strlcpy(url, (const char *)in + DI_CREATE_URL, sizeof(url));
+	u = d->uuid;
+	snprintf(uuid, sizeof(uuid), "%02X%02X%02X%02X-%02X%02X-%02X%02X-"
+	    "%02X%02X-%02X%02X%02X%02X%02X%02X", u[0], u[1], u[2], u[3], u[4],
+	    u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14],
+	    u[15]);
 
-	d->entry = iokit_entry_create(ENTRY_CLASSES("AppleDiskImageDevice"),
+	d->entry = iokit_entry_create("AppleDiskImageDevice\0"
+	    "IOBlockStorageDevice\0IOService\0IORegistryEntry\0",
 	    "AppleDiskImageDevice");
 	d->id = iokit_entry_id(d->entry);
 	iokit_entry_set_property(d->entry, "IOClass",
 	    iokit_value_string("AppleDiskImageDevice"));
 	iokit_entry_set_property(d->entry, "CFBundleIdentifier",
 	    iokit_value_string("com.apple.driver.DiskImages2"));
+	iokit_entry_set_property(d->entry, "InstanceID",
+	    iokit_value_string(uuid));
+	iokit_entry_set_property(d->entry, "DiskImageURL",
+	    iokit_value_string(url));
+	/* a Mac's values for a disk image; a RAM one's were not looked at */
+	v = iokit_value_dict();
+	iokit_value_dict_set(v, "Physical Interconnect",
+	    iokit_value_string("Virtual Interface"));
+	iokit_value_dict_set(v, "Physical Interconnect Location",
+	    iokit_value_string("File"));
+	iokit_entry_set_property(d->entry, "Protocol Characteristics", v);
+	v = iokit_value_dict();
+	iokit_value_dict_set(v, "Vendor Name", iokit_value_string("Apple"));
+	iokit_value_dict_set(v, "Product Name",
+	    iokit_value_string("Disk Image"));
+	iokit_value_dict_set(v, "Product Revision Level",
+	    iokit_value_string("1"));
+	iokit_entry_set_property(d->entry, "Device Characteristics", v);
 	iokit_entry_set_userclient(d->entry, "DIDeviceIOUserClient",
 	    &di_dev_ops, d);
 	iokit_entry_attach(d->entry, di_controller, IOKIT_PLANE_SERVICE);
 	sx_xlock(&di_sx);
 	LIST_INSERT_HEAD(&di_devices, d, link);
 	sx_xunlock(&di_sx);
+	di_disk_publish(d);
 
 	darwin_log("darwin: AppleDiskImagesController: device 0x%jx: %ju "
 	    "blocks of %u bytes, flags %4D, 0x%jx, 0x%jx, instance %16D, "
@@ -279,6 +587,7 @@ darwin_diskimage_init(struct iokit_object *res)
 
 	sx_init(&di_sx, "darwin disk images");
 	LIST_INIT(&di_devices);
+	di_next_unit = DI_FIRST_UNIT;
 	di_controller = iokit_entry_create(
 	    ENTRY_CLASSES("AppleDiskImagesController"),
 	    "AppleDiskImagesController");
@@ -303,7 +612,7 @@ darwin_diskimage_fini(void)
 
 	while ((d = LIST_FIRST(&di_devices)) != NULL) {
 		LIST_REMOVE(d, link);
-		free(d, M_DARWIN_DI);
+		di_disk_free(d);
 	}
 	di_controller = NULL;
 	sx_destroy(&di_sx);

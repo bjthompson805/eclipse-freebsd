@@ -400,6 +400,7 @@ void	darwin_keystore_init(struct iokit_object *res);
 /* darwin_diskimage.c: AppleDiskImagesController (DiskImages2's driver) */
 void	darwin_diskimage_init(struct iokit_object *res);
 void	darwin_diskimage_fini(void);
+bool	darwin_is_diskimage_fd(struct thread *td, int fd);
 void	darwin_pvgpu_init(struct iokit_object *pe);
 void	darwin_pvgpu_fini(void);
 void	darwin_iosurface_init(struct iokit_object *res);
