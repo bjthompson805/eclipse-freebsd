@@ -585,6 +585,7 @@ darwin_iokit_init(void)
 	darwin_iosurface_init(res);
 	darwin_bootpolicy_init(res);
 	darwin_keystore_init(res);
+	darwin_diskimage_init(res);
 
 	/*
 	 * The power plane's top is IOPMrootDomain's patriarch, IORootParent
@@ -620,6 +621,7 @@ darwin_iokit_fini(void)
 	darwin_hid_fini();
 	darwin_hidevent_fini();
 	darwin_bluetooth_fini();
+	darwin_diskimage_fini();
 	darwin_pvgpu_fini();
 	darwin_iosurface_fini();
 }

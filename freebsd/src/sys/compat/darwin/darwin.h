@@ -397,6 +397,9 @@ void	*darwin_sep_lookup(const char *name, struct linker_file **lfp);
 void	darwin_sep_release(struct linker_file *lf);
 /* darwin_keystore.c: AppleKeyStore (libaks -> apple_sep's sks) */
 void	darwin_keystore_init(struct iokit_object *res);
+/* darwin_diskimage.c: AppleDiskImagesController (DiskImages2's driver) */
+void	darwin_diskimage_init(struct iokit_object *res);
+void	darwin_diskimage_fini(void);
 void	darwin_pvgpu_init(struct iokit_object *pe);
 void	darwin_pvgpu_fini(void);
 void	darwin_iosurface_init(struct iokit_object *res);

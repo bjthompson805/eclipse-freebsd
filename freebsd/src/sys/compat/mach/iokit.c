@@ -527,6 +527,13 @@ iokit_entry_attach(struct iokit_object *child, struct iokit_object *parent,
 	sx_xunlock(&iokit_sx);
 }
 
+uint64_t
+iokit_entry_id(const struct iokit_object *e)
+{
+
+	return (e->e.id);	/* set once, when the entry was made */
+}
+
 void
 iokit_entry_set_location(struct iokit_object *e, const char *loc)
 {

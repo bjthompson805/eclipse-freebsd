@@ -15,6 +15,7 @@ SRCS=	darwin_apple.c \
 	darwin_bluetooth.c \
 	darwin_bootpolicy.c \
 	darwin_keystore.c \
+	darwin_diskimage.c \
 	darwin_pvgpu.c \
 	darwin_iosurface.c \
 	darwin_iosevent.c \
