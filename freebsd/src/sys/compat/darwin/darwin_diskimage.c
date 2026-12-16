@@ -36,7 +36,9 @@
  * and the IOMedia for the whole disk, and in /dev its nodes, diskN and
  * rdiskN (both character devices: FreeBSD has no block ones), which take
  * Darwin's disk ioctls (sys/disk.h) as they are, the numbers encoded as
- * FreeBSD's.  N starts at 4: a Mac's own disks have the lower ones.
+ * FreeBSD's.  N starts at 4: a Mac's own disks have the lower ones.  An
+ * APFS container written to the disk gets apfs.kext's objects and a disk
+ * of its own (darwin_apfs.c; di_disk_close).
  *
  * Every call is logged (once a selector and process image) so that the
  * rest can be read from a run.
@@ -121,6 +123,8 @@
 
 #define	DI_DEV_PORTS		2	/* the device's methods */
 
+#define	DI_ALIASES		16	/* nodes beyond a disk's own two */
+
 static MALLOC_DEFINE(M_DARWIN_DI, "darwin_diskimage", "Darwin disk images");
 
 struct di_device {
@@ -134,6 +138,11 @@ struct di_device {
 	uint64_t	size;		/* bytes */
 	vm_object_t	obj;		/* the blocks */
 	struct cdev	*dev, *rdev;	/* disk<unit>, rdisk<unit> */
+	struct iokit_object *media;	/* the whole disk's IOMedia */
+	bool		tasted;		/* an APFS container was found on it */
+	/* more nodes for these blocks: an APFS container's, its volumes' */
+	struct cdev	*alias[DI_ALIASES];
+	u_int		naliases;
 };
 
 static struct sx di_sx;
@@ -174,7 +183,7 @@ di_disk_ioctl(struct cdev *dev, u_long cmd, caddr_t data, int fflag __unused,
 		*(uint64_t *)data = d->blocks;
 		return (0);
 	case D_DKIOCGETBSDUNIT:
-		*(uint32_t *)data = d->unit;
+		*(uint32_t *)data = dev2unit(dev);
 		return (0);
 	case D_DKIOCISFORMATTED:
 	case D_DKIOCISWRITABLE:
@@ -230,14 +239,83 @@ di_disk_ioctl(struct cdev *dev, u_long cmd, caddr_t data, int fflag __unused,
 	return (ENOTTY);
 }
 
+/*
+ * What apfs.kext does when a disk's content changes: on the last close
+ * (newfs_apfs's, in an erase), an APFS container in block 0 gets its
+ * registry objects and its own disk, which is these blocks again
+ * (darwin_apfs.c, through darwin_diskimage_alias).  Once: a container
+ * that goes away is not followed (no erase after one yet).
+ */
+static int
+di_disk_close(struct cdev *dev, int fflag __unused, int devtype __unused,
+    struct thread *td __unused)
+{
+	struct di_device *d = dev->si_drv1;
+	uint8_t b[512];
+	struct iovec iov;
+	struct uio uio;
+	u_int unit;
+
+	sx_xlock(&di_sx);
+	if (d->media == NULL || d->tasted)
+		goto out;
+	iov.iov_base = b;
+	iov.iov_len = sizeof(b);
+	uio.uio_iov = &iov;
+	uio.uio_iovcnt = 1;
+	uio.uio_offset = 0;
+	uio.uio_resid = sizeof(b);
+	uio.uio_segflg = UIO_SYSSPACE;
+	uio.uio_rw = UIO_READ;
+	uio.uio_td = curthread;
+	if (uiomove_object(d->obj, d->size, &uio) != 0 || uio.uio_resid != 0 ||
+	    !darwin_apfs_is_container(b))
+		goto out;
+	d->tasted = true;
+	unit = di_next_unit++;
+	sx_xunlock(&di_sx);
+	darwin_apfs_container(d, d->media, b, d->size, unit);
+	return (0);
+out:
+	sx_xunlock(&di_sx);
+	return (0);
+}
+
 static struct cdevsw di_cdevsw = {
 	.d_version =	D_VERSION,
 	.d_flags =	D_DISK,
+	.d_close =	di_disk_close,
 	.d_read =	di_disk_rw,
 	.d_write =	di_disk_rw,
 	.d_ioctl =	di_disk_ioctl,
 	.d_name =	"darwin_disk",
 };
+
+/*
+ * Whether name (as in /dev: "disk5s1") is a node of a disk here, and its
+ * disk's size: a mount of it is darwin_mount.c's.
+ */
+bool
+darwin_diskimage_node(const char *name, uint64_t *sizep)
+{
+	struct di_device *d;
+	u_int i;
+	bool found = false;
+
+	sx_slock(&di_sx);
+	LIST_FOREACH(d, &di_devices, link) {
+		if (d->dev != NULL && strcmp(devtoname(d->dev), name) == 0)
+			found = true;
+		for (i = 0; !found && i < d->naliases; i++)
+			found = strcmp(devtoname(d->alias[i]), name) == 0;
+		if (found) {
+			*sizep = d->size;
+			break;
+		}
+	}
+	sx_sunlock(&di_sx);
+	return (found);
+}
 
 /* Whether fd is one of the disks here: its ioctls are Darwin's (darwin_ioctl). */
 bool
@@ -257,25 +335,61 @@ darwin_is_diskimage_fd(struct thread *td, int fd)
 	return (disk);
 }
 
+/* name and r<name>, for d's blocks; unit is what DKIOCGETBSDUNIT says */
 static int
-di_disk_make(struct di_device *d)
+di_disk_nodes(struct di_device *d, const char *name, u_int unit,
+    struct cdev **devp, struct cdev **rdevp)
 {
 	struct make_dev_args mda;
 	int error;
 
-	d->obj = vm_pager_allocate(OBJT_SWAP, NULL, d->size, VM_PROT_DEFAULT,
-	    0, NULL);
-	if (d->obj == NULL)
-		return (ENOMEM);
 	make_dev_args_init(&mda);
 	mda.mda_devsw = &di_cdevsw;
 	mda.mda_uid = UID_ROOT;
 	mda.mda_gid = GID_OPERATOR;
 	mda.mda_mode = 0640;
+	mda.mda_unit = unit;
 	mda.mda_si_drv1 = d;
-	error = make_dev_s(&mda, &d->dev, "disk%u", d->unit);
+	error = make_dev_s(&mda, devp, "%s", name);
 	if (error == 0)
-		error = make_dev_s(&mda, &d->rdev, "rdisk%u", d->unit);
+		error = make_dev_s(&mda, rdevp, "r%s", name);
+	return (error);
+}
+
+static int
+di_disk_make(struct di_device *d)
+{
+	char name[16];
+
+	d->obj = vm_pager_allocate(OBJT_SWAP, NULL, d->size, VM_PROT_DEFAULT,
+	    0, NULL);
+	if (d->obj == NULL)
+		return (ENOMEM);
+	snprintf(name, sizeof(name), "disk%u", d->unit);
+	return (di_disk_nodes(d, name, d->unit, &d->dev, &d->rdev));
+}
+
+/*
+ * More nodes for a disk's blocks (disk is the di_device darwin_apfs_
+ * container was given): an APFS container's disk, a volume's.  On a Mac
+ * those read through apfs.kext; here they are the same blocks.
+ */
+int
+darwin_diskimage_alias(void *disk, const char *name, u_int unit)
+{
+	struct di_device *d = disk;
+	int error;
+
+	sx_xlock(&di_sx);
+	if (d->naliases + 2 > DI_ALIASES)
+		error = ENOSPC;
+	else if ((error = di_disk_nodes(d, name, unit,
+	    &d->alias[d->naliases], &d->alias[d->naliases + 1])) == 0)
+		d->naliases += 2;
+	sx_xunlock(&di_sx);
+	if (error != 0)
+		darwin_log("darwin: disk%u: no node %s: %d\n", d->unit, name,
+		    error);
 	return (error);
 }
 
@@ -287,6 +401,9 @@ di_disk_free(struct di_device *d)
 		destroy_dev(d->dev);
 	if (d->rdev != NULL)
 		destroy_dev(d->rdev);
+	for (u_int i = 0; i < nitems(d->alias); i++)
+		if (d->alias[i] != NULL)
+			destroy_dev(d->alias[i]);
 	if (d->obj != NULL)
 		vm_object_deallocate(d->obj);
 	free(d, M_DARWIN_DI);
@@ -345,6 +462,9 @@ di_disk_publish(struct di_device *d)
 	iokit_entry_publish(d->entry);
 	iokit_entry_publish(drv);
 	iokit_entry_publish(media);
+	sx_xlock(&di_sx);
+	d->media = media;		/* for an APFS container (di_disk_close) */
+	sx_xunlock(&di_sx);
 }
 
 /* What a call carries, for the log: the selector's first use says most. */
@@ -519,6 +639,16 @@ di_create(struct iokit_call *c)
 	iokit_value_dict_set(v, "Product Revision Level",
 	    iokit_value_string("1"));
 	iokit_entry_set_property(d->entry, "Device Characteristics", v);
+	/*
+	 * DiskArbitration's DADiskCreateFromIOMedia searches the IOMedia and
+	 * its parents for an icon and makes no disk without one.
+	 */
+	v = iokit_value_dict();
+	iokit_value_dict_set(v, "CFBundleIdentifier",
+	    iokit_value_string("com.apple.iokit.IOStorageFamily"));
+	iokit_value_dict_set(v, "IOBundleResourceFile",
+	    iokit_value_string("Removable.icns"));
+	iokit_entry_set_property(d->entry, "IOMediaIcon", v);
 	iokit_entry_set_userclient(d->entry, "DIDeviceIOUserClient",
 	    &di_dev_ops, d);
 	iokit_entry_attach(d->entry, di_controller, IOKIT_PLANE_SERVICE);

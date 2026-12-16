@@ -1,7 +1,8 @@
 .PATH: ${SRCTOP}/sys/compat/darwin
 
 KMOD=	darwin
-SRCS=	darwin_apple.c \
+SRCS=	darwin_apfs.c \
+	darwin_apple.c \
 	darwin_coalition.c \
 	darwin_commpage.c \
 	darwin_cs.c \
@@ -16,6 +17,7 @@ SRCS=	darwin_apple.c \
 	darwin_bootpolicy.c \
 	darwin_keystore.c \
 	darwin_diskimage.c \
+	darwin_lifs.c \
 	darwin_pvgpu.c \
 	darwin_iosurface.c \
 	darwin_iosevent.c \
@@ -23,6 +25,7 @@ SRCS=	darwin_apple.c \
 	darwin_kevent.c \
 	darwin_kqwl.c \
 	darwin_memstat.c \
+	darwin_mount.c \
 	darwin_necp.c \
 	darwin_proc.c \
 	darwin_procinfo.c \

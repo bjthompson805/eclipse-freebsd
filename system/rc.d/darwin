@@ -71,9 +71,10 @@ status_cmd="darwin_status"
 apple_start_cmd="apple_start"
 apple_stop_cmd="apple_stop"
 apple_guard_cmd="apple_guard"
+apple_restart_cmd="apple_restart"
 apple_net_cmd="apple_net"
 mach_watch_cmd="mach_watch"
-extra_commands="status apple_start apple_stop apple_guard apple_net mach_watch"
+extra_commands="status apple_start apple_stop apple_guard apple_restart apple_net mach_watch"
 
 load_rc_config $name
 
@@ -94,6 +95,7 @@ launchd="${darling_root}/sbin/launchd"
 pidfile="/var/run/darling-launchd.pid"
 apple_pidfile="/var/run/apple-launchd.pid"
 apple_guard_pidfile="/var/run/apple-guard.pid"
+apple_restart_pidfile="/var/run/apple-restart.pid"
 apple_net_pidfile="/var/run/apple-net.pid"
 mach_watch_pidfile="/var/run/mach-watch.pid"
 
@@ -366,6 +368,15 @@ apple_kill()
 		pkill -KILL -F "$apple_pidfile" 2> /dev/null
 		rm -f "$apple_pidfile"
 	fi
+	# what darwin.ko mounted for the jail (darwin_mount.c): the RAM disks'
+	# volumes as tmpfs (/private/var/setup, /Volumes/...): gone with the
+	# jail, deepest first
+	mount -p | awk -v r="$darwin_apple_root/" 'index($2, r) == 1 &&
+	    $3 == "tmpfs" { print $2 }' |
+	    sort -r |
+	while read -r i; do
+		umount -f "$i" || warn "$i is still mounted"
+	done
 	apple_firmlinks unmount ||
 	    warn "a firmlink of $darwin_apple_root is still in use"
 }
@@ -384,6 +395,8 @@ apple_start()
 	fi
 	darwin_modules || return 1
 	sysctl -q compat.darwin.apple_root="$r" > /dev/null
+	# no reboot request left over from an earlier jail
+	sysctl -q compat.darwin.apple_reboot=0 > /dev/null
 	# a devfs mounted there by hand would show every device: the jail
 	# mounts its own, with the jail ruleset (4) plus darwin.ko's
 	# /dev/fsevents and "console", which is made a link to a log file
@@ -443,12 +456,25 @@ $(echo "$darwin_apple_env" | tr '|' '\n')}" > /dev/null
 }
 
 # The guard (daemon(8) runs it): stops the jail when it passes the limits,
-# and ends when the jail is gone.
+# and ends when the jail is gone. It also carries out the jail's own
+# reboot(2) (darwin.ko's compat.darwin.apple_reboot: 1 restart, 2 halt; a
+# Mac restarting is the jail restarting, the user's choice, 2026-12-16):
+# apple_restart, under daemon(8), stops the jail and, for a restart,
+# starts it again with a new guard, so this one just ends.
 apple_guard()
 {
-	local f n
+	local f n r
 
 	while jls -j apple > /dev/null 2>&1; do
+		r=$(sysctl -n compat.darwin.apple_reboot 2> /dev/null)
+		if [ "${r:-0}" != 0 ]; then
+			[ "$r" = 1 ] && r=restarts || r=stops
+			logger -t darwin "The Apple jail $r (its reboot(2))."
+			darwin_helper "$apple_restart_pidfile" oneapple_restart
+			# not removing the pidfile: apple_restart's new guard
+			# may have it already
+			return 0
+		fi
 		f=$(apple_free_mb)
 		n=$(ps -J apple -o pid= 2> /dev/null | wc -l | tr -d ' ')
 		if [ "$f" -lt "$darwin_apple_minfree" ] ||
@@ -609,6 +635,23 @@ $(apple_net_host)"
 		sleep 2
 	done
 	rm -f "$apple_net_pidfile"
+}
+
+# The jail's reboot(2), carried out (apple_guard starts it, under daemon(8)):
+# the guard that asked gone first (daemon(8) removes the guard's pidfile as
+# it ends), then the jail stopped, then for a restart started again.
+apple_restart()
+{
+	local r g
+
+	r=$(sysctl -n compat.darwin.apple_reboot 2> /dev/null)
+	g=$(cat "$apple_guard_pidfile" 2> /dev/null)
+	[ -z "$g" ] || pwait -t 10 "$g" 2> /dev/null
+	sleep 1
+	apple_stop
+	sysctl -q compat.darwin.apple_reboot=0 > /dev/null
+	[ "$r" != 1 ] || apple_start
+	rm -f "$apple_restart_pidfile"
 }
 
 apple_stop()

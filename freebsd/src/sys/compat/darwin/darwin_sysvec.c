@@ -154,6 +154,71 @@ static struct sysent darwin_canceled_sysent = {
 	.sy_thrcnt = SY_THR_STATIC,
 };
 
+/*
+ * xnu's "/.resolve/N/path" (vfs_lookup.c): path, looked up with the
+ * resolve flags N.  Setup Assistant's mbsystemadministration writes the
+ * setup user's dictionary and .AppleSetupDone through it.  The rest of
+ * the string is an absolute path in the caller's memory already, so a
+ * path argument that starts so is moved past the prefix as the call is
+ * entered: every call that takes a path sees it, darwin.ko's and
+ * FreeBSD's alike.  The flags are not applied (my choice: the path is
+ * looked up as any other).
+ */
+#define	DARWIN_RESOLVE		"/.resolve/"
+#define	DARWIN_RESOLVE_LEN	(sizeof(DARWIN_RESOLVE) - 1)
+
+/* the calls that take paths, and which arguments (a bit for each) */
+static const struct {
+	const char	*name;
+	uint8_t		args;
+} darwin_path_calls[] = {
+	{ "access", 0x1 }, { "chdir", 0x1 }, { "chflags", 0x1 },
+	{ "chmod", 0x1 }, { "chmod_extended", 0x1 }, { "chown", 0x1 },
+	{ "chroot", 0x1 }, { "execve", 0x1 }, { "faccessat", 0x2 },
+	{ "fchmodat", 0x2 }, { "fchownat", 0x2 }, { "fsctl", 0x1 },
+	{ "fstatat64", 0x2 }, { "getattrlist", 0x1 }, { "getattrlistat", 0x2 },
+	{ "getxattr", 0x1 }, { "guarded_open_dprotected_np", 0x1 },
+	{ "guarded_open_np", 0x1 }, { "lchown", 0x1 }, { "link", 0x3 },
+	{ "linkat", 0xa }, { "listxattr", 0x1 }, { "lstat64", 0x1 },
+	{ "lstat64_extended", 0x1 }, { "mkdir", 0x1 }, { "mkdirat", 0x2 },
+	{ "mkfifo", 0x1 }, { "mount", 0x2 }, { "open", 0x1 },
+	{ "open_dprotected_np", 0x1 }, { "open_nocancel", 0x1 },
+	{ "openat", 0x2 }, { "openat_nocancel", 0x2 }, { "pathconf", 0x1 },
+	{ "posix_spawn", 0x2 }, { "readlink", 0x1 }, { "readlinkat", 0x2 },
+	{ "removexattr", 0x1 }, { "rename", 0x3 }, { "renameat", 0xa },
+	{ "renameatx_np", 0xa }, { "rmdir", 0x1 }, { "setattrlist", 0x1 },
+	{ "setattrlistat", 0x2 }, { "setxattr", 0x1 }, { "stat64", 0x1 },
+	{ "stat64_extended", 0x1 }, { "statfs64", 0x1 },
+	{ "symlink", 0x2 },		/* the link's path; not its contents */
+	{ "symlinkat", 0x4 }, { "truncate", 0x1 }, { "unlink", 0x1 },
+	{ "unlinkat", 0x2 }, { "unmount", 0x1 }, { "utimes", 0x1 },
+};
+static uint8_t darwin_path_args[DARWIN_SYS_SIZE];	/* by call number */
+
+/* *argp, a path in user memory: past a "/.resolve/N" prefix, if it has one */
+static void
+darwin_resolve_prefix(register_t *argp)
+{
+	char buf[DARWIN_RESOLVE_LEN + 12];
+	size_t i;
+	int error;
+
+	if (*argp == 0)
+		return;
+	/* a path longer than buf is ENAMETOOLONG here, with buf filled */
+	error = copyinstr((const void *)*argp, buf, sizeof(buf), NULL);
+	if (error != 0 && error != ENAMETOOLONG)
+		return;		/* the call itself reports the fault */
+	if (strncmp(buf, DARWIN_RESOLVE, DARWIN_RESOLVE_LEN) != 0)
+		return;
+	for (i = DARWIN_RESOLVE_LEN; i < sizeof(buf) && buf[i] >= '0' &&
+	    buf[i] <= '9'; i++)
+		;
+	if (i == DARWIN_RESOLVE_LEN || i >= sizeof(buf) || buf[i] != '/')
+		return;
+	*argp += i;		/* at the path's own '/' */
+}
+
 static int
 darwin_fetch_syscall_args(struct thread *td)
 {
@@ -183,6 +248,13 @@ darwin_fetch_syscall_args(struct thread *td)
 		sa->callp = &darwin_nosys_sysent;
 	}
 	memcpy(sa->args, &ap[first], nitems(sa->args) * sizeof(register_t));
+	if (sa->code < DARWIN_SYS_SIZE && darwin_path_args[sa->code] != 0) {
+		int i;
+
+		for (i = 0; i < 8; i++)
+			if ((darwin_path_args[sa->code] & (1 << i)) != 0)
+				darwin_resolve_prefix(&sa->args[i]);
+	}
 	td->td_retval[0] = 0;
 	td->td_retval[1] = 0;
 	return (0);
@@ -1008,6 +1080,8 @@ darwin_sysvec_init(void)
 	darwin_sysent_set(273, darwin_sem_post, 1, "sem_post");
 	darwin_sysent_set(420, darwin_sem_wait, 1, "sem_wait_nocancel");
 	darwin_sysent_set(427, darwin_fsgetpath, 4, "fsgetpath");
+	darwin_sysent_set(159, darwin_unmount, 2, "unmount");
+	darwin_sysent_set(167, darwin_mount, 4, "mount");
 	darwin_sysent_set(242, darwin_fsctl, 4, "fsctl");
 	darwin_sysent_set(446, darwin_proc_rlimit_control, 3,
 	    "proc_rlimit_control");
@@ -1107,6 +1181,7 @@ darwin_sysvec_init(void)
 	darwin_sysent_set(83, darwin_setitimer, 3, "setitimer");
 	darwin_sysent_set(86, darwin_getitimer, 2, "getitimer");
 	darwin_sysent_set(55, darwin_reboot, 2, "reboot");
+	darwin_sysent_set(454, darwin_system_override, 2, "system_override");
 	darwin_sysent_set(20, darwin_getpid, 0, "getpid");
 	darwin_sysent_set(39, darwin_getppid, 0, "getppid");
 	darwin_sysent_set(37, darwin_kill, 3, "kill");
@@ -1263,6 +1338,16 @@ darwin_sysvec_init(void)
 		darwin_sysent_set(DARWIN_MACH_BASE + 77,
 		    darwin_request_notification_trap, 7,
 		    "_kernelrpc_mach_port_request_notification_trap");
+	}
+	/* the calls that take paths, by their numbers (darwin_resolve_prefix) */
+	for (i = 0; i < nitems(darwin_path_calls); i++) {
+		int n;
+
+		for (n = 1; n < DARWIN_MACH_BASE; n++)
+			if (darwin_syscallnames[n] != NULL &&
+			    strcmp(darwin_syscallnames[n],
+			    darwin_path_calls[i].name) == 0)
+				darwin_path_args[n] = darwin_path_calls[i].args;
 	}
 	if (nmach == 0)
 		printf("darwin: no Mach traps (kernel without options "

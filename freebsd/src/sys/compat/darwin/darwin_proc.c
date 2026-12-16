@@ -20,6 +20,7 @@
 #include <sys/sched.h>
 #include <sys/signalvar.h>
 #include <sys/syscallsubr.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/unistd.h>
 #include <sys/wait.h>
@@ -348,14 +349,26 @@ darwin_vfork(struct thread *td, void *args __unused)
 }
 
 /*
- * reboot(howto, msg): refused for everyone, root included (my choice). A
- * Darwin program has no business rebooting the FreeBSD host, and launchd
- * acting as the system launchd (not process 1) ends its shutdown with it.
- * xnu answers EPERM to a non-root caller.  With RB_PANIC (launchd's way
- * to stop the system on a fatal error) the message is logged: it says
- * why.
+ * reboot(howto, msg): never the FreeBSD host's.  In the Apple jail, root's
+ * reboot is the jail's: a Mac restarting (or halting, RB_HALT) is the jail
+ * restarting (or stopping), the user's choice (2026-12-16).  The request
+ * is left in compat.darwin.apple_reboot (1 restart, 2 halt) for the darwin
+ * service's guard (system/rc.d/darwin), which stops the jail and, for a
+ * restart, starts it again; the caller waits for that, as xnu's reboot
+ * does not return.  Everyone else is refused (EPERM; xnu's answer to a
+ * non-root caller), Darling's launchd included: it ends its shutdown with
+ * it.  With RB_PANIC (launchd's way to stop the system on a fatal error)
+ * the message is logged: it says why.
  */
+#define	D_RB_HALT	0x08
 #define	D_RB_PANIC	0x800
+
+SYSCTL_DECL(_compat_darwin);
+static int darwin_apple_reboot;
+SYSCTL_INT(_compat_darwin, OID_AUTO, apple_reboot, CTLFLAG_RW,
+    &darwin_apple_reboot, 0,
+    "The Apple jail's reboot request: 1 restart, 2 halt (the darwin "
+    "service's guard acts on it and clears it)");
 
 int
 darwin_reboot(struct thread *td, void *argp)
@@ -363,6 +376,19 @@ darwin_reboot(struct thread *td, void *argp)
 	register_t *a = argp;
 	char *msg;
 
+	if (jailed(td->td_ucred) && td->td_ucred->cr_uid == 0 &&
+	    ((u_long)a[0] & D_RB_PANIC) == 0) {
+		darwin_apple_reboot = ((u_long)a[0] & D_RB_HALT) != 0 ? 2 : 1;
+		darwin_log("darwin: pid %d (%s): reboot(%#lx): the Apple jail "
+		    "%s\n", td->td_proc->p_pid, td->td_proc->p_comm,
+		    (u_long)a[0], darwin_apple_reboot == 2 ? "stops" :
+		    "restarts");
+		/* until the jail goes (its processes are killed) */
+		while (tsleep(&darwin_apple_reboot, PPAUSE | PCATCH, "reboot",
+		    0) == 0)
+			;
+		return (EINTR);
+	}
 	if (((u_long)a[0] & D_RB_PANIC) != 0 && a[1] != 0) {
 		msg = malloc(1024, M_TEMP, M_WAITOK | M_ZERO);
 		if (copyinstr((void *)a[1], msg, 1024, NULL) != 0)
@@ -375,6 +401,27 @@ darwin_reboot(struct thread *td, void *argp)
 		DARWIN_DPRINTF("pid %d (%s): reboot(%#lx) refused\n",
 		    td->td_proc->p_pid, td->td_proc->p_comm, (u_long)a[0]);
 	return (EPERM);
+}
+
+/*
+ * system_override(timeout, flags) (454), xnu kern_overrides.c: lifts the
+ * system's I/O and CPU throttling (and the like) for a while; launchd
+ * calls it as it shuts down and asserts it succeeded.  FreeBSD throttles
+ * nothing of the kind, so there is nothing to lift: a root caller's
+ * request succeeds and changes nothing (my choice); xnu refuses others
+ * (EPERM).
+ */
+int
+darwin_system_override(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+
+	if (td->td_ucred->cr_uid != 0)
+		return (EPERM);
+	DARWIN_DPRINTF("pid %d (%s): system_override(%ju, %#jx): nothing to "
+	    "override\n", td->td_proc->p_pid, td->td_proc->p_comm,
+	    (uintmax_t)a[0], (uintmax_t)a[1]);
+	return (0);
 }
 
 /* SDK sys/resource.h (private part) */

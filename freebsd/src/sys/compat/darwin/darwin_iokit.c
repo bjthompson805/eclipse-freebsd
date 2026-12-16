@@ -327,6 +327,35 @@ darwin_iokit_stub_method(struct darwin_iokit_stub *stub, uint32_t type,
 	return (0);
 }
 
+/*
+ * A call for the log, each selector's first: counts, the scalars and the
+ * first 96 bytes of the struct input.  For user clients still being read.
+ */
+void
+darwin_iokit_log_call(const char *who, darwin_seen_t seen,
+    const struct iokit_call *c)
+{
+	const uint8_t *p = c->struct_in;
+	uint32_t i, n;
+
+	if (!darwin_first_seen(seen, c->selector))
+		return;
+	darwin_log("darwin: %s: pid %d (%s) method %u: %u scalars in, %u bytes "
+	    "in (%ju out of line), room for %u scalars, %u bytes (%ju out of "
+	    "line)%s%s\n", who, curproc->p_pid, curproc->p_comm, c->selector,
+	    c->scalar_in_cnt, c->struct_in_size, (uintmax_t)c->ool_in_size,
+	    c->scalar_out_cnt, c->struct_out_size, (uintmax_t)c->ool_out_size,
+	    c->wake != NULL ? ", async" : "",
+	    c->var_out_ok ? ", an object out" : "");
+	for (i = 0; i < c->scalar_in_cnt && i < 8; i++)
+		darwin_log("darwin: %s: method %u scalar %u: 0x%jx\n", who,
+		    c->selector, i, (uintmax_t)c->scalar_in[i]);
+	n = MIN(c->struct_in_size, 96);
+	for (i = 0; p != NULL && i < n; i += 16)
+		darwin_log("darwin: %s: method %u in +0x%02x: %*D\n", who,
+		    c->selector, i, (int)MIN(16, n - i), p + i, " ");
+}
+
 static const struct iokit_uc_ops darwin_stub_ops = {
 	.open = darwin_stub_open,
 	.close = darwin_stub_close,
@@ -586,6 +615,8 @@ darwin_iokit_init(void)
 	darwin_bootpolicy_init(res);
 	darwin_keystore_init(res);
 	darwin_diskimage_init(res);
+	darwin_lifs_init(res);
+	darwin_apfs_init(res);
 
 	/*
 	 * The power plane's top is IOPMrootDomain's patriarch, IORootParent
@@ -622,6 +653,7 @@ darwin_iokit_fini(void)
 	darwin_hidevent_fini();
 	darwin_bluetooth_fini();
 	darwin_diskimage_fini();
+	darwin_apfs_fini();
 	darwin_pvgpu_fini();
 	darwin_iosurface_fini();
 }

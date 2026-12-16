@@ -1967,6 +1967,7 @@ darwin_mntflags(uint64_t f)
 static void
 darwin_statfs_conv(const struct statfs *sf, struct darwin_statfs64 *ds)
 {
+	const char *dev;
 
 	memset(ds, 0, sizeof(*ds));
 	ds->f_bsize = MIN(sf->f_bsize, UINT32_MAX);
@@ -1988,6 +1989,26 @@ darwin_statfs_conv(const struct statfs *sf, struct darwin_statfs64 *ds)
 	    sizeof(ds->f_mntonname));
 	strlcpy(ds->f_mntfromname, sf->f_mntfromname,
 	    sizeof(ds->f_mntfromname));
+	/*
+	 * APFS, as Apple's code expects of a Mac: a volume of darwin.ko's
+	 * disks (mounted as a tmpfs, from its device), and the Apple root's
+	 * own (darwin_apfs.c: the System volume, the Data firmlinks).
+	 */
+	if (darwin_mount_is_disk(sf))
+		strlcpy(ds->f_fstypename, "apfs", sizeof(ds->f_fstypename));
+	else if ((dev = darwin_apfs_sys_device(curthread, sf)) != NULL) {
+		strlcpy(ds->f_fstypename, "apfs", sizeof(ds->f_fstypename));
+		strlcpy(ds->f_mntfromname, dev, sizeof(ds->f_mntfromname));
+		/*
+		 * The System volume, at the jail's /, is the Mac's root file
+		 * system (MNT_ROOTFS), though its dataset is not the host's:
+		 * fseventsd keeps its global log on the volume that says so,
+		 * and with none it never starts (every FSEvents client then
+		 * waits on it: syspolicyd, so authd, so loginwindow).
+		 */
+		if (strcmp(ds->f_mntonname, "/") == 0)
+			ds->f_flags |= MNT_ROOTFS;
+	}
 }
 
 /*

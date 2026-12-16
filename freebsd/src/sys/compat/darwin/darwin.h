@@ -401,6 +401,26 @@ void	darwin_keystore_init(struct iokit_object *res);
 void	darwin_diskimage_init(struct iokit_object *res);
 void	darwin_diskimage_fini(void);
 bool	darwin_is_diskimage_fd(struct thread *td, int fd);
+/* darwin_lifs.c: lifs.kext's service (FSKit's kernel half), calls logged */
+void	darwin_lifs_init(struct iokit_object *res);
+/* darwin_apfs.c: apfs.kext's registry objects for a container (no FS) */
+bool	darwin_apfs_is_container(const uint8_t *b);
+struct iokit_object *darwin_apfs_container(void *disk,
+	    struct iokit_object *media, const uint8_t *nxsb, uint64_t size,
+	    u_int unit);
+/* darwin_diskimage.c: more nodes for a disk's blocks (disk as above) */
+int	darwin_diskimage_alias(void *disk, const char *name, u_int unit);
+bool	darwin_diskimage_node(const char *name, uint64_t *sizep);
+/* darwin_mount.c: mount, unmount (a volume of those disks, as a tmpfs) */
+int	darwin_mount(struct thread *, void *);
+int	darwin_unmount(struct thread *, void *);
+struct statfs;
+bool	darwin_mount_is_disk(const struct statfs *sf);
+void	darwin_apfs_fini(void);
+void	darwin_apfs_init(struct iokit_object *res);
+struct statfs;
+const char *darwin_apfs_sys_device(struct thread *td, const struct statfs *sf);
+bool	darwin_apfs_sys_volume(const char *dev);
 void	darwin_pvgpu_init(struct iokit_object *pe);
 void	darwin_pvgpu_fini(void);
 void	darwin_iosurface_init(struct iokit_object *res);
@@ -423,6 +443,8 @@ void	darwin_iokit_stub_userclient(struct iokit_object *e,
 struct iokit_call;
 int	darwin_iokit_stub_method(struct darwin_iokit_stub *stub,
 	    uint32_t type, struct iokit_call *c);
+void	darwin_iokit_log_call(const char *who, darwin_seen_t seen,
+	    const struct iokit_call *c);
 /* darwin_iosurface.c: IOSurfaceRoot; surfaces darwin.ko itself owns */
 struct darwin_surface;
 void	darwin_iosurface_fini(void);
@@ -578,6 +600,7 @@ int	darwin_sigsuspend(struct thread *, void *);
 int	darwin_setitimer(struct thread *, void *);
 int	darwin_getitimer(struct thread *, void *);
 int	darwin_reboot(struct thread *, void *);
+int	darwin_system_override(struct thread *, void *);
 int	darwin_ptrace(struct thread *, void *);
 int	darwin_waitid(struct thread *, void *);
 /* darwin_spawn.c */
