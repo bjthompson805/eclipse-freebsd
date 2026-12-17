@@ -2912,17 +2912,24 @@ replay(uint32_t gid, uint32_t kcid, uint32_t slid, uint64_t seq)
 	    KERN_SUCCESS && io_connect_map_memory_into_task(host, 0,
 	    mach_task_self(), &saddr, &smsize, 1) == KERN_SUCCESS) {
 		end = commands_end((const uint8_t *)saddr, smsize, off);
-		if (trace)
+		/* the first list not understood, always: what it was */
+		if (trace || (end == 0 && nseglistbad == 0)) {
+			if (end == 0)
+				printf("pvgpuhost: segment list %#x: %llu "
+				    "bytes, first command at %#x\n", slid,
+				    (unsigned long long)smsize, off);
 			hexdump("segment list", slid, (const uint8_t *)saddr,
 			    (uint32_t)MIN(smsize, end == 0 ? 512 : 96));
+		}
 		(void)mach_vm_deallocate(mach_task_self(), saddr, smsize);
 	}
 	if (end == 0 || end > msize) {
 		/* as before: every command that parses, stale ones too */
 		if (nseglistbad++ == 0)
 			printf("pvgpuhost: guest %u: segment list %#x of "
-			    "command buffer %#x not understood\n", gid, slid,
-			    kcid);
+			    "command buffer %#x not understood (end %#x, "
+			    "buffer %#llx)\n", gid, slid, kcid, end,
+			    (unsigned long long)msize);
 		limit = msize;
 	} else
 		limit = end;
