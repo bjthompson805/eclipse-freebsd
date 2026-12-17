@@ -22,6 +22,16 @@
 #   darwin_apple_env=""         # more environment for Apple-root programs:
 #                               # "PATH VAR=value" entries, separated by
 #                               # "|" (for debugging, e.g. CA_PRINT_*)
+#   darwin_apple_user="$darwin_user"  # the Mac user the Apple root logs
+#                               # in automatically ("": none, and macOS's
+#                               # first-run setup runs instead)
+#   darwin_apple_password="darwin"    # that user's macOS password
+#   darwin_apple_app="/Applications/Safari.app"  # opened when the user
+#                               # logs in ("": none)
+#   darwin_apple_minimal="YES"  # YES: launchd runs only the jobs the
+#                               # login and the app need (apple_trim);
+#                               # NO: every job again
+#   darwin_apple_keep=""        # more launchd labels (globs) to keep
 #
 # Darling's launchd starts as root only to publish its bootstrap port as
 # mach.ko's host-wide one (DARLING_HOST_BOOTSTRAP), then becomes
@@ -54,6 +64,32 @@
 # addresses, default router and resolv.conf as the services' state
 # (Apple's scutil), whenever they change or configd starts again.  IPv6
 # isn't mirrored yet.
+#
+# The Apple root logs darwin_apple_user in by itself, with macOS's
+# first-run setup (Language Chooser, Setup Assistant) skipped, as an
+# administrator preparing a Mac without a person at it would: apple_user
+# (daemon(8) again, once per jail start) waits for opendirectoryd and, with
+# Apple's own tools in the jail, makes the user if it isn't there
+# (sysadminctl -addUser, uid 501, an administrator; createhomedir), turns
+# automatic login to it on (sysadminctl -autologin), marks setup done
+# (/var/db/.AppleSetupDone) and removes what a setup run leaves to be done
+# next time (the license cookie .AppleSetupTermsOfService, which makes
+# loginwindow run Setup Assistant for the license; .RunLanguageChooserToo;
+# loginwindow's oneTimeAutoLogin, which turns automatic login off after
+# one login).  loginwindow reads all of that as it starts, before apple_user
+# can have run, so after a change the jail restarts once (the guard's
+# reboot path); the next start logs the user in.
+#
+# The session is the app's (darwin_apple_app, opened at login by a launchd
+# agent apple_user installs, darwin.app) and little else: a Mac starts
+# some 200 daemons and agents (Finder, Dock, Siri, iCloud, Screen Time,
+# Spotlight, ...), which the app doesn't need and which made the start slow
+# and used most of the memory.  With darwin_apple_minimal, apple_user
+# disables (launchctl disable, launchd's own overrides) every system
+# daemon and user agent not on the keep lists below, once the session is
+# up, and restarts the jail when it disabled any; what it disabled is
+# recorded (apple_trim_record), and darwin_apple_minimal="NO" enables
+# those again.
 
 # PROVIDE: darwin
 # REQUIRE: LOGIN
@@ -73,8 +109,9 @@ apple_stop_cmd="apple_stop"
 apple_guard_cmd="apple_guard"
 apple_restart_cmd="apple_restart"
 apple_net_cmd="apple_net"
+apple_user_cmd="apple_user"
 mach_watch_cmd="mach_watch"
-extra_commands="status apple_start apple_stop apple_guard apple_restart apple_net mach_watch"
+extra_commands="status apple_start apple_stop apple_guard apple_restart apple_net apple_user mach_watch"
 
 load_rc_config $name
 
@@ -90,6 +127,58 @@ load_rc_config $name
 : ${darwin_apple_private_logs:="NO"}
 : ${darwin_apple_log:="/var/log/apple-launchd.log"}
 : ${darwin_apple_env:=""}
+: ${darwin_apple_user=$darwin_user}
+: ${darwin_apple_password:="darwin"}
+: ${darwin_apple_app="/Applications/Safari.app"}
+: ${darwin_apple_minimal:="YES"}
+: ${darwin_apple_keep:=""}
+
+# apple_trim's keep lists: launchd labels (globs).  The system daemons a
+# login and a window need: logging, preferences, notifications, Open
+# Directory, the keychain and trust, authorization and the login UI,
+# LaunchServices, WindowServer and loginwindow, input, power and color,
+# sandbox, containers and privacy, the network (configd, DNS, URL
+# sessions), code signing.
+apple_keep_system="com.apple.logd com.apple.logd_helper com.apple.diagnosticd
+    com.apple.syslogd com.apple.notifyd com.apple.cfprefsd.xpc.daemon
+    com.apple.configd com.apple.opendirectoryd com.apple.securityd
+    com.apple.securityd.system com.apple.systemkeychain com.apple.trustd
+    com.apple.trustdFileHelper com.apple.authd com.apple.security.agent*
+    com.apple.security.authhost* com.apple.security.authtrampoline
+    com.apple.security.syspolicy com.apple.CoreAuthentication.daemon
+    com.apple.ctkd com.apple.coreservicesd com.apple.coreservices.launchservicesd
+    com.apple.coreservices.appleevents com.apple.lsd com.apple.logind
+    com.apple.loginwindow* com.apple.WindowServer com.apple.UserEventAgent-System
+    com.apple.distnoted.xpc.daemon com.apple.fseventsd com.apple.diskarbitrationd
+    com.apple.runningboardd com.apple.sandboxd com.apple.secinitd
+    com.apple.containermanagerd.system com.apple.tccd.system
+    com.apple.mobile.usermanagerd com.apple.mobile.keybagd com.apple.applekeystored
+    com.apple.hidd com.apple.powerd com.apple.colorsync.displayservices
+    com.apple.colorsyncd com.apple.corebrightnessd com.apple.mDNSResponder*
+    com.apple.nsurlsessiond_privileged com.apple.symptomsd com.apple.nehelper
+    com.apple.timed com.apple.MobileFileIntegrity com.apple.CodeSigningHelper
+    com.apple.iconservices.iconservicesd com.apple.audio.coreaudiod
+    com.apple.ManagedClient* com.apple.backgroundtaskmanagementd
+    com.apple.systemadministration.writeconfig com.apple.xpc.smd com.apple.GSSCred
+    com.apple.webprivacyd"
+# The user agents: their own preferences, notifications, events and
+# pasteboard, LaunchServices and its UI agent, icons, privacy, sandbox and
+# containers, the keychain, URL sessions, fonts, window restoration (TAL),
+# the login items manager, keyboard services, and Safari's and WebKit's.
+apple_keep_user="com.apple.cfprefsd.xpc.agent com.apple.distnoted.xpc.agent
+    com.apple.UserEventAgent-Aqua com.apple.pboard com.apple.pbs com.apple.lsd
+    com.apple.coreservices.uiagent com.apple.coreservices.sharedfilelistd
+    com.apple.iconservices.iconservicesagent com.apple.tccd com.apple.secinitd
+    com.apple.containermanagerd com.apple.secd com.apple.trustd.agent
+    com.apple.security.agent* com.apple.nsurlsessiond com.apple.cfnetwork.*
+    com.apple.xtyped com.apple.FontWorker com.apple.fontd com.apple.talagent
+    com.apple.backgroundtaskmanagement.agent com.apple.keyboardservicesd
+    com.apple.Safari* com.apple.webprivacyd com.apple.webkit.* com.apple.WebKit.*
+    com.apple.MenuBarAgent com.apple.SystemUIServer.agent com.apple.WindowManager.agent
+    darwin.app"
+# (loginwindow logs out at once unless 3 of its 6 system applications start:
+# Finder, Dock, WindowManager, Control Center, MenuBarAgent, SystemUIServer;
+# the three kept draw nothing but the menu bar.)
 
 launchd="${darling_root}/sbin/launchd"
 pidfile="/var/run/darling-launchd.pid"
@@ -97,6 +186,12 @@ apple_pidfile="/var/run/apple-launchd.pid"
 apple_guard_pidfile="/var/run/apple-guard.pid"
 apple_restart_pidfile="/var/run/apple-restart.pid"
 apple_net_pidfile="/var/run/apple-net.pid"
+apple_user_pidfile="/var/run/apple-user.pid"
+# the changes apple_user restarted the jail for (not twice in a row for
+# the same ones)
+apple_user_restarted="/var/run/apple-user.restarted"
+# the jobs apple_trim disabled ("domain label" lines)
+apple_trim_record="/var/db/darwin-apple-disabled"
 mach_watch_pidfile="/var/run/mach-watch.pid"
 
 # This script's own path, for the helpers it runs under daemon(8). At boot
@@ -453,6 +548,8 @@ $(echo "$darwin_apple_env" | tr '|' '\n')}" > /dev/null
 		return 1
 	fi
 	darwin_helper "$apple_net_pidfile" oneapple_net
+	[ -z "$darwin_apple_user" ] ||
+	    darwin_helper "$apple_user_pidfile" oneapple_user
 }
 
 # The guard (daemon(8) runs it): stops the jail when it passes the limits,
@@ -640,6 +737,296 @@ $(apple_net_host)"
 # The jail's reboot(2), carried out (apple_guard starts it, under daemon(8)):
 # the guard that asked gone first (daemon(8) removes the guard's pidfile as
 # it ends), then the jail stopped, then for a restart started again.
+# apple_kcpassword PASSWORD: /etc/kcpassword's contents on stdout, as
+# loginwindow reads them: the password's bytes and a NUL, padded with NULs
+# to a multiple of 12 bytes, each XORed with the 11-byte key repeated.
+apple_kcpassword()
+{
+	local b i=0 n k
+
+	{ printf '%s' "$1" | od -An -v -tu1; echo 0; } | tr -s ' \n' '\n\n' |
+	    grep . | {
+		while read -r b; do
+			echo "$b"; i=$((i + 1))
+		done
+		while [ $((i % 12)) -ne 0 ]; do
+			echo 0; i=$((i + 1))
+		done
+	    } | {
+		i=0
+		while read -r b; do
+			set -- 125 137 82 35 210 188 221 234 163 185 31
+			n=$((i % 11)); shift $n; k=$1
+			printf "\\$(printf %03o $((b ^ k)))"
+			i=$((i + 1))
+		done
+	    }
+}
+
+# apple_app_agent APP: darwin.app's launchd agent on stdout, which opens
+# APP (LaunchServices' open(1)) when a user logs in.
+apple_app_agent()
+{
+
+	cat <<-EOF
+	<?xml version="1.0" encoding="UTF-8"?>
+	<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+	<plist version="1.0">
+	<dict>
+		<key>Label</key>
+		<string>darwin.app</string>
+		<key>ProgramArguments</key>
+		<array>
+			<string>/usr/bin/open</string>
+			<string>-a</string>
+			<string>$1</string>
+		</array>
+		<key>LimitLoadToSessionType</key>
+		<string>Aqua</string>
+		<key>RunAtLoad</key>
+		<true/>
+	</dict>
+	</plist>
+	EOF
+}
+
+# apple_kept LABEL: whether LABEL is on a keep list (apple_trim's $keep and
+# darwin_apple_keep).
+apple_kept()
+{
+	local p
+
+	for p in $keep $darwin_apple_keep; do
+		case $1 in $p) return 0 ;; esac
+	done
+	return 1
+}
+
+# apple_trim DOMAIN KEEP: in launchd's DOMAIN (system, gui/UID), the jobs
+# not on KEEP (labels, globs) and not disabled already, disabled and
+# recorded; the recorded ones now on KEEP enabled again.  Apps
+# LaunchServices started (application.*) are left alone.  Fails when
+# there was nothing to change.
+apple_trim()
+{
+	local domain=$1 keep=$2 all dis l list="" on=""
+
+	set -f				# KEEP's globs are patterns, not paths
+	all=$(aj /bin/launchctl print "$domain" 2> /dev/null | awk '
+	    /^\tservices = \{/ { f = 1; next }
+	    f && /^\t\}/ { f = 0 }
+	    f { print $NF }')
+	dis=" $(aj /bin/launchctl print-disabled "$domain" 2> /dev/null |
+	    awk -F'"' '/=> (disabled|true)/ { print $2 }' | tr '\n' ' ') "
+	for l in $all; do
+		case $l in application.*) continue ;; esac
+		case $dis in *" $l "*) continue ;; esac
+		apple_kept "$l" || list="$list $l"
+	done
+	for l in $(awk -v d="$domain" '$1 == d { print $2 }' \
+	    "$apple_trim_record" 2> /dev/null); do
+		apple_kept "$l" && on="$on $l"
+	done
+	set +f
+	logger -t darwin "apple_trim: $domain: $(echo $all | wc -w) jobs," \
+	    "$(echo $dis | wc -w) disabled, $(echo $list | wc -w) to disable," \
+	    "$(echo $on | wc -w) to enable"
+	if [ -n "$on" ]; then
+		aj /bin/sh -c 'd=$1; shift; for l; do /bin/launchctl enable "$d/$l"; done' \
+		    sh "$domain" $on
+		for l in $on; do
+			awk -v d="$domain" -v l="$l" '!($1 == d && $2 == l)' \
+			    "$apple_trim_record" > "$apple_trim_record.new" &&
+			    mv "$apple_trim_record.new" "$apple_trim_record"
+		done
+	fi
+	[ -n "$list" ] || [ -n "$on" ] || return 1
+	[ -n "$list" ] || return 0
+	aj /bin/sh -c 'd=$1; shift; for l; do /bin/launchctl disable "$d/$l"; done' \
+	    sh "$domain" $list
+	for l in $list; do
+		echo "$domain $l"
+	done >> "$apple_trim_record"
+	return 0
+}
+
+# apple_untrim: the jobs apple_trim disabled enabled again.  Fails when
+# there were none.
+apple_untrim()
+{
+	local domain l
+
+	[ -s "$apple_trim_record" ] || return 1
+	while read -r domain l; do
+		aj /bin/launchctl enable "$domain/$l" < /dev/null
+	done < "$apple_trim_record"
+	rm -f "$apple_trim_record"
+	return 0
+}
+
+# apple_user (daemon(8) runs it): the automatic login described at the
+# top.  Every command but the restart and the kcpassword file is Apple's,
+# run in the jail.
+apple_user()
+{
+	local u=$darwin_apple_user p=$darwin_apple_password t=0 changed=""
+	local f h id r keep
+
+	aj() { timeout 60 jexec apple "$@"; }
+	# opendirectoryd, which sysadminctl goes through
+	until aj /usr/bin/dscl . -read /Users/root UniqueID > /dev/null 2>&1; do
+		jls -j apple > /dev/null 2>&1 || { rm -f "$apple_user_pidfile"; return 0; }
+		[ $t -ge 120 ] && {
+			logger -t darwin "apple_user: no opendirectoryd in the Apple jail"
+			rm -f "$apple_user_pidfile"
+			return 1
+		}
+		sleep 2; t=$((t + 2))
+	done
+	if ! aj /usr/bin/dscl . -read "/Users/$u" UniqueID > /dev/null 2>&1; then
+		aj /usr/sbin/sysadminctl -addUser "$u" -fullName "$u" -UID 501 \
+		    -password "$p" -admin -home "/Users/$u" > /dev/null 2>&1
+		changed="$changed user"
+	fi
+	# A password opendirectoryd can check.  For a user eligible for a
+	# SecureToken it stores the password only along with a SEP credential,
+	# whose AppleKeyStore verifier (selector 76) this key store refuses, so
+	# sysadminctl's -password left no ShadowHash and the login was denied.
+	# ";DisabledTags;SecureToken" (Apple's way to keep a user from getting
+	# a SecureToken) makes the user not eligible: a plain ShadowHash.
+	if ! aj /usr/bin/dscl . -authonly "$u" "$p" > /dev/null 2>&1; then
+		aj /usr/bin/dscl . -read "/Users/$u" AuthenticationAuthority \
+		    2> /dev/null | grep -q ';DisabledTags;SecureToken' ||
+		    aj /usr/bin/dscl . -append "/Users/$u" AuthenticationAuthority \
+		    ';DisabledTags;SecureToken'
+		aj /usr/bin/dscl . -passwd "/Users/$u" "$p" > /dev/null 2>&1 ||
+		    logger -t darwin "apple_user: could not set $u's password"
+		changed="$changed password"
+	fi
+	# The home, the user's: createhomedir copies the user template as the
+	# user (settid).  A home whose Library isn't (made by a darwin.ko
+	# without settid, as root) is moved aside, kept, and made again.
+	h=$darwin_apple_root/System/Volumes/Data/Users/$u
+	if [ -d "$h" ] && [ "$(stat -f %u "$h/Library" 2> /dev/null)" != \
+	    "$(aj /usr/bin/id -u "$u" 2> /dev/null)" ]; then
+		aj /bin/mv "/Users/$u" "/Users/$u.$(date +%Y%m%d%H%M%S)"
+		logger -t darwin "apple_user: $u's home wasn't $u's; moved aside"
+	fi
+	if [ ! -d "$h" ]; then
+		aj /usr/sbin/createhomedir -c -u "$u" > /dev/null 2>&1
+		changed="$changed home"
+	fi
+	# The automatic login: loginwindow's autoLoginUser and the password in
+	# /etc/kcpassword.  sysadminctl -autologin has loginwindow's
+	# SessionAgent write kcpassword, found through logind, which has none
+	# for a command run by jexec (SACSetAutoLoginPassword error 22): the
+	# file is written here, in its format (apple_kcpassword).
+	if [ "$(aj /usr/bin/defaults read /Library/Preferences/com.apple.loginwindow \
+	    autoLoginUser 2> /dev/null)" != "$u" ]; then
+		aj /usr/bin/defaults write /Library/Preferences/com.apple.loginwindow \
+		    autoLoginUser -string "$u"
+		changed="$changed autoLoginUser"
+	fi
+	f=$darwin_apple_root/System/Volumes/Data/private/etc/kcpassword
+	if ! apple_kcpassword "$p" | cmp -s - "$f"; then
+		(umask 077; apple_kcpassword "$p" > "$f") &&
+		    chown root:wheel "$f" && chmod 600 "$f"
+		changed="$changed kcpassword"
+	fi
+	if aj /usr/bin/defaults read /Library/Preferences/com.apple.loginwindow \
+	    oneTimeAutoLogin > /dev/null 2>&1; then
+		aj /usr/bin/defaults delete /Library/Preferences/com.apple.loginwindow \
+		    oneTimeAutoLogin
+		changed="$changed oneTimeAutoLogin"
+	fi
+	for f in .AppleSetupTermsOfService .RunLanguageChooserToo; do
+		[ -e "$darwin_apple_root/System/Volumes/Data/private/var/db/$f" ] ||
+		    continue
+		aj /bin/rm -f "/private/var/db/$f"
+		changed="$changed $f"
+	done
+	if [ ! -e "$darwin_apple_root/System/Volumes/Data/private/var/db/.AppleSetupDone" ]; then
+		aj /usr/bin/touch /private/var/db/.AppleSetupDone
+		changed="$changed .AppleSetupDone"
+	fi
+	# ~/.skipbuddy, the user's cookie (as an administrator leaves it) that
+	# keeps Setup Assistant's after-login panes (MiniBuddy: iCloud, Siri,
+	# Screen Time ...; UserAccountUpdater's MiniLauncher plugin starts it)
+	# from running at the first login
+	if [ ! -e "$h/.skipbuddy" ]; then
+		aj /usr/bin/touch "/Users/$u/.skipbuddy"
+		aj /usr/sbin/chown "$u:staff" "/Users/$u/.skipbuddy"
+		changed="$changed .skipbuddy"
+	fi
+	# and loginwindow's flag to run it at the next login, which the
+	# plugin sets (MiniBuddyLaunch, in the user's loginwindow preferences)
+	f=/Users/$u/Library/Preferences/com.apple.loginwindow
+	if aj /usr/bin/defaults read "$f" MiniBuddyLaunch > /dev/null 2>&1; then
+		aj /usr/bin/defaults delete "$f" MiniBuddyLaunch
+		aj /usr/sbin/chown "$u:staff" "$f.plist"
+		changed="$changed MiniBuddyLaunch"
+	fi
+	# darwin.app, the agent that opens darwin_apple_app at login
+	f=$darwin_apple_root/System/Volumes/Data/Library/LaunchAgents/darwin.app.plist
+	if [ -z "$darwin_apple_app" ]; then
+		[ ! -e "$f" ] || { rm -f "$f"; changed="$changed app"; }
+	elif ! apple_app_agent "$darwin_apple_app" | cmp -s - "$f"; then
+		mkdir -p "${f%/*}"
+		apple_app_agent "$darwin_apple_app" > "$f" &&
+		    chown root:wheel "$f" && chmod 644 "$f"
+		changed="$changed app"
+	fi
+	# Once the login works: wait for its session (the gui/UID domain).
+	id=""
+	if [ -z "$changed" ]; then
+		id=$(aj /usr/bin/id -u "$u")
+		t=0
+		until aj /bin/launchctl print "gui/$id" > /dev/null 2>&1; do
+			[ $t -ge 120 ] && break
+			sleep 2; t=$((t + 2))
+		done
+	fi
+	# launchd loads darwin.app there with RunAtLoad but doesn't start it
+	# (runs stays 0), so start it once it is loaded, if it hasn't run.
+	if [ -n "$id" ] && [ -n "$darwin_apple_app" ]; then
+		t=0
+		until r=$(aj /bin/launchctl print "gui/$id/darwin.app" 2> /dev/null); do
+			[ $t -ge 60 ] && break
+			sleep 1; t=$((t + 1))
+		done
+		case "$r" in
+		*"runs = 0"*)
+			aj /bin/launchctl kickstart "gui/$id/darwin.app" ||
+			    logger -t darwin "apple_user: darwin.app didn't start"
+			;;
+		esac
+	fi
+	# The jobs the session doesn't need (apple_trim), once the login works
+	# and its session is up: the user's agents are in its domain only.
+	if checkyesno darwin_apple_minimal; then
+		if [ -n "$id" ]; then
+			r=""
+			apple_trim system "$apple_keep_system" && r="$r system"
+			apple_trim "gui/$id" "$apple_keep_user" && r="$r gui/$id"
+			[ -z "$r" ] || changed="$changed jobs in$r"
+		fi
+	elif apple_untrim; then
+		changed="$changed jobs enabled"
+	fi
+	if [ -z "$changed" ]; then
+		rm -f "$apple_user_restarted"
+	elif [ "$(cat "$apple_user_restarted" 2> /dev/null)" = "$changed" ]; then
+		logger -t darwin "apple_user: the same changes again after a" \
+		    "restart ($changed ); not restarting the Apple jail again"
+	else
+		logger -t darwin "apple_user: set up $u ($changed );" \
+		    "restarting the Apple jail"
+		echo "$changed" > "$apple_user_restarted"
+		sysctl -q compat.darwin.apple_reboot=1 > /dev/null
+	fi
+	rm -f "$apple_user_pidfile"
+}
+
 apple_restart()
 {
 	local r g
