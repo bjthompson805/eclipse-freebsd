@@ -843,6 +843,8 @@ static const struct {
 	{ 131,	SYS_flock,	"flock" },
 	{ 132,	SYS_mkfifo,	"mkfifo" },
 	{ 136,	SYS_mkdir,	"mkdir" },
+	{ 126,	SYS_setreuid,	"setreuid" },	/* sudo */
+	{ 127,	SYS_setregid,	"setregid" },
 	{ 137,	SYS_rmdir,	"rmdir" },
 	{ 147,	SYS_setsid,	"setsid" },
 	{ 151,	SYS_getpgid,	"getpgid" },
@@ -1105,6 +1107,7 @@ darwin_sysvec_init(void)
 	darwin_sysent_set(345, darwin_statfs64, 2, "statfs64");
 	darwin_sysent_set(346, darwin_fstatfs64, 2, "fstatfs64");
 	darwin_sysent_set(347, darwin_getfsstat64, 3, "getfsstat64");
+	darwin_sysent_set(284, darwin_access_extended, 4, "access_extended");
 	darwin_sysent_set(465, darwin_renameat, 4, "renameat");
 	darwin_sysent_set(488, darwin_renameatx_np, 5, "renameatx_np");
 	darwin_sysent_set(466, darwin_faccessat, 4, "faccessat");

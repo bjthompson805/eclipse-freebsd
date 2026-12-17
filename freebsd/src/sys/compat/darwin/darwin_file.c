@@ -1721,6 +1721,113 @@ darwin_renameatx_np(struct thread *td, void *argp)
 	    (flags & D_RENAME_EXCL) != 0 ? AT_RENAME_NOREPLACE : 0));
 }
 
+/* ---- access_extended (284) ---- */
+
+/* SDK sys/unistd.h */
+struct d_accessx_descriptor {
+	uint32_t	ad_name_offset;	/* from the buffer's start; 0: as before */
+	int32_t		ad_flags;
+	int32_t		ad_pad[2];
+};
+#define	D_ACCESSX_MAX_TABLESIZE	(16 * 1024)
+#define	D_READ_OK	(1 << 9)
+#define	D_WRITE_OK	(1 << 10)
+#define	D_EXECUTE_OK	(1 << 11)
+#define	D_APPEND_OK	(1 << 13)
+#define	D_RATTR_OK	(1 << 15)
+#define	D_WATTR_OK	(1 << 16)
+#define	D_REXT_OK	(1 << 17)
+#define	D_WEXT_OK	(1 << 18)
+#define	D_RPERM_OK	(1 << 19)
+#define	D_WPERM_OK	(1 << 20)
+#define	D_CHOWN_OK	(1 << 21)
+
+/*
+ * access_extended(entries, size, results, uid) (accessx_np in libc), xnu
+ * vfs_syscalls.c: several access checks in one call.  The buffer starts
+ * with descriptors and ends with their path names; the first name's offset
+ * is where the descriptors end.  Each check's errno goes to results[]
+ * (ENOENT, EACCES, EPERM and ENOTDIR are results; any other error fails
+ * the call, as there).
+ *
+ * The checks are made as the caller, whatever `uid' says (my choice: xnu
+ * builds that user's credential; the callers seen pass their own).  Of
+ * the kauth rights only read, write and execute have a FreeBSD access
+ * mode: the write-like ones (append, attributes, permissions, owner) are
+ * W_OK, the read-like R_OK, and delete rights only need the name to
+ * exist.
+ *
+ * Foundation's -replaceItemAtURL: asks this before it replaces an
+ * existing file; without it lsd could never save its database over the
+ * previous one, deleted it, and scanned every application again.
+ */
+int
+darwin_access_extended(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	size_t size = (size_t)a[1];
+	struct d_accessx_descriptor *d;
+	char *buf;
+	int *res;
+	const char *name = NULL;
+	u_int i, n, off;
+	int amode, error, flags;
+
+	if (size < sizeof(*d) + 2 || size > D_ACCESSX_MAX_TABLESIZE)
+		return (size > D_ACCESSX_MAX_TABLESIZE ? ENOMEM : EINVAL);
+	buf = malloc(size + 1, M_TEMP, M_WAITOK);
+	error = copyin((void *)a[0], buf, size);
+	if (error != 0) {
+		free(buf, M_TEMP);
+		return (error);
+	}
+	buf[size] = '\0';
+	d = (struct d_accessx_descriptor *)buf;
+	n = (size - 2) / sizeof(*d);
+	for (i = 0; i < n; i++) {
+		off = d[i].ad_name_offset;
+		if (off == 0)
+			continue;
+		if (off < sizeof(*d) || off >= size) {
+			free(buf, M_TEMP);
+			return (EINVAL);
+		}
+		if (off / sizeof(*d) < n)
+			n = off / sizeof(*d);
+	}
+	if (n == 0 || d[0].ad_name_offset == 0) {
+		free(buf, M_TEMP);
+		return (EINVAL);
+	}
+	res = malloc(n * sizeof(*res), M_TEMP, M_WAITOK | M_ZERO);
+	for (i = 0; i < n && error == 0; i++) {
+		if (d[i].ad_name_offset != 0)
+			name = buf + d[i].ad_name_offset;
+		flags = d[i].ad_flags;
+		amode = flags & (R_OK | W_OK | X_OK);
+		if ((flags & (D_READ_OK | D_RATTR_OK | D_REXT_OK |
+		    D_RPERM_OK)) != 0)
+			amode |= R_OK;
+		if ((flags & (D_WRITE_OK | D_APPEND_OK | D_WATTR_OK |
+		    D_WEXT_OK | D_WPERM_OK | D_CHOWN_OK)) != 0)
+			amode |= W_OK;
+		if ((flags & D_EXECUTE_OK) != 0)
+			amode |= X_OK;
+		error = kern_accessat(td, AT_FDCWD, name, UIO_SYSSPACE, 0,
+		    amode);
+		if (error == ENOENT || error == EACCES || error == EPERM ||
+		    error == ENOTDIR) {
+			res[i] = error;
+			error = 0;
+		}
+	}
+	if (error == 0)
+		error = copyout(res, (void *)a[2], n * sizeof(*res));
+	free(res, M_TEMP);
+	free(buf, M_TEMP);
+	return (error);
+}
+
 /* ---- pathconf, fpathconf (191, 192) ---- */
 
 /*

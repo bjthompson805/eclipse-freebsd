@@ -142,6 +142,7 @@ int	darwin_symlinkat(struct thread *, void *);
 int	darwin_mkdirat(struct thread *, void *);
 int	darwin_renameat(struct thread *, void *);
 int	darwin_renameatx_np(struct thread *, void *);
+int	darwin_access_extended(struct thread *, void *);
 
 /* darwin_fsevents.c */
 int	darwin_fsevents_init(void);

@@ -1483,7 +1483,8 @@ darwin_mac_syscall(struct thread *td, void *argp)
 	    call == QTN_RESP_SET_HOSTED_PATH ||
 	    call == QTN_RESP_SET_HOSTED_TEAM))
 		return (0);
-	DARWIN_DPRINTF("pid %d: __mac_syscall(\"%s\", %d) not supported\n",
-	    td->td_proc->p_pid, policy, call);
+	DARWIN_DPRINTF("pid %d (%s): __mac_syscall(\"%s\", %d) not "
+	    "supported\n", td->td_proc->p_pid, td->td_proc->p_comm, policy,
+	    call);
 	return (D_ENOPOLICY);
 }
