@@ -53,6 +53,7 @@ extern kern_return_t host_get_io_master(host_t, mach_port_t *);
 #define	OBJ_STATE	0x101
 #define	OBJ_TEXTURE_RELEASED 0x102
 #define	OBJ_FUNCTION	0x104
+#define	OBJ_VIEW	0x105	/* a texture view: of a texture, buffer or heap */
 #define	HOST_RES_DELETED 0x1001	/* darwin.ko's: a resource deleted (trap 1) */
 #define	HOST_GUEST_GONE	0x1002	/* darwin.ko's: a guest closed its device */
 #define	HOST_SWAP	0x1003	/* darwin.ko's: a display swap (IOMFB) */
@@ -1531,6 +1532,101 @@ texture_object(uint32_t gid, const uint8_t *p, uint32_t len)
 	(void)texture_made(gid, ref, type == OP_TEXTURE2 ?
 	    texture_descriptor2(p + 16) : texture_descriptor(p + 16), NULL, 0,
 	    0, 0, 0, nil);
+}
+
+/*
+ * 0x105, a texture on another object: {u32, u32 ref, then the operation}
+ * (one word more than 0x100's).  Read from Safari's and CoreImage's:
+ *   0x37 (0x48 bytes), a texture on a buffer: {u32 0x37, u32 0x48, u32
+ *     ref, u32 the buffer's ref, u64 offset, u64 bytes per row, the second
+ *     descriptor}; 9 (0x40) the same with the first.  It is made on the
+ *     buffer's guest memory, as a buffer-backed resource's texture is.
+ *   0x1b (0x38), a view of a texture: {u32 0x1b, u32 0x38, u32 ref, u32
+ *     the texture's ref, u16 pixel format, u16 texture type, u64 level
+ *     start, u64 level count, u64 slice start, u64 slice count, u8[4]
+ *     swizzle}.
+ *   a texture of its own or in a heap: as 0x100's.
+ * Unanswered, none of these textures existed on the host, and every
+ * render pass drawing into one was dropped ("no texture"): Safari's pages
+ * came out with holes and stray blocks.
+ */
+#define	OP_BUFFER_TEXTURE	9
+#define	OP_BUFFER_TEXTURE2	0x37
+#define	OP_TEXTURE_VIEW		0x1b
+
+static void
+texture_view(uint32_t gid, const uint8_t *p, uint32_t len)
+{
+	const uint8_t *op = p + 8;
+	uint32_t ref, type, parent;
+	MTLTextureDescriptor *td;
+	PVTexture *pt, *t;
+	PVBuffer *b;
+	id<MTLTexture> tex;
+
+	if (len < 8 + 16)
+		return;
+	ref = *(const uint32_t *)(p + 4);
+	type = *(const uint32_t *)op;
+	parent = *(const uint32_t *)(op + 12);
+	if ((type == OP_BUFFER_TEXTURE2 && len >= 8 + 32 + TEXDESC2) ||
+	    (type == OP_BUFFER_TEXTURE && len >= 8 + 0x40)) {
+		td = type == OP_BUFFER_TEXTURE2 ? texture_descriptor2(op + 32) :
+		    texture_descriptor(op + 32);
+		if ((b = buffers[@[@(gid), @(parent)]]) == nil) {
+			printf("pvgpuhost: texture %#x on buffer %#x: no such "
+			    "buffer\n", ref, parent);
+			return;
+		}
+		if (trace)
+			printf("pvgpuhost: texture %#x on buffer %#x: %lux%lu, "
+			    "format %lu, at %llu, %llu bytes per row\n", ref,
+			    parent, (unsigned long)td.width,
+			    (unsigned long)td.height,
+			    (unsigned long)td.pixelFormat,
+			    *(const unsigned long long *)(op + 16),
+			    *(const unsigned long long *)(op + 24));
+		(void)texture_made(gid, ref, td, b.bytes, b.map.size,
+		    *(const uint64_t *)(op + 16), *(const uint64_t *)(op + 24), 0,
+		    b.map);
+		return;
+	}
+	if (type == OP_TEXTURE_VIEW && len >= 8 + 0x38) {
+		const uint8_t *sw = op + 52;
+
+		if ((pt = textures[@[@(gid), @(parent)]]) == nil ||
+		    pt.texture == nil) {
+			printf("pvgpuhost: view %#x of texture %#x: no such "
+			    "texture%s\n", ref, parent,
+			    pt != nil ? " (memoryless)" : "");
+			return;
+		}
+		tex = [pt.texture
+		    newTextureViewWithPixelFormat:*(const uint16_t *)(op + 16)
+		    textureType:*(const uint16_t *)(op + 18)
+		    levels:NSMakeRange(*(const uint64_t *)(op + 20),
+		    *(const uint64_t *)(op + 28))
+		    slices:NSMakeRange(*(const uint64_t *)(op + 36),
+		    *(const uint64_t *)(op + 44))
+		    swizzle:MTLTextureSwizzleChannelsMake(sw[0], sw[1], sw[2],
+		    sw[3])];
+		if (tex == nil) {
+			printf("pvgpuhost: view %#x of texture %#x (format %u, "
+			    "type %u): not made\n", ref, parent,
+			    *(const uint16_t *)(op + 16),
+			    *(const uint16_t *)(op + 18));
+			ntexfail++;
+			return;
+		}
+		t = [PVTexture new];
+		t.texture = tex;
+		texture_dropped(@[@(gid), @(ref)]);
+		textures[@[@(gid), @(ref)]] = t;
+		ntextures++;
+		return;
+	}
+	/* a texture of its own or in a heap */
+	texture_object(gid, p + 4, len - 4);
 }
 
 /*
@@ -3102,6 +3198,8 @@ handle_message(const uint8_t *rec, bool early)
 		state_object(gid, rec + HOST_HEADER, plen);
 	else if (kind == MSG_METHOD && a == OBJ_TEXTURE)
 		texture_object(gid, rec + HOST_HEADER, plen);
+	else if (kind == MSG_METHOD && a == OBJ_VIEW)
+		texture_view(gid, rec + HOST_HEADER, plen);
 	else if (kind == MSG_METHOD && a == DEV_CREATE_RESOURCE)
 		resource_made(gid, rec + HOST_HEADER, plen);
 	else if (kind == MSG_METHOD && a == HOST_RES_DELETED)
