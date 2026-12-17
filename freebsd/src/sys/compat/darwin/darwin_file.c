@@ -1699,6 +1699,82 @@ darwin_mremap_encrypted(struct thread *td __unused, void *argp)
 }
 
 /*
+ * VFS_VGET(mp, ino), and ZFS's object 2 by name.  FreeBSD's ZFS keeps the
+ * numbers 1 and 2 for its .zfs and .zfs/snapshot directories
+ * (ZFSCTL_INO_ROOT, _SNAPDIR), and zfs_vget refuses them (EOPNOTSUPP),
+ * yet object 2 is a real file too: the first one made in the dataset, in
+ * practice a directory of its root (/System in the Apple root, Cryptexes
+ * on Preboot).  fsgetpath of it failed, so CoreServices' bookmarks, which
+ * walk up a path by its parents' ids, stopped below it: every bookmark
+ * under /System lost its first names and its volume, and resolved stale.
+ * So when ZFS refuses 2, the root directory's entry with file number 2 is
+ * looked up by its name.  mp is busied by the caller; *vpp comes back
+ * locked (LK_SHARED).
+ */
+static int
+darwin_vget(struct mount *mp, ino_t ino, struct vnode **vpp)
+{
+	struct thread *td = curthread;
+	struct componentname cn;
+	struct vnode *dvp;
+	struct vattr va;
+	struct dirent *dp;
+	char *dirbuf, name[MAXNAMLEN + 1];
+	size_t dirbuflen, len;
+	off_t off;
+	int eofflag, error;
+
+	error = VFS_VGET(mp, ino, LK_SHARED, vpp);
+	if (error != EOPNOTSUPP || ino != 2 ||
+	    strcmp(mp->mnt_stat.f_fstypename, "zfs") != 0)
+		return (error);
+	if ((error = VFS_ROOT(mp, LK_SHARED, &dvp)) != 0)
+		return (error);
+	error = VOP_GETATTR(dvp, &va, td->td_ucred);
+	if (error != 0) {
+		vput(dvp);
+		return (error);
+	}
+	dirbuflen = MAX(DEV_BSIZE, GENERIC_MAXDIRSIZ);
+	if (dirbuflen < va.va_blocksize)
+		dirbuflen = va.va_blocksize;
+	dirbuf = malloc(dirbuflen, M_TEMP, M_WAITOK);
+	name[0] = '\0';
+	len = 0;
+	off = 0;
+	eofflag = 0;
+	for (;;) {
+		error = vn_dir_next_dirent(dvp, td, dirbuf, dirbuflen, &dp,
+		    &len, &off, &eofflag);
+		if (error != 0 || len == 0)
+			break;
+		if (dp->d_fileno == 2 && dp->d_type != DT_WHT &&
+		    !(dp->d_namlen == 1 && dp->d_name[0] == '.') &&
+		    !(dp->d_namlen == 2 && dp->d_name[0] == '.' &&
+		    dp->d_name[1] == '.')) {
+			memcpy(name, dp->d_name, dp->d_namlen);
+			name[dp->d_namlen] = '\0';
+			break;
+		}
+	}
+	free(dirbuf, M_TEMP);
+	if (error == 0 && name[0] == '\0')
+		error = ENOENT;
+	if (error == 0) {
+		memset(&cn, 0, sizeof(cn));
+		cn.cn_nameiop = LOOKUP;
+		cn.cn_flags = ISLASTCN | LOCKLEAF;
+		cn.cn_lkflags = LK_SHARED;
+		cn.cn_cred = td->td_ucred;
+		cn.cn_nameptr = name;
+		cn.cn_namelen = strlen(name);
+		error = VOP_LOOKUP(dvp, vpp, &cn);
+	}
+	vput(dvp);
+	return (error);
+}
+
+/*
  * fsgetpath(buf, bufsize, fsid, objid), xnu vfs_syscalls.c
  * fsgetpath_extended/fsgetpath_internal: the volume whose fsid.val[0]
  * matches (Darwin's st_dev, here too: stat64 gives va_fsid, which is the
@@ -1739,7 +1815,7 @@ darwin_fsgetpath(struct thread *td, void *argp)
 	/* drops mountlist_mtx */
 	if (vfs_busy(mp, MBF_MNTLSTLOCK) != 0)
 		return (ENOTSUP);
-	error = VFS_VGET(mp, (ino_t)darwin_fileid(mp, objid), LK_SHARED, &vp);
+	error = darwin_vget(mp, (ino_t)darwin_fileid(mp, objid), &vp);
 	vfs_unbusy(mp);
 	if (error != 0)
 		return (error == EINVAL ? ENOENT : error);
