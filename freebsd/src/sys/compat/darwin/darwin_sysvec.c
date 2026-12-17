@@ -1276,6 +1276,8 @@ darwin_sysvec_init(void)
 	darwin_sysent_set(329, darwin_sigprocmask, 3, "__pthread_sigmask");
 	darwin_sysent_set(DARWIN_MACH_BASE + 10, darwin_mach_vm_allocate, 4,
 	    "_kernelrpc_mach_vm_allocate_trap");
+	darwin_sysent_set(DARWIN_MACH_BASE + 11, darwin_mach_vm_purgable_control,
+	    4, "_kernelrpc_mach_vm_purgable_control_trap");
 	darwin_sysent_set(DARWIN_MACH_BASE + 12, darwin_mach_vm_deallocate, 3,
 	    "_kernelrpc_mach_vm_deallocate_trap");
 	darwin_sysent_set(DARWIN_MACH_BASE + 14, darwin_mach_vm_protect, 5,

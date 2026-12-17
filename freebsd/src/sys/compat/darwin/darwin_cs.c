@@ -944,6 +944,15 @@ darwin_csops_audittoken(struct thread *td, void *argp)
  * custom or private shared cache (DYLD_SHARED_REGION=private, which is how
  * Apple's own shared cache runs here). Not granted: libSystem override.
  *
+ * AMFI's call 102 matches a process against a lightweight code requirement
+ * (read from macOS 27's libxpc, which checks XPC peers this way): arg points
+ * at { audit_token_t token; const void *lwcr; uint32_t lwcr_len;
+ * struct { uint32_t error_code; char message[1024]; } *result;
+ * uint32_t result_size; }.  error_code 0 (AICMR_MATCH) is a match.  libxpc
+ * zeroes the result first and asserts that a failed call left a nonzero
+ * code, so refusing the call aborted analyticsd; with no code signing here
+ * every process matches, as with the dyld policy above.
+ *
  * Sandbox's call 2 is the check behind sandbox_check(),
  * sandbox_check_by_audit_token() and rootless_check_trusted*() (read from
  * macOS 27's libsystem_sandbox): arg points at { uint64_t *result; pid;
@@ -1044,6 +1053,9 @@ darwin_csops_audittoken(struct thread *td, void *argp)
 #define	D_ENOPOLICY			DARWIN_ERRNO(103)
 #define	AMFI_CHECK_DYLD_POLICY_SELF	90
 #define	AMFI_DYLD_OUTPUT_PERMISSIVE	0x1ff	/* bits 0-8, dyld's enum */
+#define	AMFI_LWCR_MATCH_PROCESS		102
+#define	AMFI_LWCR_RESULT_OFF		0x30	/* result pointer in arg */
+#define	AMFI_LWCR_RESULT_SIZE_OFF	0x38	/* its size, a u32 */
 #define	SANDBOX_APPLY			0
 #define	SANDBOX_APPLY_BUILTIN		1
 #define	SANDBOX_CHECK			2
@@ -1465,6 +1477,21 @@ darwin_mac_syscall(struct thread *td, void *argp)
 		if (error != 0)
 			return (error);
 		return (copyout(&out, (void *)(uintptr_t)args[1], sizeof(out)));
+	}
+	if (strcmp(policy, "AMFI") == 0 && call == AMFI_LWCR_MATCH_PROCESS) {
+		uint64_t res;
+		uint32_t size, code = 0;	/* AICMR_MATCH */
+
+		error = copyin((char *)a[2] + AMFI_LWCR_RESULT_OFF, &res,
+		    sizeof(res));
+		if (error == 0)
+			error = copyin((char *)a[2] + AMFI_LWCR_RESULT_SIZE_OFF,
+			    &size, sizeof(size));
+		if (error != 0)
+			return (error);
+		if (size < sizeof(code))
+			return (EINVAL);
+		return (copyout(&code, (void *)(uintptr_t)res, sizeof(code)));
 	}
 	if (strcmp(policy, "Sandbox") == 0 && call == SANDBOX_CHECK)
 		return (darwin_sandbox_check(td, (void *)a[2]));

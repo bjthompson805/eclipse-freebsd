@@ -2792,3 +2792,38 @@ darwin_mach_vm_protect(struct thread *td, void *argp)
 	    VM_MAP_PROTECT_SET_PROT);
 	return (0);
 }
+
+/*
+ * _kernelrpc_mach_vm_purgable_control_trap(target, addr, control, state *):
+ * nothing here is ever purged, so every region is nonvolatile.  Getting
+ * the state answers VM_PURGABLE_NONVOLATILE; setting it (to volatile or
+ * empty) is accepted and the old state, nonvolatile, given back, as xnu
+ * does for memory it keeps.  Purging all is a no-op.  analyticsd aborted
+ * right after this trap was refused.
+ */
+#define	D_VM_PURGABLE_SET_STATE		0
+#define	D_VM_PURGABLE_GET_STATE		1
+#define	D_VM_PURGABLE_PURGE_ALL		2
+#define	D_VM_PURGABLE_SET_STATE_FROM_KERNEL 3
+#define	D_VM_PURGABLE_NONVOLATILE	0
+int
+darwin_mach_vm_purgable_control(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	int state = D_VM_PURGABLE_NONVOLATILE;
+
+	switch ((int)a[2]) {
+	case D_VM_PURGABLE_PURGE_ALL:
+		td->td_retval[0] = D_KERN_SUCCESS;
+		return (0);
+	case D_VM_PURGABLE_SET_STATE:
+	case D_VM_PURGABLE_GET_STATE:
+		break;
+	default:
+		td->td_retval[0] = D_KERN_INVALID_ARGUMENT;
+		return (0);
+	}
+	td->td_retval[0] = copyout(&state, (void *)a[3], sizeof(state)) == 0 ?
+	    D_KERN_SUCCESS : D_KERN_INVALID_ADDRESS;
+	return (0);
+}

@@ -662,6 +662,7 @@ int	darwin_mach_vm_allocate(struct thread *, void *);
 int	darwin_mach_vm_deallocate(struct thread *, void *);
 int	darwin_mach_vm_map(struct thread *, void *);
 int	darwin_mach_vm_protect(struct thread *, void *);
+int	darwin_mach_vm_purgable_control(struct thread *, void *);
 
 int	darwin_commpage_init(void);
 void	darwin_commpage_fini(void);
