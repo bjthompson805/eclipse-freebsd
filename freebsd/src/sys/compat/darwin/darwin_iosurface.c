@@ -231,6 +231,7 @@ static LIST_HEAD(, darwin_surface) darwin_surfaces =
 static uint32_t darwin_ios_next_id = 1;
 static darwin_seen_t darwin_ios_seen;		/* selectors logged */
 static darwin_seen_t darwin_ios_traps_seen;
+static darwin_seen_t darwin_ios_bpr_seen;	/* rows rounded up (once) */
 
 static void darwin_ios_no_senders(void *port);
 static const struct mach_dobj_ops darwin_ios_port_ops = {
@@ -627,9 +628,28 @@ darwin_ios_create(struct darwin_ios_conn *ic, struct iokit_call *c)
 		    alloc == 0 || alloc > IOS_MAX_ALLOC)
 			return (kIOReturnBadArgument);
 	} else {
+		/*
+		 * Rows the client sized itself are rounded up to the
+		 * alignment method 13 gives (clients read them back with
+		 * IOSurfaceGetBytesPerRow), and the allocation grows to
+		 * hold them.  Metal refuses a texture on an IOSurface whose
+		 * rows aren't 16-byte aligned, and the refusal aborts the
+		 * process: WebKit's GPU process died on one 136 bytes
+		 * across, seven times in a minute, and its pages flickered
+		 * and went blank as it restarted.
+		 */
 		bpr = dict_num(props, "IOSurfaceBytesPerRow",
 		    roundup2(howmany(width, elemw) * bpe, IOS_BPR_ALIGN));
-		alloc = dict_num(props, "IOSurfaceAllocSize",
+		if (bpr % IOS_BPR_ALIGN != 0) {
+			if (darwin_first_seen(darwin_ios_bpr_seen, 0))
+				darwin_log("darwin: IOSurface: pid %d (%s): "
+				    "bytes per row %ju rounded up to %ju\n",
+				    curproc->p_pid, curproc->p_comm,
+				    (uintmax_t)bpr,
+				    (uintmax_t)roundup2(bpr, IOS_BPR_ALIGN));
+			bpr = roundup2(bpr, IOS_BPR_ALIGN);
+		}
+		alloc = MAX(dict_num(props, "IOSurfaceAllocSize", 0),
 		    bpr * howmany(height, elemh));
 		iokit_value_rele(props);
 		if (width == 0 || height == 0 || width > IOS_MAX_DIM ||
