@@ -443,8 +443,11 @@ hexdump(const char *what, uint32_t ref, const uint8_t *p, uint32_t len)
  */
 #define	OP_RENDER_PIPELINE	0xe
 #define	OP_SAMPLER		3
+#define	OP_DEPTH_STENCIL	4
 
 static void sampler_object(uint32_t gid, const uint8_t *p, uint32_t len);
+static void depth_stencil_object(uint32_t gid, const uint8_t *p,
+    uint32_t len);
 
 static void
 state_object(uint32_t gid, const uint8_t *p, uint32_t len)
@@ -460,6 +463,10 @@ state_object(uint32_t gid, const uint8_t *p, uint32_t len)
 	type = *(const uint32_t *)(p + 4);
 	if (type == OP_SAMPLER) {
 		sampler_object(gid, p, len);
+		return;
+	}
+	if (type == OP_DEPTH_STENCIL) {
+		depth_stencil_object(gid, p, len);
 		return;
 	}
 	if (type != OP_RENDER_PIPELINE || len < 20) {
@@ -499,6 +506,12 @@ state_object(uint32_t gid, const uint8_t *p, uint32_t len)
 	if (trace) {
 		MTLVertexDescriptor *vd = rp.vertexDescriptor;
 
+		printf("pvgpuhost:   pipeline %#x: depth format %lu, stencil "
+		    "format %lu, color1 %lu, color0 write mask %lu\n", ref,
+		    (unsigned long)rp.depthAttachmentPixelFormat,
+		    (unsigned long)rp.stencilAttachmentPixelFormat,
+		    (unsigned long)rp.colorAttachments[1].pixelFormat,
+		    (unsigned long)rp.colorAttachments[0].writeMask);
 		if (pstrides == nil)
 			pstrides = [NSMutableDictionary dictionary];
 		pstrides[@[@(gid), @(ref)]] = @(vd.layouts[1].stride);
@@ -893,7 +906,8 @@ res_map(uint32_t gid, uint32_t rid, uint64_t *sizep)
 
 static NSMutableDictionary *buffers;	/* (guest, ref): PVBuffer */
 static NSMutableDictionary *samplers;	/* (guest, ref): MTLSamplerState */
-static unsigned nbuffers, nsamplers;
+static NSMutableDictionary *dsstates;	/* (guest, ref): MTLDepthStencilState */
+static unsigned nbuffers, nsamplers, ndsstates;
 
 /*
  * The guest's memory (size bytes at bytes, mapped 16K-aligned, darwin.ko's
@@ -1301,7 +1315,8 @@ resource_deleted(uint32_t gid, const uint8_t *p, uint32_t len)
  * 0x1002 (darwin.ko's): guest gid closed its device (its process exited,
  * or let the device go).  It deletes nothing on the way out, so all it
  * made goes here: mappings of its memory, textures, buffers, pipelines,
- * functions, samplers.  Without this a host kept every exited client's
+ * functions, samplers, depth-stencil states.  Without this a host kept
+ * every exited client's
  * memory mapped, and so alive, for as long as it ran.
  */
 static unsigned nguestsgone;
@@ -1312,7 +1327,7 @@ guest_gone(uint32_t gid)
 	NSNumber *g = @(gid);
 
 	for (NSMutableDictionary *d in @[resmaps, resobjs, buffers, textures,
-	    samplers, pipelines, cpipelines, functions]) {
+	    samplers, dsstates, pipelines, cpipelines, functions]) {
 		NSMutableArray *keys = [NSMutableArray array];
 
 		for (NSArray *k in d)
@@ -1559,6 +1574,66 @@ sampler_object(uint32_t gid, const uint8_t *p, uint32_t len)
 }
 
 /*
+ * A stencil face (-[PGSerializer newDepthStencilStateWithDescriptor:
+ * allocator:]'s helper, 12 bytes): u32 {bits 0-2 stencilCompareFunction,
+ * 3-5 stencilFailureOperation, 6-8 depthFailureOperation, 9-11
+ * depthStencilPassOperation}, u32 readMask, u32 writeMask.
+ */
+static MTLStencilDescriptor *
+stencil_descriptor(const uint8_t *p)
+{
+	MTLStencilDescriptor *s = [MTLStencilDescriptor new];
+	uint32_t b = *(const uint32_t *)p;
+
+	s.stencilCompareFunction = b & 7;
+	s.stencilFailureOperation = (b >> 3) & 7;
+	s.depthFailureOperation = (b >> 6) & 7;
+	s.depthStencilPassOperation = (b >> 9) & 7;
+	s.readMask = *(const uint32_t *)(p + 4);
+	s.writeMask = *(const uint32_t *)(p + 8);
+	return (s);
+}
+
+/*
+ * 0x101 type 4, a depth-stencil state: {u32 ref, then {u32 4, u32 0x28, u32
+ * ref, u32 bits, front face (12 bytes), back face (12 bytes)}}.  The bits:
+ * 0-2 depthCompareFunction, 3 depthWriteEnabled, 4 a front face, 5 a back
+ * face (each nil in the descriptor without).  RenderBox (SwiftUI's
+ * renderer: the menu bar's items) clips its paths with the stencil; without
+ * the state every masked shape was drawn whole.
+ */
+static void
+depth_stencil_object(uint32_t gid, const uint8_t *p, uint32_t len)
+{
+	MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+	id<MTLDepthStencilState> s;
+	uint32_t b;
+
+	if (len < 4 + 0x28)
+		return;
+	b = *(const uint32_t *)(p + 16);
+	dd.depthCompareFunction = b & 7;
+	dd.depthWriteEnabled = (b >> 3) & 1;
+	if (b & 0x10)
+		dd.frontFaceStencil = stencil_descriptor(p + 20);
+	if (b & 0x20)
+		dd.backFaceStencil = stencil_descriptor(p + 32);
+	if ((s = [device newDepthStencilStateWithDescriptor:dd]) == nil) {
+		fprintf(stderr, "pvgpuhost: depth-stencil state %#x NOT made\n",
+		    *(const uint32_t *)p);
+		return;
+	}
+	if (trace)
+		printf("pvgpuhost: depth-stencil state %#x: bits %#x, front "
+		    "%#x/%#x/%#x, back %#x/%#x/%#x\n", *(const uint32_t *)p, b,
+		    *(const uint32_t *)(p + 20), *(const uint32_t *)(p + 24),
+		    *(const uint32_t *)(p + 28), *(const uint32_t *)(p + 32),
+		    *(const uint32_t *)(p + 36), *(const uint32_t *)(p + 40));
+	dsstates[@[@(gid), @(*(const uint32_t *)p)]] = s;
+	ndsstates++;
+}
+
+/*
  * 0x10a, a compute pipeline (the "second part"; no 0x101 comes for one):
  * 56 bytes, u32 words {5, 0, ?, 0, 6, ref, ...}, the kernel function's
  * ref in the byte at 51 (VideoToolbox's VTMTSComputeFunction: refs 9 and
@@ -1718,9 +1793,12 @@ function_variant(uint32_t gid, const uint8_t *p, uint32_t len)
 #define	PG_DRAW_INST		0x3	/* u16 start, count, instances, type */
 #define	PG_DRAW_IDX_WIDE	0x6	/* u16 type, idx type, u32 buf, u64 n, off */
 #define	PG_DRAW_IDX		0x7	/* u16 type, idx type, u32 buf, u16 n, off */
+#define	PG_DRAW_IDX_INST_WIDE	0x8	/* 0x6's, then u64 instances */
+#define	PG_DRAW_IDX_INST	0x9	/* 0x7's, then u16 instances */
 #define	PG_RENDER_PASS		0x1a	/* the render pass descriptor (0x248) */
 #define	PG_BLEND_COLOR		0x65	/* 4 floats */
 #define	PG_DEPTH_STENCIL	0x68	/* u32 ref */
+#define	PG_STENCIL_REF		0x77	/* u32 front, back */
 #define	PG_CULL			0x6b	/* u32 mode */
 #define	PG_FRAG_BUFFERS		0x6e	/* u32 first, n, {u32 ref, u64 off} */
 #define	PG_FRAG_BUFFER_OFFSET	0x6f	/* u32 index, u64 offset */
@@ -1986,6 +2064,21 @@ render_pass(const uint8_t *p, uint32_t len)
 		rp.stencilAttachment.clearStencil =
 		    *(const uint32_t *)(p + 0x44);
 	}
+	if (trace && (rp.depthAttachment.texture != nil ||
+	    rp.stencilAttachment.texture != nil))
+		printf("pvgpuhost:   depth: texture %#x (format %lu), load %lu, "
+		    "store %lu; stencil: texture %#x (format %lu, %lux%lu), "
+		    "load %lu, store %lu, clear %u\n", *(const uint32_t *)p,
+		    (unsigned long)rp.depthAttachment.texture.pixelFormat,
+		    (unsigned long)rp.depthAttachment.loadAction,
+		    (unsigned long)rp.depthAttachment.storeAction,
+		    *(const uint32_t *)(p + 0x28),
+		    (unsigned long)rp.stencilAttachment.texture.pixelFormat,
+		    (unsigned long)rp.stencilAttachment.texture.width,
+		    (unsigned long)rp.stencilAttachment.texture.height,
+		    (unsigned long)rp.stencilAttachment.loadAction,
+		    (unsigned long)rp.stencilAttachment.storeAction,
+		    rp.stencilAttachment.clearStencil);
 	if (*(const uint64_t *)(p + 0x238) != 0) {
 		rp.renderTargetWidth = *(const uint64_t *)(p + 0x238);
 		rp.renderTargetHeight = *(const uint64_t *)(p + 0x240);
@@ -2068,7 +2161,7 @@ bind_buffers(bool vertex, const uint8_t *p, uint32_t len)
 
 static void
 draw_indexed(uint32_t type, uint32_t itype, uint32_t ref, uint64_t count,
-    uint64_t off)
+    uint64_t off, uint64_t instances)
 {
 	id<MTLBuffer> b = use_buffer(ref);
 
@@ -2108,8 +2201,13 @@ draw_indexed(uint32_t type, uint32_t itype, uint32_t ref, uint64_t count,
 			printf("\n");
 		}
 	}
-	[renc drawIndexedPrimitives:type indexCount:count indexType:itype
-	    indexBuffer:b indexBufferOffset:off];
+	if (instances == 1)
+		[renc drawIndexedPrimitives:type indexCount:count
+		    indexType:itype indexBuffer:b indexBufferOffset:off];
+	else
+		[renc drawIndexedPrimitives:type indexCount:count
+		    indexType:itype indexBuffer:b indexBufferOffset:off
+		    instanceCount:instances];
 	ndraws++;
 }
 
@@ -2468,14 +2566,45 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 			draw_indexed(*(const uint16_t *)p,
 			    *(const uint16_t *)(p + 2), *(const uint32_t *)(p + 4),
 			    *(const uint16_t *)(p + 8),
-			    *(const uint16_t *)(p + 10));
+			    *(const uint16_t *)(p + 10), 1);
 		break;
 	case PG_DRAW_IDX_WIDE:
 		if (rpipeline && draw_ok() && len >=24)
 			draw_indexed(*(const uint16_t *)p,
 			    *(const uint16_t *)(p + 2), *(const uint32_t *)(p + 4),
 			    *(const uint64_t *)(p + 8),
-			    *(const uint64_t *)(p + 16));
+			    *(const uint64_t *)(p + 16), 1);
+		break;
+	case PG_DRAW_IDX_INST:
+		if (rpipeline && draw_ok() && len >= 14)
+			draw_indexed(*(const uint16_t *)p,
+			    *(const uint16_t *)(p + 2), *(const uint32_t *)(p + 4),
+			    *(const uint16_t *)(p + 8),
+			    *(const uint16_t *)(p + 10),
+			    *(const uint16_t *)(p + 12));
+		break;
+	case PG_DRAW_IDX_INST_WIDE:
+		if (rpipeline && draw_ok() && len >= 32)
+			draw_indexed(*(const uint16_t *)p,
+			    *(const uint16_t *)(p + 2), *(const uint32_t *)(p + 4),
+			    *(const uint64_t *)(p + 8),
+			    *(const uint64_t *)(p + 16),
+			    *(const uint64_t *)(p + 24));
+		break;
+	case PG_DEPTH_STENCIL: {
+		id<MTLDepthStencilState> s = len >= 4 ?
+		    lookup(dsstates, rgid, *(const uint32_t *)p) : nil;
+
+		/* (an unknown one: Metal's default, no test and no writes) */
+		[renc setDepthStencilState:s];
+		if (s == nil && len >= 4 && *(const uint32_t *)p != 0)
+			note_op(op, "an unknown depth-stencil state: the default");
+		break;
+	}
+	case PG_STENCIL_REF:
+		if (len >= 8)
+			[renc setStencilFrontReferenceValue:*(const uint32_t *)p
+			    backReferenceValue:*(const uint32_t *)(p + 4)];
 		break;
 	default:
 		if (op >= 0xc8) {		/* compute, blit, info */
@@ -2543,25 +2672,39 @@ half8(uint16_t h)
 }
 
 /*
- * PVGPU_DUMP: an RGBA16Float render target on an IOSurface (what
- * WindowServer composites into), as surfaceN.ppm.
+ * PVGPU_DUMP: an RGBA16Float render target as a PPM: on an IOSurface
+ * (what WindowServer composites into) surfaceN.ppm; other guest memory or
+ * the host's own (RenderBox's tiles: the menu bar's text and icons, a
+ * READBACK blit of it, rows of 8 * width bytes) half-ADDR-WxH.ppm.
  */
 static void
-dump_half(PVTexture *t)
+dump_half(PVTexture *t, id<MTLBuffer> readback)
 {
 	char path[512];
 	FILE *f;
 	uint64_t x, y, w = t.texture.width, h = t.texture.height;
-	uint64_t lit = 0;
+	uint64_t lit = 0, bpr = t.bytesPerRow;
+	const uint8_t *bytes = t.bytes;
 
-	snprintf(path, sizeof(path), "%s/surface%u.ppm", dumpdir, t.surface);
+	if (readback != nil) {
+		bytes = readback.contents;
+		bpr = 8 * w;
+	}
+	if (bytes == NULL)
+		return;
+	if (t.surface != 0)
+		snprintf(path, sizeof(path), "%s/surface%u.ppm", dumpdir,
+		    t.surface);
+	else
+		snprintf(path, sizeof(path), "%s/half-%p-%llux%llu.ppm", dumpdir,
+		    (__bridge void *)t, w, h);
 	if ((f = fopen(path, "w")) == NULL)
 		return;
 	fprintf(f, "P6\n%llu %llu\n255\n", w, h);
 	for (y = 0; y < h; y++)
 		for (x = 0; x < w; x++) {
-			const uint16_t *px = (const uint16_t *)(t.bytes +
-			    y * t.bytesPerRow + 8 * x);
+			const uint16_t *px = (const uint16_t *)(bytes +
+			    y * bpr + 8 * x);
 			uint8_t rgb[3] = { half8(px[0]), half8(px[1]),
 			    half8(px[2]) };
 
@@ -2569,8 +2712,8 @@ dump_half(PVTexture *t)
 			fwrite(rgb, 1, 3, f);
 		}
 	fclose(f);
-	printf("pvgpuhost: surface %u (%llux%llu, half float): %llu pixels "
-	    "lit\n", t.surface, w, h, lit);
+	printf("pvgpuhost: %s: surface %u (%llux%llu, half float): %llu "
+	    "pixels lit\n", path, t.surface, w, h, lit);
 }
 
 static void
@@ -2598,9 +2741,9 @@ dump_texture(PVTexture *t, id<MTLBuffer> readback)
 			return;
 		last[slot] = now;
 	}
-	if (dumpdir != NULL && t.surface != 0 && t.bytes != NULL &&
-	    t.texture.pixelFormat == MTLPixelFormatRGBA16Float) {
-		dump_half(t);
+	if (dumpdir != NULL && t.texture.pixelFormat ==
+	    MTLPixelFormatRGBA16Float) {
+		dump_half(t, readback);
 		return;
 	}
 	/*
@@ -2837,10 +2980,15 @@ replay(uint32_t gid, uint32_t kcid, uint32_t slid, uint64_t seq)
 		for (PVTexture *t in written) {
 			id<MTLBuffer> b;
 			id<MTLBlitCommandEncoder> be;
+			bool half = t.texture.pixelFormat ==
+			    MTLPixelFormatRGBA16Float;
+			uint64_t bpp = half ? 8 : 4;
 
-			if (dumpdir == NULL || t.surface != 0 || !dumpable(t))
+			/* (a half-float one of guest memory is read there) */
+			if (dumpdir == NULL || t.surface != 0 ||
+			    (!dumpable(t) && !half) || (half && t.bytes != NULL))
 				continue;
-			b = [device newBufferWithLength: 4 * t.texture.width *
+			b = [device newBufferWithLength: bpp * t.texture.width *
 			    t.texture.height options: MTLResourceStorageModeShared];
 			if (b == nil || (be = [rcb blitCommandEncoder]) == nil)
 				continue;
@@ -2849,8 +2997,8 @@ replay(uint32_t gid, uint32_t kcid, uint32_t slid, uint64_t seq)
 			    sourceSize: MTLSizeMake(t.texture.width,
 			    t.texture.height, 1) toBuffer: b
 			    destinationOffset: 0
-			    destinationBytesPerRow: 4 * t.texture.width
-			    destinationBytesPerImage: 4 * t.texture.width *
+			    destinationBytesPerRow: bpp * t.texture.width
+			    destinationBytesPerImage: bpp * t.texture.width *
 			    t.texture.height];
 			[be endEncoding];
 			[readback setObject: b forKey: t];
@@ -3098,6 +3246,7 @@ main(int argc, char **argv)
 	resobjs = [NSMutableDictionary dictionary];
 	buffers = [NSMutableDictionary dictionary];
 	samplers = [NSMutableDictionary dictionary];
+	dsstates = [NSMutableDictionary dictionary];
 	queue = [device newCommandQueue];
 	dumpdir = getenv("PVGPU_DUMP");
 	force_copy = getenv("PVGPU_COPY") != NULL;
@@ -3165,11 +3314,13 @@ main(int argc, char **argv)
 		    "replayed\n", nseglistbad);
 	printf("pvgpuhost: %u metallibs loaded (%u failed), %u functions, "
 	    "%u render pipelines (%u failed), %u textures (%u failed), %u "
-	    "buffers, %u samplers; %u submissions: %u replayed (%u failed), "
+	    "buffers, %u samplers, %u depth-stencil states; %u submissions: "
+	    "%u replayed (%u failed), "
 	    "%u draws, %u dispatches; copied (not on guest memory): %u "
 	    "textures, %u buffers\n",
 	    nlibs, nlibfail, nfuncs, npipes, npipefail, ntextures, ntexfail,
-	    nbuffers, nsamplers, nsubmits, nreplayed, nreplayfail, ndraws,
+	    nbuffers, nsamplers, ndsstates, nsubmits, nreplayed, nreplayfail,
+	    ndraws,
 	    ndispatches,
 	    ntexcopied, nbufcopied);
 	printf("pvgpuhost: let go: %u resources, %u textures; held now: %lu "
