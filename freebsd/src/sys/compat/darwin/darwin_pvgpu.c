@@ -122,7 +122,7 @@ static struct darwin_iokit_stub darwin_pvgpu_fb = {
  * reference.  Type 5 is the vsync (IOMobileFramebufferEnableVSync-
  * Notifications): six args, three u64 as 32-bit halves: the vblank's
  * count, its time (mach_continuous_time, which the handler converts to
- * mach_absolute_time; CNTVCT here, the same), and one more (0); the
+ * mach_absolute_time; the same here), and one more (0); the
  * handler calls the client's (fb, count, time, that, refcon).
  * Type 7 is a swap's completion (WindowServer's, set up without an
  * exported Enable*): five args, the swap's ID and two u64 as 32-bit halves
@@ -256,7 +256,7 @@ pvgpu_vsync(void *arg __unused, int pending __unused)
 	uint64_t args[2 + 2 * PVGPU_FRAME_INFO_NAMES], now;
 	u_int i, k;
 
-	__asm __volatile("isb; mrs %0, cntvct_el0" : "=r" (now));
+	now = mach_abstime_now();
 	sx_xlock(&pvgpu_fb_sx);
 	pvgpu_vsync_armed = false;
 	LIST_FOREACH(pc, &pvgpu_fbs, link) {
@@ -929,7 +929,7 @@ pvgpu_post(struct darwin_pvgpu_accel_conn *ac, uint32_t nq,
 			break;
 	if (m == NULL)
 		return (ENOENT);
-	__asm __volatile("isb; mrs %0, cntvct_el0" : "=r" (now));
+	now = mach_abstime_now();
 	for (i = 0; i < 2 && error == 0; i++) {
 		if (blocks[i] == 0)
 			continue;

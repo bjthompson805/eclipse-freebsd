@@ -8,7 +8,8 @@
  *
  * Only static fields are filled. The time-of-day and approximate-time areas
  * stay zero, so libc takes its system-call paths for those; the user timebase
- * is on, so mach_absolute_time() reads CNTVCT_EL0 directly (offset 0).
+ * is on where the counter runs at Mach's rate, so mach_absolute_time() reads
+ * CNTVCT_EL0 directly (offset 0) there.
  */
 
 #include <sys/param.h>
@@ -64,6 +65,7 @@
 extern uint32_t	mach_atm_diagnostic_config;
 extern void	(*mach_darwin_atm_hook)(uint32_t config);
 static void	darwin_commpage_set_atm(uint32_t config);
+#define	USER_TIMEBASE_NONE	0
 #define	USER_TIMEBASE_SPEC	1
 
 /* xnu's cpu_capabilities.h bits */
@@ -178,9 +180,14 @@ darwin_commpage_fill(void)
 	CP8(CP_CPU_CLUSTERS, MIN(darwin_commpage_clusters(), 255));
 	CP32(CP_CPUFAMILY, DARWIN_CPUFAMILY);
 	CP64(CP_MEMORY_SIZE, ptoa((uint64_t)physmem));
-	/* mach_absolute_time() = CNTVCT_EL0 + 0, read in userland. */
+	/*
+	 * mach_absolute_time() = CNTVCT_EL0 + 0, read in userland, where the
+	 * counter runs at Mach's 24 MHz; elsewhere libsystem_kernel takes
+	 * the trap, which scales it (mach_abstime.h).
+	 */
 	CP64(CP_TIMEBASE_OFFSET, 0);
-	CP8(CP_USER_TIMEBASE, USER_TIMEBASE_SPEC);
+	CP8(CP_USER_TIMEBASE, mach_counter_is_abstime() ?
+	    USER_TIMEBASE_SPEC : USER_TIMEBASE_NONE);
 	CP8(CP_CONT_HWCLOCK, 0);
 }
 

@@ -278,7 +278,7 @@ ev_element(char *p, uint32_t options, uint32_t count)
 {
 	uint64_t now;
 
-	__asm __volatile("isb; mrs %0, cntvct_el0" : "=r" (now));
+	now = mach_abstime_now();
 	memset(p, 0, QE_SIZE);
 	*(uint64_t *)p = now;			/* mach_absolute_time */
 	*(uint32_t *)(p + 16) = options;

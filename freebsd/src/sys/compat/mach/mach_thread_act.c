@@ -57,6 +57,7 @@
 #endif
 
 #include <sys/mach/mach_types.h>
+#include <sys/mach/mach_abstime.h>
 #include <sys/mach/kern_return.h>
 #include <sys/mach/ipc/ipc_port.h>
 #include <sys/mach/ipc/ipc_space.h>
@@ -658,8 +659,7 @@ static uint32_t
 d_abs_us(uint32_t us)
 {
 
-	return ((uint32_t)((uint64_t)READ_SPECIALREG(cntfrq_el0) * us /
-	    1000000));
+	return ((uint32_t)((uint64_t)MACH_ABSTIME_HZ * us / 1000000));
 }
 
 kern_return_t

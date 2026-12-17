@@ -72,7 +72,7 @@ enum {
 	DV_NCPU,		/* mp_ncpus */
 	DV_MEMSIZE,		/* real memory */
 	DV_PAGESIZE,
-	DV_TBFREQ,		/* CNTFRQ_EL0, the mach_absolute_time rate */
+	DV_TBFREQ,		/* the mach_absolute_time rate */
 	DV_MAXPROC,
 	DV_MAXFILES,
 	DV_MAXFILESPERPROC,
@@ -399,7 +399,7 @@ darwin_sysctl_value(struct thread *td, const struct darwin_sysctl_ent *e)
 	case DV_PAGESIZE:
 		return (PAGE_SIZE);
 	case DV_TBFREQ:
-		return (READ_SPECIALREG(cntfrq_el0));
+		return (MACH_ABSTIME_HZ);
 	case DV_MAXPROC:
 		return (maxproc);
 	case DV_MAXFILES:

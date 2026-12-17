@@ -368,38 +368,25 @@ darwin_psynch_zfree(zone_t zone __unused, void *p)
 	free(p, M_DARWIN_PSYNCH);
 }
 
-static uint64_t
-darwin_cntfrq(void)
-{
-	uint64_t freq = READ_SPECIALREG(cntfrq_el0);
-
-	return (freq != 0 ? freq : 1000000000);
-}
-
 uint64_t
 darwin_mach_time_now(void)
 {
-	uint64_t t;
 
-	__asm __volatile("isb; mrs %0, cntvct_el0" : "=r" (t));
-	return (t);
+	return (mach_abstime_now());
 }
 
 static uint64_t
 ns_to_abs(uint64_t ns)
 {
-	uint64_t freq = darwin_cntfrq();
 
-	return ((ns / 1000000000) * freq + (ns % 1000000000) * freq /
-	    1000000000);
+	return (mach_ns_to_abstime(ns));
 }
 
 static uint64_t
 abs_to_ns(uint64_t abs)
 {
-	uint64_t freq = darwin_cntfrq();
 
-	return ((abs / freq) * 1000000000 + (abs % freq) * 1000000000 / freq);
+	return (mach_abstime_to_ns(abs));
 }
 
 void

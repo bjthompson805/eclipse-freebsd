@@ -745,7 +745,7 @@ darwin_setcontrol(struct thread *td, int pid, int flavor, uint64_t arg,
 	}
 }
 
-/* A time as mach_absolute_time() counts it (CNTVCT_EL0 at freq). */
+/* A time as mach_absolute_time() counts it (freq ticks a second). */
 static uint64_t
 darwin_tv_abs(const struct timeval *tv, uint64_t freq)
 {
@@ -794,10 +794,8 @@ darwin_pid_rusage(struct thread *td, int pid, int flavor, void *ubuf)
 	PROC_UNLOCK(p);
 
 	ri = malloc(sizeof(*ri), M_TEMP, M_WAITOK | M_ZERO);
-	freq = READ_SPECIALREG(cntfrq_el0);
-	if (freq == 0)
-		freq = 1000000000;
-	__asm __volatile("isb; mrs %0, cntvct_el0" : "=r" (cnt));
+	freq = MACH_ABSTIME_HZ;
+	cnt = mach_abstime_now();
 	getmicrouptime(&now);
 	ri->ri_user_time = darwin_tv_abs(&ut, freq);
 	ri->ri_system_time = darwin_tv_abs(&st, freq);

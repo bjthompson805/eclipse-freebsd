@@ -40,6 +40,7 @@ __FBSDID("$FreeBSD$");
 #include <sys/time.h>
 
 #include <sys/mach/mach_types.h>
+#include <sys/mach/mach_abstime.h>
 #include <sys/mach/message.h>
 #include <sys/mach/mach.h>
 #include <sys/mach/ipc/ipc_mqueue.h>
@@ -123,9 +124,8 @@ mach_timebase_info(mach_timebase_info_t infop)
 	int error;
 	struct mach_timebase_info info;
 
-	/* XXX This is probably bus speed, fill it accurately */
-	info.numer = 4000000000UL;
-	info.denom = 75189611UL;
+	info.numer = MACH_TIMEBASE_NUMER;
+	info.denom = MACH_TIMEBASE_DENOM;
 
 	if ((error = copyout(&info, (void *)infop,
 	    sizeof(info))) != 0)

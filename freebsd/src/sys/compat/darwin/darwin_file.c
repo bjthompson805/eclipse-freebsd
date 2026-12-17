@@ -1186,7 +1186,7 @@ darwin_gettimeofday(struct thread *td, void *argp)
 	uint64_t abs;
 	int error = 0;
 
-	__asm __volatile("isb; mrs %0, cntvct_el0" : "=r" (abs));
+	abs = mach_abstime_now();
 	microtime(&tv);
 	if (a[0] != 0)
 		error = copyout(&tv, (void *)a[0], sizeof(tv));

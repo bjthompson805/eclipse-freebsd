@@ -6,8 +6,8 @@
  *
  * mk_timer_create gives the caller a receive right whose port is an
  * IKOT_TIMER kobject; the timer keeps a send right of its own. Arming it
- * sets a deadline in mach_absolute_time units (CNTVCT_EL0, what darwin.ko's
- * commpage gives userland); at the deadline the timer sends an
+ * sets a deadline in mach_absolute_time units (mach_abstime.h); at the
+ * deadline the timer sends an
  * mk_timer_expire_msg_t (msgh_id 0) to its port. CFRunLoop waits for its
  * timers this way, on the port set of each mode.
  *
@@ -38,6 +38,7 @@
 #include <machine/armreg.h>
 
 #include <sys/mach/mach_types.h>
+#include <sys/mach/mach_abstime.h>
 #include <sys/mach/kern_return.h>
 #include <sys/mach/message.h>
 #include <sys/mach/ipc/ipc_kmsg.h>
@@ -74,7 +75,7 @@ static uint64_t
 mk_timer_now(void)
 {
 
-	return (READ_SPECIALREG(cntvct_el0));
+	return (mach_abstime_now());
 }
 
 /* From now to the deadline, as an sbintime_t (0 when it has passed). */
@@ -87,7 +88,7 @@ mk_timer_delay(uint64_t deadline)
 	if (deadline <= now)
 		return (0);
 	d = deadline - now;
-	freq = READ_SPECIALREG(cntfrq_el0);
+	freq = MACH_ABSTIME_HZ;
 	if (d / freq >= INT32_MAX)
 		return (SBT_MAX);
 	return ((sbintime_t)(d / freq) * SBT_1S +

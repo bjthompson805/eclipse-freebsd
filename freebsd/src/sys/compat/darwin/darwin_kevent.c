@@ -141,15 +141,12 @@ dk_size(enum dk_kind kind)
 	}
 }
 
-/* Mach absolute time (the counter, darwin_psynch_glue.c) in ns. */
+/* Mach absolute time in ns. */
 static uint64_t
 dk_mach_to_ns(uint64_t abs)
 {
-	uint64_t freq = READ_SPECIALREG(cntfrq_el0);
 
-	if (freq == 0)
-		freq = 1000000000;
-	return ((abs / freq) * 1000000000 + (abs % freq) * 1000000000 / freq);
+	return (mach_abstime_to_ns(abs));
 }
 
 static int64_t

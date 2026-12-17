@@ -224,11 +224,16 @@ darwin_fetch_syscall_args(struct thread *td)
 {
 	struct syscall_args *sa = &td->td_sa;
 	register_t *ap = td->td_frame->tf_x;
-	int64_t num = (int64_t)ap[16];
+	/*
+	 * The number is w16, as in xnu (an int): libsystem_kernel's
+	 * mach_absolute_time takes its trap with "mov w16, #-3", the upper
+	 * half of x16 zero.
+	 */
+	int64_t num = (int32_t)ap[16];
 	int first = 0;
 
 	if (num == 0) {			/* syscall(number, ...) */
-		num = (int64_t)ap[0];
+		num = (int32_t)ap[0];
 		first = 1;
 	}
 	sa->original_code = (u_int)num;
@@ -707,14 +712,15 @@ darwin_crossarch_trap(struct thread *td __unused, void *argp)
 	return (EOPNOTSUPP);
 }
 
-/* Mach fast traps -3 and -4: the timebase is CNTVCT_EL0 with offset 0 (see the commpage). */
+/*
+ * Mach fast traps -3 and -4: the counter at 24 MHz (mach_abstime.h).  User
+ * space reads the counter itself where the commpage says it may.
+ */
 static int
 darwin_mach_absolute_time(struct thread *td, void *args __unused)
 {
-	uint64_t t;
 
-	__asm __volatile("isb; mrs %0, cntvct_el0" : "=r" (t));
-	td->td_retval[0] = t;
+	td->td_retval[0] = mach_abstime_now();
 	return (0);
 }
 
@@ -749,16 +755,8 @@ static int
 darwin_mach_timebase_info(struct thread *td, void *argp)
 {
 	register_t *args = argp;
-	uint64_t freq, a, b, r;
-	uint32_t tb[2];
+	uint32_t tb[2] = { MACH_TIMEBASE_NUMER, MACH_TIMEBASE_DENOM };
 
-	freq = READ_SPECIALREG(cntfrq_el0);
-	if (freq == 0)
-		freq = 1000000000;
-	for (a = 1000000000, b = freq; b != 0; r = a % b, a = b, b = r)
-		;
-	tb[0] = 1000000000 / a;		/* numer */
-	tb[1] = freq / a;		/* denom */
 	/* KERN_SUCCESS, or KERN_INVALID_ADDRESS (1) */
 	td->td_retval[0] = copyout(tb, (void *)args[0], sizeof(tb)) == 0 ? 0 : 1;
 	return (0);

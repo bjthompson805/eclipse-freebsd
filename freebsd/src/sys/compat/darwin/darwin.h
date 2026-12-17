@@ -8,6 +8,7 @@
 #define	_COMPAT_DARWIN_DARWIN_H_
 
 #include <sys/syslog.h>		/* darwin_log()'s LOG_INFO */
+#include <sys/mach/mach_abstime.h>	/* Mach absolute time; no Mach types */
 
 /*
  * One syscall table. Darwin puts BSD calls at x16 >= 0 and Mach traps at
