@@ -588,18 +588,50 @@ SX_SYSINIT(mach_port_info, &port_info_sx, "mach port info");
 static pid_t port_info_pid;
 static mach_port_name_t port_info_name;
 
+static void	port_info_receiver_depth(struct sbuf *sb, ipc_port_t port,
+		    int depth);
+
 /* Who receives the port.  The port is locked. */
 static void
 port_info_receiver(struct sbuf *sb, ipc_port_t port)
 {
+
+	port_info_receiver_depth(sb, port, 0);
+}
+
+/*
+ * port_info_receiver; an in-transit port also says which port's queue
+ * holds the message carrying its receive right, and who receives that
+ * one, up to 4 ports along.  Each is only try-locked (the diagnostic must
+ * not wait on, or deadlock with, the IPC it looks at); "busy" when locked.
+ */
+static void
+port_info_receiver_depth(struct sbuf *sb, ipc_port_t port, int depth)
+{
+	ipc_port_t dest;
 	ipc_space_t space;
 	struct proc *p;
 
 	if (!ip_active(port)) {
 		sbuf_cat(sb, "dead");
 	} else if (port->ip_receiver_name == MACH_PORT_NAME_NULL) {
-		sbuf_cat(sb, port->ip_destination != IP_NULL ?
-		    "in transit" : "in limbo");
+		dest = port->ip_destination;
+		if (dest == IP_NULL) {
+			sbuf_cat(sb, "in limbo");
+			return;
+		}
+		sbuf_printf(sb, "in transit, in a message on port %08x",
+		    ipc_info_objid(dest));
+		if (depth >= 3) {
+			sbuf_cat(sb, " (...)");
+		} else if (ip_lock_try(dest)) {
+			sbuf_cat(sb, " (");
+			port_info_receiver_depth(sb, dest, depth + 1);
+			sbuf_printf(sb, ", queued %u)", dest->ip_msgcount);
+			ip_unlock(dest);
+		} else {
+			sbuf_cat(sb, " (busy)");
+		}
 	} else if ((space = port->ip_receiver) == ipc_space_kernel) {
 		sbuf_printf(sb, "kernel (kobject type %u)", ip_kotype(port));
 	} else if (space == ipc_space_reply) {
@@ -612,6 +644,37 @@ port_info_receiver(struct sbuf *sb, ipc_port_t port)
 		sbuf_printf(sb, "a space without a process, name 0x%x",
 		    port->ip_receiver_name);
 	}
+}
+
+/*
+ * A queued message's inline data, the last 64 bytes of its body at most,
+ * in hex and as text: what an XPC message says (its payload is at the
+ * end; for a complex message the descriptors before it are skipped, as
+ * the kernel's hold kernel addresses).  The port is locked.
+ */
+static void
+port_info_body(struct sbuf *sb, const mach_msg_header_t *hdr)
+{
+	const uint8_t *b, *end;
+	size_t len;
+	u_int i;
+
+	if (hdr->msgh_size <= sizeof(*hdr))
+		return;
+	end = (const uint8_t *)hdr + hdr->msgh_size;
+	b = (const uint8_t *)(hdr + 1);
+	len = end - b;
+	if (len > 64) {
+		b = end - 64;
+		len = 64;
+	}
+	sbuf_cat(sb, "    body:");
+	for (i = 0; i < len; i++)
+		sbuf_printf(sb, "%s%02x", i % 4 == 0 ? " " : "", b[i]);
+	sbuf_cat(sb, "\n    text: ");
+	for (i = 0; i < len; i++)
+		sbuf_putc(sb, b[i] >= 0x20 && b[i] < 0x7f ? b[i] : '.');
+	sbuf_putc(sb, '\n');
 }
 
 /*
@@ -666,6 +729,7 @@ port_info_port(struct sbuf *sb, ipc_port_t port, ipc_port_t *replies,
 			    "bits 0x%x, reply port %08x\n", n, hdr->msgh_id,
 			    hdr->msgh_id, hdr->msgh_size, hdr->msgh_bits,
 			    IP_VALID(reply) ? ipc_info_objid(reply) : 0);
+			port_info_body(sb, hdr);
 			if (IP_VALID(reply) &&
 			    *nrepliesp < PORT_INFO_REPLIES) {
 				ip_reference(reply);

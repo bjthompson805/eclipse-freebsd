@@ -165,6 +165,26 @@ darwin_iokit_product(struct iokit_object *pe)
 }
 
 /*
+ * IODeviceTree:/options, the NVRAM (IODTNVRAM), empty and in memory only:
+ * root's IORegistryEntrySetCFProperty sets a variable until darwin.ko
+ * unloads.  libIASUnifiedProgress keeps loginwindow's boot progress phases
+ * there (IASSetCurrentInstallPhaseList); without it ("Unable to get
+ * options") Installer Progress knew no phase, took loginwindow's first
+ * "done" for the end and hid the Apple logo and its bar a second after
+ * showing them.
+ */
+static void
+darwin_iokit_nvram(struct iokit_object *pe)
+{
+	struct iokit_object *o;
+
+	o = iokit_entry_create(ENTRY_CLASSES("IODTNVRAM"), "options");
+	PROP_CDATA(o, "name", "options");
+	iokit_entry_set_writable(o);
+	iokit_entry_attach(o, pe, IOKIT_PLANE_DEVICETREE);
+}
+
+/*
  * The serial number iBoot put in the ADT root (syscfg SrNm), which m1n1
  * copies to the FDT root: IOPlatformSerialNumber and serial-number, as
  * macOS has them. None if the FDT has none.
@@ -597,6 +617,7 @@ darwin_iokit_init(void)
 	iokit_entry_attach(pe, root, IOKIT_PLANE_SERVICE);
 	iokit_entry_attach(pe, root, IOKIT_PLANE_DEVICETREE);
 	darwin_iokit_product(pe);
+	darwin_iokit_nvram(pe);
 
 	/* xnu's setPlatform: under the platform expert device */
 	res = iokit_entry_create(ENTRY_CLASSES("IOResources"), "IOResources");

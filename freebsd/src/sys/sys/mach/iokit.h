@@ -54,6 +54,8 @@ void	iokit_value_rele(struct iokit_value *v);
 void	iokit_value_dict_set(struct iokit_value *d, const char *key,
 	    struct iokit_value *v);
 void	iokit_value_array_add(struct iokit_value *a, struct iokit_value *v);
+/* key and its value leave d; false if d has no such key */
+bool	iokit_value_dict_remove(struct iokit_value *d, const char *key);
 struct iokit_value *iokit_value_dict_get(const struct iokit_value *d,
 	    const char *key);
 bool	iokit_value_equal(const struct iokit_value *a,
@@ -107,6 +109,13 @@ void	iokit_entry_set_plane_name(struct iokit_object *e, int plane,
 /* takes the reference on v */
 void	iokit_entry_set_property(struct iokit_object *e, const char *key,
 	    struct iokit_value *v);
+/*
+ * e takes IORegistryEntrySetCFProperties from root: each key of the
+ * dictionary is set, as IODTNVRAM's setProperties (in memory only; its
+ * IONVRAM-DELETE-PROPERTY removes the key it names).  Other entries
+ * refuse (kIOReturnUnsupported).  Before e is attached.
+ */
+void	iokit_entry_set_writable(struct iokit_object *e);
 /*
  * e and everything below it in any plane leave the registry; the caller's
  * pointers to them are no longer good.

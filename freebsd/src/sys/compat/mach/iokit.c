@@ -150,6 +150,7 @@ struct iokit_object {
 			TAILQ_ENTRY(iokit_object) sibling[IOKIT_NPLANES];
 			TAILQ_ENTRY(iokit_object) all;
 			bool		live;	/* in the registry */
+			bool		writable; /* iokit_entry_set_writable */
 			const struct iokit_uc_ops *ucops;
 			void		*ucarg;
 		} e;
@@ -598,6 +599,15 @@ iokit_entry_set_property(struct iokit_object *e, const char *key,
 	sx_xlock(&iokit_sx);
 	iokit_value_dict_set(e->e.props, key, v);
 	sx_xunlock(&iokit_sx);
+}
+
+void
+iokit_entry_set_writable(struct iokit_object *e)
+{
+
+	KASSERT(!e->e.live, ("iokit_entry_set_writable: %s is live",
+	    e->e.name));
+	e->e.writable = true;
 }
 
 /* e leaves its parents and goes on gone, then everything below it does. */
@@ -1999,9 +2009,54 @@ is_io_registry_entry_set_properties(io_object_t registry_entry,
     io_buf_ptr_t properties, mach_msg_type_number_t propertiesCnt,
     kern_return_t *result)
 {
+	struct iokit_object *e = registry_entry;
+	struct iokit_value *d, *k, *v;
+	const void *buf;
+	size_t len;
+	uint32_t i;
 
+	/*
+	 * Only a writable entry (iokit_entry_set_writable: the NVRAM's
+	 * options) takes properties, each key of the dictionary, from root
+	 * (IODTNVRAM's setProperties wants the NVRAM write privilege).
+	 */
+	if (e == NULL || e->type != IOK_ENTRY || !e->e.writable) {
+		iok_ool_done(properties);
+		*result = kIOReturnUnsupported;
+		return (kIOReturnSuccess);
+	}
+	if (curthread->td_ucred->cr_uid != 0) {
+		iok_ool_done(properties);
+		*result = kIOReturnNotPrivileged;
+		return (kIOReturnSuccess);
+	}
+	if ((buf = iok_ool_in(properties, propertiesCnt, &len)) == NULL ||
+	    (d = iokit_value_unserialize(buf, len)) == NULL) {
+		iok_ool_done(properties);
+		*result = kIOReturnBadArgument;
+		return (kIOReturnSuccess);
+	}
 	iok_ool_done(properties);
-	*result = kIOReturnUnsupported;
+	if (d->type != IOV_DICT) {
+		iokit_value_rele(d);
+		*result = kIOReturnBadArgument;
+		return (kIOReturnSuccess);
+	}
+	sx_xlock(&iokit_sx);
+	for (i = 0; i < d->count; i++) {
+		k = d->items[2 * i];
+		v = d->items[2 * i + 1];
+		if (strcmp(k->str, "IONVRAM-DELETE-PROPERTY") == 0) {
+			if (iokit_value_cstr(v) != NULL)
+				(void)iokit_value_dict_remove(e->e.props,
+				    iokit_value_cstr(v));
+			continue;
+		}
+		iokit_value_dict_set(e->e.props, k->str, iokit_value_hold(v));
+	}
+	sx_xunlock(&iokit_sx);
+	iokit_value_rele(d);
+	*result = kIOReturnSuccess;
 	return (kIOReturnSuccess);
 }
 

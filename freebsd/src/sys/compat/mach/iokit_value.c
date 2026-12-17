@@ -246,6 +246,22 @@ iokit_value_dict_set(struct iokit_value *d, const char *key,
 	iov_dict_put(d, iokit_value_symbol(key), v);
 }
 
+/* Removes key and its value from d; false if d has no such key. */
+bool
+iokit_value_dict_remove(struct iokit_value *d, const char *key)
+{
+	int i;
+
+	if (d == NULL || d->type != IOV_DICT || (i = iov_dict_index(d, key)) < 0)
+		return (false);
+	iokit_value_rele(d->items[2 * i]);
+	iokit_value_rele(d->items[2 * i + 1]);
+	memmove(&d->items[2 * i], &d->items[2 * i + 2],
+	    (d->count - i - 1) * 2 * sizeof(d->items[0]));
+	d->count--;
+	return (true);
+}
+
 void
 iokit_value_array_add(struct iokit_value *a, struct iokit_value *v)
 {
