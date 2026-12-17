@@ -426,13 +426,55 @@ macho_map_image(struct macho_image *mi, vm_map_t map, vm_offset_t *hip)
 }
 
 /*
+ * The slid address and size of the image's __all_image_info section, in
+ * __DATA or __DATA_DIRTY: dyld's dyld_all_image_infos, which task_info
+ * (TASK_DYLD_INFO) reports, as xnu's note_all_image_info_section. Both 0
+ * if there is none.
+ */
+static void
+macho_all_image_info(const struct macho_image *mi, uint64_t *addr,
+    uint64_t *size)
+{
+	const struct macho_segment_command_64 *sc;
+	const struct macho_section_64 *sect;
+	uint32_t j;
+	int i;
+
+	*addr = *size = 0;
+	for (i = 0; i < mi->nsegs; i++) {
+		sc = mi->segs[i];
+		if (strncmp(sc->segname, "__DATA", sizeof(sc->segname)) != 0 &&
+		    strncmp(sc->segname, "__DATA_DIRTY",
+		    sizeof(sc->segname)) != 0)
+			continue;
+		if (sc->cmdsize < sizeof(*sc) ||
+		    sc->nsects > (sc->cmdsize - sizeof(*sc)) / sizeof(*sect))
+			continue;
+		sect = (const struct macho_section_64 *)(sc + 1);
+		for (j = 0; j < sc->nsects; j++, sect++) {
+			if (strncmp(sect->sectname, "__all_image_info",
+			    sizeof(sect->sectname)) != 0)
+				continue;
+			if (sect->addr < sc->vmaddr || sect->size >
+			    sc->vmaddr + sc->vmsize - sect->addr)
+				return;
+			*addr = sect->addr + mi->slide;
+			*size = sect->size;
+			return;
+		}
+	}
+}
+
+/*
  * Loads the dynamic linker (an MH_DYLINKER, position independent, which
  * rebases itself) with its lowest segment at `base'. Path lookups go through
- * the Darling root (set up by exec_new_vmspace -> darwin_onexec).
+ * the Darling root (set up by exec_new_vmspace -> darwin_onexec). *aii_addr
+ * and *aii_size: its dyld_all_image_infos (macho_all_image_info).
  */
 static int
 macho_load_dylinker(struct proc *p, const char *path, vm_map_t map,
-    vm_offset_t base, bool arm64e_first, uint64_t *entry)
+    vm_offset_t base, bool arm64e_first, uint64_t *entry, uint64_t *aii_addr,
+    uint64_t *aii_size)
 {
 	struct {
 		struct nameidata nd;
@@ -492,6 +534,7 @@ macho_load_dylinker(struct proc *p, const char *path, vm_map_t map,
 	if (error != 0)
 		goto out;
 	*entry = mi->thread_pc + mi->slide;
+	macho_all_image_info(mi, aii_addr, aii_size);
 	DARWIN_DPRINTF("dyld %s at %#jx-%#jx, entry %#jx\n", path,
 	    (uintmax_t)base, (uintmax_t)hi, (uintmax_t)*entry);
 out:
@@ -518,7 +561,7 @@ exec_macho_imgact(struct image_params *imgp)
 	struct vmspace *vmspace;
 	vm_map_t map;
 	vm_offset_t hi;
-	uint64_t entry, textoff;
+	uint64_t aii_addr = 0, aii_size = 0, entry, textoff;
 	uint32_t csflags, magic;
 	bool use_dyld, apple, shared;
 	int error;
@@ -603,11 +646,14 @@ exec_macho_imgact(struct image_params *imgp)
 		/* After the executable, as xnu does (without the random slide). */
 		VOP_UNLOCK(imgp->vp);
 		error = macho_load_dylinker(imgp->proc, mi->dylinker, map,
-		    roundup2(hi, MACHO_SEG_ALIGN), mi->arm64e_first, &entry);
+		    roundup2(hi, MACHO_SEG_ALIGN), mi->arm64e_first, &entry,
+		    &aii_addr, &aii_size);
 		vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
 		if (error != 0)
 			goto out;
 	}
+	/* task_info(TASK_DYLD_INFO); 0 for an image that runs without dyld */
+	darwin_pdata_set_dyld_info(imgp->proc, aii_addr, aii_size);
 
 	error = darwin_commpage_map(map);
 	if (error != 0)

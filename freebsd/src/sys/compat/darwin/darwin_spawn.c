@@ -204,8 +204,8 @@ darwin_spawn_file_actions(struct thread *td, struct darwin_psfa *fa,
 		switch (act->type) {
 		case D_PSFA_OPEN:
 			act->open.path[D_PATH_MAX - 1] = '\0';
-			error = kern_openat(td, AT_FDCWD, act->open.path,
-			    UIO_SYSSPACE, darwin_spawn_oflags(act->open.oflag),
+			error = darwin_kern_openat(td, AT_FDCWD,
+			    act->open.path, UIO_SYSSPACE, act->open.oflag,
 			    act->open.mode);
 			if (error != 0)
 				break;

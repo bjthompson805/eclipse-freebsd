@@ -262,6 +262,7 @@ darwin_fetch_syscall_args(struct thread *td)
 	}
 	td->td_retval[0] = 0;
 	td->td_retval[1] = 0;
+	darwin_settid_enter(td);
 	return (0);
 }
 
@@ -277,6 +278,7 @@ static void
 darwin_set_syscall_retval(struct thread *td, int error)
 {
 
+	darwin_settid_leave(td);
 	cpu_set_syscall_retval(td, error);
 	/* Mach traps return kern_return_t values; leave those alone. */
 	if (__predict_false(error > 0) && td->td_sa.code < DARWIN_MACH_BASE)
@@ -1265,6 +1267,7 @@ darwin_sysvec_init(void)
 	    "__pthread_markcancel");
 	darwin_sysent_set(333, darwin_pthread_canceled, 1, "__pthread_canceled");
 	darwin_cancel_init();
+	darwin_sysent_set(285, darwin_settid, 2, "settid");
 	/* darwin_ulock.c */
 	darwin_sysent_set(515, darwin_ulock_wait, 4, "ulock_wait");
 	darwin_sysent_set(516, darwin_ulock_wake, 3, "ulock_wake");

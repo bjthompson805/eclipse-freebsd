@@ -18,6 +18,8 @@
 #include <sys/proc.h>
 #include <sys/queue.h>
 #include <sys/mman.h>
+#include <sys/priv.h>
+#include <sys/resourcevar.h>
 #include <sys/sched.h>
 #include <sys/signalvar.h>
 #include <sys/sleepqueue.h>
@@ -76,6 +78,9 @@ struct darwin_pdata {
 	uint8_t		uuid[16];
 	/* the executable's code is arm64e (pointer authentication on) */
 	bool		arm64e;
+	/* dyld's dyld_all_image_infos, slid (TASK_DYLD_INFO); 0: no dyld */
+	uint64_t	aii_addr;
+	uint64_t	aii_size;
 	/* the shared region (darwin_shared_region.c), held; mapped here */
 	struct darwin_sr *sr;
 	bool		sr_mapped;
@@ -104,10 +109,26 @@ struct darwin_tdata {
 #define	D_UT_CANCELDISABLE	0x04
 #define	D_UT_NO_SIGMASK		0x08	/* no signals (exiting thread) */
 	uint8_t		iopol[D_IOPOL_NSLOT];	/* iopolicysys, thread scope */
+	/* the identity settid gave the thread (xnu's tro_cred), held */
+	struct ucred	*settid;
 };
 
 /* Threads with a cancel pending, system wide: 0 keeps syscalls fast. */
 static u_int darwin_cancel_pending;
+/* Threads with a settid identity, system wide: likewise. */
+static u_int darwin_settid_count;
+
+/* A thread record's settid identity let go, with darwin_pmtx held. */
+static void
+darwin_tdata_settid_free(struct darwin_tdata *tdd)
+{
+
+	if (tdd->settid == NULL)
+		return;
+	crfree(tdd->settid);
+	tdd->settid = NULL;
+	atomic_subtract_int(&darwin_settid_count, 1);
+}
 
 #define	DARWIN_PHASH	64
 static LIST_HEAD(, darwin_pdata) darwin_phash[DARWIN_PHASH];
@@ -163,6 +184,7 @@ darwin_pdata_free(struct darwin_pdata *pd)
 		LIST_REMOVE(tdd, link);
 		if (tdd->flags & D_UT_CANCEL)
 			atomic_subtract_int(&darwin_cancel_pending, 1);
+		darwin_tdata_settid_free(tdd);
 		free(tdd, M_DARWIN_PROC);
 	}
 	free(pd, M_DARWIN_PROC);
@@ -453,6 +475,33 @@ darwin_pdata_set_arm64e(struct proc *p, bool arm64e)
 	mtx_unlock(&darwin_pmtx);
 }
 
+/* Where the new image's dyld keeps its image list (imgact_macho.c). */
+void
+darwin_pdata_set_dyld_info(struct proc *p, uint64_t addr, uint64_t size)
+{
+	struct darwin_pdata *pd;
+
+	pd = darwin_pdata_get(p);
+	pd->aii_addr = addr;
+	pd->aii_size = size;
+	mtx_unlock(&darwin_pmtx);
+}
+
+/* mach.ko's task_info(TASK_DYLD_INFO); p held. */
+static void
+darwin_dyld_info(struct proc *p, uint64_t *addr, uint64_t *size)
+{
+	struct darwin_pdata *pd;
+
+	*addr = *size = 0;
+	mtx_lock(&darwin_pmtx);
+	if ((pd = darwin_pdata_find(p)) != NULL) {
+		*addr = pd->aii_addr;
+		*size = pd->aii_size;
+	}
+	mtx_unlock(&darwin_pmtx);
+}
+
 bool
 darwin_pdata_arm64e(struct proc *p)
 {
@@ -630,6 +679,7 @@ darwin_pthread_init(void)
 	mach_thread_dispatch_qaddr_hook = darwin_dispatch_qaddr;
 	mach_darwin_pid_hook = darwin_apple_pid;
 	mach_darwin_apple_hook = darwin_proc_apple;
+	mach_dyld_info_hook = darwin_dyld_info;
 }
 
 void
@@ -641,6 +691,7 @@ darwin_pthread_fini(void)
 	mach_thread_dispatch_qaddr_hook = NULL;
 	mach_darwin_pid_hook = NULL;
 	mach_darwin_apple_hook = NULL;
+	mach_dyld_info_hook = NULL;
 	EVENTHANDLER_DEREGISTER(process_exit, darwin_exit_tag);
 	EVENTHANDLER_DEREGISTER(process_fork, darwin_fork_tag);
 	for (i = 0; i < DARWIN_PHASH; i++)
@@ -1228,6 +1279,7 @@ darwin_tdata_drop(struct darwin_pdata *pd, lwpid_t tid)
 	LIST_REMOVE(tdd, link);
 	if (tdd->flags & D_UT_CANCEL)
 		atomic_subtract_int(&darwin_cancel_pending, 1);
+	darwin_tdata_settid_free(tdd);
 	free(tdd, M_DARWIN_PROC);
 }
 
@@ -1244,6 +1296,108 @@ darwin_tdata_flags(struct proc *p, lwpid_t tid)
 		flags = tdd->flags;
 	mtx_unlock(&darwin_pmtx);
 	return (flags);
+}
+
+/*
+ * settid(uid, gid) (285): as xnu's kern_settid (bsd/kern/kern_prot.c).  A
+ * root process's thread takes on uid and gid (real, effective and saved;
+ * gid its only group) until it calls settid(KAUTH_UID_NONE, ...) to give
+ * them up; EPERM for a thread that has (or hasn't) one already, or a
+ * process that isn't root.  createhomedir copies the user template as the
+ * user so: its posix_spawn of ditto, from this thread, makes the user the
+ * child's owner, as fork1() gives the child td_ucred.
+ *
+ * The identity is in the thread's record, and in td_ucred, held, from
+ * each system call's start to its end (darwin_settid_enter and _leave,
+ * from the syscall hooks); FreeBSD's own credential (td_realucred) is not
+ * touched.  Not kept as xnu does: a thread made by this one starts as the
+ * process; a credential change inside a call (crcowsync) drops the
+ * identity for the rest of that call and leaks its hold.
+ */
+#define	D_KAUTH_UID_NONE	((uid_t)~0 - 100)
+
+int
+darwin_settid(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	uid_t uid = (uid_t)a[0];
+	gid_t gid = (gid_t)a[1];
+	struct darwin_pdata *pd;
+	struct darwin_tdata *tdd;
+	struct ucred *cr, *old;
+	struct uidinfo *uip;
+
+	/* xnu's proc_suser(p): the process, not the thread's identity */
+	if (priv_check_cred(td->td_realucred, PRIV_CRED_SETUID) != 0)
+		return (EPERM);
+	cr = NULL;
+	if (uid != D_KAUTH_UID_NONE) {
+		cr = crget();
+		crcopy(cr, td->td_realucred);
+		uip = uifind(uid);
+		change_euid(cr, uip);
+		change_ruid(cr, uip);
+		uifree(uip);
+		change_svuid(cr, uid);
+		change_egid(cr, gid);
+		change_rgid(cr, gid);
+		change_svgid(cr, gid);
+		crsetgroups(cr, 1, &gid);
+	}
+	tdd = darwin_tdata_get(td->td_proc, td->td_tid, &pd);
+	old = tdd->settid;
+	if ((cr == NULL) == (old == NULL)) {
+		mtx_unlock(&darwin_pmtx);
+		if (cr != NULL)
+			crfree(cr);
+		return (EPERM);
+	}
+	tdd->settid = cr;
+	if (cr != NULL)
+		atomic_add_int(&darwin_settid_count, 1);
+	else
+		atomic_subtract_int(&darwin_settid_count, 1);
+	mtx_unlock(&darwin_pmtx);
+	/* the rest of this call already as the new identity */
+	darwin_settid_leave(td);
+	if (cr != NULL)
+		td->td_ucred = crhold(cr);
+	if (old != NULL)
+		crfree(old);
+	return (0);
+}
+
+/* At a system call's start: the thread's settid identity, if it has one. */
+void
+darwin_settid_enter(struct thread *td)
+{
+	struct darwin_pdata *pd;
+	struct darwin_tdata *tdd;
+	struct ucred *cr = NULL;
+
+	if (__predict_true(atomic_load_int(&darwin_settid_count) == 0))
+		return;
+	mtx_lock(&darwin_pmtx);
+	if ((pd = darwin_pdata_find(td->td_proc)) != NULL &&
+	    (tdd = darwin_tdata_find(pd, td->td_tid)) != NULL &&
+	    tdd->settid != NULL)
+		cr = crhold(tdd->settid);
+	mtx_unlock(&darwin_pmtx);
+	if (cr != NULL)
+		td->td_ucred = cr;
+}
+
+/* At its end: the thread's own credential back. */
+void
+darwin_settid_leave(struct thread *td)
+{
+	struct ucred *cr;
+
+	cr = td->td_ucred;
+	if (__predict_true(cr == td->td_realucred))
+		return;
+	td->td_ucred = td->td_realucred;
+	crfree(cr);
 }
 
 /*

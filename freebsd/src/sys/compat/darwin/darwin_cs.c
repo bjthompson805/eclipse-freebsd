@@ -1003,6 +1003,16 @@ darwin_csops_audittoken(struct thread *td, void *argp)
  * Here a directory descriptor is protected, and checks as protected, with
  * nothing enforced; anything else is EBADF or ENOTDIR.
  *
+ * Calls 75 and 76 enable and disable a container's privacy protection:
+ * arg points at { descriptor } (libsystem_sandbox's wrappers, which return
+ * the errno).  secinitd's AppContainer opens each sandboxed app's
+ * Containers/<id>/Data directory and enables it before the app may run
+ * (0 or EEXIST is success); on failure it refuses the app's AppSandbox
+ * request and the app traps in libsystem_secinit (Safari, MenuBarAgent,
+ * every app extension).  Answered as 261: a directory descriptor succeeds,
+ * nothing enforced.  Call 51 (a query by audit token, secinitd too) stays
+ * ENOPOLICY, which secinitd takes.
+ *
  * Quarantine's call 87 is _qtn_proc_apply_to_pid(): arg points at { pid
  * (0: the caller); the qtn_proc; its identifier, metadata, metadata size,
  * path exclusion pattern and flags; tracking data and its size }, read
@@ -1045,6 +1055,8 @@ darwin_csops_audittoken(struct thread *td, void *argp)
 #define	SANDBOX_BUILTIN_QUERY		22
 #define	SANDBOX_ROOTLESS_PROTECT_DIR	261
 #define	SANDBOX_ROOTLESS_CHECK_DIR	264
+#define	SANDBOX_PRIVACY_ENABLE		75
+#define	SANDBOX_PRIVACY_DISABLE		76
 #define	SANDBOX_FILTER_PATH		1	/* a path string */
 #define	SANDBOX_FILTER_VNODE		0xf0	/* a descriptor or a path */
 #define	SANDBOX_PROFILE_MAX		(64 * 1024 * 1024)
@@ -1272,17 +1284,20 @@ darwin_sandbox_ext_consume(struct thread *td __unused, void *uarg)
 	return (copyout(&handle, (void *)(uintptr_t)a[2], sizeof(handle)));
 }
 
-/* __mac_syscall("Sandbox", 261 or 264, arg): see above. */
+/*
+ * __mac_syscall("Sandbox", 75, 76, 261 or 264, arg): see above.  arg's
+ * first word is a directory descriptor (all 75 and 76 have).
+ */
 static int
-darwin_rootless_dir(struct thread *td, void *uarg)
+darwin_sandbox_dir(struct thread *td, void *uarg)
 {
 	struct file *fp;
-	uint64_t a[2];
+	uint64_t fd;
 	int error;
 
-	if ((error = copyin(uarg, a, sizeof(a))) != 0)
+	if ((error = copyin(uarg, &fd, sizeof(fd))) != 0)
 		return (error);
-	if ((error = getvnode(td, (int)a[0], &cap_no_rights, &fp)) != 0)
+	if ((error = getvnode(td, (int)fd, &cap_no_rights, &fp)) != 0)
 		return (error);
 	if (fp->f_vnode->v_type != VDIR)
 		error = ENOTDIR;
@@ -1467,8 +1482,9 @@ darwin_mac_syscall(struct thread *td, void *argp)
 	if (strcmp(policy, "Sandbox") == 0 && call == SANDBOX_PASSTHROUGH_ACCESS)
 		return (darwin_sandbox_passthrough(td, (void *)a[2]));
 	if (strcmp(policy, "Sandbox") == 0 && (call ==
-	    SANDBOX_ROOTLESS_PROTECT_DIR || call == SANDBOX_ROOTLESS_CHECK_DIR))
-		return (darwin_rootless_dir(td, (void *)a[2]));
+	    SANDBOX_ROOTLESS_PROTECT_DIR || call == SANDBOX_ROOTLESS_CHECK_DIR ||
+	    call == SANDBOX_PRIVACY_ENABLE || call == SANDBOX_PRIVACY_DISABLE))
+		return (darwin_sandbox_dir(td, (void *)a[2]));
 	if (strcmp(policy, "Quarantine") == 0 && call == QTN_PROC_APPLY)
 		return (darwin_qtn_proc_apply(td, (void *)a[2]));
 	if (strcmp(policy, "Quarantine") == 0 && (call == QTN_PROC_GET_SELF ||

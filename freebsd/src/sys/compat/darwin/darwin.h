@@ -7,6 +7,7 @@
 #ifndef _COMPAT_DARWIN_DARWIN_H_
 #define	_COMPAT_DARWIN_DARWIN_H_
 
+#include <sys/_uio.h>		/* enum uio_seg */
 #include <sys/syslog.h>		/* darwin_log()'s LOG_INFO */
 #include <sys/mach/mach_abstime.h>	/* Mach absolute time; no Mach types */
 
@@ -143,6 +144,9 @@ int	darwin_mkdirat(struct thread *, void *);
 int	darwin_renameat(struct thread *, void *);
 int	darwin_renameatx_np(struct thread *, void *);
 int	darwin_access_extended(struct thread *, void *);
+struct mount;
+uint64_t darwin_fileid(struct mount *, uint64_t);
+void	darwin_fileid_prime(struct mount *);
 
 /* darwin_fsevents.c */
 int	darwin_fsevents_init(void);
@@ -212,6 +216,8 @@ void	darwin_pdata_csflags(struct proc *p, uint32_t clear, uint32_t set,
 int	darwin_pdata_csflags_valid(struct proc *p, uint32_t set);
 void	darwin_pdata_set_apple(struct proc *p, bool apple);
 void	darwin_pdata_set_uuid(struct proc *p, const uint8_t uuid[16]);
+void	darwin_pdata_set_dyld_info(struct proc *p, uint64_t addr,
+	    uint64_t size);
 void	darwin_pdata_uuid(struct proc *p, uint8_t uuid[16]);
 void	darwin_pdata_set_arm64e(struct proc *p, bool arm64e);
 bool	darwin_pdata_arm64e(struct proc *p);
@@ -514,6 +520,9 @@ int	darwin_psynch_rw_unlock(struct thread *, void *);
 int	darwin_psynch_rw_unlock2(struct thread *, void *);
 int	darwin_psynch_rw_nothing(struct thread *, void *);
 bool	darwin_syscall_canceled(struct thread *td, u_int code);
+int	darwin_settid(struct thread *, void *);
+void	darwin_settid_enter(struct thread *td);
+void	darwin_settid_leave(struct thread *td);
 int	darwin_pthread_markcancel(struct thread *, void *);
 int	darwin_pthread_canceled(struct thread *, void *);
 
@@ -579,6 +588,9 @@ extern uint64_t	(*mach_thread_dispatch_qaddr_hook)(struct proc *p,
 extern pid_t	(*mach_darwin_pid_hook)(struct proc *p);
 /* proc_info.c: whether p runs in the Apple root, for task_server.c */
 extern bool	(*mach_darwin_apple_hook)(struct proc *p);
+/* kern/task.c: task_info(TASK_DYLD_INFO) (darwin_pthread.c) */
+extern void	(*mach_dyld_info_hook)(struct proc *p, uint64_t *addr,
+		    uint64_t *size);
 int	sys_semaphore_signal_trap(struct thread *, void *);
 int	sys_semaphore_signal_all_trap(struct thread *, void *);
 int	sys_semaphore_signal_thread_trap(struct thread *, void *);
@@ -608,8 +620,9 @@ int	darwin_ptrace(struct thread *, void *);
 int	darwin_waitid(struct thread *, void *);
 /* darwin_spawn.c */
 int	darwin_posix_spawn(struct thread *, void *);
-/* darwin_file.c: Darwin open flags, as darwin_open translates them */
-int	darwin_spawn_oflags(int);
+/* darwin_file.c: an open with Darwin's flags (O_SYMLINK as xnu's) */
+int	darwin_kern_openat(struct thread *td, int fd, const char *path,
+	    enum uio_seg seg, int dflags, int mode);
 /* mach_traps.c (mach.ko): posix_spawn port actions, applied to p's task */
 int	mach_spawn_port_actions(struct proc *p, const void *acts, int count,
 	    int proctype);

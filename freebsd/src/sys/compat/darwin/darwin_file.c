@@ -30,6 +30,7 @@
 #include <sys/rwlock.h>
 #include <sys/stat.h>
 #include <sys/syscallsubr.h>
+#include <sys/sysctl.h>
 #include <sys/sysent.h>
 #include <sys/sysproto.h>
 #include <sys/unistd.h>
@@ -42,6 +43,8 @@
 #include <vm/vm_extern.h>
 #include <vm/vm_map.h>
 #include <vm/vm_object.h>
+
+#include <fs/nullfs/null.h>
 
 #include <compat/darwin/darwin.h>
 
@@ -72,8 +75,8 @@ darwin_oflags(int f)
 		r |= O_NOCTTY;
 	if (f & D_O_DIRECTORY)
 		r |= O_DIRECTORY;
-	if (f & D_O_SYMLINK)		/* open the link itself */
-		r |= O_NOFOLLOW | O_PATH;
+	if (f & D_O_SYMLINK)		/* a link: darwin_kern_openat */
+		r |= O_NOFOLLOW;
 	if (f & D_O_DSYNC)
 		r |= O_DSYNC;
 	if (f & D_O_CLOEXEC)
@@ -86,12 +89,27 @@ darwin_oflags(int f)
 	return (r);
 }
 
-/* posix_spawn's open file actions (darwin_spawn.c) */
+/*
+ * An open with Darwin's flags.  O_SYMLINK opens a symbolic link itself,
+ * and anything else as without it (xnu): FreeBSD's O_NOFOLLOW fails on a
+ * link (EMLINK), and then the link is opened with O_PATH.  O_PATH for
+ * every O_SYMLINK open made the descriptor of a file unreadable (EBADF):
+ * ditto's copies (copyfile) open their sources so, and createhomedir's
+ * copy of the user template failed.
+ */
 int
-darwin_spawn_oflags(int f)
+darwin_kern_openat(struct thread *td, int fd, const char *path,
+    enum uio_seg seg, int dflags, int mode)
 {
+	int error, flags;
 
-	return (darwin_oflags(f));
+	flags = darwin_oflags(dflags);
+	error = kern_openat(td, fd, path, seg, flags, mode);
+	if (error == EMLINK && (dflags & D_O_SYMLINK) != 0)
+		error = kern_openat(td, fd, path, seg,
+		    (flags & ~(O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC)) |
+		    O_PATH, mode);
+	return (error);
 }
 
 /* Back to Darwin's flags, for F_GETFL. */
@@ -138,8 +156,8 @@ darwin_open(struct thread *td, void *argp)
 {
 	register_t *a = argp;
 
-	return (kern_openat(td, AT_FDCWD, (const char *)a[0], UIO_USERSPACE,
-	    darwin_oflags((int)a[1]), (int)a[2]));
+	return (darwin_kern_openat(td, AT_FDCWD, (const char *)a[0],
+	    UIO_USERSPACE, (int)a[1], (int)a[2]));
 }
 
 /* SDK sys/fcntl.h, xnu kern_guarded.c */
@@ -171,8 +189,8 @@ darwin_guarded_open_np(struct thread *td, void *argp)
 		return (error);
 	if (guard == 0)
 		return (EINVAL);
-	return (kern_openat(td, AT_FDCWD, (const char *)a[0], UIO_USERSPACE,
-	    darwin_oflags(flags), (int)a[4]));
+	return (darwin_kern_openat(td, AT_FDCWD, (const char *)a[0],
+	    UIO_USERSPACE, flags, (int)a[4]));
 }
 
 /*
@@ -356,8 +374,8 @@ darwin_openat(struct thread *td, void *argp)
 {
 	register_t *a = argp;
 
-	return (kern_openat(td, darwin_atfd((int)a[0]), (const char *)a[1],
-	    UIO_USERSPACE, darwin_oflags((int)a[2]), (int)a[3]));
+	return (darwin_kern_openat(td, darwin_atfd((int)a[0]),
+	    (const char *)a[1], UIO_USERSPACE, (int)a[2], (int)a[3]));
 }
 
 /* ---- struct stat64 ---- */
@@ -389,6 +407,147 @@ struct darwin_stat64 {
 };
 CTASSERT(sizeof(struct darwin_stat64) == 144);
 
+/*
+ * File ids, as Darwin shows them.  On APFS and HFS a volume's root
+ * directory has id 2 (and its parent 1), and Apple's code counts on it:
+ * CoreServices' bookmarks walk from a file up to the directory with id 2
+ * and keep the names passed as the path on the volume.  A ZFS dataset's
+ * root is some other object (34), and 2 is whatever was made first: in the
+ * Apple root /System, so every bookmark below it lost "/System/<dir>",
+ * resolved "stale", and pkd, imklaunchagent and fskitd had lsd register
+ * the same applications again without end.
+ *
+ * So the two ids trade places: the root directory is shown as 2, and the
+ * object that really is 2 as the root's id.  The swap is its own inverse
+ * (fsgetpath takes ids back with it).  A nullfs mount (a firmlink) shows
+ * its lower file system's ids, so it swaps with the lower root's id; the
+ * firmlink's own top directory is no volume root on a Mac either.
+ *
+ * Root ids are kept by the mount's f_fsid.val[0], which is also st_dev;
+ * a device no mount has (pipes, sockets) is kept as "no swap".  An id
+ * given out again to a file system with another root would be stale
+ * (my choice not to track unmounts: ZFS's fsids come from the dataset's
+ * guid, and tmpfs and devfs roots are 2 already).
+ */
+#define	DARWIN_ROOTID_N		64
+static struct {
+	uint32_t	dev;
+	bool		valid;
+	uint64_t	root;
+} darwin_rootids[DARWIN_ROOTID_N];
+static u_int darwin_rootid_next;
+static struct mtx darwin_rootid_mtx;
+MTX_SYSINIT(darwin_rootid, &darwin_rootid_mtx, "darwin rootid", MTX_DEF);
+
+static bool
+darwin_rootid_cached(uint32_t dev, uint64_t *rootp)
+{
+	u_int i;
+	bool found = false;
+
+	mtx_lock(&darwin_rootid_mtx);
+	for (i = 0; i < DARWIN_ROOTID_N; i++)
+		if (darwin_rootids[i].valid && darwin_rootids[i].dev == dev) {
+			*rootp = darwin_rootids[i].root;
+			found = true;
+			break;
+		}
+	mtx_unlock(&darwin_rootid_mtx);
+	return (found);
+}
+
+static void
+darwin_rootid_keep(uint32_t dev, uint64_t root)
+{
+	u_int i;
+
+	mtx_lock(&darwin_rootid_mtx);
+	i = darwin_rootid_next++ % DARWIN_ROOTID_N;
+	darwin_rootids[i].dev = dev;
+	darwin_rootids[i].root = root;
+	darwin_rootids[i].valid = true;
+	mtx_unlock(&darwin_rootid_mtx);
+}
+
+/*
+ * The id of mp's root directory (of the lower one's for nullfs).  Locks
+ * the root vnode: the caller holds no vnode lock.
+ */
+static uint64_t
+darwin_rootid(struct mount *mp)
+{
+	struct vnode *vp;
+	struct vattr va;
+	uint64_t root = 2;
+	uint32_t dev = mp->mnt_stat.f_fsid.val[0];
+
+	if (darwin_rootid_cached(dev, &root))
+		return (root);
+	if (strcmp(mp->mnt_stat.f_fstypename, "nullfs") == 0 &&
+	    mp->mnt_data != NULL)
+		mp = MOUNTTONULLMOUNT(mp)->nullm_vfs;
+	if (VFS_ROOT(mp, LK_SHARED, &vp) != 0)
+		return (2);
+	if (VOP_GETATTR(vp, &va, curthread->td_ucred) == 0)
+		root = va.va_fileid;
+	vput(vp);
+	darwin_rootid_keep(dev, root);
+	return (root);
+}
+
+static uint64_t
+darwin_fileid_swap(uint64_t root, uint64_t id)
+{
+
+	if (id == root)
+		return (2);
+	return (id == 2 ? root : id);
+}
+
+/*
+ * An id of a file on mp, as Darwin shows it (or, from Darwin, as the file
+ * system has it).  With a vnode locked, only after darwin_fileid_prime().
+ */
+uint64_t
+darwin_fileid(struct mount *mp, uint64_t id)
+{
+
+	return (darwin_fileid_swap(darwin_rootid(mp), id));
+}
+
+void
+darwin_fileid_prime(struct mount *mp)
+{
+
+	(void)darwin_rootid(mp);
+}
+
+/* The same from stat's st_dev. */
+static uint64_t
+darwin_fileid_dev(uint32_t dev, uint64_t id)
+{
+	struct mount *mp;
+	uint64_t root;
+
+	if (darwin_rootid_cached(dev, &root))
+		return (darwin_fileid_swap(root, id));
+	mtx_lock(&mountlist_mtx);
+	TAILQ_FOREACH(mp, &mountlist, mnt_list)
+		if ((uint32_t)mp->mnt_stat.f_fsid.val[0] == dev)
+			break;
+	if (mp == NULL) {
+		mtx_unlock(&mountlist_mtx);
+		darwin_rootid_keep(dev, 2);
+		return (id);
+	}
+	/* drops mountlist_mtx */
+	if (vfs_busy(mp, MBF_MNTLSTLOCK) != 0)
+		return (id);
+	root = darwin_rootid(mp);
+	vfs_unbusy(mp);
+	return (darwin_fileid_swap(root, id));
+}
+
 static int
 darwin_stat_out(const struct stat *sb, void *uaddr)
 {
@@ -398,7 +557,7 @@ darwin_stat_out(const struct stat *sb, void *uaddr)
 	ds.st_dev = (int32_t)sb->st_dev;
 	ds.st_mode = sb->st_mode;
 	ds.st_nlink = MIN(sb->st_nlink, UINT16_MAX);
-	ds.st_ino = sb->st_ino;
+	ds.st_ino = darwin_fileid_dev((uint32_t)sb->st_dev, sb->st_ino);
 	ds.st_uid = sb->st_uid;
 	ds.st_gid = sb->st_gid;
 	ds.st_rdev = (int32_t)sb->st_rdev;
@@ -1412,12 +1571,49 @@ darwin_shm_unlink(struct thread *td, void *argp)
 	return (error);
 }
 
-/* csrctl(op, buffer, size): no System Integrity Protection to consult. */
-int
-darwin_csrctl(struct thread *td __unused, void *args __unused)
-{
+/*
+ * csrctl(op, buffer, size) (483): System Integrity Protection's
+ * configuration, as xnu's kern_csr.c: CHECK (0) answers 0 when every bit
+ * of the mask is allowed, else EPERM; GET_ACTIVE_CONFIG (1) gives the
+ * bits.  darwin.ko enforces no SIP; the bits it reports are
+ * compat.darwin.csr_config, by default CSR_ALLOW_UNRESTRICTED_FS (0x2),
+ * which is true here: nothing protects the system volume.  Apple's launchd
+ * reads that bit (csr_check(2) at start) and honours `launchctl disable`
+ * for Apple's own jobs only when it is allowed; the rc script's minimal
+ * session needs that.  Answering EPERM to everything had launchd start
+ * all of them.
+ */
+#define	D_CSR_SYSCALL_CHECK		0
+#define	D_CSR_SYSCALL_GET_ACTIVE_CONFIG	1
+#define	D_CSR_ALLOW_UNRESTRICTED_FS	0x0002
 
-	return (EPERM);
+SYSCTL_DECL(_compat_darwin);
+static u_int darwin_csr_config = D_CSR_ALLOW_UNRESTRICTED_FS;
+SYSCTL_UINT(_compat_darwin, OID_AUTO, csr_config, CTLFLAG_RW,
+    &darwin_csr_config, 0,
+    "System Integrity Protection bits csrctl reports as allowed");
+
+int
+darwin_csrctl(struct thread *td __unused, void *argp)
+{
+	register_t *a = argp;
+	uint32_t op = (uint32_t)a[0], mask, config = darwin_csr_config;
+	int error;
+
+	if (op > D_CSR_SYSCALL_GET_ACTIVE_CONFIG)
+		return (ENOSYS);
+	if (a[1] == 0 || (size_t)a[2] != sizeof(mask))
+		return (EINVAL);
+	switch (op) {
+	case D_CSR_SYSCALL_CHECK:
+		if ((error = copyin((void *)a[1], &mask, sizeof(mask))) != 0)
+			return (error);
+		return ((config & mask) == mask ? 0 : EPERM);
+	case D_CSR_SYSCALL_GET_ACTIVE_CONFIG:
+		return (copyout(&config, (void *)a[1], sizeof(config)));
+	default:
+		return (ENOSYS);
+	}
 }
 
 /* SDK sys/attr.h, sys/ioccom.h (the same as FreeBSD's IOCPARM_*) */
@@ -1543,7 +1739,7 @@ darwin_fsgetpath(struct thread *td, void *argp)
 	/* drops mountlist_mtx */
 	if (vfs_busy(mp, MBF_MNTLSTLOCK) != 0)
 		return (ENOTSUP);
-	error = VFS_VGET(mp, (ino_t)objid, LK_SHARED, &vp);
+	error = VFS_VGET(mp, (ino_t)darwin_fileid(mp, objid), LK_SHARED, &vp);
 	vfs_unbusy(mp);
 	if (error != 0)
 		return (error == EINVAL ? ENOENT : error);
@@ -2338,7 +2534,9 @@ darwin_getdirentries64(struct thread *td, void *argp)
 	off_t base;
 	uint32_t flags;
 	uint16_t v16;
-	uint64_t v64;
+	uint64_t v64, root = 2;
+	struct file *fp;
+	struct mount *mp;
 	int error;
 
 	bufsize = (size_t)a[2];
@@ -2351,6 +2549,15 @@ darwin_getdirentries64(struct thread *td, void *argp)
 	    UIO_SYSSPACE);
 	if (error != 0)
 		goto out;
+	/* the ids are shown as stat shows them (darwin_fileid) */
+	if (getvnode(td, (int)a[0], &cap_no_rights, &fp) == 0) {
+		if ((mp = fp->f_vnode->v_mount) != NULL &&
+		    vfs_busy(mp, 0) == 0) {
+			root = darwin_fileid(mp, 2);
+			vfs_unbusy(mp);
+		}
+		fdrop(fp, td);
+	}
 	end = kbuf + (bufsize - resid);
 	for (p = kbuf, o = obuf; p < end; p += dp->d_reclen) {
 		dp = (struct dirent *)p;
@@ -2361,7 +2568,7 @@ darwin_getdirentries64(struct thread *td, void *argp)
 			error = EIO;		/* as xnu's "Bad dirent" */
 			goto out;
 		}
-		v64 = dp->d_fileno;
+		v64 = darwin_fileid_swap(root, dp->d_fileno);
 		memcpy(o, &v64, 8);			/* d_ino */
 		/* d_seekoff at 8 stays 0 */
 		v16 = len;

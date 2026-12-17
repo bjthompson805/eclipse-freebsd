@@ -431,6 +431,14 @@ struct proc;
 extern task_t		mach_proc_task(
 				struct proc	*p);
 
+/*
+ * darwin.ko's: the slid address and size of p's dyld_all_image_infos
+ * (task_info TASK_DYLD_INFO); both 0 without dyld. Called with p held,
+ * unlocked.
+ */
+extern void		(*mach_dyld_info_hook)(struct proc *p,
+				uint64_t *addr, uint64_t *size);
+
 /* Tear down a task's per-process state at exit (nextbsd-kernel#266). */
 extern void		mach_task_exit(
 				task_t	task);

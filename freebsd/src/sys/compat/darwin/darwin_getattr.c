@@ -597,7 +597,8 @@ gi_unlocked(struct ginfo *gi, struct vnode *vp, struct thread *td)
 				gi->name = gi->namebuf;
 			vn_lock(dvp, LK_SHARED | LK_RETRY);
 			if (VOP_GETATTR(dvp, &dva, td->td_ucred) == 0) {
-				gi->parentid = dva.va_fileid;
+				gi->parentid = darwin_fileid(vp->v_mount,
+				    dva.va_fileid);
 				gi->parent_ok = true;
 			}
 			vput(dvp);
@@ -633,7 +634,7 @@ gi_pack(struct gab *ab, struct ginfo *gi, bool use_fork)
 	const uint32_t *r = gi->req;
 	struct vattr *va = &gi->va;
 	struct d_gtimespec ts, zt = { 0, 0 };
-	uint64_t fid = va->va_fileid, zero = 0;
+	uint64_t fid = darwin_fileid(gi->mp, va->va_fileid), zero = 0;
 	uint32_t mode, isdir = gi->vtype == VDIR;
 	int32_t fsid[2] = { gi->fsid[0], gi->fsid[1] };
 	uint8_t nullguid[16] = { 0 };
@@ -1140,6 +1141,8 @@ gi_build(struct thread *td, struct vnode *vp, struct ginfo *gi,
 	}
 	gi->fsid[0] = gi->mp->mnt_stat.f_fsid.val[0];
 	gi->fsid[1] = gi->mp->mnt_stat.f_fsid.val[1];
+	/* no vnode is locked yet: the ids below are swapped under locks */
+	darwin_fileid_prime(gi->mp);
 	gi->tag = gi_tag(gi->mp->mnt_stat.f_fstypename);
 
 	if (gi->volume) {
@@ -1488,6 +1491,8 @@ darwin_getattrlistbulk(struct thread *td, void *argp)
 	VOP_UNLOCK(dvp);
 	if (error != 0)
 		goto out;
+	if (dvp->v_mount != NULL)
+		dva.va_fileid = darwin_fileid(dvp->v_mount, dva.va_fileid);
 
 	dbuf = malloc(D_GB_READ_SIZE, M_DARWIN_GA, M_WAITOK);
 	while (bufsize - used > D_GB_MIN_BUF) {

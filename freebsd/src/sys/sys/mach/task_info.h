@@ -247,6 +247,10 @@ typedef struct task_dyld_info	task_dyld_info_data_t;
 typedef struct task_dyld_info	*task_dyld_info_t;
 #define TASK_DYLD_INFO_COUNT	\
     		(sizeof(task_dyld_info_data_t) / sizeof(natural_t))
+/* xnu: the count before all_image_info_format was added */
+#define TASK_LEGACY_DYLD_INFO_COUNT	\
+		(__offsetof(struct task_dyld_info, all_image_info_format) / \
+		sizeof(natural_t))
 #define TASK_DYLD_ALL_IMAGE_INFO_32	0	/* format value */
 #define TASK_DYLD_ALL_IMAGE_INFO_64	1	/* format value */
 

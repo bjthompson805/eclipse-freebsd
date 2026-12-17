@@ -335,6 +335,53 @@ darwin_sigreturn(struct thread *td, void *argp)
 #define	D_FPE_FLTINV			5
 
 /*
+ * A fault no Mach handler took and no signal handler catches kills the
+ * process; with no crash reporter here, log where (syslog only): pc, lr,
+ * the faulting address and the return addresses of up to 8 frames from
+ * the frame-pointer chain, pointer authentication bits stripped.  The
+ * addresses are the process's own (slid; the shared region's slide is in
+ * the "shared region at" message).
+ */
+#define	D_TRAP_FRAMES	8
+#define	D_PAC_STRIP(a)	((a) & 0x0000007fffffffffUL)
+
+static void
+darwin_trap_log(struct thread *td, int sig, uint64_t addr)
+{
+	struct proc *p = td->td_proc;
+	struct sigacts *ps = p->p_sigacts;
+	struct trapframe *tf = td->td_frame;
+	uint64_t fp, ret[D_TRAP_FRAMES];
+	long w;
+	int caught, i, n;
+
+	PROC_LOCK(p);
+	mtx_lock(&ps->ps_mtx);
+	caught = SIGISMEMBER(ps->ps_sigcatch, sig) ||
+	    SIGISMEMBER(ps->ps_sigignore, sig);
+	mtx_unlock(&ps->ps_mtx);
+	PROC_UNLOCK(p);
+	if (caught)
+		return;
+	n = 0;
+	fp = tf->tf_x[29];
+	while (n < D_TRAP_FRAMES && fp != 0 && (fp & 7) == 0) {
+		if (fueword64((void *)(fp + 8), &w) != 0)
+			break;
+		ret[n++] = D_PAC_STRIP((uint64_t)w);
+		if (fueword64((void *)fp, &w) != 0 || (uint64_t)w <= fp)
+			break;
+		fp = (uint64_t)w;
+	}
+	darwin_log("darwin: pid %d (%s): fatal signal %d at pc %#lx lr %#lx "
+	    "addr %#lx\n", p->p_pid, p->p_comm, sig, (u_long)tf->tf_elr,
+	    (u_long)D_PAC_STRIP(tf->tf_lr), (u_long)addr);
+	for (i = 0; i < n; i++)
+		darwin_log("darwin: pid %d frame %d %#lx\n", p->p_pid, i,
+		    (u_long)ret[i]);
+}
+
+/*
  * sv_trapsignal: a fault becomes the Mach exception xnu's arm64 sleh.c
  * raises for it, offered to the thread's, task's and host's handlers
  * (mach_exception_triage, mach.ko). If one takes it, no signal: the thread
@@ -452,5 +499,6 @@ darwin_trapsignal(struct thread *td, ksiginfo_t *ksi)
 	}
 	ksi->ksi_signo = sig;
 	ksi->ksi_code = sicode;		/* darwin_si_code() passes these on */
+	darwin_trap_log(td, sig, addr);
 	return (0);
 }

@@ -876,12 +876,15 @@ task_set_info(
  *	(xnu-2422), from the task's NextBSD process (nextbsd-kernel#303):
  *	TASK_BASIC_INFO_32, TASK_BASIC2_INFO_32, TASK_BASIC_INFO_64
  *	(TASK_BASIC_INFO on LP64), MACH_TASK_BASIC_INFO,
- *	TASK_THREAD_TIMES_INFO and TASK_AUDIT_TOKEN.
+ *	TASK_THREAD_TIMES_INFO and TASK_AUDIT_TOKEN, and TASK_DYLD_INFO
+ *	from darwin.ko (mach_dyld_info_hook).
  *	mach_task_get_usage() (mach_task.c) reads the process and refuses a
  *	task whose process is exiting, in exec or gone. The obsolete
  *	TASK_SCHED_* and TASK_SECURITY_TOKEN flavours are unchanged; every
  *	other flavour is KERN_INVALID_ARGUMENT.
  */
+void (*mach_dyld_info_hook)(struct proc *p, uint64_t *addr, uint64_t *size);
+
 kern_return_t
 task_info(
 	task_t			task,
@@ -1075,7 +1078,48 @@ task_info(
 		*task_info_count = TASK_SECURITY_TOKEN_COUNT;
                 break;
             }
-            
+
+	    case TASK_DYLD_INFO:
+	    {
+		/*
+		 * Where dyld keeps its dyld_all_image_infos: the slid
+		 * __all_image_info section of the dynamic linker, which
+		 * darwin.ko notes at exec (xnu note_all_image_info_section).
+		 * JavaScriptCore, crash reporters and dyld's process-info
+		 * calls read it; a process without dyld gets 0. The legacy
+		 * count (no format field) is accepted, as xnu does.
+		 */
+		task_dyld_info_t dyld_info;
+		struct proc *p;
+		uint64_t addr = 0, size = 0;
+
+		if (*task_info_count < TASK_LEGACY_DYLD_INFO_COUNT)
+			return (KERN_INVALID_ARGUMENT);
+		if ((p = task->itk_p) == NULL)
+			return (KERN_INVALID_ARGUMENT);
+		PROC_LOCK(p);
+		if (mach_proc_task(p) != task || (p->p_flag & P_WEXIT) != 0) {
+			PROC_UNLOCK(p);
+			return (KERN_INVALID_ARGUMENT);
+		}
+		_PHOLD(p);
+		PROC_UNLOCK(p);
+		if (mach_dyld_info_hook != NULL)
+			mach_dyld_info_hook(p, &addr, &size);
+		PRELE(p);
+
+		dyld_info = (task_dyld_info_t)task_info_out;
+		dyld_info->all_image_info_addr = addr;
+		dyld_info->all_image_info_size = size;
+		if (*task_info_count >= TASK_DYLD_INFO_COUNT) {
+			dyld_info->all_image_info_format =
+			    TASK_DYLD_ALL_IMAGE_INFO_64;
+			*task_info_count = TASK_DYLD_INFO_COUNT;
+		} else
+			*task_info_count = TASK_LEGACY_DYLD_INFO_COUNT;
+		break;
+	    }
+
 	    default:
 		return (KERN_INVALID_ARGUMENT);
 	}
