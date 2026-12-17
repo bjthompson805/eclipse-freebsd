@@ -12,6 +12,7 @@
  *	      IORootParent
  *	    IOResources		IOResources
  *	      IONetworkStack	IONetworkStack
+ *	      AppleDiagnosticDataAccessReadOnly (no syscfg data)
  *	      IOHIDSystem	IOHIDSystem (darwin_hid.c)
  *	      IOTimeSyncRootService (darwin_timesync.c)
  *	        IOTimeSyncDaemonService
@@ -571,7 +572,8 @@ darwin_iokit_trap(struct thread *td, void *argp)
 void
 darwin_iokit_init(void)
 {
-	struct iokit_object *root, *pe, *res, *stack, *patriarch, *conn, *pm;
+	struct iokit_object *root, *pe, *res, *stack, *adda, *patriarch, *conn;
+	struct iokit_object *pm;
 	char uuid[HOSTUUIDLEN];
 	int i;
 
@@ -607,6 +609,19 @@ darwin_iokit_init(void)
 	iokit_entry_set_property(stack, "IOUserClientClass",
 	    iokit_value_string("IONetworkStackUserClient"));
 	iokit_entry_attach(stack, res, IOKIT_PLANE_SERVICE);
+
+	/*
+	 * MobileGestalt's copySyscfgDictionary reads the syscfg blob from
+	 * this service's AppleDiagnosticData; with no such service, and
+	 * kern.hv_vmm_present 0, it waits 5 s for one to match.  Every
+	 * process that asks (loginwindow, SecurityAgent: 10 s of the login)
+	 * waited.  The service is here, without the data: MobileGestalt
+	 * logs that it can't read it and goes on at once.
+	 */
+	adda = iokit_entry_create(
+	    ENTRY_CLASSES("AppleDiagnosticDataAccessReadOnly"),
+	    "AppleDiagnosticDataAccessReadOnly");
+	iokit_entry_attach(adda, res, IOKIT_PLANE_SERVICE);
 	darwin_hid_init(res);
 	darwin_hidevent_init(res);
 	darwin_timesync_init(res);
