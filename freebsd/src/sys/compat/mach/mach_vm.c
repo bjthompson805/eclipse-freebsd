@@ -33,6 +33,8 @@ __FBSDID("$FreeBSD$");
 #include <sys/types.h>
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/hash.h>
+#include <sys/limits.h>
 #include <sys/mount.h>
 #include <sys/proc.h>
 #include <sys/mman.h>
@@ -851,6 +853,242 @@ mach_vm_read_overwrite(
 	return (KERN_NOT_SUPPORTED);
 }
 
+/*
+ * Region queries (xnu's vm_map_region and vm_map_region_recurse_64): the
+ * map entry that holds *ADDRESS, or the first one after it, described in
+ * the caller's flavor; its start and size go back in *ADDRESS and *SIZE.
+ * KERN_INVALID_ADDRESS when no entry is at or above the address: a walk of
+ * the whole map ends on it. vm_region, vm_region_64 and the two
+ * vm_region_recurse of vm_map.defs come here too (mach_types.h).
+ *
+ * CoreAnimation asks for each piece of memory it sends to the window
+ * server by reference (a layer's contents, glyph bitmaps), to learn
+ * whether its owner can still write to it, and sends nothing when the
+ * query fails ("failed to query region"): Setup Assistant's country list
+ * had its rows, 257 of them, and showed none.
+ *
+ * What a FreeBSD map has no like of is left zero: the user tag, the
+ * reusable and swapped-out page counts. The resident count is the
+ * object's, at most the entry's size, not a count over the entry's range.
+ * There are no submaps (the shared region is mapped entry by entry), so
+ * the nesting depth that goes back is always 0.
+ *
+ * The layouts are spelled out here with fixed-width fields: FreeBSD's
+ * vm_prot_t is a u_char, Mach's an int (see mach_vm_remap).
+ */
+#define	MACH_REGION_BASIC_INFO_64	9
+#define	MACH_REGION_BASIC_INFO		10
+#define	MACH_REGION_EXTENDED_INFO_OLD	11
+#define	MACH_REGION_TOP_INFO		12
+#define	MACH_REGION_EXTENDED_INFO	13
+
+#define	MACH_SM_COW		1
+#define	MACH_SM_PRIVATE		2
+#define	MACH_SM_EMPTY		3
+#define	MACH_SM_SHARED		4
+#define	MACH_SM_TRUESHARED	5
+
+#pragma pack(push, 4)
+struct mach_region_basic_info_64 {
+	int32_t		protection;
+	int32_t		max_protection;
+	uint32_t	inheritance;
+	uint32_t	shared;
+	uint32_t	reserved;
+	uint64_t	offset;
+	int32_t		behavior;
+	uint16_t	user_wired_count;
+};
+
+struct mach_region_basic_info {
+	int32_t		protection;
+	int32_t		max_protection;
+	uint32_t	inheritance;
+	uint32_t	shared;
+	uint32_t	reserved;
+	uint32_t	offset;
+	int32_t		behavior;
+	uint16_t	user_wired_count;
+};
+
+struct mach_region_extended_info {
+	int32_t		protection;
+	uint32_t	user_tag;
+	uint32_t	pages_resident;
+	uint32_t	pages_shared_now_private;
+	uint32_t	pages_swapped_out;
+	uint32_t	pages_dirtied;
+	uint32_t	ref_count;
+	uint16_t	shadow_depth;
+	uint8_t		external_pager;
+	uint8_t		share_mode;
+	uint32_t	pages_reusable;		/* not in the old flavor */
+};
+
+struct mach_region_top_info {
+	uint32_t	obj_id;
+	uint32_t	ref_count;
+	uint32_t	private_pages_resident;
+	uint32_t	shared_pages_resident;
+	uint8_t		share_mode;
+};
+
+struct mach_region_submap_info_64 {
+	int32_t		protection;
+	int32_t		max_protection;
+	uint32_t	inheritance;
+	uint64_t	offset;
+	uint32_t	user_tag;
+	uint32_t	pages_resident;
+	uint32_t	pages_shared_now_private;
+	uint32_t	pages_swapped_out;
+	uint32_t	pages_dirtied;
+	uint32_t	ref_count;
+	uint16_t	shadow_depth;
+	uint8_t		external_pager;
+	uint8_t		share_mode;
+	uint32_t	is_submap;
+	int32_t		behavior;
+	uint32_t	object_id;
+	uint16_t	user_wired_count;
+	uint16_t	flags;
+	uint32_t	pages_reusable;		/* version 1 */
+	uint64_t	object_id_full;		/* version 2 */
+};
+
+struct mach_region_submap_short_info_64 {
+	int32_t		protection;
+	int32_t		max_protection;
+	uint32_t	inheritance;
+	uint64_t	offset;
+	uint32_t	user_tag;
+	uint32_t	ref_count;
+	uint16_t	shadow_depth;
+	uint8_t		external_pager;
+	uint8_t		share_mode;
+	uint32_t	is_submap;
+	int32_t		behavior;
+	uint32_t	object_id;
+	uint16_t	user_wired_count;
+	uint16_t	flags;
+};
+#pragma pack(pop)
+
+#define	MACH_REGION_COUNT(type)						\
+	((mach_msg_type_number_t)(sizeof(type) / sizeof(natural_t)))
+
+CTASSERT(MACH_REGION_COUNT(struct mach_region_basic_info_64) == 9);
+CTASSERT(MACH_REGION_COUNT(struct mach_region_basic_info) == 8);
+CTASSERT(MACH_REGION_COUNT(struct mach_region_extended_info) == 9);
+CTASSERT(MACH_REGION_COUNT(struct mach_region_top_info) == 5);
+CTASSERT(MACH_REGION_COUNT(struct mach_region_submap_info_64) == 19);
+CTASSERT(MACH_REGION_COUNT(struct mach_region_submap_short_info_64) == 12);
+
+/* What the flavors are made of. */
+struct mach_region {
+	vm_offset_t	start, end;
+	vm_ooffset_t	offset;
+	int		prot, maxprot, behavior;
+	u_int		inherit, wired;
+	u_int		resident, refs, shadow_depth, object_id;
+	bool		shared, external;
+	u_char		share_mode;
+};
+
+/*
+ * A name for an object that tells two of them apart and says nothing of
+ * where the kernel keeps them.
+ */
+static uint32_t
+mach_region_object_id(vm_object_t obj)
+{
+	static u_int seed;
+	uintptr_t p = (uintptr_t)obj;
+	uint32_t k[2] = { (uint32_t)p, (uint32_t)((uint64_t)p >> 32) };
+
+	if (seed == 0)
+		atomic_cmpset_int(&seed, 0, arc4random() | 1);
+	return (jenkins_hash32(k, nitems(k), seed));
+}
+
+static kern_return_t
+mach_region_lookup(vm_map_t map, vm_offset_t addr, struct mach_region *r)
+{
+	vm_map_entry_t entry;
+	vm_object_t obj, lobj, tobj;
+
+	memset(r, 0, sizeof(*r));
+	vm_map_lock_read(map);
+	if (!vm_map_lookup_entry(map, addr, &entry)) {
+		/* in a hole: the entry before it came back */
+		entry = vm_map_entry_succ(entry);
+		if (entry == &map->header) {
+			vm_map_unlock_read(map);
+			return (KERN_INVALID_ADDRESS);
+		}
+	}
+	r->start = entry->start;
+	r->end = entry->end;
+	r->offset = entry->offset;
+	r->prot = entry->protection & VM_PROT_ALL;
+	r->maxprot = entry->max_protection & VM_PROT_ALL;
+	r->inherit = entry->inheritance;
+	r->wired = MIN(entry->wired_count, USHRT_MAX);
+	switch (entry->eflags & MAP_ENTRY_BEHAV_MASK) {
+	case MAP_ENTRY_BEHAV_SEQUENTIAL:
+		r->behavior = VM_BEHAVIOR_SEQUENTIAL;
+		break;
+	case MAP_ENTRY_BEHAV_RANDOM:
+		r->behavior = VM_BEHAVIOR_RANDOM;
+		break;
+	default:
+		r->behavior = VM_BEHAVIOR_DEFAULT;
+	}
+	r->share_mode = MACH_SM_EMPTY;
+	obj = (entry->eflags & MAP_ENTRY_IS_SUB_MAP) != 0 ? NULL :
+	    entry->object.vm_object;
+	if (obj != NULL) {
+		VM_OBJECT_RLOCK(obj);
+		r->refs = obj->ref_count;
+		r->resident = MIN(obj->resident_page_count,
+		    atop(entry->end - entry->start));
+		r->external = (obj->flags & OBJ_ANON) == 0;
+		r->object_id = mach_region_object_id(obj);
+		for (lobj = tobj = obj; tobj != NULL;
+		    tobj = tobj->backing_object) {
+			if (tobj != obj) {
+				VM_OBJECT_RLOCK(tobj);
+				r->shadow_depth++;
+			}
+			if (lobj != obj)
+				VM_OBJECT_RUNLOCK(lobj);
+			lobj = tobj;
+		}
+		if (lobj != obj)
+			VM_OBJECT_RUNLOCK(lobj);
+		VM_OBJECT_RUNLOCK(obj);
+		/*
+		 * The object's reference count doesn't tell: neighboring
+		 * anonymous entries of one map share an object here. Memory
+		 * is shared when the entry is inherited shared, or maps an
+		 * object that isn't anonymous (a file, a named memory
+		 * entry) without copy-on-write.
+		 */
+		if ((entry->eflags & MAP_ENTRY_NEEDS_COPY) != 0 ||
+		    ((entry->eflags & MAP_ENTRY_COW) != 0 &&
+		    r->shadow_depth != 0))
+			r->share_mode = MACH_SM_COW;
+		else if (entry->inheritance == VM_INHERIT_SHARE ||
+		    (r->external && (entry->eflags & MAP_ENTRY_COW) == 0))
+			r->share_mode = MACH_SM_TRUESHARED;
+		else
+			r->share_mode = MACH_SM_PRIVATE;
+		r->shared = r->share_mode == MACH_SM_TRUESHARED;
+	}
+	vm_map_unlock_read(map);
+	return (KERN_SUCCESS);
+}
+
 int
 mach_vm_region(
 	vm_map_t target_task,
@@ -862,12 +1100,102 @@ mach_vm_region(
 	mach_port_t *object_name
 	)
 {
-	/*
-	 * MACH_VM_REGION_BASIC_INFO is the only
-	 * supported flavor in Darwin.
-	 */
+	struct mach_region r;
+	mach_msg_type_number_t count;
+	kern_return_t kr;
 
-	return (KERN_NOT_SUPPORTED);
+	if (target_task == NULL)
+		return (KERN_INVALID_ARGUMENT);
+	switch (flavor) {
+	case MACH_REGION_BASIC_INFO_64:
+		count = MACH_REGION_COUNT(struct mach_region_basic_info_64);
+		break;
+	case MACH_REGION_BASIC_INFO:
+		count = MACH_REGION_COUNT(struct mach_region_basic_info);
+		break;
+	case MACH_REGION_EXTENDED_INFO:
+		count = MACH_REGION_COUNT(struct mach_region_extended_info);
+		break;
+	case MACH_REGION_EXTENDED_INFO_OLD:
+		count = MACH_REGION_COUNT(struct mach_region_extended_info) -
+		    1;
+		break;
+	case MACH_REGION_TOP_INFO:
+		count = MACH_REGION_COUNT(struct mach_region_top_info);
+		break;
+	default:
+		return (KERN_INVALID_ARGUMENT);
+	}
+	if (*infoCnt < count)
+		return (KERN_INVALID_ARGUMENT);
+	kr = mach_region_lookup(target_task, *address, &r);
+	if (kr != KERN_SUCCESS)
+		return (kr);
+
+	switch (flavor) {
+	case MACH_REGION_BASIC_INFO_64: {
+		struct mach_region_basic_info_64 b = {
+			.protection = r.prot,
+			.max_protection = r.maxprot,
+			.inheritance = r.inherit,
+			.shared = r.shared,
+			.offset = r.offset,
+			.behavior = r.behavior,
+			.user_wired_count = r.wired,
+		};
+
+		memcpy(info, &b, sizeof(b));
+		break;
+	}
+	case MACH_REGION_BASIC_INFO: {
+		struct mach_region_basic_info b = {
+			.protection = r.prot,
+			.max_protection = r.maxprot,
+			.inheritance = r.inherit,
+			.shared = r.shared,
+			.offset = (uint32_t)r.offset,
+			.behavior = r.behavior,
+			.user_wired_count = r.wired,
+		};
+
+		memcpy(info, &b, sizeof(b));
+		break;
+	}
+	case MACH_REGION_EXTENDED_INFO:
+	case MACH_REGION_EXTENDED_INFO_OLD: {
+		struct mach_region_extended_info e = {
+			.protection = r.prot,
+			.pages_resident = r.resident,
+			.ref_count = r.refs,
+			.shadow_depth = r.shadow_depth,
+			.external_pager = r.external,
+			.share_mode = r.share_mode,
+		};
+
+		memcpy(info, &e, count * sizeof(natural_t));
+		break;
+	}
+	case MACH_REGION_TOP_INFO: {
+		struct mach_region_top_info t = {
+			.obj_id = r.object_id,
+			.ref_count = r.refs,
+			.share_mode = r.share_mode,
+		};
+
+		if (r.share_mode == MACH_SM_PRIVATE ||
+		    r.share_mode == MACH_SM_COW)
+			t.private_pages_resident = r.resident;
+		else
+			t.shared_pages_resident = r.resident;
+		memcpy(info, &t, sizeof(t));
+		break;
+	}
+	}
+	*infoCnt = count;
+	*address = r.start;
+	*size = r.end - r.start;
+	*object_name = MACH_PORT_NULL;	/* as xnu: no name for the object */
+	return (KERN_SUCCESS);
 }
 
 int
@@ -904,7 +1232,69 @@ mach_vm_region_recurse(
 	mach_msg_type_number_t *infoCnt
 	)
 {
-	return (KERN_NOT_SUPPORTED);
+	struct mach_region r;
+	struct mach_region_submap_info_64 s;
+	mach_msg_type_number_t count, v0;
+	kern_return_t kr;
+
+	if (target_task == NULL)
+		return (KERN_INVALID_ARGUMENT);
+	/*
+	 * The count names the form: the short one, or the full one in its
+	 * first version (without the last two fields), second or third.
+	 */
+	v0 = MACH_REGION_COUNT(struct mach_region_submap_info_64) - 3;
+	count = *infoCnt;
+	if (count < MACH_REGION_COUNT(struct mach_region_submap_short_info_64))
+		return (KERN_INVALID_ARGUMENT);
+	kr = mach_region_lookup(target_task, *address, &r);
+	if (kr != KERN_SUCCESS)
+		return (kr);
+
+	if (count < v0) {
+		struct mach_region_submap_short_info_64 sh = {
+			.protection = r.prot,
+			.max_protection = r.maxprot,
+			.inheritance = r.inherit,
+			.offset = r.offset,
+			.ref_count = r.refs,
+			.shadow_depth = r.shadow_depth,
+			.external_pager = r.external,
+			.share_mode = r.share_mode,
+			.behavior = r.behavior,
+			.object_id = r.object_id,
+			.user_wired_count = r.wired,
+		};
+
+		count = MACH_REGION_COUNT(sh);
+		memcpy(info, &sh, sizeof(sh));
+	} else {
+		s = (struct mach_region_submap_info_64){
+			.protection = r.prot,
+			.max_protection = r.maxprot,
+			.inheritance = r.inherit,
+			.offset = r.offset,
+			.pages_resident = r.resident,
+			.ref_count = r.refs,
+			.shadow_depth = r.shadow_depth,
+			.external_pager = r.external,
+			.share_mode = r.share_mode,
+			.behavior = r.behavior,
+			.object_id = r.object_id,
+			.user_wired_count = r.wired,
+			.object_id_full = r.object_id,
+		};
+		if (count >= MACH_REGION_COUNT(s))
+			count = MACH_REGION_COUNT(s);
+		else if (count > v0)
+			count = v0 + 1;
+		memcpy(info, &s, count * sizeof(natural_t));
+	}
+	*infoCnt = count;
+	*nesting_depth = 0;
+	*address = r.start;
+	*size = r.end - r.start;
+	return (KERN_SUCCESS);
 }
 
 int
