@@ -965,7 +965,7 @@ apple_untrim()
 # run in the jail.
 apple_user()
 {
-	local u=$darwin_apple_user p=$darwin_apple_password t=0 changed=""
+	local u=$darwin_apple_user p=$darwin_apple_password t=0 changed="" s
 	local f h id r keep
 
 	aj() { timeout 60 jexec apple "$@"; }
@@ -1062,6 +1062,19 @@ apple_user()
 		aj /usr/sbin/chown "$u:staff" "$f.plist"
 		changed="$changed MiniBuddyLaunch"
 	fi
+	# The menu bar is clear glass over the wallpaper, and nothing draws a
+	# wallpaper here (no Dock, no WallpaperAgent): it showed as text on
+	# black.  It gets its own background (System Settings > Menu Bar), and
+	# Reduce Transparency makes it and the menus opaque, with no blur.
+	for s in .GlobalPreferences:SLSMenuBarUseBlurredAppearance \
+	    com.apple.universalaccess:reduceTransparency; do
+		f=/Users/$u/Library/Preferences/${s%%:*}
+		[ "$(aj /usr/bin/defaults read "$f" "${s#*:}" 2> /dev/null)" = 1 ] &&
+		    continue
+		aj /usr/bin/defaults write "$f" "${s#*:}" -bool true
+		aj /usr/sbin/chown "$u:staff" "$f.plist"
+		changed="$changed ${s#*:}"
+	done
 	# the agents (apple_start wrote them already; this catches a change
 	# made while the jail runs)
 	changed="$changed$(apple_agents)"
