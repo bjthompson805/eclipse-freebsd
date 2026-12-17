@@ -13,14 +13,17 @@
  * linux-dmabuf buffer once; a swap attaches the surface's buffer.  So the
  * compositor samples the guest's own pixels: no frame is copied.
  *
- * The window is an xdg-shell toplevel; wp_viewporter scales the display
- * to whatever size the compositor gives it.  Events are dispatched on a
+ * The window is an xdg-shell toplevel.  Its own surface is black, scaled
+ * to whatever size the compositor gives the window; the display is a
+ * subsurface over it, scaled with wp_viewporter to the largest rect of the
+ * display's shape that fits, centered (a tiled window has any shape, and
+ * the display stretched to it is distorted).  Events are dispatched on a
  * thread of their own (pings, configures, input); requests may come from
  * any thread (pvd_show from a Metal completion handler), under pvd_mtx.
  *
  * Input: the seat's pointer and keyboard in the window go to pvd_open's
- * input function: the pointer as a fraction of the window (the display
- * scaled to it), so the guest's pointer is where the host's is; keys as
+ * input function: the pointer as a fraction of the display's rect in the
+ * window, so the guest's pointer is where the host's is; keys as
  * HID usages (evdev codes, which Wayland sends, mapped as Linux's
  * hid-input maps them back).  Keys still down when the window loses the
  * keyboard are let go, so none sticks in the guest.
@@ -79,6 +82,23 @@ static struct wp_viewport *viewport;
 static bool configured, broken;
 static int32_t win_w, win_h;		/* the compositor's size; 0: ours */
 static uint32_t disp_w, disp_h;
+
+/*
+ * The display's surface: a subsurface over the window's black one, or
+ * (no subcompositor or viewporter) the window's surface itself, stretched
+ */
+static struct wl_surface *screen;
+static struct wl_subsurface *screen_sub;
+static struct wp_viewport *screen_vp;
+static int32_t fit[4];			/* its x, y, w, h in the window */
+static struct wl_buffer *black;		/* the window's surface's buffer */
+static uint32_t black_handle;
+#define	BLACK_SIZE	64		/* pixels a side: one 16K GPU page */
+
+static int	mem_import(const char *, uint32_t, void *, uint64_t,
+		    uint32_t *, int *);
+static struct wl_buffer *dmabuf_buffer(int, uint64_t, uint32_t, uint32_t,
+		    uint32_t, bool);
 static int drm_fd = -1;
 static struct pvd_buffer buffers[PVD_BUFFERS];
 static uint64_t shows;
@@ -140,15 +160,20 @@ static const uint8_t evdev_hid[] = {
 #define	BTN_RIGHT	0x111
 #define	BTN_MIDDLE	0x112
 
-/* The pointer's place as IOFixed fractions of the window, and buttons. */
+/*
+ * The pointer's place as IOFixed fractions of the display's rect (over the
+ * black around it: the nearest edge), and buttons.  fit is pvd_mtx's: a
+ * configure may change it between two reads, which only moves one event.
+ */
 static void
 pointer_send(void)
 {
-	double w = win_w > 0 ? win_w : disp_w, h = win_h > 0 ? win_h : disp_h;
-	double fx = ptr_x / w, fy = ptr_y / h;
+	double fx, fy;
 
-	if (input_fn == NULL)
+	if (input_fn == NULL || fit[2] <= 0 || fit[3] <= 0)
 		return;
+	fx = (ptr_x - fit[0]) / fit[2];
+	fy = (ptr_y - fit[1]) / fit[3];
 	fx = fx < 0 ? 0 : fx > 1 ? 1 : fx;
 	fy = fy < 0 ? 0 : fy > 1 ? 1 : fy;
 	input_fn(PVD_INPUT_POINTER, (int64_t)(fx * 65536), (int64_t)(fy * 65536),
@@ -397,25 +422,61 @@ static const struct xdg_wm_base_listener wm_listener = { wm_ping };
 
 /*
  * The pointer's subsurface where its rect is on the display as the window
- * scales it (the position is the parent's state: its next commit applies
+ * shows it (the position is the parent's state: its next commit applies
  * it); pvd_mtx held.
  */
 static void
 cursor_place(void)
 {
-	int32_t w = win_w > 0 ? win_w : (int32_t)disp_w;
-	int32_t h = win_h > 0 ? win_h : (int32_t)disp_h;
 	int32_t cw, ch;
 
 	if (cursor == NULL || cursor_sid == 0)
 		return;
-	cw = (int32_t)((int64_t)cursor_rect[2] * w / disp_w);
-	ch = (int32_t)((int64_t)cursor_rect[3] * h / disp_h);
+	cw = (int32_t)((int64_t)cursor_rect[2] * fit[2] / disp_w);
+	ch = (int32_t)((int64_t)cursor_rect[3] * fit[3] / disp_h);
 	wl_subsurface_set_position(cursor_sub,
-	    (int32_t)((int64_t)cursor_rect[0] * w / disp_w),
-	    (int32_t)((int64_t)cursor_rect[1] * h / disp_h));
+	    fit[0] + (int32_t)((int64_t)cursor_rect[0] * fit[2] / disp_w),
+	    fit[1] + (int32_t)((int64_t)cursor_rect[1] * fit[3] / disp_h));
 	wp_viewport_set_destination(cursor_vp, cw > 0 ? cw : 1,
 	    ch > 0 ? ch : 1);
+}
+
+/*
+ * fit for the window's size, and the surfaces' sizes and the display's
+ * place (applied by their next commits); pvd_mtx held.
+ */
+static void
+layout(void)
+{
+	int32_t w = win_w > 0 ? win_w : (int32_t)disp_w;
+	int32_t h = win_h > 0 ? win_h : (int32_t)disp_h;
+
+	if (screen == surface) {
+		/* stretched (or, with no viewporter, as it is) */
+		fit[0] = fit[1] = 0;
+		fit[2] = viewport != NULL ? w : (int32_t)disp_w;
+		fit[3] = viewport != NULL ? h : (int32_t)disp_h;
+		if (viewport != NULL)
+			wp_viewport_set_destination(viewport, w, h);
+		return;
+	}
+	if ((int64_t)w * disp_h > (int64_t)h * disp_w) {
+		/* wider than the display: black left and right */
+		fit[3] = h;
+		fit[2] = (int32_t)((int64_t)h * disp_w / disp_h);
+	} else {
+		fit[2] = w;
+		fit[3] = (int32_t)((int64_t)w * disp_h / disp_w);
+	}
+	if (fit[2] < 1)
+		fit[2] = 1;
+	if (fit[3] < 1)
+		fit[3] = 1;
+	fit[0] = (w - fit[2]) / 2;
+	fit[1] = (h - fit[3]) / 2;
+	wp_viewport_set_destination(viewport, w, h);
+	wp_viewport_set_destination(screen_vp, fit[2], fit[3]);
+	wl_subsurface_set_position(screen_sub, fit[0], fit[1]);
 }
 
 static void
@@ -424,16 +485,19 @@ xsurface_configure(void *data, struct xdg_surface *s, uint32_t serial)
 
 	pthread_mutex_lock(&pvd_mtx);
 	xdg_surface_ack_configure(s, serial);
-	if (viewport != NULL)
-		wp_viewport_set_destination(viewport,
-		    win_w > 0 ? win_w : (int32_t)disp_w,
-		    win_h > 0 ? win_h : (int32_t)disp_h);
+	layout();
 	if (cursor_sid != 0) {
 		cursor_place();
 		wl_surface_commit(cursor);
 	}
-	/* (the next attach commits it) */
-	if (configured && shown != 0)
+	if (screen != surface) {
+		if (shown != 0)
+			wl_surface_commit(screen);
+		/* the black at the new size, and the subsurfaces' places */
+		wl_surface_attach(surface, black, 0, 0);
+		wl_surface_damage_buffer(surface, 0, 0, INT32_MAX, INT32_MAX);
+		wl_surface_commit(surface);
+	} else if (configured && shown != 0)
 		wl_surface_commit(surface);
 	configured = true;
 	pthread_mutex_unlock(&pvd_mtx);
@@ -475,6 +539,57 @@ dispatcher(void *arg)
 	return (NULL);
 }
 
+/*
+ * The display's subsurface over the window's surface, and the black
+ * buffer the window's surface shows around it; on failure the display is
+ * the window's surface (screen stays surface), stretched.
+ */
+static void
+screen_open(void)
+{
+	struct drm_asahi_gem_create gc;
+	struct wl_region *none;
+	int fd;
+
+	/*
+	 * agxdrm's own object, made zeros (XRGB black); not GEM_USERPTR of
+	 * anonymous memory, whose 16K pages are seldom contiguous (EINVAL)
+	 */
+	memset(&gc, 0, sizeof(gc));
+	gc.size = BLACK_SIZE * BLACK_SIZE * 4;
+	if (drmIoctl(drm_fd, DRM_IOCTL_ASAHI_GEM_CREATE, &gc) != 0) {
+		fprintf(stderr, "pvgpuhost: display: black: GEM_CREATE: %s\n",
+		    strerror(errno));
+		return;
+	}
+	black_handle = gc.handle;
+	if (drmPrimeHandleToFD(drm_fd, black_handle, DRM_CLOEXEC | DRM_RDWR,
+	    &fd) != 0) {
+		struct drm_gem_close c = { .handle = black_handle };
+
+		fprintf(stderr, "pvgpuhost: display: black: dma-buf export: "
+		    "%s\n", strerror(errno));
+		(void)drmIoctl(drm_fd, DRM_IOCTL_GEM_CLOSE, &c);
+		black_handle = 0;
+		return;
+	}
+	black = dmabuf_buffer(fd, 0, BLACK_SIZE * 4, BLACK_SIZE, BLACK_SIZE,
+	    false);
+	close(fd);
+	screen = wl_compositor_create_surface(compositor);
+	screen_sub = wl_subcompositor_get_subsurface(subcompositor, screen,
+	    surface);
+	/* its own commits show a frame */
+	wl_subsurface_set_desync(screen_sub);
+	screen_vp = wp_viewporter_get_viewport(viewporter, screen);
+	/* the pointer's input is the window's surface's, in its coordinates
+	 * (the black around the display included) */
+	none = wl_compositor_create_region(compositor);
+	wl_surface_set_input_region(screen, none);
+	wl_region_destroy(none);
+	wl_surface_commit(screen);
+}
+
 int
 pvd_open(uint32_t width, uint32_t height, pvd_input_fn *input)
 {
@@ -514,6 +629,9 @@ pvd_open(uint32_t width, uint32_t height, pvd_input_fn *input)
 	xdg_toplevel_add_listener(toplevel, &toplevel_listener, NULL);
 	xdg_toplevel_set_title(toplevel, "Apple display");
 	xdg_toplevel_set_app_id(toplevel, "pvgpuhost");
+	screen = surface;
+	if (subcompositor != NULL && viewporter != NULL)
+		screen_open();
 	if (subcompositor != NULL && viewporter != NULL) {
 		struct wl_region *none;
 
@@ -537,7 +655,8 @@ pvd_open(uint32_t width, uint32_t height, pvd_input_fn *input)
 		return (-1);
 	pthread_detach(t);
 	printf("pvgpuhost: display: a %ux%u window on the compositor%s%s%s\n",
-	    width, height, viewport != NULL ? ", scaled to its size" : "",
+	    width, height, screen != surface ? ", fit to its size" :
+	    viewport != NULL ? ", stretched to its size" : "",
 	    cursor != NULL ? ", a pointer layer" : "",
 	    seat != NULL ? ", its input to the guest" : "");
 	return (0);
@@ -577,16 +696,17 @@ pvd_has(uint32_t sid)
 	return (has);
 }
 
-int
-pvd_surface(uint32_t sid, void *mem, uint64_t size, uint64_t offset,
-    uint32_t stride, uint32_t width, uint32_t height, bool alpha)
+/*
+ * Memory (16K-aligned, a multiple of 16K) as an agxdrm object, *handle,
+ * and its dma-buf, *fd; 0 if made.  what names it in messages.
+ */
+static int
+mem_import(const char *what, uint32_t n, void *mem, uint64_t size,
+    uint32_t *handle, int *fd)
 {
 	struct drm_asahi_gem_userptr up;
-	struct zwp_linux_buffer_params_v1 *params;
-	struct pvd_buffer *b, *old = NULL;
-	int fd = -1, i, error = -1;
 
-	if (display == NULL || ((uintptr_t)mem | size) & 0x3fff)
+	if (((uintptr_t)mem | size) & 0x3fff)
 		return (-1);
 	memset(&up, 0, sizeof(up));
 	up.userptr = (uintptr_t)mem;
@@ -594,22 +714,60 @@ pvd_surface(uint32_t sid, void *mem, uint64_t size, uint64_t offset,
 	/* (not READ_ONLY: the compositor's Mesa binds what it imports
 	 * read-write, and agxdrm refuses that for a read-only object) */
 	if (drmIoctl(drm_fd, DRM_IOCTL_ASAHI_GEM_USERPTR, &up) != 0) {
-		fprintf(stderr, "pvgpuhost: display: surface %u: GEM_USERPTR: "
-		    "%s\n", sid, strerror(errno));
+		fprintf(stderr, "pvgpuhost: display: %s %u: GEM_USERPTR: "
+		    "%s\n", what, n, strerror(errno));
 		return (-1);
 	}
 	/* read-write, as Mesa exports: the dma-buf's sync ioctls refuse a
 	 * read-only file (EBADF), and the compositor's Mesa then drops every
 	 * batch sampling the buffer (importtest.c shows it) */
 	if (drmPrimeHandleToFD(drm_fd, up.handle, DRM_CLOEXEC | DRM_RDWR,
-	    &fd) != 0) {
+	    fd) != 0) {
 		struct drm_gem_close gc = { .handle = up.handle };
 
-		fprintf(stderr, "pvgpuhost: display: surface %u: dma-buf "
-		    "export: %s\n", sid, strerror(errno));
+		fprintf(stderr, "pvgpuhost: display: %s %u: dma-buf "
+		    "export: %s\n", what, n, strerror(errno));
 		(void)drmIoctl(drm_fd, DRM_IOCTL_GEM_CLOSE, &gc);
 		return (-1);
 	}
+	*handle = up.handle;
+	return (0);
+}
+
+/*
+ * A linear linux-dmabuf buffer of fd's pixels at offset, stride bytes a
+ * row.  BGRA in memory is DRM's XRGB8888 (the display's alpha unused) or
+ * ARGB8888 (the pointer's, premultiplied as Wayland's is).
+ */
+static struct wl_buffer *
+dmabuf_buffer(int fd, uint64_t offset, uint32_t stride, uint32_t width,
+    uint32_t height, bool alpha)
+{
+	struct zwp_linux_buffer_params_v1 *params;
+	struct wl_buffer *buffer;
+
+	params = zwp_linux_dmabuf_v1_create_params(dmabuf);
+	zwp_linux_buffer_params_v1_add(params, fd, 0, (uint32_t)offset, stride,
+	    (uint32_t)(DRM_FORMAT_MOD_LINEAR >> 32),
+	    (uint32_t)DRM_FORMAT_MOD_LINEAR);
+	buffer = zwp_linux_buffer_params_v1_create_immed(params,
+	    (int32_t)width, (int32_t)height,
+	    alpha ? DRM_FORMAT_ARGB8888 : DRM_FORMAT_XRGB8888, 0);
+	zwp_linux_buffer_params_v1_destroy(params);
+	return (buffer);
+}
+
+int
+pvd_surface(uint32_t sid, void *mem, uint64_t size, uint64_t offset,
+    uint32_t stride, uint32_t width, uint32_t height, bool alpha)
+{
+	struct pvd_buffer *b, *old = NULL;
+	uint32_t handle;
+	int fd = -1, i, error = -1;
+
+	if (display == NULL ||
+	    mem_import("surface", sid, mem, size, &handle, &fd) != 0)
+		return (-1);
 	pthread_mutex_lock(&pvd_mtx);
 	if (broken)
 		goto out;
@@ -627,27 +785,16 @@ pvd_surface(uint32_t sid, void *mem, uint64_t size, uint64_t offset,
 	buffer_free(old);
 	b = old;
 	b->sid = sid;
-	b->handle = up.handle;
-	/*
-	 * BGRA in memory is DRM's XRGB8888 (the display's alpha unused) or
-	 * ARGB8888 (the pointer's, premultiplied as Wayland's is)
-	 */
-	params = zwp_linux_dmabuf_v1_create_params(dmabuf);
-	zwp_linux_buffer_params_v1_add(params, fd, 0, (uint32_t)offset, stride,
-	    (uint32_t)(DRM_FORMAT_MOD_LINEAR >> 32),
-	    (uint32_t)DRM_FORMAT_MOD_LINEAR);
-	b->buffer = zwp_linux_buffer_params_v1_create_immed(params,
-	    (int32_t)width, (int32_t)height,
-	    alpha ? DRM_FORMAT_ARGB8888 : DRM_FORMAT_XRGB8888, 0);
-	zwp_linux_buffer_params_v1_destroy(params);
+	b->handle = handle;
+	b->buffer = dmabuf_buffer(fd, offset, stride, width, height, alpha);
 	wl_display_flush(display);
-	up.handle = 0;
+	handle = 0;
 	error = 0;
 out:
 	pthread_mutex_unlock(&pvd_mtx);
 	close(fd);
-	if (up.handle != 0) {
-		struct drm_gem_close gc = { .handle = up.handle };
+	if (handle != 0) {
+		struct drm_gem_close gc = { .handle = handle };
 
 		(void)drmIoctl(drm_fd, DRM_IOCTL_GEM_CLOSE, &gc);
 	}
@@ -663,9 +810,9 @@ pvd_show(uint32_t sid)
 	if (!broken && (b = buffer_of(sid)) != NULL) {
 		b->used = ++shows;
 		shown = sid;
-		wl_surface_attach(surface, b->buffer, 0, 0);
-		wl_surface_damage_buffer(surface, 0, 0, INT32_MAX, INT32_MAX);
-		wl_surface_commit(surface);
+		wl_surface_attach(screen, b->buffer, 0, 0);
+		wl_surface_damage_buffer(screen, 0, 0, INT32_MAX, INT32_MAX);
+		wl_surface_commit(screen);
 		wl_display_flush(display);
 	}
 	pthread_mutex_unlock(&pvd_mtx);
@@ -699,8 +846,9 @@ pvd_pointer(uint32_t sid, int32_t x, int32_t y, uint32_t w, uint32_t h)
 		wl_surface_attach(cursor, b->buffer, 0, 0);
 		wl_surface_damage_buffer(cursor, 0, 0, INT32_MAX, INT32_MAX);
 		wl_surface_commit(cursor);
-		/* the position is the display's state */
-		if (shown != 0)
+		/* the position is the window's surface's state (which has a
+		 * buffer from the start, the black, or once a frame shows) */
+		if (screen != surface || shown != 0)
 			wl_surface_commit(surface);
 	}
 	wl_display_flush(display);
