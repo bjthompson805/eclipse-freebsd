@@ -1100,6 +1100,29 @@ ipc_mqueue_receive(
 	LAUNCHD_TRACE("mqueue_receive entry obj=%p bits=0x%x ith_kmsg=%p",
 	    thread->ith_object, bits, thread->ith_kmsg);
 	if (thread->ith_kmsg != NULL) {
+		/*
+		 * A kernel object's reply, handed over by the send
+		 * (ipc_mqueue_send), for a receive that named a port set: the
+		 * reply is its reply port's message (xnu queues it there, and a
+		 * receive on the set finds it), so rx_done works on that port.
+		 * It used to work on the set as if it were a port: a reply too
+		 * large for the buffer (MACH_RCV_LARGE) was queued back into the
+		 * set's ips_note_lock, where a port has its queue (the panic in
+		 * ipc_mqueue_receive, MenuBarAgent, 2026-12-16).
+		 */
+		if ((bits & MACH_PORT_TYPE_PORT_SET) != 0) {
+			ipc_port_t rport = (ipc_port_t)
+			    thread->ith_kmsg->ikm_header->msgh_remote_port;
+
+			if (IP_VALID(rport)) {
+				/* the reply's send-once right holds it */
+				ip_reference(rport);
+				io_unlock(thread->ith_object);
+				io_release(thread->ith_object);
+				ip_lock(rport);
+				thread->ith_object = (ipc_object_t)rport;
+			}
+		}
 		thread->ith_state = MACH_MSG_SUCCESS;
 		goto rx_done;
 	}
@@ -1247,7 +1270,8 @@ rx_done:
 	 * (libxpc's xpcproxy, waiting for launchd's reply).
 	 */
 	if (mr == MACH_RCV_TOO_LARGE && (option & MACH_RCV_LARGE) &&
-	    *kmsgp != IKM_NULL && ip_active(port)) {
+	    *kmsgp != IKM_NULL && io_otype(self->ith_object) == IOT_PORT &&
+	    ip_active(port)) {
 		kmsg = *kmsgp;
 		self->ith_msize = ipc_kmsg_copyout_size(kmsg, thread_map(self));
 		self->ith_receiver_name = port->ip_receiver_name;
