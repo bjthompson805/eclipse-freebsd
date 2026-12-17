@@ -138,7 +138,13 @@ load_rc_config $name
 # Directory, the keychain and trust, authorization and the login UI,
 # LaunchServices, WindowServer and loginwindow, input, power and color,
 # sandbox, containers and privacy, the network (configd, DNS, URL
-# sessions), code signing.
+# sessions), code signing, Installer Progress (loginwindow's boot
+# progress: the Apple logo and its bar), and analyticsd: ASL hands a
+# message with message-tracer keys to its com.apple.analyticsd.messagetracer
+# over XPC and waits, holding ASL's lock; with analyticsd disabled that
+# service's port stayed launchd's, nothing answered, and loginwindow's
+# install-log line at the end of the boot progress hung it (the Apple logo
+# stayed over the desktop).
 apple_keep_system="com.apple.logd com.apple.logd_helper com.apple.diagnosticd
     com.apple.syslogd com.apple.notifyd com.apple.cfprefsd.xpc.daemon
     com.apple.configd com.apple.opendirectoryd com.apple.securityd
@@ -160,7 +166,7 @@ apple_keep_system="com.apple.logd com.apple.logd_helper com.apple.diagnosticd
     com.apple.iconservices.iconservicesd com.apple.audio.coreaudiod
     com.apple.ManagedClient* com.apple.backgroundtaskmanagementd
     com.apple.systemadministration.writeconfig com.apple.xpc.smd com.apple.GSSCred
-    com.apple.webprivacyd"
+    com.apple.webprivacyd com.apple.InstallerProgress com.apple.analyticsd"
 # The user agents: their own preferences, notifications, events and
 # pasteboard, LaunchServices and its UI agent, icons, privacy, sandbox and
 # containers, the keychain, URL sessions, fonts, window restoration (TAL),
@@ -765,7 +771,10 @@ apple_kcpassword()
 }
 
 # apple_app_agent APP: darwin.app's launchd agent on stdout, which opens
-# APP (LaunchServices' open(1)) when a user logs in.
+# APP (LaunchServices' open(1)) when a user logs in.  APP opens a new
+# window rather than restoring the last session's (-ApplePersistenceIgnoreState):
+# the jail stops with APP open, and Safari restoring that state came up
+# with no window on the screen (no Dock, so no spaces to restore onto).
 apple_app_agent()
 {
 
@@ -781,6 +790,9 @@ apple_app_agent()
 			<string>/usr/bin/open</string>
 			<string>-a</string>
 			<string>$1</string>
+			<string>--args</string>
+			<string>-ApplePersistenceIgnoreState</string>
+			<string>YES</string>
 		</array>
 		<key>LimitLoadToSessionType</key>
 		<string>Aqua</string>
@@ -792,14 +804,18 @@ apple_app_agent()
 }
 
 # apple_desktop_agent: darwin.desktop's launchd agent on stdout, for the
-# minimal session, which has no Dock.  loginwindow holds the session's
-# windows off the screen until the Dock says the desktop is drawn (the
-# distributed notification com.apple.desktop.ready; DesktopIsPopulated for
-# its ApplicationManager) or 15 s have gone by: without a Dock the app's
-# window showed 15 s after it was ordered in, with everything idle.  The
-# agent posts both, with Apple's osascript (JavaScript and its Objective-C
-# bridge), once a second for 30 s, since loginwindow only hears a post made
-# after it starts listening, which is about when the session's agents start.
+# minimal session, which has no Dock, doing the Dock's two startup jobs with
+# Apple's osascript (JavaScript and its Objective-C bridge):
+# - WindowServer draws nothing after it starts (the boot screen stays up)
+#   until the Dock calls SLSInitialEnableOfDisplayUpdates, or 30 s have
+#   gone by (SkyLight's startupEnableUpdateTimeout): without a Dock the
+#   screen stayed black until 33 s in, every run.
+# - loginwindow holds the session's windows off the screen until the Dock
+#   says the desktop is drawn (the distributed notification
+#   com.apple.desktop.ready; DesktopIsPopulated for its ApplicationManager)
+#   or 15 s have gone by.  The agent posts both once a second for 30 s,
+#   since loginwindow only hears a post made after it starts listening,
+#   which is about when the session's agents start.
 apple_desktop_agent()
 {
 
@@ -816,7 +832,9 @@ apple_desktop_agent()
 			<string>-l</string>
 			<string>JavaScript</string>
 			<string>-e</string>
-			<string>ObjC.import("Foundation");
+			<string>ObjC.import("AppKit");
+	ObjC.bindFunction("SLSInitialEnableOfDisplayUpdates", ["int", []]);
+	$.SLSInitialEnableOfDisplayUpdates();
 	var c = $.NSDistributedNotificationCenter.defaultCenter;
 	for (var i = 0; i != 30; i++) {
 		c.postNotificationNameObjectUserInfoDeliverImmediately("com.apple.desktop.ready", $(), $(), true);
@@ -825,7 +843,10 @@ apple_desktop_agent()
 	}</string>
 		</array>
 		<key>LimitLoadToSessionType</key>
-		<string>Aqua</string>
+		<array>
+			<string>LoginWindow</string>
+			<string>Aqua</string>
+		</array>
 		<key>RunAtLoad</key>
 		<true/>
 	</dict>
