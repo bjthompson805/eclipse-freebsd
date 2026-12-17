@@ -175,10 +175,11 @@ apple_keep_user="com.apple.cfprefsd.xpc.agent com.apple.distnoted.xpc.agent
     com.apple.backgroundtaskmanagement.agent com.apple.keyboardservicesd
     com.apple.Safari* com.apple.webprivacyd com.apple.webkit.* com.apple.WebKit.*
     com.apple.MenuBarAgent com.apple.SystemUIServer.agent com.apple.WindowManager.agent
-    darwin.app"
+    darwin.app darwin.desktop"
 # (loginwindow logs out at once unless 3 of its 6 system applications start:
 # Finder, Dock, WindowManager, Control Center, MenuBarAgent, SystemUIServer;
-# the three kept draw nothing but the menu bar.)
+# the three kept draw nothing but the menu bar.  Without the Dock, the
+# darwin.desktop agent posts what the Dock would: apple_desktop_agent.)
 
 launchd="${darling_root}/sbin/launchd"
 pidfile="/var/run/darling-launchd.pid"
@@ -790,6 +791,48 @@ apple_app_agent()
 	EOF
 }
 
+# apple_desktop_agent: darwin.desktop's launchd agent on stdout, for the
+# minimal session, which has no Dock.  loginwindow holds the session's
+# windows off the screen until the Dock says the desktop is drawn (the
+# distributed notification com.apple.desktop.ready; DesktopIsPopulated for
+# its ApplicationManager) or 15 s have gone by: without a Dock the app's
+# window showed 15 s after it was ordered in, with everything idle.  The
+# agent posts both, with Apple's osascript (JavaScript and its Objective-C
+# bridge), once a second for 30 s, since loginwindow only hears a post made
+# after it starts listening, which is about when the session's agents start.
+apple_desktop_agent()
+{
+
+	cat <<-'EOF'
+	<?xml version="1.0" encoding="UTF-8"?>
+	<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+	<plist version="1.0">
+	<dict>
+		<key>Label</key>
+		<string>darwin.desktop</string>
+		<key>ProgramArguments</key>
+		<array>
+			<string>/usr/bin/osascript</string>
+			<string>-l</string>
+			<string>JavaScript</string>
+			<string>-e</string>
+			<string>ObjC.import("Foundation");
+	var c = $.NSDistributedNotificationCenter.defaultCenter;
+	for (var i = 0; i != 30; i++) {
+		c.postNotificationNameObjectUserInfoDeliverImmediately("com.apple.desktop.ready", $(), $(), true);
+		c.postNotificationNameObjectUserInfoDeliverImmediately("DesktopIsPopulated", $(), $(), true);
+		delay(1);
+	}</string>
+		</array>
+		<key>LimitLoadToSessionType</key>
+		<string>Aqua</string>
+		<key>RunAtLoad</key>
+		<true/>
+	</dict>
+	</plist>
+	EOF
+}
+
 # apple_kept LABEL: whether LABEL is on a keep list (apple_trim's $keep and
 # darwin_apple_keep).
 apple_kept()
@@ -976,6 +1019,17 @@ apple_user()
 		    chown root:wheel "$f" && chmod 644 "$f"
 		changed="$changed app"
 	fi
+	# darwin.desktop, the Dock's desktop-ready notifications, in the
+	# minimal session (apple_desktop_agent)
+	f=$darwin_apple_root/System/Volumes/Data/Library/LaunchAgents/darwin.desktop.plist
+	if ! checkyesno darwin_apple_minimal; then
+		[ ! -e "$f" ] || { rm -f "$f"; changed="$changed desktop"; }
+	elif ! apple_desktop_agent | cmp -s - "$f"; then
+		mkdir -p "${f%/*}"
+		apple_desktop_agent > "$f" &&
+		    chown root:wheel "$f" && chmod 644 "$f"
+		changed="$changed desktop"
+	fi
 	# Once the login works: wait for its session (the gui/UID domain).
 	id=""
 	if [ -z "$changed" ]; then
@@ -986,21 +1040,25 @@ apple_user()
 			sleep 2; t=$((t + 2))
 		done
 	fi
-	# launchd loads darwin.app there with RunAtLoad but doesn't start it
-	# (runs stays 0), so start it once it is loaded, if it hasn't run.
-	if [ -n "$id" ] && [ -n "$darwin_apple_app" ]; then
+	# launchd loads darwin.desktop and darwin.app there with RunAtLoad but
+	# doesn't start them (runs stays 0), so each is started once it is
+	# loaded, if it hasn't run; darwin.desktop first, as the Dock starts
+	# before the app.
+	for f in ${darwin_apple_minimal:+desktop} ${darwin_apple_app:+app}; do
+		[ -n "$id" ] || break
+		[ $f != desktop ] || checkyesno darwin_apple_minimal || continue
 		t=0
-		until r=$(aj /bin/launchctl print "gui/$id/darwin.app" 2> /dev/null); do
+		until r=$(aj /bin/launchctl print "gui/$id/darwin.$f" 2> /dev/null); do
 			[ $t -ge 60 ] && break
 			sleep 1; t=$((t + 1))
 		done
 		case "$r" in
 		*"runs = 0"*)
-			aj /bin/launchctl kickstart "gui/$id/darwin.app" ||
-			    logger -t darwin "apple_user: darwin.app didn't start"
+			aj /bin/launchctl kickstart "gui/$id/darwin.$f" ||
+			    logger -t darwin "apple_user: darwin.$f didn't start"
 			;;
 		esac
-	fi
+	done
 	# The jobs the session doesn't need (apple_trim), once the login works
 	# and its session is up: the user's agents are in its domain only.
 	if checkyesno darwin_apple_minimal; then
