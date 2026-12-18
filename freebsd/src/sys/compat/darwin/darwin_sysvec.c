@@ -134,6 +134,19 @@ darwin_nosys(struct thread *td, void *args __unused)
 	return (ENOSYS);
 }
 
+/*
+ * map_with_linking_np (550): dyld maps a page-in-linked image's data pages
+ * with it.  Every process tries it once and, on ENOSYS, binds the pages
+ * itself, which works; so this is ENOSYS without the log line darwin_nosys
+ * writes (5868 lines an hour with a session up).
+ */
+static int
+darwin_map_with_linking_np(struct thread *td __unused, void *args __unused)
+{
+
+	return (ENOSYS);
+}
+
 static struct sysent darwin_nosys_sysent = {
 	.sy_narg = 0,
 	.sy_call = darwin_nosys,
@@ -1044,6 +1057,8 @@ darwin_sysvec_init(void)
 	darwin_sysent_set(194, darwin_getrlimit, 2, "getrlimit");
 	darwin_sysent_set(195, darwin_setrlimit, 2, "setrlimit");
 	darwin_sysent_set(500, darwin_getentropy, 2, "getentropy");
+	darwin_sysent_set(550, darwin_map_with_linking_np, 4,
+	    "map_with_linking_np");
 	darwin_sysent_set(460, darwin_necp_match_policy, 3,
 	    "necp_match_policy");
 	darwin_sysent_set(501, darwin_necp_open, 1, "necp_open");
