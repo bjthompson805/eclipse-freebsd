@@ -172,7 +172,9 @@ load_rc_config $name
 # over XPC and waits, holding ASL's lock; with analyticsd disabled that
 # service's port stayed launchd's, nothing answered, and loginwindow's
 # install-log line at the end of the boot progress hung it (the Apple logo
-# stayed over the desktop).
+# stayed over the desktop).  And softwareupdated, started only when asked:
+# an application's About panel asks it for updates (Safari's does), and
+# with it disabled Safari asked again ten times a second and hung.
 apple_keep_system="com.apple.logd com.apple.logd_helper com.apple.diagnosticd
     com.apple.syslogd com.apple.notifyd com.apple.cfprefsd.xpc.daemon
     com.apple.configd com.apple.opendirectoryd com.apple.securityd
@@ -194,11 +196,14 @@ apple_keep_system="com.apple.logd com.apple.logd_helper com.apple.diagnosticd
     com.apple.iconservices.iconservicesd com.apple.audio.coreaudiod
     com.apple.ManagedClient* com.apple.backgroundtaskmanagementd
     com.apple.systemadministration.writeconfig com.apple.xpc.smd com.apple.GSSCred
-    com.apple.webprivacyd com.apple.InstallerProgress com.apple.analyticsd"
+    com.apple.webprivacyd com.apple.InstallerProgress com.apple.analyticsd
+    com.apple.softwareupdated darwin.nobluetooth"
 # The user agents: their own preferences, notifications, events and
 # pasteboard, LaunchServices and its UI agent, icons, privacy, sandbox and
 # containers, the keychain, URL sessions, fonts, window restoration (TAL),
-# the login items manager, keyboard services, and Safari's and WebKit's.
+# the login items manager, keyboard services, Safari's and WebKit's, and
+# System Information's, started only when asked: the Apple menu's About
+# This Mac is its window (without it the menu item does nothing).
 apple_keep_user="com.apple.cfprefsd.xpc.agent com.apple.distnoted.xpc.agent
     com.apple.UserEventAgent-Aqua com.apple.pboard com.apple.pbs com.apple.lsd
     com.apple.coreservices.uiagent com.apple.coreservices.sharedfilelistd
@@ -209,7 +214,7 @@ apple_keep_user="com.apple.cfprefsd.xpc.agent com.apple.distnoted.xpc.agent
     com.apple.backgroundtaskmanagement.agent com.apple.keyboardservicesd
     com.apple.Safari* com.apple.webprivacyd com.apple.webkit.* com.apple.WebKit.*
     com.apple.MenuBarAgent com.apple.SystemUIServer.agent com.apple.WindowManager.agent
-    darwin.desktop darwin.displays"
+    com.apple.systemprofiler darwin.desktop darwin.displays"
 # (loginwindow logs out at once unless 3 of its 6 system applications start:
 # Finder, Dock, WindowManager, Control Center, MenuBarAgent, SystemUIServer;
 # the three kept draw nothing but the menu bar.  Without the Dock, the
@@ -873,6 +878,51 @@ apple_agents()
 			echo -n " displays"
 		fi
 	fi
+	# the stand-in for bluetoothd's name coreaudiod asks for, in the
+	# minimal session (which has no bluetoothd)
+	f=$darwin_apple_root/System/Volumes/Data/Library/LaunchDaemons/darwin.nobluetooth.plist
+	if ! checkyesno darwin_apple_minimal; then
+		[ ! -e "$f" ] || { rm -f "$f"; echo -n " nobluetooth"; }
+	elif ! apple_nobluetooth_daemon | cmp -s - "$f"; then
+		mkdir -p "${f%/*}"
+		apple_nobluetooth_daemon > "$f" &&
+		    chown root:wheel "$f" && chmod 644 "$f"
+		echo -n " nobluetooth"
+	fi
+}
+
+# apple_nobluetooth_daemon: darwin.nobluetooth's launchd daemon on stdout.
+# coreaudiod's Bluetooth plug-in connects to bluetoothd's service
+# com.apple.BTAudioHALPlugin.xpc; with bluetoothd disabled launchd has no
+# such name, the connection fails at once, and the plug-in connects again:
+# 30,000 times a second, launchd at 65% of a processor and coreaudiod at 35%
+# for as long as the session ran, coreaudiod growing 50 MB a minute.
+# (bluetoothd itself, with no Bluetooth hardware, exits and is started
+# again without end.)  This job has the name and never answers: launchd
+# starts it at the first connection, and it sleeps.
+apple_nobluetooth_daemon()
+{
+
+	cat <<-EOF
+	<?xml version="1.0" encoding="UTF-8"?>
+	<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+	<plist version="1.0">
+	<dict>
+		<key>Label</key>
+		<string>darwin.nobluetooth</string>
+		<key>MachServices</key>
+		<dict>
+			<key>com.apple.BTAudioHALPlugin.xpc</key>
+			<true/>
+		</dict>
+		<key>ProgramArguments</key>
+		<array>
+			<string>/bin/sleep</string>
+			<string>2147483647</string>
+		</array>
+	</dict>
+	</plist>
+	EOF
 }
 
 # apple_displays_agent: darwin.displays' launchd agent on stdout: the
@@ -1096,6 +1146,14 @@ apple_user()
 		    autoLoginUser -string "$u"
 		changed="$changed autoLoginUser"
 	fi
+	# softwareupdated (kept, see apple_keep_system) looks for no updates
+	# by itself
+	if [ "$(aj /usr/bin/defaults read /Library/Preferences/com.apple.SoftwareUpdate \
+	    AutomaticCheckEnabled 2> /dev/null)" != 0 ]; then
+		aj /usr/bin/defaults write /Library/Preferences/com.apple.SoftwareUpdate \
+		    AutomaticCheckEnabled -bool false
+		changed="$changed AutomaticCheckEnabled"
+	fi
 	f=$darwin_apple_root/System/Volumes/Data/private/etc/kcpassword
 	if ! apple_kcpassword "$p" | cmp -s - "$f"; then
 		(umask 077; apple_kcpassword "$p" > "$f") &&
@@ -1290,8 +1348,17 @@ darwin_status()
 			rc=1
 		fi
 	elif checkyesno darwin_apple_enable; then
-		echo "The Apple jail is not running."
-		rc=1
+		echo "The Apple jail is not running (no Apple session is open)."
+	fi
+	if checkyesno darwin_apple_enable; then
+		# (by name: the pidfile is root's alone, status is anyone's)
+		if pgrep -q -u 0 -f "apple-open -d " 2> /dev/null; then
+			echo "The Apple session's daemon is running" \
+			    "(apple-open APP opens an application)."
+		else
+			echo "The Apple session's daemon is not running."
+			rc=1
+		fi
 	fi
 	return $rc
 }
