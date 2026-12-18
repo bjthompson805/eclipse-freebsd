@@ -21,6 +21,10 @@
 #   -r        the Darling root only, into $DARLING_ROOT (set it for a
 #             scratch root, e.g. to check that a fresh install matches
 #             /compat/darling): no Apple root, service or rc.conf lines
+#   -g        (no TRANSFER) only the Apple root's display programs,
+#             pvgpuhost and pvgpuagent (darwin/build.sh pvgpu), and the
+#             service's script: they are built after the root they link
+#             against is installed
 # launchd runs as the user who ran sudo ($SUDO_USER; DARWIN_USER=name to
 # choose another). darwin/setup.sh does the whole install, builds included.
 set -eu
@@ -33,7 +37,27 @@ if [ "${1:-}" = -r ]; then
 	root_only=true
 	shift
 fi
-[ -n "${1:-}" ] || { echo "usage: sudo sh darwin/install.sh [-r] TRANSFER" >&2; exit 2; }
+# The Apple root's display programs (darwin/build.sh pvgpu), if built, into
+# the service's darwin_libexec: rc.d/darwin copies pvgpuagent into the
+# Apple root from there, and pvgpuhost is run from there.
+install_pvgpu() {
+	local d p
+
+	d=$(sysrc -n darwin_libexec 2>/dev/null || echo /usr/local/libexec/darwin)
+	for p in pvgpuhost pvgpuagent; do
+		[ -x "$DARWIN_DIR/pvgpu/$p" ] || continue
+		mkdir -p "$d"
+		install -m 555 "$DARWIN_DIR/pvgpu/$p" "$d/$p"
+		echo "== $d/$p"
+	done
+}
+if [ "${1:-}" = -g ]; then
+	[ "$(id -u)" = 0 ] || { echo "run as root (sudo)" >&2; exit 1; }
+	install_pvgpu
+	install -m 555 "$ROOT/system/rc.d/darwin" /usr/local/etc/rc.d/darwin
+	exit 0
+fi
+[ -n "${1:-}" ] || { echo "usage: sudo sh darwin/install.sh [-r] TRANSFER | -g" >&2; exit 2; }
 [ "$(id -u)" = 0 ] || { echo "run as root (sudo)" >&2; exit 1; }
 user=${DARWIN_USER:-${SUDO_USER:-}}
 [ -n "$user" ] && [ "$user" != root ] ||
@@ -99,6 +123,7 @@ else
 	sh "$DARWIN_DIR/apple/mkroot.sh" "$TRANSFER" "$apple"
 fi
 
+install_pvgpu
 install -m 555 "$ROOT/system/rc.d/darwin" /usr/local/etc/rc.d/darwin
 sysrc darwin_enable=YES darwin_user="$user" > /dev/null
 echo "== installed. Start Darling with: sudo service darwin start"

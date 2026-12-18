@@ -12,7 +12,11 @@
 #   mesa     Mesa for Darwin: GL/EGL into the native stage, then Indium
 #            (needs graphics/build-mesa.sh host first)
 #   gui      Darling again with the GUI frameworks, against the native stage
-#   (default: all four, in that order)
+#   pvgpu    the Apple root's display: pvgpuhost (the paravirtual GPU's
+#            host, its windows) and pvgpuagent (the Apple session's agent
+#            for them), darwin/pvgpu/build.sh.  They link against the
+#            installed root with the GUI frameworks: after gui's install.
+#   (default: the first four, in that order)
 #
 # The stages link against an installed Darling root ($DARLING_ROOT,
 # /compat/darling): install cli (darwin/install.sh) before native, and
@@ -68,6 +72,10 @@ for stage; do
 	gui)
 		configure cli,gui_frameworks,gui_stubs "$NATIVE_STAGE"
 		build
+		;;
+	pvgpu)
+		sh "$ROOT/darwin/pvgpu/build.sh" pvgpuhost pvgpuagent \
+		    > "$LOGS/pvgpu.txt" 2>&1 || { tail -30 "$LOGS/pvgpu.txt"; exit 1; }
 		;;
 	*)
 		echo "unknown stage $stage" >&2

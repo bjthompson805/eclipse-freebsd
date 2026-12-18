@@ -90,6 +90,19 @@
 # up, and restarts the jail when it disabled any; what it disabled is
 # recorded (apple_trim_record), and darwin_apple_minimal="NO" enables
 # those again.
+#
+# An Apple window on the FreeBSD desktop is a display of its own, shown in
+# a host window of its own (darwin_pvgpu.c, "The displays"): the window
+# fills its display under that display's menu bar, and the FreeBSD window
+# manager moves, sizes and closes it.  darwin_apple_displays is how many
+# displays darwin.ko has: the built-in one and one for each window that can
+# be open at a time (1: the built-in display alone, every window in its one
+# host window).  darwin.ko reads it when it loads, so a change takes a
+# reboot.  The session's agent for them (darwin/pvgpu/pvgpuagent.c, the
+# launchd agent darwin.displays) is copied into the Apple root from
+# darwin_libexec and given the Accessibility permission it moves windows
+# with (apple_user).  The host windows are pvgpuhost's, which the desktop
+# session starts: it isn't this service's.
 
 # PROVIDE: darwin
 # REQUIRE: LOGIN
@@ -132,6 +145,8 @@ load_rc_config $name
 : ${darwin_apple_app="/Applications/Safari.app"}
 : ${darwin_apple_minimal:="YES"}
 : ${darwin_apple_keep:=""}
+: ${darwin_apple_displays:="6"}
+: ${darwin_libexec:="/usr/local/libexec/darwin"}
 
 # apple_trim's keep lists: launchd labels (globs).  The system daemons a
 # login and a window need: logging, preferences, notifications, Open
@@ -181,7 +196,7 @@ apple_keep_user="com.apple.cfprefsd.xpc.agent com.apple.distnoted.xpc.agent
     com.apple.backgroundtaskmanagement.agent com.apple.keyboardservicesd
     com.apple.Safari* com.apple.webprivacyd com.apple.webkit.* com.apple.WebKit.*
     com.apple.MenuBarAgent com.apple.SystemUIServer.agent com.apple.WindowManager.agent
-    darwin.app darwin.desktop"
+    darwin.app darwin.desktop darwin.displays"
 # (loginwindow logs out at once unless 3 of its 6 system applications start:
 # Finder, Dock, WindowManager, Control Center, MenuBarAgent, SystemUIServer;
 # the three kept draw nothing but the menu bar.  Without the Dock, the
@@ -241,7 +256,12 @@ darwin_modules()
 	# FreeBSD's pty.ko. Modules already loaded (a developer's own build)
 	# are kept.
 	for m in pty mach darwin; do
-		kldstat -q -m "$m" || kldload "$m" || return 1
+		kldstat -q -m "$m" && continue
+		# the Apple displays: darwin.ko makes them as it loads
+		[ $m != darwin ] || kenv -q \
+		    compat.darwin.pvgpu_displays="$darwin_apple_displays" \
+		    > /dev/null
+		kldload "$m" || return 1
 	done
 	sysctl -q compat.darwin.nodyld=0 compat.darwin.debug=0 \
 	    compat.darwin.darling_root="$darling_root" > /dev/null
@@ -813,7 +833,7 @@ apple_app_agent()
 # which restarts the jail for what it changes, then finds them done.
 apple_agents()
 {
-	local d=$darwin_apple_root/System/Volumes/Data/Library/LaunchAgents f
+	local d=$darwin_apple_root/System/Volumes/Data/Library/LaunchAgents f p
 
 	f=$d/darwin.app.plist
 	if [ -z "$darwin_apple_app" ]; then
@@ -833,6 +853,59 @@ apple_agents()
 		    chown root:wheel "$f" && chmod 644 "$f"
 		echo -n " desktop"
 	fi
+	# the displays' agent and its program, when there are displays for
+	# windows and the program is installed
+	f=$d/darwin.displays.plist
+	p=$darwin_apple_root/System/Volumes/Data$apple_displays_program
+	if [ "$darwin_apple_displays" -le 1 ] ||
+	    [ ! -x "$darwin_libexec/pvgpuagent" ]; then
+		[ ! -e "$f" ] || { rm -f "$f" "$p"; echo -n " displays"; }
+	else
+		if ! cmp -s "$darwin_libexec/pvgpuagent" "$p"; then
+			mkdir -p "${p%/*}"
+			install -m 555 "$darwin_libexec/pvgpuagent" "$p"
+			echo -n " displays"
+		fi
+		if ! apple_displays_agent | cmp -s - "$f"; then
+			mkdir -p "$d"
+			apple_displays_agent > "$f" &&
+			    chown root:wheel "$f" && chmod 644 "$f"
+			echo -n " displays"
+		fi
+	fi
+}
+
+# apple_displays_agent: darwin.displays' launchd agent on stdout: the
+# session's agent for darwin.ko's displays (pvgpuagent), kept running for
+# as long as the session lasts.  Its log is the user's.
+apple_displays_program="/Library/Application Support/darwin/pvgpuagent"
+apple_displays_agent()
+{
+
+	cat <<-EOF
+	<?xml version="1.0" encoding="UTF-8"?>
+	<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+	<plist version="1.0">
+	<dict>
+		<key>Label</key>
+		<string>darwin.displays</string>
+		<key>ProgramArguments</key>
+		<array>
+			<string>$apple_displays_program</string>
+		</array>
+		<key>LimitLoadToSessionType</key>
+		<string>Aqua</string>
+		<key>RunAtLoad</key>
+		<true/>
+		<key>KeepAlive</key>
+		<true/>
+		<key>StandardOutPath</key>
+		<string>/private/tmp/darwin.displays.log</string>
+		<key>StandardErrorPath</key>
+		<string>/private/tmp/darwin.displays.log</string>
+	</dict>
+	</plist>
+	EOF
 }
 
 # apple_desktop_agent: darwin.desktop's launchd agent on stdout, for the
@@ -1075,6 +1148,25 @@ apple_user()
 		aj /usr/sbin/chown "$u:staff" "$f.plist"
 		changed="$changed ${s#*:}"
 	done
+	# The displays' agent moves and sizes other applications' windows with
+	# the Accessibility API, which TCC allows a program the user checked
+	# in System Settings > Privacy & Security > Accessibility: the same
+	# row in the system's TCC database, for the agent's path (allowed, set
+	# by the system).  tccd reads it at the next request: no restart.
+	if [ "$darwin_apple_displays" -gt 1 ] &&
+	    [ -x "$darwin_libexec/pvgpuagent" ]; then
+		f="/Library/Application Support/com.apple.TCC/TCC.db"
+		s="service = 'kTCCServiceAccessibility' AND client = '$apple_displays_program'"
+		if [ "$(aj /usr/bin/sqlite3 "$f" \
+		    "SELECT auth_value FROM access WHERE $s" 2> /dev/null)" != 2 ]; then
+			aj /usr/bin/sqlite3 "$f" "INSERT OR REPLACE INTO access
+			    (service, client, client_type, auth_value, auth_reason,
+			    auth_version, flags) VALUES ('kTCCServiceAccessibility',
+			    '$apple_displays_program', 1, 2, 4, 1, 0)" ||
+			    logger -t darwin "apple_user: no Accessibility" \
+				"permission for the displays' agent"
+		fi
+	fi
 	# the agents (apple_start wrote them already; this catches a change
 	# made while the jail runs)
 	changed="$changed$(apple_agents)"
@@ -1091,10 +1183,12 @@ apple_user()
 	# launchd loads darwin.desktop and darwin.app there with RunAtLoad but
 	# doesn't start them (runs stays 0), so each is started once it is
 	# loaded, if it hasn't run; darwin.desktop first, as the Dock starts
-	# before the app.
-	for f in ${darwin_apple_minimal:+desktop} ${darwin_apple_app:+app}; do
+	# before the app, and darwin.displays before the app has a window.
+	for f in ${darwin_apple_minimal:+desktop} displays \
+	    ${darwin_apple_app:+app}; do
 		[ -n "$id" ] || break
 		[ $f != desktop ] || checkyesno darwin_apple_minimal || continue
+		[ $f != displays ] || [ -e "$darwin_apple_root/System/Volumes/Data/Library/LaunchAgents/darwin.displays.plist" ] || continue
 		t=0
 		until r=$(aj /bin/launchctl print "gui/$id/darwin.$f" 2> /dev/null); do
 			[ $t -ge 60 ] && break

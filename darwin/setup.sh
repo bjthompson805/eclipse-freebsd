@@ -22,6 +22,8 @@
 #   5. darwin/install.sh: the Darling root (/compat/darling), Apple's
 #      Metal compiler into it, the Apple root (/compat/apple, if it isn't
 #      there yet) and the darwin service
+#   6. the Apple root's display programs, built against that root and
+#      installed (darwin/build.sh pvgpu, darwin/install.sh -g)
 # Needs the build tools (tools/setup-host.sh) and a kernel with mach.ko and
 # darwin.ko. DARLING_ROOT=dir installs Darling into dir instead.
 set -eu
@@ -74,6 +76,10 @@ sh "$DARWIN_DIR/build.sh" native mesa gui
 
 step "install"
 sudo env DARLING_ROOT="$DARLING_ROOT" sh "$DARWIN_DIR/install.sh" "$t"
+
+step "the Apple root's display: pvgpuhost and pvgpuagent"
+sh "$DARWIN_DIR/build.sh" pvgpu
+sudo sh "$DARWIN_DIR/install.sh" -g
 step "done"
 if service darwin status > /dev/null 2>&1; then
 	echo "The darwin service is running the earlier root:" \
