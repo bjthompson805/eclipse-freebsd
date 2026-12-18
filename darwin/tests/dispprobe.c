@@ -1,0 +1,971 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * dispprobe: the displays as the Apple root's WindowServer has them, for a
+ * run in the Apple jail's user session (launchctl asuser UID dispprobe):
+ * the online and the active displays, each one's bounds, mode and state.
+ * "dispprobe enable ID X Y" enables display ID (SkyLight's
+ * SLSConfigureDisplayEnabled) with its origin at X, Y in the global
+ * coordinate space; "dispprobe disable ID" takes it out of the desktop.
+ * More verbs are at main's end: modes, windows, spaces, ax, warp, dump.
+ *
+ * "dispprobe agent" is, for now, the session's agent for darwin.ko's
+ * displays (darwin_pvgpu.c, "The displays"): it takes a display for each
+ * standard window of the session, keeps the window filling it under the
+ * menu bar and the display at its host window's size, does what the host
+ * window asks (close, keyboard focus), and takes the cursor to the display
+ * whose host window the pointer is in.  It needs the Accessibility
+ * permission (TCC) for its path.
+ *
+ * CoreGraphics is loaded at run time (the Darling SDK this is built with
+ * needn't have it): build as darwin/pvgpu/build.sh builds a C program.
+ */
+
+#include <dlfcn.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <sys/types.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
+
+typedef struct { double x, y, w, h; } rect_t;
+typedef void *config_t;
+
+#define	CG	"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"
+#define	SL	"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight"
+
+static void *cg, *sl;
+
+static void *
+sym(const char *name)
+{
+	void *p = dlsym(cg, name);
+
+	if (p == NULL && sl != NULL)
+		p = dlsym(sl, name);
+	if (p == NULL) {
+		fprintf(stderr, "dispprobe: no %s\n", name);
+		exit(1);
+	}
+	return (p);
+}
+
+static void
+list(const char *what, const char *fn)
+{
+	int (*get)(uint32_t, uint32_t *, uint32_t *) = sym(fn);
+	rect_t (*bounds)(uint32_t) = sym("CGDisplayBounds");
+	size_t (*wide)(uint32_t) = sym("CGDisplayPixelsWide");
+	size_t (*high)(uint32_t) = sym("CGDisplayPixelsHigh");
+	int (*active)(uint32_t) = sym("CGDisplayIsActive");
+	int (*online)(uint32_t) = sym("CGDisplayIsOnline");
+	int (*asleep)(uint32_t) = sym("CGDisplayIsAsleep");
+	int (*builtin)(uint32_t) = sym("CGDisplayIsBuiltin");
+	int (*inset)(uint32_t) = sym("CGDisplayIsInMirrorSet");
+	uint32_t (*mirrors)(uint32_t) = sym("CGDisplayMirrorsDisplay");
+	uint32_t (*mainid)(void) = sym("CGMainDisplayID");
+	uint32_t ids[32], n = 0, i;
+	rect_t r;
+	int error;
+
+	error = get(32, ids, &n);
+	printf("%s: %u display%s (error %d), main %#x\n", what, n,
+	    n == 1 ? "" : "s", error, mainid());
+	for (i = 0; i < n && i < 32; i++) {
+		r = bounds(ids[i]);
+		printf("  %#x: bounds %.0f,%.0f %.0fx%.0f, %zux%zu pixels%s%s%s%s"
+		    "%s, mirrors %#x\n", ids[i], r.x, r.y, r.w, r.h,
+		    wide(ids[i]), high(ids[i]),
+		    online(ids[i]) ? ", online" : "",
+		    active(ids[i]) ? ", active" : "",
+		    asleep(ids[i]) ? ", asleep" : "",
+		    builtin(ids[i]) ? ", built-in" : "",
+		    inset(ids[i]) ? ", in a mirror set" : "",
+		    mirrors(ids[i]));
+	}
+}
+
+/*
+ * Display id's mode of pw x ph pixels at two pixels a point (the one a
+ * display of darwin.ko's is to be in: WindowServer's own choice is the
+ * mode of one pixel a point for a small display, and after a change of
+ * size something else), made its mode if set; with list, all its modes
+ * printed.  False if there is no such mode or it wasn't taken.
+ */
+static int
+display_mode(uint32_t id, size_t pw, size_t ph, int set, int list)
+{
+	void *(*all)(uint32_t, void *) = sym("CGDisplayCopyAllDisplayModes");
+	size_t (*width)(void *) = sym("CGDisplayModeGetWidth");
+	size_t (*height)(void *) = sym("CGDisplayModeGetHeight");
+	size_t (*pwidth)(void *) = sym("CGDisplayModeGetPixelWidth");
+	size_t (*pheight)(void *) = sym("CGDisplayModeGetPixelHeight");
+	double (*rate)(void *) = sym("CGDisplayModeGetRefreshRate");
+	uint32_t (*flags)(void *) = sym("CGDisplayModeGetIOFlags");
+	int (*usable)(void *) = sym("CGDisplayModeIsUsableForDesktopGUI");
+	void *(*current)(uint32_t) = sym("CGDisplayCopyDisplayMode");
+	int (*setmode)(uint32_t, void *, void *) =
+	    sym("CGDisplaySetDisplayMode");
+	void *(*dict)(void *, const void **, const void **, long, const void *,
+	    const void *) = dlsym(RTLD_DEFAULT, "CFDictionaryCreate");
+	long (*count)(void *) = dlsym(RTLD_DEFAULT, "CFArrayGetCount");
+	void *(*at)(void *, long) = dlsym(RTLD_DEFAULT, "CFArrayGetValueAtIndex");
+	void (*release)(void *) = dlsym(RTLD_DEFAULT, "CFRelease");
+	const void *key = *(void **)sym("kCGDisplayShowDuplicateLowResolutionModes");
+	const void *yes = *(void **)dlsym(RTLD_DEFAULT, "kCFBooleanTrue");
+	void *opts, *modes, *m, *now;
+	long i, n;
+	int error = -1;
+
+	/* (with the modes of two pixels a point, which aren't listed else) */
+	opts = dict(NULL, &key, &yes, 1,
+	    dlsym(RTLD_DEFAULT, "kCFTypeDictionaryKeyCallBacks"),
+	    dlsym(RTLD_DEFAULT, "kCFTypeDictionaryValueCallBacks"));
+	modes = all(id, opts);
+	release(opts);
+	if (modes == NULL)
+		return (0);
+	now = current(id);
+	if (list && now != NULL)
+		printf("  current: %zux%zu points, %zux%zu pixels\n", width(now),
+		    height(now), pwidth(now), pheight(now));
+	n = count(modes);
+	for (i = 0; i < n; i++) {
+		m = at(modes, i);
+		if (list)
+			printf("  mode %ld: %zux%zu points, %zux%zu pixels, "
+			    "%.0f Hz, flags %#x%s\n", i, width(m), height(m),
+			    pwidth(m), pheight(m), rate(m), flags(m),
+			    usable(m) ? ", usable" : "");
+		if (error != 0 && pwidth(m) == pw && pheight(m) == ph &&
+		    2 * width(m) == pw && 2 * height(m) == ph) {
+			if (!set || (now != NULL && width(now) == width(m) &&
+			    pwidth(now) == pw && pheight(now) == ph))
+				error = 0;
+			else {
+				error = setmode(id, m, NULL);
+				printf("display %#x: mode %zux%zu points of "
+				    "%zux%zu pixels: %d\n", id, width(m),
+				    height(m), pw, ph, error);
+			}
+		}
+	}
+	if (now != NULL)
+		release(now);
+	release(modes);
+	return (error == 0);
+}
+
+/*
+ * sysctlbyname as the system call (274).  libc's looks the name up first
+ * (sysctl {0, 3}), and darwin.ko translates only Darwin's names there; its
+ * own compat.darwin.* names go through the system call alone.
+ */
+static int
+ksysctl(const char *name, void *old, size_t *oldlen, void *new, size_t newlen)
+{
+
+	return (syscall(274, name, strlen(name), old, oldlen, new, newlen));
+}
+
+#define	AS	"/System/Library/Frameworks/ApplicationServices.framework/" \
+		"ApplicationServices"
+#define	UTF8	0x08000100		/* kCFStringEncodingUTF8 */
+/* The menu bar's height in points, which a window is put under. */
+#define	MENU_BAR	31
+
+struct pt { double x, y; };
+
+/* Accessibility (HIServices) and CoreFoundation, loaded by ax_init. */
+static int (*ax_trusted)(void);
+static void *(*ax_app)(int);
+static int (*ax_copy)(void *, void *, void **);
+static int (*ax_set)(void *, void *, void *);
+static int (*ax_timeout)(void *, float);
+static int (*ax_window)(void *, uint32_t *);
+static void *(*ax_value)(int, const void *);
+static int (*ax_get)(void *, int, void *);
+static void *(*cf_str)(void *, const char *, uint32_t);
+static long (*cf_count)(void *);
+static void *(*cf_at)(void *, long);
+static const void *(*cf_dict)(void *, const void *);
+static int (*cf_number)(const void *, int, void *);
+static int (*cf_equal)(const void *, const void *);
+static void (*cf_release)(void *);
+static void (*cf_show)(void *);
+static int (*ax_act)(void *, void *);
+static void *s_windows, *s_position, *s_size, *s_title, *s_subrole,
+    *s_standard, *s_pid, *s_layer, *s_close, *s_press, *s_raise, *s_main,
+    *s_frontmost, *s_onscreen, *s_bounds, *cf_true;
+
+/*
+ * The agent's windows: display N (1..) is window wins[N].wid's, of process
+ * wins[N].pid; placed once the display is in the desktop.
+ */
+#define	WINS	16
+static struct {
+	uint32_t wid;
+	int pid;
+	int placed, seen;
+	unsigned w, h;		/* the display's pixels */
+	/* from the display's host window (agent_events): */
+	unsigned want_w, want_h; /* the size it was given, if not 0 */
+	uint64_t want_ms;	/* and when */
+	int moded, modetries;	/* the display's mode is set (2: can't be) */
+	int close, focus;	/* its close button; it has the keyboard */
+} wins[WINS];
+static uint64_t now_ms;
+
+static void
+ax_init(void)
+{
+	void *as = dlopen(AS, RTLD_NOW);
+
+	if (as == NULL) {
+		fprintf(stderr, "dispprobe: %s\n", dlerror());
+		exit(1);
+	}
+	ax_trusted = dlsym(as, "AXIsProcessTrusted");
+	ax_app = dlsym(as, "AXUIElementCreateApplication");
+	ax_copy = dlsym(as, "AXUIElementCopyAttributeValue");
+	ax_set = dlsym(as, "AXUIElementSetAttributeValue");
+	ax_timeout = dlsym(as, "AXUIElementSetMessagingTimeout");
+	ax_window = dlsym(as, "_AXUIElementGetWindow");
+	ax_value = dlsym(as, "AXValueCreate");
+	ax_get = dlsym(as, "AXValueGetValue");
+	cf_str = dlsym(RTLD_DEFAULT, "CFStringCreateWithCString");
+	cf_count = dlsym(RTLD_DEFAULT, "CFArrayGetCount");
+	cf_at = dlsym(RTLD_DEFAULT, "CFArrayGetValueAtIndex");
+	cf_dict = dlsym(RTLD_DEFAULT, "CFDictionaryGetValue");
+	cf_number = dlsym(RTLD_DEFAULT, "CFNumberGetValue");
+	cf_equal = dlsym(RTLD_DEFAULT, "CFEqual");
+	cf_release = dlsym(RTLD_DEFAULT, "CFRelease");
+	cf_show = dlsym(RTLD_DEFAULT, "CFShow");
+	if (ax_trusted == NULL || ax_app == NULL || ax_copy == NULL ||
+	    ax_set == NULL || ax_timeout == NULL || ax_window == NULL ||
+	    ax_value == NULL || ax_get == NULL || cf_str == NULL ||
+	    cf_dict == NULL || cf_number == NULL || cf_equal == NULL) {
+		fprintf(stderr, "dispprobe: Accessibility: a function is "
+		    "missing\n");
+		exit(1);
+	}
+	s_windows = cf_str(NULL, "AXWindows", UTF8);
+	s_position = cf_str(NULL, "AXPosition", UTF8);
+	s_size = cf_str(NULL, "AXSize", UTF8);
+	s_title = cf_str(NULL, "AXTitle", UTF8);
+	s_subrole = cf_str(NULL, "AXSubrole", UTF8);
+	s_standard = cf_str(NULL, "AXStandardWindow", UTF8);
+	s_pid = cf_str(NULL, "kCGWindowOwnerPID", UTF8);
+	s_layer = cf_str(NULL, "kCGWindowLayer", UTF8);
+	s_close = cf_str(NULL, "AXCloseButton", UTF8);
+	s_press = cf_str(NULL, "AXPress", UTF8);
+	s_raise = cf_str(NULL, "AXRaise", UTF8);
+	s_main = cf_str(NULL, "AXMain", UTF8);
+	s_frontmost = cf_str(NULL, "AXFrontmost", UTF8);
+	s_onscreen = cf_str(NULL, "kCGWindowIsOnscreen", UTF8);
+	s_bounds = cf_str(NULL, "kCGWindowBounds", UTF8);
+	ax_act = dlsym(as, "AXUIElementPerformAction");
+	if (ax_act == NULL || dlsym(RTLD_DEFAULT, "kCFBooleanTrue") == NULL) {
+		fprintf(stderr, "dispprobe: Accessibility: a function is "
+		    "missing\n");
+		exit(1);
+	}
+	cf_true = *(void **)dlsym(RTLD_DEFAULT, "kCFBooleanTrue");
+}
+
+/*
+ * What the displays' host windows ask (darwin_pvgpu.c's
+ * pvgpu_window_event), from the rest of compat.darwin.pvgpu_cursor's line:
+ * " focus closemask" and " index:WIDTHxHEIGHT"s.  Noted for
+ * agent_window; true if there is anything for it to do.
+ */
+static int
+agent_events(const char *s)
+{
+	static unsigned focused;
+	unsigned focus, mask, d, w, h;
+	int n = 0, any = 0;
+
+	if (sscanf(s, "%u %x%n", &focus, &mask, &n) < 2)
+		return (0);
+	if (focus != focused) {
+		focused = focus;
+		if (focus != 0 && focus < WINS && wins[focus].wid != 0)
+			wins[focus].focus = any = 1;
+	}
+	for (d = 1; d < WINS; d++)
+		if ((mask & (1u << d)) != 0 && wins[d].wid != 0)
+			wins[d].close = any = 1;
+	for (s += n; sscanf(s, " %u:%ux%u%n", &d, &w, &h, &n) == 3; s += n) {
+		if (d == 0 || d >= WINS || wins[d].wid == 0)
+			continue;
+		/* (whole points) */
+		wins[d].want_w = w & ~1u;
+		wins[d].want_h = h & ~1u;
+		wins[d].want_ms = now_ms;
+		any = 1;
+	}
+	return (any);
+}
+
+/* An Accessibility window's place and size in points; false without. */
+static int
+ax_frame(void *win, struct pt *pos, struct pt *size)
+{
+	void *v;
+	int ok = 1;
+
+	v = NULL;
+	if (ax_copy(win, s_position, &v) == 0 && v != NULL) {
+		/* 1: kAXValueCGPointType; 2: kAXValueCGSizeType */
+		ax_get(v, 1, pos);
+		cf_release(v);
+	} else
+		ok = 0;
+	v = NULL;
+	if (ax_copy(win, s_size, &v) == 0 && v != NULL) {
+		ax_get(v, 2, size);
+		cf_release(v);
+	} else
+		ok = 0;
+	return (ok);
+}
+
+static void
+ax_place(void *win, struct pt pos, struct pt size)
+{
+	void *p = ax_value(1, &pos), *s = ax_value(2, &size);
+
+	/*
+	 * The place first and last: the size is kept to the screen the
+	 * window is on, and the place to where the whole window fits.
+	 */
+	ax_set(win, s_position, p);
+	ax_set(win, s_size, s);
+	ax_set(win, s_position, p);
+	cf_release(p);
+	cf_release(s);
+}
+
+static int
+display_set(unsigned index, unsigned width, unsigned height)
+{
+	char buf[48];
+
+	snprintf(buf, sizeof(buf), "%u %u %u", index, width, height);
+	return (ksysctl("compat.darwin.pvgpu_display", NULL, NULL, buf,
+	    strlen(buf) + 1));
+}
+
+/*
+ * The display for a host window (or an Apple window) of w x h pixels: of
+ * that shape, and no smaller than WindowServer has a mode of two pixels a
+ * point for (darwin_pvgpu.c's pvgpu_display_set: 1600x1200 and 1920x1080
+ * had one, 1742x1016 and 1600x1000 not).  A smaller window shows its
+ * display scaled down.
+ */
+static void
+display_size(unsigned w, unsigned h, unsigned *dw, unsigned *dh)
+{
+	double k = 1;
+
+	if (w < 64)
+		w = 64;
+	if (h < 64)
+		h = 64;
+	if (w * k < 1600)
+		k = 1600.0 / w;
+	if (h * k < 1080)
+		k = 1080.0 / h;
+	if ((double)w * k * h * k < 2000000)
+		k *= sqrt(2000000 / ((double)w * k * h * k));
+	*dw = ((unsigned)(w * k + 1.5)) & ~1u;
+	*dh = ((unsigned)(h * k + 1.5)) & ~1u;
+}
+
+/*
+ * darwin.ko's display index in the desktop: its bounds in *r and its ID in
+ * *idp; else false.
+ */
+static int
+display_bounds(unsigned index, rect_t *r, uint32_t *idp)
+{
+	int (*get)(uint32_t, uint32_t *, uint32_t *) =
+	    sym("CGGetActiveDisplayList");
+	rect_t (*bounds)(uint32_t) = sym("CGDisplayBounds");
+	int (*builtin)(uint32_t) = sym("CGDisplayIsBuiltin");
+	uint32_t (*serial)(uint32_t) = sym("CGDisplaySerialNumber");
+	uint32_t ids[32], n = 0, i;
+
+	if (get(32, ids, &n) != 0)
+		return (0);
+	for (i = 0; i < n; i++)
+		if ((builtin(ids[i]) ? 0 : serial(ids[i])) == index) {
+			*r = bounds(ids[i]);
+			*idp = ids[i];
+			return (1);
+		}
+	return (0);
+}
+
+/*
+ * One standard window of process pid: given a display of its size if it
+ * has none (and one is free), and kept filling that display under the
+ * menu bar.
+ */
+static void
+agent_window(int pid, void *app, void *win)
+{
+	struct pt pos, size, to, fill;
+	uint32_t wid = 0;
+	unsigned d, spare = 0, dw, dh;
+	uint32_t id;
+	void *button;
+	rect_t r;
+
+	if (ax_window(win, &wid) != 0 || wid == 0)
+		return;
+	for (d = 1; d < WINS; d++) {
+		if (wins[d].wid == wid && wins[d].pid == pid)
+			break;
+		if (wins[d].wid == 0 && spare == 0)
+			spare = d;
+	}
+	if (d == WINS) {
+		if (spare == 0 || !ax_frame(win, &pos, &size))
+			return;
+		/* (2 pixels a point; no display left: ENXIO, and it stays) */
+		display_size(2 * (unsigned)size.x,
+		    2 * ((unsigned)size.y + MENU_BAR), &dw, &dh);
+		if (display_set(spare, dw, dh) != 0)
+			return;
+		d = spare;
+		memset(&wins[d], 0, sizeof(wins[d]));
+		wins[d].wid = wid;
+		wins[d].pid = pid;
+		wins[d].w = dw;
+		wins[d].h = dh;
+		printf("window %u of %d: display %u, %.0fx%.0f\n", wid, pid, d,
+		    size.x, size.y);
+	}
+	wins[d].seen = 1;
+	if (wins[d].close) {
+		/* the host window's close button: the window's own */
+		wins[d].close = 0;
+		button = NULL;
+		if (ax_copy(win, s_close, &button) == 0 && button != NULL) {
+			ax_act(button, s_press);
+			cf_release(button);
+		}
+		printf("window %u: closed from its host window\n", wid);
+		return;
+	}
+	if (wins[d].focus) {
+		/* the host window has the keyboard: the active window */
+		wins[d].focus = 0;
+		ax_set(app, s_frontmost, cf_true);
+		ax_set(win, s_main, cf_true);
+		ax_act(win, s_raise);
+	}
+	/*
+	 * The host window's size, once it has stayed a quarter of a second:
+	 * the display at that size (display_size).
+	 */
+	if (wins[d].want_w != 0 && now_ms - wins[d].want_ms >= 250) {
+		display_size(wins[d].want_w, wins[d].want_h, &dw, &dh);
+		wins[d].want_w = 0;
+		if ((dw != wins[d].w || dh != wins[d].h) &&
+		    display_set(d, dw, dh) == 0) {
+			printf("window %u: display %u to %ux%u\n", wid, d, dw,
+			    dh);
+			wins[d].w = dw;
+			wins[d].h = dh;
+			wins[d].placed = wins[d].moded = 0;
+			wins[d].modetries = 0;
+			return;
+		}
+	}
+	if (!display_bounds(d, &r, &id))
+		return;
+	/* the mode of two pixels a point, which isn't WindowServer's choice */
+	if (wins[d].moded == 0) {
+		if (display_mode(id, wins[d].w, wins[d].h, 1, 0))
+			wins[d].moded = 1;
+		else if (++wins[d].modetries >= 10) {
+			/* (as WindowServer has it, then) */
+			printf("window %u: display %u has no mode of %ux%u "
+			    "pixels at 2x\n", wid, d, wins[d].w, wins[d].h);
+			wins[d].moded = 2;
+		}
+		return;
+	}
+	if ((wins[d].moded == 1 && r.w != wins[d].w / 2) ||
+	    !ax_frame(win, &pos, &size))
+		return;
+	to.x = r.x;
+	to.y = r.y + MENU_BAR;
+	fill.x = r.w;
+	fill.y = r.h - MENU_BAR;
+	if (pos.x == to.x && pos.y == to.y && size.x == fill.x &&
+	    size.y == fill.y)
+		return;
+	/* (a window that won't take the size is left after a few tries) */
+	if (wins[d].placed < 5) {
+		ax_place(win, to, fill);
+		wins[d].placed++;
+		printf("window %u: %.0f,%.0f %.0fx%.0f -> %.0f,%.0f %.0fx%.0f\n",
+		    wid, pos.x, pos.y, size.x, size.y, to.x, to.y, fill.x,
+		    fill.y);
+	}
+}
+
+/*
+ * The session's windows looked over: each process with a window (the
+ * window list says which) asked for its standard windows.  A display whose
+ * window is gone is unplugged.
+ */
+static void
+agent_windows(void)
+{
+	void *(*list)(uint32_t, uint32_t) = sym("CGWindowListCopyWindowInfo");
+	int (*cg_rect)(const void *, rect_t *) =
+	    sym("CGRectMakeWithDictionaryRepresentation");
+	static int main_shown = 1, main_count;
+	void *all, *app, *awins, *sub;
+	const void *n;
+	rect_t mr, wr;
+	uint32_t mid;
+	int pids[64], npids = 0, pid, layer, i, onmain;
+	long count, j;
+	unsigned d;
+
+	/* 16: kCGWindowListExcludeDesktopElements */
+	if ((all = list(16, 0)) == NULL)
+		return;
+	count = cf_count(all);
+	onmain = 0;
+	if (!display_bounds(0, &mr, &mid))
+		mr.w = mr.h = 0;
+	for (j = 0; j < count && npids < 64; j++) {
+		layer = -1;
+		pid = 0;
+		/* 9: kCFNumberIntType */
+		if ((n = cf_dict(cf_at(all, j), s_layer)) != NULL)
+			cf_number(n, 9, &layer);
+		if ((n = cf_dict(cf_at(all, j), s_pid)) != NULL)
+			cf_number(n, 9, &pid);
+		if (layer != 0 || pid <= 0 || pid == getpid())
+			continue;
+		/* a window to be seen on the built-in display? */
+		if (cf_dict(cf_at(all, j), s_onscreen) == cf_true &&
+		    (n = cf_dict(cf_at(all, j), s_bounds)) != NULL &&
+		    cg_rect(n, &wr) && wr.w >= 64 && wr.h >= 64 &&
+		    wr.x + wr.w / 2 >= mr.x && wr.x + wr.w / 2 < mr.x + mr.w &&
+		    wr.y + wr.h / 2 >= mr.y && wr.y + wr.h / 2 < mr.y + mr.h)
+			onmain = 1;
+		for (i = 0; i < npids && pids[i] != pid; i++)
+			;
+		if (i == npids)
+			pids[npids++] = pid;
+	}
+	cf_release(all);
+	/*
+	 * The built-in display's host window is there while a window is on
+	 * that display for a second or so (one no display was left for, or
+	 * not a standard one), and not for a new window on its way to its
+	 * own display.
+	 */
+	if (onmain == main_shown)
+		main_count = 0;
+	else if (++main_count >= 3) {
+		main_shown = onmain;
+		main_count = 0;
+		(void)display_set(0, onmain, 0);
+		printf("the built-in display's window: %s\n", onmain ?
+		    "shown" : "hidden");
+	}
+	for (d = 1; d < WINS; d++)
+		wins[d].seen = 0;
+	for (i = 0; i < npids; i++) {
+		app = ax_app(pids[i]);
+		ax_timeout(app, 1.0);
+		awins = NULL;
+		if (ax_copy(app, s_windows, &awins) != 0 || awins == NULL) {
+			/* no answer isn't "its windows are gone" */
+			for (d = 1; d < WINS; d++)
+				if (wins[d].pid == pids[i])
+					wins[d].seen = 1;
+			cf_release(app);
+			continue;
+		}
+		count = cf_count(awins);
+		for (j = 0; j < count; j++) {
+			sub = NULL;
+			if (ax_copy(cf_at(awins, j), s_subrole, &sub) != 0 ||
+			    sub == NULL)
+				continue;
+			if (cf_equal(sub, s_standard))
+				agent_window(pids[i], app, cf_at(awins, j));
+			cf_release(sub);
+		}
+		cf_release(awins);
+		cf_release(app);
+	}
+	for (d = 1; d < WINS; d++)
+		if (wins[d].wid != 0 && !wins[d].seen) {
+			printf("window %u gone: display %u given back\n",
+			    wins[d].wid, d);
+			(void)display_set(d, 0, 0);
+			wins[d].wid = 0;
+		}
+	fflush(stdout);
+}
+
+/*
+ * "dispprobe agent": a display for each window (agent_windows), and the
+ * cursor taken to the display the host's pointer is
+ * in (darwin_pvgpu.c's pvgpu_pointer and its sysctl
+ * compat.darwin.pvgpu_cursor), for as long as it runs.  darwin.ko's
+ * display N is the display whose serial number is N (darwin_pvgpu_attrs),
+ * the built-in one 0.
+ */
+static void
+agent(void)
+{
+	int (*get)(uint32_t, uint32_t *, uint32_t *) =
+	    sym("CGGetActiveDisplayList");
+	rect_t (*bounds)(uint32_t) = sym("CGDisplayBounds");
+	int (*builtin)(uint32_t) = sym("CGDisplayIsBuiltin");
+	uint32_t (*serial)(uint32_t) = sym("CGDisplaySerialNumber");
+	struct pt at;
+	struct timeval tv;
+	uint64_t looked = 0, ms;
+	int (*warp)(struct pt) = sym("CGWarpMouseCursorPosition");
+	int (*associate)(int) = sym("CGAssociateMouseAndMouseCursorPosition");
+	void *(*evcreate)(void *) = sym("CGEventCreate");
+	struct pt (*evloc)(void *) = sym("CGEventGetLocation");
+	void (*release)(void *) = dlsym(RTLD_DEFAULT, "CFRelease");
+	struct pt now;
+	void *ev;
+	char buf[512], ack[16];
+	uint32_t ids[32], n, i;
+	unsigned want, on;
+	int x, y, ev_at;
+	size_t len;
+	rect_t r;
+
+	ax_init();
+	printf("agent: Accessibility %s\n", ax_trusted() ? "allowed" :
+	    "REFUSED (no windows moved)");
+	/* displays an agent before this one took */
+	for (i = 1; i < WINS; i++)
+		(void)display_set(i, 0, 0);
+	for (;;) {
+		/*
+		 * The windows at most three times a second; the read below
+		 * waits a second at most.
+		 */
+		gettimeofday(&tv, NULL);
+		now_ms = ms = (uint64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+		if (ms - looked > 330 && ax_trusted()) {
+			agent_windows();
+			looked = ms;
+		}
+		len = sizeof(buf) - 1;
+		if (ksysctl("compat.darwin.pvgpu_cursor", buf, &len, NULL,
+		    0) != 0) {
+			perror("dispprobe: compat.darwin.pvgpu_cursor");
+			exit(1);
+		}
+		buf[len] = '\0';
+		ev_at = 0;
+		if (sscanf(buf, "%u %u %d %d%n", &want, &on, &x, &y,
+		    &ev_at) != 4)
+			continue;
+		/* (what a host window asks is done at once) */
+		if (agent_events(buf + ev_at))
+			looked = 0;
+		if (want == on)
+			continue;
+		n = 0;
+		if (get(32, ids, &n) != 0)
+			n = 0;
+		for (i = 0; i < n; i++)
+			if ((builtin(ids[i]) ? 0 : serial(ids[i])) == want)
+				break;
+		if (i == n) {
+			/* not in the desktop (yet): look again soon */
+			usleep(100000);
+			continue;
+		}
+		/*
+		 * A point inside the display: the host's pointer comes in at
+		 * an edge, and the far edges' coordinates (x + width, y +
+		 * height) are the next display's or nobody's, where a warp
+		 * leaves the cursor on the display it was on.
+		 */
+		r = bounds(ids[i]);
+		at.x = r.x + r.w * x / 1000;
+		at.y = r.y + r.h * y / 1000;
+		if (at.x < r.x + 2)
+			at.x = r.x + 2;
+		if (at.x > r.x + r.w - 3)
+			at.x = r.x + r.w - 3;
+		if (at.y < r.y + 2)
+			at.y = r.y + 2;
+		if (at.y > r.y + r.h - 3)
+			at.y = r.y + r.h - 3;
+		warp(at);
+		/* (a warp holds the pointer device's events back a quarter
+		 * of a second; this lets them through at once) */
+		associate(1);
+		/*
+		 * Acknowledged only once the cursor is there: darwin.ko sends
+		 * the pointer's events from then on, and WindowServer takes
+		 * them for the display the cursor is on.
+		 */
+		ev = evcreate(NULL);
+		now = evloc(ev);
+		release(ev);
+		if (now.x < r.x || now.x >= r.x + r.w || now.y < r.y ||
+		    now.y >= r.y + r.h) {
+			usleep(20000);
+			continue;
+		}
+		snprintf(ack, sizeof(ack), "%u", want);
+		(void)ksysctl("compat.darwin.pvgpu_cursor", NULL, NULL, ack,
+		    strlen(ack) + 1);
+	}
+}
+
+#define	AS	"/System/Library/Frameworks/ApplicationServices.framework/" \
+		"ApplicationServices"
+
+/*
+ * "dispprobe ax PID [X Y W H]": whether this process may use the
+ * Accessibility API (TCC), process PID's windows as it gives them, and
+ * with a rectangle, the first window moved and sized to it.
+ */
+static void
+ax(int argc, char **argv)
+{
+	void *as = dlopen(AS, RTLD_NOW);
+	int (*trusted)(void) = dlsym(as, "AXIsProcessTrusted");
+	void *(*app)(int) = dlsym(as, "AXUIElementCreateApplication");
+	int (*copy)(void *, void *, void **) =
+	    dlsym(as, "AXUIElementCopyAttributeValue");
+	int (*set)(void *, void *, void *) =
+	    dlsym(as, "AXUIElementSetAttributeValue");
+	void *(*value)(int, const void *) = dlsym(as, "AXValueCreate");
+	int (*get)(void *, int, void *) = dlsym(as, "AXValueGetValue");
+	void *(*str)(void *, const char *, uint32_t) =
+	    dlsym(RTLD_DEFAULT, "CFStringCreateWithCString");
+	long (*count)(void *) = dlsym(RTLD_DEFAULT, "CFArrayGetCount");
+	void *(*at)(void *, long) = dlsym(RTLD_DEFAULT, "CFArrayGetValueAtIndex");
+	void (*show)(void *) = dlsym(RTLD_DEFAULT, "CFShow");
+	struct { double a, b; } pos, size;
+	void *el, *wins = NULL, *win, *v;
+	long i, n;
+	int error;
+
+	if (as == NULL || trusted == NULL) {
+		fprintf(stderr, "dispprobe: no ApplicationServices\n");
+		exit(1);
+	}
+	printf("trusted: %d (uid %d)\n", trusted(), (int)getuid());
+	el = app(atoi(argv[2]));
+	error = copy(el, str(NULL, "AXWindows", 0x08000100), &wins);
+	printf("AXWindows: error %d\n", error);
+	if (error != 0 || wins == NULL)
+		return;
+	n = count(wins);
+	for (i = 0; i < n; i++) {
+		win = at(wins, i);
+		pos.a = pos.b = size.a = size.b = -1;
+		v = NULL;
+		if (copy(win, str(NULL, "AXPosition", 0x08000100), &v) == 0)
+			get(v, 1, &pos);
+		v = NULL;
+		if (copy(win, str(NULL, "AXSize", 0x08000100), &v) == 0)
+			get(v, 2, &size);
+		printf("  window %ld: %.0f,%.0f %.0fx%.0f ", i, pos.a, pos.b,
+		    size.a, size.b);
+		fflush(stdout);
+		v = NULL;
+		if (copy(win, str(NULL, "AXTitle", 0x08000100), &v) == 0)
+			show(v);
+		else
+			printf("\n");
+	}
+	if (argc == 4 && strcmp(argv[3], "close") == 0 && n > 0) {
+		/* "ax PID close": the first window's close button pressed */
+		int (*act)(void *, void *) =
+		    dlsym(as, "AXUIElementPerformAction");
+
+		v = NULL;
+		error = copy(at(wins, 0), str(NULL, "AXCloseButton",
+		    0x08000100), &v);
+		printf("close button: %d, press: %d\n", error, v != NULL ?
+		    act(v, str(NULL, "AXPress", 0x08000100)) : -1);
+	}
+	if (argc >= 7 && n > 0) {
+		win = at(wins, 0);
+		pos.a = atof(argv[3]);
+		pos.b = atof(argv[4]);
+		size.a = atof(argv[5]);
+		size.b = atof(argv[6]);
+		/* 1: kAXValueCGPointType; 2: kAXValueCGSizeType */
+		printf("set position: %d\n", set(win,
+		    str(NULL, "AXPosition", 0x08000100), value(1, &pos)));
+		printf("set size: %d\n", set(win,
+		    str(NULL, "AXSize", 0x08000100), value(2, &size)));
+	}
+}
+
+int
+main(int argc, char **argv)
+{
+	int (*begin)(config_t *), (*complete)(config_t, int);
+	int (*enable)(config_t, uint32_t, int);
+	int (*origin)(config_t, uint32_t, int32_t, int32_t);
+	config_t config;
+	uint32_t id;
+	int error;
+
+	if ((cg = dlopen(CG, RTLD_NOW)) == NULL) {
+		fprintf(stderr, "dispprobe: %s\n", dlerror());
+		return (1);
+	}
+	sl = dlopen(SL, RTLD_NOW);
+	if (argc >= 2 && strcmp(argv[1], "agent") == 0)
+		agent();
+	if (argc >= 4 && strcmp(argv[1], "dump") == 0) {
+		/* "dump SYMBOL BYTES": a function's code, raw, on stdout */
+		void *p = dlsym(RTLD_DEFAULT, argv[2]);
+
+		if (p == NULL) {
+			fprintf(stderr, "dispprobe: no %s\n", argv[2]);
+			return (1);
+		}
+		fprintf(stderr, "%s %p\n", argv[2], p);
+		fwrite(p, 1, strtoul(argv[3], NULL, 0), stdout);
+		return (0);
+	}
+	if (argc >= 2 && strcmp(argv[1], "windows") == 0) {
+		/* "windows": every window WindowServer has, as CFShow has it */
+		void *(*list)(uint32_t, uint32_t) =
+		    sym("CGWindowListCopyWindowInfo");
+		void (*show)(void *) = dlsym(RTLD_DEFAULT, "CFShow");
+		void *all = list(0, 0);
+
+		if (all != NULL)
+			show(all);
+		return (0);
+	}
+	if (argc >= 2 && strncmp(argv[1], "space", 5) == 0) {
+		/*
+		 * "spaces": the displays' spaces as SkyLight has them.
+		 * "spacecall NAME SID": int NAME(connection, SID) called;
+		 * "spacecalla NAME SID": the same with SID in an array.
+		 */
+		int (*conn)(void) = sym("SLSMainConnectionID");
+		void *(*copy)(int) = sym("SLSCopyManagedDisplaySpaces");
+		void (*show)(void *) = dlsym(RTLD_DEFAULT, "CFShow");
+		void *(*number)(void *, int, void *) =
+		    dlsym(RTLD_DEFAULT, "CFNumberCreate");
+		void *(*array)(void *, const void **, long, const void *) =
+		    dlsym(RTLD_DEFAULT, "CFArrayCreate");
+		int cid = conn();
+		uint64_t sid;
+		const void *n;
+
+		if (argc >= 4 && strcmp(argv[1], "spacecall") == 0) {
+			int (*f)(int, uint64_t) = sym(argv[2]);
+
+			sid = strtoull(argv[3], NULL, 0);
+			printf("%s(%d, %llu): %d\n", argv[2], cid,
+			    (unsigned long long)sid, f(cid, sid));
+		} else if (argc >= 4 && strcmp(argv[1], "spacecalla") == 0) {
+			int (*f)(int, void *) = sym(argv[2]);
+
+			sid = strtoull(argv[3], NULL, 0);
+			/* 4: kCFNumberSInt64Type */
+			n = number(NULL, 4, &sid);
+			printf("%s(%d, [%llu]): %d\n", argv[2], cid,
+			    (unsigned long long)sid, f(cid, array(NULL, &n, 1,
+			    dlsym(RTLD_DEFAULT, "kCFTypeArrayCallBacks"))));
+		}
+		show(copy(cid));
+		return (0);
+	}
+	if (argc >= 3 && strcmp(argv[1], "modes") == 0) {
+		/* "modes ID [WIDTH HEIGHT]": its modes; that one set (2x) */
+		id = (uint32_t)strtoul(argv[2], NULL, 0);
+		printf("found: %d\n", display_mode(id, argc >= 5 ?
+		    atoi(argv[3]) : 0, argc >= 5 ? atoi(argv[4]) : 0,
+		    argc >= 5, 1));
+	}
+	if (argc >= 3 && strcmp(argv[1], "ax") == 0) {
+		ax(argc, argv);
+		return (0);
+	}
+	if (argc >= 3 && (strcmp(argv[1], "enable") == 0 ||
+	    strcmp(argv[1], "disable") == 0)) {
+		id = (uint32_t)strtoul(argv[2], NULL, 0);
+		begin = sym("CGBeginDisplayConfiguration");
+		complete = sym("CGCompleteDisplayConfiguration");
+		enable = sym("SLSConfigureDisplayEnabled");
+		origin = sym("CGConfigureDisplayOrigin");
+		error = begin(&config);
+		printf("begin: %d\n", error);
+		/* (a display in the desktop already is only moved) */
+		if (argv[1][0] != 'e' ||
+		    !((int (*)(uint32_t))sym("CGDisplayIsActive"))(id)) {
+			error = enable(config, id, argv[1][0] == 'e');
+			printf("%s %#x: %d\n", argv[1], id, error);
+		}
+		if (argv[1][0] == 'e' && argc >= 5) {
+			error = origin(config, id, atoi(argv[3]),
+			    atoi(argv[4]));
+			printf("origin %s,%s: %d\n", argv[3], argv[4], error);
+		}
+		/* 1: kCGConfigureForSession */
+		error = complete(config, 1);
+		printf("complete: %d\n", error);
+	}
+	if (argc >= 4 && (strcmp(argv[1], "post") == 0 ||
+	    strcmp(argv[1], "warp") == 0)) {
+		struct pt { double x, y; } at = { atof(argv[2]), atof(argv[3]) };
+		void *(*mouse)(void *, int, struct pt, int) =
+		    sym("CGEventCreateMouseEvent");
+		void (*post)(int, void *) = sym("CGEventPost");
+		int (*warp)(struct pt) = sym("CGWarpMouseCursorPosition");
+		void *ev;
+
+		if (argv[1][0] == 'w')
+			printf("warp: %d\n", warp(at));
+		else {
+			/* 5: kCGEventMouseMoved; 0: kCGHIDEventTap */
+			ev = mouse(NULL, 5, at, 0);
+			printf("event %p\n", ev);
+			post(0, ev);
+		}
+		usleep(300000);
+	}
+	list("online", "CGGetOnlineDisplayList");
+	list("active", "CGGetActiveDisplayList");
+	{
+		void *(*evcreate)(void *) = sym("CGEventCreate");
+		struct { double x, y; } (*evloc)(void *) =
+		    sym("CGEventGetLocation"), at;
+
+		at = evloc(evcreate(NULL));
+		printf("pointer: %.1f,%.1f\n", at.x, at.y);
+	}
+	return (0);
+}
