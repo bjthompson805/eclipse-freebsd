@@ -243,6 +243,13 @@ static struct {
 	 */
 	int fixed;
 	unsigned crop_w, crop_h;
+	/*
+	 * Its application has no menu bar (an accessory one, LSUIElement:
+	 * System Information's About This Mac): the menu bar above it is
+	 * another application's, greyed on this display, and its menus
+	 * opened on that one's display; a fixed window is shown without it.
+	 */
+	int nomenu;
 } wins[WINS];
 static uint64_t now_ms;
 /*
@@ -473,6 +480,47 @@ display_bounds(unsigned index, rect_t *r, uint32_t *idp)
 }
 
 /*
+ * Whether process pid is an application with a menu bar of its own
+ * (NSRunningApplication's activationPolicy, regular: 0); one that isn't
+ * an application counts as having one.
+ */
+static int
+app_has_menu(int pid)
+{
+	static void *(*get_class)(const char *), *(*sel)(const char *);
+	static void *msg;
+	void *app;
+
+	if (msg == NULL) {
+		(void)dlopen("/System/Library/Frameworks/AppKit.framework/"
+		    "AppKit", RTLD_NOW);
+		get_class = dlsym(RTLD_DEFAULT, "objc_getClass");
+		sel = dlsym(RTLD_DEFAULT, "sel_registerName");
+		msg = dlsym(RTLD_DEFAULT, "objc_msgSend");
+		if (get_class == NULL || sel == NULL || msg == NULL) {
+			msg = NULL;
+			return (1);
+		}
+	}
+	app = ((void *(*)(void *, void *, int))msg)(
+	    get_class("NSRunningApplication"),
+	    sel("runningApplicationWithProcessIdentifier:"), pid);
+	return (app == NULL ||
+	    ((long (*)(void *, void *))msg)(app, sel("activationPolicy")) == 0);
+}
+
+/* Display d's host window shows w x h pixels from 0, y (0 x 0: all). */
+static int
+crop_set(unsigned d, unsigned w, unsigned h, unsigned y)
+{
+	char msg[64];
+
+	snprintf(msg, sizeof(msg), "%u %u %u 0 %u", d, w, h, y);
+	return (ksysctl("compat.darwin.pvgpu_crop", NULL, NULL, msg,
+	    strlen(msg) + 1));
+}
+
+/*
  * One standard window of process pid: given a display of its size if it
  * has none (and one is free), and kept filling that display under the
  * menu bar.
@@ -487,7 +535,8 @@ agent_window(int pid, void *app, void *win)
 	void *button, *v;
 	char wt[96], at[32], title[128], msg[144];
 	unsigned char settable;
-	int fixed;
+	int fixed, nomenu;
+	unsigned cy;
 	rect_t r;
 
 	if (ax_window(win, &wid) != 0 || wid == 0)
@@ -513,20 +562,16 @@ agent_window(int pid, void *app, void *win)
 		 */
 		settable = 1;
 		fixed = ax_settable(win, s_size, &settable) == 0 && !settable;
+		nomenu = fixed && !app_has_menu(pid);
 		cw = ch = 0;
 		if (fixed) {
 			cw = 2 * (unsigned)size.x;
-			ch = 2 * ((unsigned)size.y + MENU_BAR);
-			snprintf(msg, sizeof(msg), "%u %u %u", spare, cw, ch);
-			(void)ksysctl("compat.darwin.pvgpu_crop", NULL, NULL,
-			    msg, strlen(msg) + 1);
+			ch = 2 * ((unsigned)size.y + (nomenu ? 0 : MENU_BAR));
+			(void)crop_set(spare, cw, ch, nomenu ? 2 * MENU_BAR : 0);
 		}
 		if (display_set(spare, dw, dh) != 0) {
-			if (fixed) {
-				snprintf(msg, sizeof(msg), "%u 0 0", spare);
-				(void)ksysctl("compat.darwin.pvgpu_crop", NULL,
-				    NULL, msg, strlen(msg) + 1);
-			}
+			if (fixed)
+				(void)crop_set(spare, 0, 0, 0);
 			return;
 		}
 		/*
@@ -547,10 +592,12 @@ agent_window(int pid, void *app, void *win)
 		wins[d].w = dw;
 		wins[d].h = dh;
 		wins[d].fixed = fixed;
+		wins[d].nomenu = nomenu;
 		wins[d].crop_w = cw;
 		wins[d].crop_h = ch;
-		printf("window %u of %d: display %u, %.0fx%.0f%s\n", wid, pid, d,
-		    size.x, size.y, wins[d].fixed ? ", a fixed size" : "");
+		printf("window %u of %d: display %u, %.0fx%.0f%s%s\n", wid, pid,
+		    d, size.x, size.y, wins[d].fixed ? ", a fixed size" : "",
+		    nomenu ? ", no menu bar" : "");
 	}
 	wins[d].seen = 1;
 	if (wins[d].close) {
@@ -657,8 +704,10 @@ agent_window(int pid, void *app, void *win)
 		 * bounds in another, and a crop from them grew it without end).
 		 */
 		fill = size;
+		/* (without a menu bar: below it, see nomenu) */
+		cy = wins[d].nomenu ? 2 * MENU_BAR : 0;
 		cw = 2 * (unsigned)size.x;
-		ch = 2 * ((unsigned)size.y + MENU_BAR);
+		ch = 2 * ((unsigned)size.y + MENU_BAR) - cy;
 		if (cw < wins[d].crop_w)
 			cw = wins[d].crop_w;
 		if (ch < wins[d].crop_h)
@@ -667,9 +716,10 @@ agent_window(int pid, void *app, void *win)
 		 * Grown past its display: a bigger one, only from a display
 		 * with its mode (a display that got none isn't grown again)
 		 */
-		if ((cw > wins[d].w || ch > wins[d].h) && wins[d].moded == 1) {
+		if ((cw > wins[d].w || cy + ch > wins[d].h) &&
+		    wins[d].moded == 1) {
 			display_size(cw > wins[d].w ? cw : wins[d].w,
-			    ch > wins[d].h ? ch : wins[d].h, &dw, &dh);
+			    cy + ch > wins[d].h ? cy + ch : wins[d].h, &dw, &dh);
 			if (display_set(d, dw, dh) == 0) {
 				printf("window %u: display %u to %ux%u (%.0fx%.0f"
 				    " in %.0fx%.0f points, %ux%u pixels: "
@@ -684,12 +734,10 @@ agent_window(int pid, void *app, void *win)
 			}
 		}
 		cw = cw > wins[d].w ? wins[d].w : cw;
-		ch = ch > wins[d].h ? wins[d].h : ch;
+		ch = cy + ch > wins[d].h ? wins[d].h - cy : ch;
 		if (pos.x == to.x && pos.y == to.y &&
 		    (cw != wins[d].crop_w || ch != wins[d].crop_h)) {
-			snprintf(msg, sizeof(msg), "%u %u %u", d, cw, ch);
-			if (ksysctl("compat.darwin.pvgpu_crop", NULL, NULL, msg,
-			    strlen(msg) + 1) == 0) {
+			if (crop_set(d, cw, ch, cy) == 0) {
 				wins[d].crop_w = cw;
 				wins[d].crop_h = ch;
 				printf("window %u: display %u shows %ux%u\n",

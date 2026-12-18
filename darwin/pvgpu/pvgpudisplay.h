@@ -51,13 +51,15 @@ void	pvd_close(uint32_t index);
 /* The title of display index's window, if it has one open (UTF-8). */
 void	pvd_title(uint32_t index, const char *title);
 /*
- * Display index's window shows only its top-left width x height pixels
- * (a window that can't be made the display's size: it, under the menu
- * bar), at that size; 0 x 0 shows the whole display again.  Before
- * pvd_open, for the window it opens (fixed in size from its start, which
- * a compositor floats); pvd_close forgets it.
+ * Display index's window shows only its width x height pixels from x, y
+ * (a window that can't be made the display's size: it and the menu bar
+ * above it, or it alone for an application without a menu bar), at that
+ * size; 0 x 0 shows the whole display again.  Before pvd_open, for the
+ * window it opens (fixed in size from its start, which a compositor
+ * floats); pvd_close forgets it.
  */
-void	pvd_crop(uint32_t index, uint32_t width, uint32_t height);
+void	pvd_crop(uint32_t index, uint32_t width, uint32_t height, uint32_t x,
+	    uint32_t y);
 /* Whether IOSurface sid has a buffer already */
 bool	pvd_has(uint32_t sid);
 /*

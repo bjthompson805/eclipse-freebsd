@@ -1017,7 +1017,7 @@ struct pvgpu_submission {
 /* a pseudo-selector: a display's state, {u32 index, width, height} */
 #define	PVGPU_HOST_DISPLAY	0x1004
 #define	PVGPU_HOST_TITLE	0x1005	/* a display's window's title */
-/* the part of a display its window shows, {u32 index, width, height} */
+/* the part of a display its window shows, {u32 index, width, height, x, y} */
 #define	PVGPU_HOST_CROP		0x1006
 #define	PVGPU_HOST_HEADER	32
 #define	PVGPU_HOST_PAYLOAD_MAX	(4096 - PVGPU_HOST_HEADER)
@@ -2186,27 +2186,35 @@ SYSCTL_PROC(_compat_darwin, OID_AUTO, pvgpu_title,
     "The title of an Apple display's host window: \"index title\"");
 
 /*
- * compat.darwin.pvgpu_crop: "index width height": the host window of a
- * display shows only its top-left width x height pixels, at that size
- * (the agent: an Apple window of a fixed size, smaller than its display);
- * "index 0 0", all of it.  Told to the host (PVGPU_HOST_CROP).
+ * compat.darwin.pvgpu_crop: "index width height [x y]": the host window of
+ * a display shows only its width x height pixels from x, y (the top left
+ * if not given), at that size (the agent: an Apple window of a fixed size,
+ * smaller than its display, with the menu bar above it or, for an
+ * application without one, alone); "index 0 0", all of it.  Told to the
+ * host (PVGPU_HOST_CROP).
  */
 static int
 pvgpu_crop_sysctl(SYSCTL_HANDLER_ARGS)
 {
-	uint32_t msg[3];
-	char buf[48], *p, *q;
-	int error;
+	uint32_t msg[5];
+	char buf[64], *p, *q;
+	int error, i;
 
 	buf[0] = '\0';
 	error = sysctl_handle_string(oidp, buf, sizeof(buf), req);
 	if (error != 0 || req->newptr == NULL)
 		return (error);
-	msg[0] = strtoul(buf, &p, 10);
-	msg[1] = strtoul(p, &q, 10);
-	msg[2] = strtoul(q, &p, 10);
-	if (p == q || msg[0] >= pvgpu_ndisplays || msg[1] > 16384 ||
-	    msg[2] > 16384 || (msg[1] == 0) != (msg[2] == 0))
+	memset(msg, 0, sizeof(msg));
+	p = buf;
+	for (i = 0; i < 5; i++) {
+		msg[i] = strtoul(p, &q, 10);
+		if (q == p)
+			break;
+		p = q;
+	}
+	if ((i != 3 && i != 5) || msg[0] >= pvgpu_ndisplays ||
+	    msg[1] > 16384 || msg[2] > 16384 || msg[3] > 16384 ||
+	    msg[4] > 16384 || (msg[1] == 0) != (msg[2] == 0))
 		return (EINVAL);
 	pvgpu_host_msg(PVGPU_HOST_CROP, msg, sizeof(msg));
 	return (0);
@@ -2216,7 +2224,7 @@ SYSCTL_PROC(_compat_darwin, OID_AUTO, pvgpu_crop,
     CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_ANYBODY | CTLFLAG_PRISON |
     CTLFLAG_MPSAFE, NULL, 0, pvgpu_crop_sysctl, "A",
     "The part of an Apple display its host window shows: "
-    "\"index width height\" (0 0: all)");
+    "\"index width height [x y]\" (0 0: all)");
 
 /*
  * The pointer in a display's window, at x, y (IOFixed, 0..1 across that

@@ -3257,11 +3257,12 @@ handle_message(const uint8_t *rec, bool early)
 			    (const char *)rec + HOST_HEADER + 4);
 	}
 	else if (kind == MSG_METHOD && a == HOST_CROP) {
-		/* {u32 display, width, height}: its top-left part shown */
+		/* {u32 display, width, height[, x, y]}: the part shown */
 		const uint32_t *c = (const uint32_t *)(rec + HOST_HEADER);
 
 		if (display_on && plen >= 12)
-			pvd_crop(c[0], c[1], c[2]);
+			pvd_crop(c[0], c[1], c[2], plen >= 20 ? c[3] : 0,
+			    plen >= 20 ? c[4] : 0);
 	}
 	else if (kind == MSG_METHOD && a == OBJ_TEXTURE_RELEASED &&
 	    plen >= 4) {
