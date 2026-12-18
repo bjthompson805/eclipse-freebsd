@@ -56,6 +56,8 @@
 #define	SOCKET		"/var/run/apple-open.sock"
 #define	HOST_LOG	"/var/log/pvgpuhost.log"
 #define	IDLE_FILE	"/private/tmp/darwin.displays.idle"
+/* rc.d/darwin's apple_user is done and won't restart the jail */
+#define	READY_FILE	"/var/run/apple-user.ready"
 #define	IDLE_SECS	20	/* idle this long: the session stops */
 #define	OPEN_GRACE	90	/* an open's window may take this long */
 #define	HOST_SECS	20	/* pvgpuhost attaches within this */
@@ -297,14 +299,17 @@ serve_open(int c, const char *app, int wl)
 		}
 	}
 	/*
-	 * The user's login session, launchd's gui/UID.  A first start sets
-	 * the user up and restarts the jail once (rc.d/darwin's apple_user):
-	 * the jail is gone for a moment then.
+	 * The user's login session, launchd's gui/UID, once rc.d/darwin's
+	 * apple_user is done with it (READY_FILE).  apple_user restarts the
+	 * jail when it changed a setting, and the gui/UID domain was up
+	 * before that: an application opened in it then was killed with the
+	 * session it had just been reported open in.
 	 */
 	until = time(NULL) + SESSION_SECS;
 	while (!up && !stop && time(NULL) < until) {
 		opened = time(NULL);
-		if (apple_uid(uid, sizeof(uid))) {
+		if (access(READY_FILE, F_OK) == 0 && jail_up() &&
+		    apple_uid(uid, sizeof(uid))) {
 			char *const argv[] = { "/usr/sbin/jexec", "apple",
 			    "/bin/launchctl", "print", domain, NULL };
 

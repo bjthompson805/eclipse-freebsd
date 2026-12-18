@@ -231,6 +231,11 @@ apple_session_pidfile="/var/run/apple-session.pid"
 # the changes apple_user restarted the jail for (not twice in a row for
 # the same ones)
 apple_user_restarted="/var/run/apple-user.restarted"
+# there while this jail's apple_user is done and restarts nothing: the login
+# session is the one to stay (apple-open opens applications only then; the
+# gui/UID domain alone was up already before a restart killed what was
+# opened in it)
+apple_user_ready="/var/run/apple-user.ready"
 # the jobs apple_trim disabled ("domain label" lines)
 apple_trim_record="/var/db/darwin-apple-disabled"
 mach_watch_pidfile="/var/run/mach-watch.pid"
@@ -562,6 +567,7 @@ apple_start()
 	sysctl -q compat.darwin.apple_root="$r" > /dev/null
 	# no reboot request left over from an earlier jail
 	sysctl -q compat.darwin.apple_reboot=0 > /dev/null
+	rm -f "$apple_user_ready"
 	# a devfs mounted there by hand would show every device: the jail
 	# mounts its own, with the jail ruleset (4) plus darwin.ko's
 	# /dev/fsevents and "console", which is made a link to a log file
@@ -1272,9 +1278,11 @@ apple_user()
 	fi
 	if [ -z "$changed" ]; then
 		rm -f "$apple_user_restarted"
+		touch "$apple_user_ready"
 	elif [ "$(cat "$apple_user_restarted" 2> /dev/null)" = "$changed" ]; then
 		logger -t darwin "apple_user: the same changes again after a" \
 		    "restart ($changed ); not restarting the Apple jail again"
+		touch "$apple_user_ready"
 	else
 		logger -t darwin "apple_user: set up $u ($changed );" \
 		    "restarting the Apple jail"
@@ -1308,6 +1316,7 @@ apple_stop()
 		pkill -F "$apple_net_pidfile" 2> /dev/null
 		rm -f "$apple_net_pidfile"
 	fi
+	rm -f "$apple_user_ready"
 	if jls -j apple > /dev/null 2>&1; then
 		echo "Stopping the Apple jail."
 	fi
