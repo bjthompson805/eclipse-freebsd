@@ -41,7 +41,10 @@ display_objs() {
 	DISPLAY_LIBS="-L$R/usr/lib/native -lwayland-client -ldrm"
 }
 
-for p in ${*:-pvgpucap pvgpuhost}; do
+#
+# pvgpuagent runs in the Apple root, not Darling's (rc.d/darwin puts it
+# there): it is linked the same way and loads Apple's frameworks itself.
+for p in ${*:-pvgpucap pvgpuhost pvgpuagent}; do
 	DISPLAY_OBJS= DISPLAY_LIBS=
 	[ $p = pvgpuhost ] && display_objs
 	if [ -f $p.m ]; then

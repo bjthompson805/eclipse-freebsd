@@ -1,21 +1,28 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * dispprobe: the displays as the Apple root's WindowServer has them, for a
- * run in the Apple jail's user session (launchctl asuser UID dispprobe):
- * the online and the active displays, each one's bounds, mode and state.
- * "dispprobe enable ID X Y" enables display ID (SkyLight's
- * SLSConfigureDisplayEnabled) with its origin at X, Y in the global
- * coordinate space; "dispprobe disable ID" takes it out of the desktop.
- * More verbs are at main's end: modes, windows, spaces, ax, warp, dump.
+ * pvgpuagent: the Apple session's agent for darwin.ko's displays
+ * (darwin_pvgpu.c, "The displays"), a launchd agent of the Apple jail's
+ * user session (rc.d/darwin installs it: darwin.displays).  An Apple
+ * window on the FreeBSD desktop is a display of its own in a host window
+ * of its own (pvgpuhost's), and this makes it so from inside:
+ * - a display taken for each standard window of the session, in the mode
+ *   of two pixels a point, and given back when the window is gone;
+ * - the window kept filling its display under the menu bar, and the
+ *   display at its host window's size;
+ * - what the host window asks done: its close button, the keyboard
+ *   focus; and its title set to the window's;
+ * - an application whose last window closed asked to quit;
+ * - the cursor taken to the display whose host window the pointer is in;
+ * - the built-in display's host window shown only while something is on
+ *   that display.
+ * It needs the Accessibility permission (TCC) for its path.
  *
- * "dispprobe agent" is, for now, the session's agent for darwin.ko's
- * displays (darwin_pvgpu.c, "The displays"): it takes a display for each
- * standard window of the session, keeps the window filling it under the
- * menu bar and the display at its host window's size, does what the host
- * window asks (close, keyboard focus), and takes the cursor to the display
- * whose host window the pointer is in.  It needs the Accessibility
- * permission (TCC) for its path.
+ * With arguments it is a probe of the same things instead, for a run in
+ * the session (launchctl asuser UID pvgpuagent VERB ...): "displays" (the
+ * online and the active ones), "enable ID X Y" and "disable ID" (SkyLight's
+ * SLSConfigureDisplayEnabled, the origin in the global coordinate space),
+ * and modes, windows, spaces, ax, warp, post, dump, described at main.
  *
  * CoreGraphics is loaded at run time (the Darling SDK this is built with
  * needn't have it): build as darwin/pvgpu/build.sh builds a C program.
@@ -49,7 +56,7 @@ sym(const char *name)
 	if (p == NULL && sl != NULL)
 		p = dlsym(sl, name);
 	if (p == NULL) {
-		fprintf(stderr, "dispprobe: no %s\n", name);
+		fprintf(stderr, "pvgpuagent: no %s\n", name);
 		exit(1);
 	}
 	return (p);
@@ -199,6 +206,7 @@ static int (*cf_equal)(const void *, const void *);
 static void (*cf_release)(void *);
 static void (*cf_show)(void *);
 static int (*ax_act)(void *, void *);
+static int (*cf_cstring)(void *, char *, long, uint32_t);
 static void *s_windows, *s_position, *s_size, *s_title, *s_subrole,
     *s_standard, *s_pid, *s_layer, *s_close, *s_press, *s_raise, *s_main,
     *s_frontmost, *s_onscreen, *s_bounds, *cf_true;
@@ -212,6 +220,8 @@ static struct {
 	uint32_t wid;
 	int pid;
 	int placed, seen;
+	struct pt to, fill;	/* where it was last put, and how big */
+	char title[128];	/* its title, as the host window has it */
 	unsigned w, h;		/* the display's pixels */
 	/* from the display's host window (agent_events): */
 	unsigned want_w, want_h; /* the size it was given, if not 0 */
@@ -227,7 +237,7 @@ ax_init(void)
 	void *as = dlopen(AS, RTLD_NOW);
 
 	if (as == NULL) {
-		fprintf(stderr, "dispprobe: %s\n", dlerror());
+		fprintf(stderr, "pvgpuagent: %s\n", dlerror());
 		exit(1);
 	}
 	ax_trusted = dlsym(as, "AXIsProcessTrusted");
@@ -250,7 +260,7 @@ ax_init(void)
 	    ax_set == NULL || ax_timeout == NULL || ax_window == NULL ||
 	    ax_value == NULL || ax_get == NULL || cf_str == NULL ||
 	    cf_dict == NULL || cf_number == NULL || cf_equal == NULL) {
-		fprintf(stderr, "dispprobe: Accessibility: a function is "
+		fprintf(stderr, "pvgpuagent: Accessibility: a function is "
 		    "missing\n");
 		exit(1);
 	}
@@ -270,8 +280,10 @@ ax_init(void)
 	s_onscreen = cf_str(NULL, "kCGWindowIsOnscreen", UTF8);
 	s_bounds = cf_str(NULL, "kCGWindowBounds", UTF8);
 	ax_act = dlsym(as, "AXUIElementPerformAction");
-	if (ax_act == NULL || dlsym(RTLD_DEFAULT, "kCFBooleanTrue") == NULL) {
-		fprintf(stderr, "dispprobe: Accessibility: a function is "
+	cf_cstring = dlsym(RTLD_DEFAULT, "CFStringGetCString");
+	if (ax_act == NULL || cf_cstring == NULL ||
+	    dlsym(RTLD_DEFAULT, "kCFBooleanTrue") == NULL) {
+		fprintf(stderr, "pvgpuagent: Accessibility: a function is "
 		    "missing\n");
 		exit(1);
 	}
@@ -425,7 +437,8 @@ agent_window(int pid, void *app, void *win)
 	uint32_t wid = 0;
 	unsigned d, spare = 0, dw, dh;
 	uint32_t id;
-	void *button;
+	void *button, *v;
+	char wt[96], at[32], title[128], msg[144];
 	rect_t r;
 
 	if (ax_window(win, &wid) != 0 || wid == 0)
@@ -472,6 +485,26 @@ agent_window(int pid, void *app, void *win)
 		ax_set(win, s_main, cf_true);
 		ax_act(win, s_raise);
 	}
+	/* the window's title and its application's name: the host window's */
+	wt[0] = at[0] = '\0';
+	v = NULL;
+	if (ax_copy(win, s_title, &v) == 0 && v != NULL) {
+		(void)cf_cstring(v, wt, sizeof(wt), UTF8);
+		cf_release(v);
+	}
+	v = NULL;
+	if (ax_copy(app, s_title, &v) == 0 && v != NULL) {
+		(void)cf_cstring(v, at, sizeof(at), UTF8);
+		cf_release(v);
+	}
+	snprintf(title, sizeof(title), "%s%s%s", wt, wt[0] != '\0' &&
+	    at[0] != '\0' ? " \xe2\x80\x94 " : "", at);
+	if (title[0] != '\0' && strcmp(title, wins[d].title) != 0) {
+		strlcpy(wins[d].title, title, sizeof(wins[d].title));
+		snprintf(msg, sizeof(msg), "%u %s", d, title);
+		(void)ksysctl("compat.darwin.pvgpu_title", NULL, NULL, msg,
+		    strlen(msg) + 1);
+	}
 	/*
 	 * The host window's size, once it has stayed a quarter of a second:
 	 * the display at that size (display_size).
@@ -514,6 +547,13 @@ agent_window(int pid, void *app, void *win)
 	if (pos.x == to.x && pos.y == to.y && size.x == fill.x &&
 	    size.y == fill.y)
 		return;
+	/* (the displays' places change as others change size) */
+	if (to.x != wins[d].to.x || to.y != wins[d].to.y ||
+	    fill.x != wins[d].fill.x || fill.y != wins[d].fill.y) {
+		wins[d].to = to;
+		wins[d].fill = fill;
+		wins[d].placed = 0;
+	}
 	/* (a window that won't take the size is left after a few tries) */
 	if (wins[d].placed < 5) {
 		ax_place(win, to, fill);
@@ -521,6 +561,67 @@ agent_window(int pid, void *app, void *win)
 		printf("window %u: %.0f,%.0f %.0fx%.0f -> %.0f,%.0f %.0fx%.0f\n",
 		    wid, pos.x, pos.y, size.x, size.y, to.x, to.y, fill.x,
 		    fill.y);
+	}
+}
+
+/*
+ * An application whose last window closed is asked to quit, as with no
+ * Dock and no display of its own nothing of it is left to be seen or
+ * used: [NSRunningApplication terminate], which it may refuse (unsaved
+ * documents: its sheet is a window again).  leaving[] are the processes
+ * that lost their last window, and when.
+ */
+#define	LEAVING_MS	2000
+static struct {
+	int pid;
+	uint64_t ms;
+} leaving[WINS];
+
+static void
+app_quit(int pid)
+{
+	static void *(*get_class)(const char *), *(*sel)(const char *);
+	static void *msg;
+	void *app;
+
+	if (msg == NULL) {
+		(void)dlopen("/System/Library/Frameworks/AppKit.framework/"
+		    "AppKit", RTLD_NOW);
+		get_class = dlsym(RTLD_DEFAULT, "objc_getClass");
+		sel = dlsym(RTLD_DEFAULT, "sel_registerName");
+		msg = dlsym(RTLD_DEFAULT, "objc_msgSend");
+		if (get_class == NULL || sel == NULL || msg == NULL) {
+			msg = NULL;
+			return;
+		}
+	}
+	app = ((void *(*)(void *, void *, int))msg)(
+	    get_class("NSRunningApplication"),
+	    sel("runningApplicationWithProcessIdentifier:"), pid);
+	printf("process %d has no window left: asked to quit%s\n", pid,
+	    app == NULL ? " (not an application)" : "");
+	if (app != NULL)
+		(void)((int (*)(void *, void *))msg)(app, sel("terminate"));
+}
+
+/* Process pid lost a window of its own display (has: it has others). */
+static void
+app_leaving(int pid, int has)
+{
+	int i, spare = -1;
+
+	for (i = 0; i < WINS; i++) {
+		if (leaving[i].pid == pid) {
+			if (has)
+				leaving[i].pid = 0;
+			return;
+		}
+		if (leaving[i].pid == 0 && spare < 0)
+			spare = i;
+	}
+	if (!has && spare >= 0) {
+		leaving[spare].pid = pid;
+		leaving[spare].ms = now_ms;
 	}
 }
 
@@ -609,8 +710,11 @@ agent_windows(void)
 			if (ax_copy(cf_at(awins, j), s_subrole, &sub) != 0 ||
 			    sub == NULL)
 				continue;
-			if (cf_equal(sub, s_standard))
+			if (cf_equal(sub, s_standard)) {
 				agent_window(pids[i], app, cf_at(awins, j));
+				/* (a window again: it isn't leaving) */
+				app_leaving(pids[i], 1);
+			}
 			cf_release(sub);
 		}
 		cf_release(awins);
@@ -622,12 +726,19 @@ agent_windows(void)
 			    wins[d].wid, d);
 			(void)display_set(d, 0, 0);
 			wins[d].wid = 0;
+			app_leaving(wins[d].pid, 0);
+		}
+	for (i = 0; i < WINS; i++)
+		if (leaving[i].pid != 0 &&
+		    now_ms - leaving[i].ms >= LEAVING_MS) {
+			app_quit(leaving[i].pid);
+			leaving[i].pid = 0;
 		}
 	fflush(stdout);
 }
 
 /*
- * "dispprobe agent": a display for each window (agent_windows), and the
+ * The agent: a display for each window (agent_windows), and the
  * cursor taken to the display the host's pointer is
  * in (darwin_pvgpu.c's pvgpu_pointer and its sysctl
  * compat.darwin.pvgpu_cursor), for as long as it runs.  darwin.ko's
@@ -660,6 +771,8 @@ agent(void)
 	rect_t r;
 
 	ax_init();
+	/* (its log is a file, launchd's StandardOutPath) */
+	setvbuf(stdout, NULL, _IOLBF, 0);
 	printf("agent: Accessibility %s\n", ax_trusted() ? "allowed" :
 	    "REFUSED (no windows moved)");
 	/* displays an agent before this one took */
@@ -679,7 +792,7 @@ agent(void)
 		len = sizeof(buf) - 1;
 		if (ksysctl("compat.darwin.pvgpu_cursor", buf, &len, NULL,
 		    0) != 0) {
-			perror("dispprobe: compat.darwin.pvgpu_cursor");
+			perror("pvgpuagent: compat.darwin.pvgpu_cursor");
 			exit(1);
 		}
 		buf[len] = '\0';
@@ -747,7 +860,7 @@ agent(void)
 		"ApplicationServices"
 
 /*
- * "dispprobe ax PID [X Y W H]": whether this process may use the
+ * "pvgpuagent ax PID [X Y W H]": whether this process may use the
  * Accessibility API (TCC), process PID's windows as it gives them, and
  * with a rectangle, the first window moved and sized to it.
  */
@@ -774,7 +887,7 @@ ax(int argc, char **argv)
 	int error;
 
 	if (as == NULL || trusted == NULL) {
-		fprintf(stderr, "dispprobe: no ApplicationServices\n");
+		fprintf(stderr, "pvgpuagent: no ApplicationServices\n");
 		exit(1);
 	}
 	printf("trusted: %d (uid %d)\n", trusted(), (int)getuid());
@@ -838,18 +951,18 @@ main(int argc, char **argv)
 	int error;
 
 	if ((cg = dlopen(CG, RTLD_NOW)) == NULL) {
-		fprintf(stderr, "dispprobe: %s\n", dlerror());
+		fprintf(stderr, "pvgpuagent: %s\n", dlerror());
 		return (1);
 	}
 	sl = dlopen(SL, RTLD_NOW);
-	if (argc >= 2 && strcmp(argv[1], "agent") == 0)
+	if (argc < 2)
 		agent();
 	if (argc >= 4 && strcmp(argv[1], "dump") == 0) {
 		/* "dump SYMBOL BYTES": a function's code, raw, on stdout */
 		void *p = dlsym(RTLD_DEFAULT, argv[2]);
 
 		if (p == NULL) {
-			fprintf(stderr, "dispprobe: no %s\n", argv[2]);
+			fprintf(stderr, "pvgpuagent: no %s\n", argv[2]);
 			return (1);
 		}
 		fprintf(stderr, "%s %p\n", argv[2], p);

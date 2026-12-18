@@ -1,5 +1,6 @@
 pvgpucap
 pvgpuhost
+pvgpuagent
 importtest
 displaytest
 *.o
