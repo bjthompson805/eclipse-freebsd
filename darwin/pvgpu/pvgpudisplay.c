@@ -48,13 +48,17 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
+
+#include <sys/mman.h>
 
 #include <wayland-client.h>
 #include <xf86drm.h>
@@ -124,6 +128,7 @@ static struct xdg_wm_base *wm_base;
 static struct zwp_linux_dmabuf_v1 *dmabuf;
 static struct wp_viewporter *viewporter;
 static struct wl_subcompositor *subcompositor;
+static struct wl_shm *shm;		/* the start-up placeholder's (splash) */
 static bool broken;
 static struct pvd_window windows[PVD_WINDOWS];
 /*
@@ -547,6 +552,8 @@ registry_global(void *data, struct wl_registry *r, uint32_t name,
 	else if (strcmp(iface, wl_subcompositor_interface.name) == 0)
 		subcompositor = wl_registry_bind(r, name,
 		    &wl_subcompositor_interface, 1);
+	else if (strcmp(iface, wl_shm_interface.name) == 0)
+		shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
 	else if (strcmp(iface, wl_seat_interface.name) == 0 && seat == NULL &&
 	    input_fn != NULL && version >= 5) {
 		/* 5: the pointer's frame and axis events listened to above */
@@ -870,6 +877,231 @@ window_close(struct pvd_window *w)
 	memset(w, 0, sizeof(*w));
 }
 
+/*
+ * The start-up placeholder (splash): the built-in display's first window is
+ * black until WindowServer's first frame, about 7 seconds after the start,
+ * which is the Apple logo over a progress bar.  Until then the window shows
+ * that bar's empty track where macOS draws it, a highlight sweeping along
+ * it, so the start shows something and macOS's frame carries on from it.
+ * The bar as macOS 27 draws it on the 2880x1800 display (measured): 41.85%
+ * to 58.15% of the width, its middle at 90.03% of the height, ~14 pixels
+ * high with round ends, track 43 grey (the fill is 212); the placeholder's
+ * is lighter (the user's choice).  Above it, where macOS's logo will be,
+ * eclipse-freebsd's mark (brand/eclipse-mark-simple.svg: a dark disk, a
+ * cream ring, a corona fading out), until macOS's first frame replaces the
+ * whole placeholder.  Drawn by the CPU
+ * into two wl_shm buffers of the display's shape (the GPU path is for the
+ * guest's frames), until the display's first frame or its window goes;
+ * once per pvgpuhost (a later window of display 0 isn't a start).
+ */
+#define	SPLASH_W	960		/* 2880x1800 / 3 */
+#define	SPLASH_H	600
+#define	SPLASH_TICK_MS	33
+#define	SPLASH_SWEEP_MS	1600		/* the highlight's way across */
+#define	SPLASH_TRACK	75		/* grey levels (macOS's track: 43) */
+#define	SPLASH_GLOW	200
+#define	SPLASH_MARK_R	(SPLASH_H * 9 / 100)	/* the mark's radius, corona in */
+
+struct splash_buf {
+	struct wl_buffer *buffer;
+	uint32_t	*pixels;
+	volatile bool	busy;		/* the compositor has it */
+};
+static struct splash_buf splash[2];
+static bool splash_started;
+
+static void
+splash_release(void *data, struct wl_buffer *b)
+{
+
+	((struct splash_buf *)data)->busy = false;
+}
+
+static const struct wl_buffer_listener splash_listener = { splash_release };
+
+/*
+ * eclipse-mark-simple.svg's colour at d (its units: the mark's radius is
+ * 200), over black, into rgb: the disk to 143, its ring to 157 (a 14-wide
+ * stroke at 150), then the corona's gradient (stops at 0.72, 0.82 and 1 of
+ * 200: cream at 0.9 to tan at 0.35 to nothing).
+ */
+static void
+splash_mark_at(double d, double rgb[3])
+{
+	static const double disk[3] = { 5, 5, 6 }, cream[3] = { 255, 246, 228 },
+	    tan[3] = { 217, 178, 106 };
+	const double *c0, *c1;
+	double t = d / 200, f, a;
+	int i;
+
+	if (d <= 143) {
+		for (i = 0; i < 3; i++)
+			rgb[i] = disk[i];
+		return;
+	}
+	if (d <= 157) {
+		for (i = 0; i < 3; i++)
+			rgb[i] = cream[i];
+		return;
+	}
+	if (t >= 1) {
+		rgb[0] = rgb[1] = rgb[2] = 0;
+		return;
+	}
+	if (t < 0.82) {
+		f = (t - 0.72) / 0.10;
+		c0 = cream;
+		c1 = tan;
+		a = 0.9 + (0.35 - 0.9) * f;
+	} else {
+		f = (t - 0.82) / 0.18;
+		c0 = c1 = tan;
+		a = 0.35 * (1 - f);
+	}
+	for (i = 0; i < 3; i++)
+		rgb[i] = (c0[i] + (c1[i] - c0[i]) * f) * a;
+}
+
+/* The mark into px, centred, 4x4 samples a pixel (once, at the start) */
+static void
+splash_mark(uint32_t *px)
+{
+	const int cx = SPLASH_W / 2, cy = SPLASH_H / 2, r = SPLASH_MARK_R;
+	double rgb[3], sum[3], dx, dy;
+	int x, y, sx, sy, i;
+
+	for (y = cy - r; y <= cy + r; y++)
+		for (x = cx - r; x <= cx + r; x++) {
+			sum[0] = sum[1] = sum[2] = 0;
+			for (sy = 0; sy < 4; sy++)
+				for (sx = 0; sx < 4; sx++) {
+					dx = x + (sx + 0.5) / 4 - cx - 0.5;
+					dy = y + (sy + 0.5) / 4 - cy - 0.5;
+					splash_mark_at(sqrt(dx * dx + dy * dy) *
+					    200 / r, rgb);
+					for (i = 0; i < 3; i++)
+						sum[i] += rgb[i];
+				}
+			px[y * SPLASH_W + x] = (uint32_t)(sum[0] / 16 + 0.5) <<
+			    16 | (uint32_t)(sum[1] / 16 + 0.5) << 8 |
+			    (uint32_t)(sum[2] / 16 + 0.5);
+		}
+}
+
+/* Two black buffers in one shared memory file; false if not made */
+static bool
+splash_buffers(void)
+{
+	char path[] = "/tmp/pvgpuhost-splash-XXXXXX";
+	size_t size = (size_t)SPLASH_W * SPLASH_H * 4;
+	struct wl_shm_pool *pool;
+	uint8_t *mem;
+	int fd, i;
+
+	if ((fd = mkstemp(path)) < 0)
+		return (false);
+	(void)unlink(path);
+	if (ftruncate(fd, (off_t)(2 * size)) != 0 ||
+	    (mem = mmap(NULL, 2 * size, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+	    0)) == MAP_FAILED) {
+		close(fd);
+		return (false);
+	}
+	memset(mem, 0, 2 * size);		/* XRGB black */
+	pool = wl_shm_create_pool(shm, fd, (int32_t)(2 * size));
+	for (i = 0; i < 2; i++) {
+		splash[i].pixels = (uint32_t *)(mem + i * size);
+		splash_mark(splash[i].pixels);
+		splash[i].buffer = wl_shm_pool_create_buffer(pool,
+		    (int32_t)(i * size), SPLASH_W, SPLASH_H, SPLASH_W * 4,
+		    WL_SHM_FORMAT_XRGB8888);
+		wl_buffer_add_listener(splash[i].buffer, &splash_listener,
+		    &splash[i]);
+	}
+	wl_shm_pool_destroy(pool);
+	close(fd);
+	return (true);
+}
+
+/* The bar into px at ms milliseconds: its rows alone (the rest stays black) */
+static void
+splash_draw(uint32_t *px, uint64_t ms)
+{
+	const int x0 = SPLASH_W * 4185 / 10000, x1 = SPLASH_W * 5815 / 10000;
+	const int yc = SPLASH_H * 9003 / 10000, r = 2;	/* ~14 / 3 high */
+	const int glow = (x1 - x0) / 4;		/* the highlight's half width */
+	int x, y, dx, dy, s, d, g;
+
+	/* the highlight's middle: from before the track to past its end */
+	s = x0 - glow + (int)((ms % SPLASH_SWEEP_MS) * (uint64_t)(x1 - x0 +
+	    2 * glow) / SPLASH_SWEEP_MS);
+	for (y = yc - r; y <= yc + r; y++)
+		for (x = x0; x <= x1; x++) {
+			/* round ends: within r of the end circles' middles */
+			dx = x < x0 + r ? x0 + r - x : x > x1 - r ? x - (x1 - r) :
+			    0;
+			dy = y - yc;
+			if (dx * dx + dy * dy > r * r + 1) {
+				px[y * SPLASH_W + x] = 0;
+				continue;
+			}
+			d = x > s ? x - s : s - x;
+			g = SPLASH_TRACK + (d < glow ? (SPLASH_GLOW -
+			    SPLASH_TRACK) * (glow - d) / glow : 0);
+			px[y * SPLASH_W + x] = (uint32_t)(g << 16 | g << 8 | g);
+		}
+}
+
+static void *
+splash_thread(void *arg __unused)
+{
+	wl_fixed_t none = wl_fixed_from_int(-1);
+	struct timespec tick = { 0, SPLASH_TICK_MS * 1000000L };
+	struct pvd_window *w;
+	uint64_t ms = 0;
+	int i;
+
+	for (;; ms += SPLASH_TICK_MS) {
+		pthread_mutex_lock(&pvd_mtx);
+		w = window_shows(0);
+		if (broken || w == NULL || w->shown != 0) {
+			pthread_mutex_unlock(&pvd_mtx);
+			break;
+		}
+		for (i = 0; i < 2 && splash[i].busy; i++)
+			;
+		if (w->configured && w->screen != w->surface && i < 2) {
+			splash_draw(splash[i].pixels, ms);
+			splash[i].busy = true;
+			wp_viewport_set_source(w->screen_vp, none, none, none,
+			    none);
+			wl_surface_attach(w->screen, splash[i].buffer, 0, 0);
+			wl_surface_damage_buffer(w->screen, 0, 0, INT32_MAX,
+			    INT32_MAX);
+			wl_surface_commit(w->screen);
+			wl_display_flush(display);
+		}
+		pthread_mutex_unlock(&pvd_mtx);
+		nanosleep(&tick, NULL);
+	}
+	return (NULL);
+}
+
+/* The placeholder for display 0's first window; pvd_mtx held */
+static void
+splash_start(void)
+{
+	pthread_t t;
+
+	if (splash_started || shm == NULL || black == NULL)
+		return;
+	splash_started = true;
+	if (!splash_buffers() || pthread_create(&t, NULL, splash_thread,
+	    NULL) != 0)
+		return;
+	pthread_detach(t);
+}
+
 int
 pvd_open(uint32_t index, uint32_t width, uint32_t height)
 {
@@ -936,6 +1168,9 @@ pvd_open(uint32_t index, uint32_t width, uint32_t height)
 	}
 	if (CROP(w)->w != 0)
 		fixed_size(w);
+	/* (the start: something shows before WindowServer's first frame) */
+	if (index == 0)
+		splash_start();
 	/* the first configure answers this; frames show from then on */
 	wl_surface_commit(w->surface);
 	wl_display_flush(display);
