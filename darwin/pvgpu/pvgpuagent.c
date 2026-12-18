@@ -29,6 +29,7 @@
  */
 
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -572,6 +573,7 @@ agent_window(int pid, void *app, void *win)
  * that lost their last window, and when.
  */
 #define	LEAVING_MS	2000
+#define	IDLE_FILE	"/private/tmp/darwin.displays.idle"
 static struct {
 	int pid;
 	uint64_t ms;
@@ -636,7 +638,8 @@ agent_windows(void)
 	void *(*list)(uint32_t, uint32_t) = sym("CGWindowListCopyWindowInfo");
 	int (*cg_rect)(const void *, rect_t *) =
 	    sym("CGRectMakeWithDictionaryRepresentation");
-	static int main_shown = 1, main_count;
+	static int main_shown = 1, main_count, had, idle;
+	int busy;
 	void *all, *app, *awins, *sub;
 	const void *n;
 	rect_t mr, wr;
@@ -734,6 +737,30 @@ agent_windows(void)
 			app_quit(leaving[i].pid);
 			leaving[i].pid = 0;
 		}
+	/*
+	 * Nothing left to show, after there was something: the session is
+	 * idle, which IDLE_FILE says for as long as it is (the host's
+	 * apple-open stops a session that stays idle).
+	 */
+	busy = onmain;
+	for (d = 1; d < WINS; d++)
+		if (wins[d].wid != 0 || leaving[d].pid != 0)
+			busy = 1;
+	if (leaving[0].pid != 0)
+		busy = 1;
+	if (busy) {
+		had = 1;
+		if (idle) {
+			(void)unlink(IDLE_FILE);
+			idle = 0;
+		}
+	} else if (had && !idle) {
+		if ((i = open(IDLE_FILE, O_WRONLY | O_CREAT | O_TRUNC,
+		    0644)) >= 0)
+			close(i);
+		idle = 1;
+		printf("the session is idle\n");
+	}
 	fflush(stdout);
 }
 
@@ -771,6 +798,7 @@ agent(void)
 	rect_t r;
 
 	ax_init();
+	(void)unlink(IDLE_FILE);
 	/* (its log is a file, launchd's StandardOutPath) */
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	printf("agent: Accessibility %s\n", ax_trusted() ? "allowed" :
