@@ -1087,6 +1087,19 @@ splash_thread(void *arg __unused)
 	return (NULL);
 }
 
+bool
+pvd_placeholder(uint32_t index)
+{
+	struct pvd_window *w;
+	bool up;
+
+	pthread_mutex_lock(&pvd_mtx);
+	up = index == 0 && splash_started && !broken &&
+	    (w = window_shows(0)) != NULL && w->shown == 0;
+	pthread_mutex_unlock(&pvd_mtx);
+	return (up);
+}
+
 /* The placeholder for display 0's first window; pvd_mtx held */
 static void
 splash_start(void)

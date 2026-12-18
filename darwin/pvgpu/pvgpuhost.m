@@ -1394,23 +1394,59 @@ display_input(uint32_t disp, uint32_t kind, int64_t a, int64_t b, int64_t c)
 		    "(an older darwin.ko?)\n", kr);
 }
 
+/*
+ * IOSurface sid mapped here, *addrp for *sizep bytes (the caller lets it
+ * go); geo: darwin.ko's answer (1 width, 2 height, 3 bytes a row, 4
+ * format, 5 the pixels' offset).  Selecting a surface is this thread's.
+ */
+static bool
+surface_map(uint32_t sid, mach_vm_address_t *addrp, mach_vm_size_t *sizep,
+    uint64_t geo[6])
+{
+	uint64_t sin[2] = { sid, 0 };
+
+	*addrp = 0;
+	*sizep = 0;
+	geo[5] = 0;
+	return (host_call(HOST_SELECT_SURFACE, sin, 2, geo, 6, NULL, NULL) ==
+	    KERN_SUCCESS && io_connect_map_memory_into_task(host, 0,
+	    mach_task_self(), addrp, sizep, 1) == KERN_SUCCESS);
+}
+
+/*
+ * Whether a BGRA frame has nothing on it: its middle row (the logo's) and
+ * the row at 90% (macOS's progress bar's) black, every 8th pixel.
+ */
+static bool
+surface_blank(const uint8_t *px, uint32_t stride, uint32_t w, uint32_t h)
+{
+	const uint32_t rows[2] = { h / 2, h * 9 / 10 };
+	const uint32_t *row;
+	uint32_t x;
+	int i;
+
+	if (w == 0 || h == 0 || stride < w * 4)
+		return (false);
+	for (i = 0; i < 2; i++) {
+		row = (const uint32_t *)(px + (size_t)rows[i] * stride);
+		for (x = 0; x < w; x += 8)
+			if ((row[x] & 0xffffff) != 0)
+				return (false);
+	}
+	return (true);
+}
+
 /* IOSurface sid a buffer of the window's (once); false if it can't be */
 static bool
 display_buffer(uint32_t sid, bool alpha)
 {
-	uint64_t sin[2], sout[6];
-	uint32_t n = 6;
+	uint64_t sout[6];
 	mach_vm_address_t addr = 0;
 	mach_vm_size_t msize = 0;
 
 	if (pvd_has(sid))
 		return (true);
-	sin[0] = sid;
-	sin[1] = 0;
-	sout[5] = 0;
-	if (host_call(HOST_SELECT_SURFACE, sin, 2, sout, n, NULL, NULL) !=
-	    KERN_SUCCESS || io_connect_map_memory_into_task(host, 0,
-	    mach_task_self(), &addr, &msize, 1) != KERN_SUCCESS) {
+	if (!surface_map(sid, &addr, &msize, sout)) {
 		if (nswapfail++ == 0)
 			fprintf(stderr, "pvgpuhost: display: surface %u not "
 			    "mapped\n", sid);
@@ -1476,10 +1512,46 @@ display_swap(const uint8_t *p, uint32_t len)
 	}
 	if (sid == 0 && !ptr)
 		return;
+	/*
+	 * While the start-up placeholder shows (pvd_placeholder), a frame
+	 * with nothing on it (WindowServer's first, black) isn't shown: the
+	 * placeholder stays until one with something (half a second of black
+	 * between it and macOS's logo screen otherwise).  The frame is looked
+	 * at once the GPU is done with it, mapped here (the surface selection
+	 * is this thread's) and let go there.
+	 */
+	mach_vm_address_t blank_addr = 0;
+	mach_vm_size_t blank_size = 0;
+	uint64_t geo[6];
+	uint32_t blank_stride = 0, blank_w = 0, blank_h = 0;
+	uint64_t blank_off = 0;
+	if (sid != 0 && pvd_placeholder(disp)) {
+		if (!surface_map(sid, &blank_addr, &blank_size, geo) ||
+		    geo[4] != SURFACE_BGRA ||
+		    geo[5] + geo[3] * geo[2] > blank_size) {
+			if (blank_addr != 0)
+				(void)mach_vm_deallocate(mach_task_self(),
+				    blank_addr, blank_size);
+			blank_addr = 0;
+		} else {
+			blank_off = geo[5];
+			blank_stride = (uint32_t)geo[3];
+			blank_w = (uint32_t)geo[1];
+			blank_h = (uint32_t)geo[2];
+		}
+	}
 	cb = [queue commandBuffer];
 	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+		bool blank = false;
+
 		(void)done;
-		if (sid != 0)
+		if (blank_addr != 0) {
+			blank = surface_blank((const uint8_t *)blank_addr +
+			    blank_off, blank_stride, blank_w, blank_h);
+			(void)mach_vm_deallocate(mach_task_self(), blank_addr,
+			    blank_size);
+		}
+		if (sid != 0 && !blank)
 			pvd_show(disp, sid);
 		if (ptr)
 			pvd_pointer(disp, psid, px, py, (uint32_t)pw,

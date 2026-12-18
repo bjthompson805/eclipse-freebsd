@@ -78,6 +78,11 @@ bool	pvd_has(uint32_t sid);
  */
 int	pvd_surface(uint32_t sid, void *mem, uint64_t size, uint64_t offset,
 	    uint32_t stride, uint32_t width, uint32_t height, bool alpha);
+/*
+ * Whether display index's window still shows the start-up placeholder
+ * (no frame of the display's yet): a blank frame isn't shown then
+ */
+bool	pvd_placeholder(uint32_t index);
 /* Shows sid's buffer (pvd_surface's) in display index's window */
 void	pvd_show(uint32_t index, uint32_t sid);
 /*
