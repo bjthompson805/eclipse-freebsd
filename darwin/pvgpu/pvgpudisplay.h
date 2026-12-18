@@ -1,7 +1,8 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * pvgpuhost's display window (pvgpudisplay.c).
+ * pvgpuhost's display windows (pvgpudisplay.c): a window for each of the
+ * guest's displays, by the display's index (darwin_pvgpu.c's).
  */
 
 #ifndef PVGPUDISPLAY_H
@@ -15,22 +16,38 @@ extern "C" {
 #endif
 
 /*
- * Input in the window, for the guest (darwin_pvgpu.c's PVGPU_INPUT_*):
- * the pointer at x, y (IOFixed, 0..1 across the display) with buttons
- * (bit 0 left, 1 right, 2 middle); scrolling by dx, dy (IOFixed lines, y
- * up); a key as a HID keyboard usage (page 7), down or up.  Called on the
- * display's event thread.
+ * Input in a display's window, for the guest (darwin_pvgpu.c's
+ * PVGPU_INPUT_*): the pointer at x, y (IOFixed, 0..1 across the display)
+ * with buttons (bit 0 left, 1 right, 2 middle); scrolling by dx, dy
+ * (IOFixed lines, y up); a key as a HID keyboard usage (page 7), down or
+ * up.  And what the compositor does with the window: it got the keyboard
+ * (its display is the one to make active); its close button was used (the
+ * window stays until pvd_close); it gave the window a size (a, b: that
+ * size in the display's pixels, two a point, for a display of just that
+ * size).  Called on the event thread.
  */
 #define	PVD_INPUT_POINTER	1	/* x, y, buttons */
 #define	PVD_INPUT_SCROLL	2	/* dx, dy, 0 */
 #define	PVD_INPUT_KEY		3	/* usage page, usage, down */
-typedef void pvd_input_fn(uint32_t kind, int64_t a, int64_t b, int64_t c);
+#define	PVD_INPUT_FOCUS		4
+#define	PVD_INPUT_CLOSE		5
+#define	PVD_INPUT_SIZE		6	/* width, height, 0 */
+typedef void pvd_input_fn(uint32_t display, uint32_t kind, int64_t a,
+	    int64_t b, int64_t c);
 
 /*
- * A window of the display's size on the Wayland compositor, its input to
- * input (or nowhere, if NULL); 0 if made
+ * Connects to the Wayland compositor; the windows' input goes to input (or
+ * nowhere, if NULL).  0 if connected.
  */
-int	pvd_open(uint32_t width, uint32_t height, pvd_input_fn *input);
+int	pvd_init(pvd_input_fn *input);
+/*
+ * A window for display index, width x height pixels (the window is that in
+ * points, two pixels a point, where the compositor leaves it the size); or,
+ * if it has one, the display's new size.  0 if made.
+ */
+int	pvd_open(uint32_t index, uint32_t width, uint32_t height);
+/* The display's window goes */
+void	pvd_close(uint32_t index);
 /* Whether IOSurface sid has a buffer already */
 bool	pvd_has(uint32_t sid);
 /*
@@ -41,13 +58,14 @@ bool	pvd_has(uint32_t sid);
  */
 int	pvd_surface(uint32_t sid, void *mem, uint64_t size, uint64_t offset,
 	    uint32_t stride, uint32_t width, uint32_t height, bool alpha);
-/* Shows sid's buffer (pvd_surface's) */
-void	pvd_show(uint32_t sid);
+/* Shows sid's buffer (pvd_surface's) in display index's window */
+void	pvd_show(uint32_t index, uint32_t sid);
 /*
- * The pointer: sid's buffer (an alpha one) over the display at x, y, w by h
- * display pixels; sid 0 hides it
+ * A display's pointer: sid's buffer (an alpha one) over the display at x,
+ * y, w by h display pixels; sid 0 hides it
  */
-void	pvd_pointer(uint32_t sid, int32_t x, int32_t y, uint32_t w, uint32_t h);
+void	pvd_pointer(uint32_t index, uint32_t sid, int32_t x, int32_t y,
+	    uint32_t w, uint32_t h);
 /* How many frames were shown */
 uint64_t pvd_shown(void);
 

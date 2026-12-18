@@ -1,8 +1,11 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * pvgpuhost's display: the paravirtual display's frames in a window on
- * the host's Wayland compositor, without copying them.
+ * pvgpuhost's displays: each paravirtual display's frames in a window of
+ * its own on the host's Wayland compositor, without copying them.  The
+ * guest's displays come and go and change size (darwin_pvgpu.c's "The
+ * displays"); a window is opened, resized and closed with its display.
+ * What follows is one display and its window.
  *
  * WindowServer swaps IOSurfaces onto the display (IOMFB SwapEnd; darwin.ko
  * sends the host the swap's layers, PVGPU_HOST_SWAP).  The surfaces are
@@ -60,7 +63,8 @@
 
 #include "pvgpudisplay.h"
 
-#define	PVD_BUFFERS	8	/* surfaces kept as buffers, the oldest let go */
+#define	PVD_BUFFERS	64	/* surfaces kept as buffers, the oldest let go */
+#define	PVD_WINDOWS	16	/* displays (darwin_pvgpu.c's PVGPU_DISPLAYS_MAX) */
 
 struct pvd_buffer {
 	uint32_t	sid;		/* the IOSurface; 0: free */
@@ -69,29 +73,44 @@ struct pvd_buffer {
 	uint64_t	used;		/* the last pvd_show, for eviction */
 };
 
+/* A display's window; pvd_mtx's, but for what the event thread alone uses */
+struct pvd_window {
+	bool		open;
+	struct wl_surface *surface;
+	struct xdg_surface *xsurface;
+	struct xdg_toplevel *toplevel;
+	struct wp_viewport *viewport;
+	bool		configured;
+	int32_t		win_w, win_h;	/* the compositor's size; 0: ours */
+	uint32_t	disp_w, disp_h;
+	/*
+	 * The display's surface: a subsurface over the window's black one,
+	 * or (no subcompositor or viewporter) the window's surface itself,
+	 * stretched
+	 */
+	struct wl_surface *screen;
+	struct wl_subsurface *screen_sub;
+	struct wp_viewport *screen_vp;
+	int32_t		fit[4];		/* its x, y, w, h in the window */
+	uint32_t	shown;		/* the surface on screen */
+	/* the pointer layer (NULL: the compositor has no subsurfaces) */
+	struct wl_surface *cursor;
+	struct wl_subsurface *cursor_sub;
+	struct wp_viewport *cursor_vp;
+	uint32_t	cursor_sid;	/* its surface; 0: hidden */
+	int32_t		cursor_rect[4];	/* x, y, w, h, display pixels */
+};
+
 static pthread_mutex_t pvd_mtx = PTHREAD_MUTEX_INITIALIZER;
 static struct wl_display *display;
 static struct wl_compositor *compositor;
 static struct xdg_wm_base *wm_base;
 static struct zwp_linux_dmabuf_v1 *dmabuf;
 static struct wp_viewporter *viewporter;
-static struct wl_surface *surface;
-static struct xdg_surface *xsurface;
-static struct xdg_toplevel *toplevel;
-static struct wp_viewport *viewport;
-static bool configured, broken;
-static int32_t win_w, win_h;		/* the compositor's size; 0: ours */
-static uint32_t disp_w, disp_h;
-
-/*
- * The display's surface: a subsurface over the window's black one, or
- * (no subcompositor or viewporter) the window's surface itself, stretched
- */
-static struct wl_surface *screen;
-static struct wl_subsurface *screen_sub;
-static struct wp_viewport *screen_vp;
-static int32_t fit[4];			/* its x, y, w, h in the window */
-static struct wl_buffer *black;		/* the window's surface's buffer */
+static struct wl_subcompositor *subcompositor;
+static bool broken;
+static struct pvd_window windows[PVD_WINDOWS];
+static struct wl_buffer *black;		/* the windows' surfaces' buffer */
 static uint32_t black_handle;
 #define	BLACK_SIZE	64		/* pixels a side: one 16K GPU page */
 
@@ -99,27 +118,36 @@ static int	mem_import(const char *, uint32_t, void *, uint64_t,
 		    uint32_t *, int *);
 static struct wl_buffer *dmabuf_buffer(int, uint64_t, uint32_t, uint32_t,
 		    uint32_t, bool);
+static struct pvd_buffer *buffer_of(uint32_t);
 static int drm_fd = -1;
 static struct pvd_buffer buffers[PVD_BUFFERS];
 static uint64_t shows;
-static uint32_t shown;			/* the surface on screen */
-
-/* the pointer layer (NULL: the compositor has no subsurfaces) */
-static struct wl_subcompositor *subcompositor;
-static struct wl_surface *cursor;
-static struct wl_subsurface *cursor_sub;
-static struct wp_viewport *cursor_vp;
-static uint32_t cursor_sid;		/* its surface; 0: hidden */
-static int32_t cursor_rect[4];		/* x, y, w, h, display pixels */
 
 /* input (the event thread's alone) */
 static pvd_input_fn *input_fn;
 static struct wl_seat *seat;
 static struct wl_pointer *pointer;
 static struct wl_keyboard *keyboard;
+static struct pvd_window *ptr_win, *key_win;	/* where each is; or NULL */
 static double ptr_x, ptr_y;		/* surface coordinates */
 static uint32_t ptr_buttons;
 static uint8_t keys_down[256 / 8];	/* HID usages sent down */
+
+/* The window of one of our surfaces (an event's), or NULL */
+static struct pvd_window *
+window_of(struct wl_surface *s)
+{
+	int i;
+
+	if (s == NULL)
+		return (NULL);
+	for (i = 0; i < PVD_WINDOWS; i++)
+		if (windows[i].open && windows[i].surface == s)
+			return (&windows[i]);
+	return (NULL);
+}
+
+#define	WINDOW_INDEX(w)	((uint32_t)((w) - windows))
 
 /*
  * evdev key codes (linux/input-event-codes.h) to HID keyboard usages
@@ -168,16 +196,17 @@ static const uint8_t evdev_hid[] = {
 static void
 pointer_send(void)
 {
+	struct pvd_window *w = ptr_win;
 	double fx, fy;
 
-	if (input_fn == NULL || fit[2] <= 0 || fit[3] <= 0)
+	if (input_fn == NULL || w == NULL || w->fit[2] <= 0 || w->fit[3] <= 0)
 		return;
-	fx = (ptr_x - fit[0]) / fit[2];
-	fy = (ptr_y - fit[1]) / fit[3];
+	fx = (ptr_x - w->fit[0]) / w->fit[2];
+	fy = (ptr_y - w->fit[1]) / w->fit[3];
 	fx = fx < 0 ? 0 : fx > 1 ? 1 : fx;
 	fy = fy < 0 ? 0 : fy > 1 ? 1 : fy;
-	input_fn(PVD_INPUT_POINTER, (int64_t)(fx * 65536), (int64_t)(fy * 65536),
-	    ptr_buttons);
+	input_fn(WINDOW_INDEX(w), PVD_INPUT_POINTER, (int64_t)(fx * 65536),
+	    (int64_t)(fy * 65536), ptr_buttons);
 }
 
 static void
@@ -185,8 +214,9 @@ pointer_enter(void *data, struct wl_pointer *p, uint32_t serial,
     struct wl_surface *s, wl_fixed_t x, wl_fixed_t y)
 {
 
+	ptr_win = window_of(s);
 	/* the guest draws its own pointer (when there is a layer for it) */
-	if (cursor != NULL)
+	if (ptr_win != NULL && ptr_win->cursor != NULL)
 		wl_pointer_set_cursor(p, serial, NULL, 0, 0);
 	ptr_x = wl_fixed_to_double(x);
 	ptr_y = wl_fixed_to_double(y);
@@ -203,6 +233,7 @@ pointer_leave(void *data, struct wl_pointer *p, uint32_t serial,
 		ptr_buttons = 0;
 		pointer_send();
 	}
+	ptr_win = NULL;
 }
 
 static void
@@ -248,12 +279,13 @@ pointer_axis(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis,
 {
 	int64_t lines = (int64_t)(-wl_fixed_to_double(value) / 10 * 65536);
 
-	if (input_fn == NULL || lines == 0)	/* (a touchpad's end: 0) */
+	/* (a touchpad's end: 0) */
+	if (input_fn == NULL || ptr_win == NULL || lines == 0)
 		return;
 	if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL)
-		input_fn(PVD_INPUT_SCROLL, 0, lines, 0);
+		input_fn(WINDOW_INDEX(ptr_win), PVD_INPUT_SCROLL, 0, lines, 0);
 	else
-		input_fn(PVD_INPUT_SCROLL, lines, 0, 0);
+		input_fn(WINDOW_INDEX(ptr_win), PVD_INPUT_SCROLL, lines, 0, 0);
 }
 
 static void
@@ -295,8 +327,8 @@ key_send(uint32_t usage, bool down)
 		keys_down[usage / 8] |= 1 << (usage % 8);
 	else
 		keys_down[usage / 8] &= ~(1 << (usage % 8));
-	if (input_fn != NULL)
-		input_fn(PVD_INPUT_KEY, 7, usage, down);
+	if (input_fn != NULL && key_win != NULL)
+		input_fn(WINDOW_INDEX(key_win), PVD_INPUT_KEY, 7, usage, down);
 }
 
 static void
@@ -311,6 +343,11 @@ static void
 keyboard_enter(void *data, struct wl_keyboard *k, uint32_t serial,
     struct wl_surface *s, struct wl_array *keys)
 {
+
+	/* the window that has the keyboard: the guest's display to make active */
+	key_win = window_of(s);
+	if (input_fn != NULL && key_win != NULL)
+		input_fn(WINDOW_INDEX(key_win), PVD_INPUT_FOCUS, 0, 0, 0);
 }
 
 static void
@@ -321,6 +358,7 @@ keyboard_leave(void *data, struct wl_keyboard *k, uint32_t serial,
 
 	for (u = 0; u < 256; u++)
 		key_send(u, false);
+	key_win = NULL;
 }
 
 static void
@@ -426,81 +464,114 @@ static const struct xdg_wm_base_listener wm_listener = { wm_ping };
  * it); pvd_mtx held.
  */
 static void
-cursor_place(void)
+cursor_place(struct pvd_window *w)
 {
 	int32_t cw, ch;
 
-	if (cursor == NULL || cursor_sid == 0)
+	if (w->cursor == NULL || w->cursor_sid == 0)
 		return;
-	cw = (int32_t)((int64_t)cursor_rect[2] * fit[2] / disp_w);
-	ch = (int32_t)((int64_t)cursor_rect[3] * fit[3] / disp_h);
-	wl_subsurface_set_position(cursor_sub,
-	    fit[0] + (int32_t)((int64_t)cursor_rect[0] * fit[2] / disp_w),
-	    fit[1] + (int32_t)((int64_t)cursor_rect[1] * fit[3] / disp_h));
-	wp_viewport_set_destination(cursor_vp, cw > 0 ? cw : 1,
+	cw = (int32_t)((int64_t)w->cursor_rect[2] * w->fit[2] / w->disp_w);
+	ch = (int32_t)((int64_t)w->cursor_rect[3] * w->fit[3] / w->disp_h);
+	wl_subsurface_set_position(w->cursor_sub, w->fit[0] +
+	    (int32_t)((int64_t)w->cursor_rect[0] * w->fit[2] / w->disp_w),
+	    w->fit[1] +
+	    (int32_t)((int64_t)w->cursor_rect[1] * w->fit[3] / w->disp_h));
+	wp_viewport_set_destination(w->cursor_vp, cw > 0 ? cw : 1,
 	    ch > 0 ? ch : 1);
 }
 
 /*
  * fit for the window's size, and the surfaces' sizes and the display's
- * place (applied by their next commits); pvd_mtx held.
+ * place (applied by their next commits); pvd_mtx held.  A window the
+ * compositor leaves the size of is the display's in points (two pixels
+ * a point, as WindowServer draws).
  */
 static void
-layout(void)
+layout(struct pvd_window *w)
 {
-	int32_t w = win_w > 0 ? win_w : (int32_t)disp_w;
-	int32_t h = win_h > 0 ? win_h : (int32_t)disp_h;
+	int32_t ww = w->win_w > 0 ? w->win_w : (int32_t)(w->disp_w + 1) / 2;
+	int32_t wh = w->win_h > 0 ? w->win_h : (int32_t)(w->disp_h + 1) / 2;
+	int32_t *fit = w->fit;
 
-	if (screen == surface) {
+	if (w->screen == w->surface) {
 		/* stretched (or, with no viewporter, as it is) */
 		fit[0] = fit[1] = 0;
-		fit[2] = viewport != NULL ? w : (int32_t)disp_w;
-		fit[3] = viewport != NULL ? h : (int32_t)disp_h;
-		if (viewport != NULL)
-			wp_viewport_set_destination(viewport, w, h);
+		fit[2] = w->viewport != NULL ? ww : (int32_t)w->disp_w;
+		fit[3] = w->viewport != NULL ? wh : (int32_t)w->disp_h;
+		if (w->viewport != NULL)
+			wp_viewport_set_destination(w->viewport, ww, wh);
 		return;
 	}
-	if ((int64_t)w * disp_h > (int64_t)h * disp_w) {
+	if ((int64_t)ww * w->disp_h > (int64_t)wh * w->disp_w) {
 		/* wider than the display: black left and right */
-		fit[3] = h;
-		fit[2] = (int32_t)((int64_t)h * disp_w / disp_h);
+		fit[3] = wh;
+		fit[2] = (int32_t)((int64_t)wh * w->disp_w / w->disp_h);
 	} else {
-		fit[2] = w;
-		fit[3] = (int32_t)((int64_t)w * disp_h / disp_w);
+		fit[2] = ww;
+		fit[3] = (int32_t)((int64_t)ww * w->disp_h / w->disp_w);
 	}
 	if (fit[2] < 1)
 		fit[2] = 1;
 	if (fit[3] < 1)
 		fit[3] = 1;
-	fit[0] = (w - fit[2]) / 2;
-	fit[1] = (h - fit[3]) / 2;
-	wp_viewport_set_destination(viewport, w, h);
-	wp_viewport_set_destination(screen_vp, fit[2], fit[3]);
-	wl_subsurface_set_position(screen_sub, fit[0], fit[1]);
+	fit[0] = (ww - fit[2]) / 2;
+	fit[1] = (wh - fit[3]) / 2;
+	wp_viewport_set_destination(w->viewport, ww, wh);
+	wp_viewport_set_destination(w->screen_vp, fit[2], fit[3]);
+	wl_subsurface_set_position(w->screen_sub, fit[0], fit[1]);
+}
+
+/*
+ * The window's surfaces committed for a new layout (a configure, or the
+ * display resized); pvd_mtx held.  first: nothing is on the surfaces yet,
+ * and the frame pvd_show was given before the configure goes on now.
+ */
+static void
+relayout(struct pvd_window *w, bool first)
+{
+	struct pvd_buffer *b;
+
+	layout(w);
+	if (w->cursor_sid != 0) {
+		cursor_place(w);
+		wl_surface_commit(w->cursor);
+	}
+	if (first && w->shown != 0 && (b = buffer_of(w->shown)) != NULL) {
+		wl_surface_attach(w->screen, b->buffer, 0, 0);
+		wl_surface_damage_buffer(w->screen, 0, 0, INT32_MAX, INT32_MAX);
+	}
+	if (w->screen != w->surface) {
+		if (w->shown != 0)
+			wl_surface_commit(w->screen);
+		/* the black at the new size, and the subsurfaces' places */
+		wl_surface_attach(w->surface, black, 0, 0);
+		wl_surface_damage_buffer(w->surface, 0, 0, INT32_MAX,
+		    INT32_MAX);
+		wl_surface_commit(w->surface);
+	} else if (w->shown != 0)
+		wl_surface_commit(w->surface);
 }
 
 static void
 xsurface_configure(void *data, struct xdg_surface *s, uint32_t serial)
 {
+	struct pvd_window *w = data;
+	int32_t ww = 0, wh = 0;
 
 	pthread_mutex_lock(&pvd_mtx);
-	xdg_surface_ack_configure(s, serial);
-	layout();
-	if (cursor_sid != 0) {
-		cursor_place();
-		wl_surface_commit(cursor);
+	if (w->open && w->xsurface == s) {
+		xdg_surface_ack_configure(s, serial);
+		relayout(w, !w->configured);
+		w->configured = true;
+		wl_display_flush(display);
+		ww = w->win_w;
+		wh = w->win_h;
 	}
-	if (screen != surface) {
-		if (shown != 0)
-			wl_surface_commit(screen);
-		/* the black at the new size, and the subsurfaces' places */
-		wl_surface_attach(surface, black, 0, 0);
-		wl_surface_damage_buffer(surface, 0, 0, INT32_MAX, INT32_MAX);
-		wl_surface_commit(surface);
-	} else if (configured && shown != 0)
-		wl_surface_commit(surface);
-	configured = true;
 	pthread_mutex_unlock(&pvd_mtx);
+	/* the compositor's size, for a display that fills the window */
+	if (ww > 0 && wh > 0 && input_fn != NULL)
+		input_fn(WINDOW_INDEX(w), PVD_INPUT_SIZE, 2 * (int64_t)ww,
+		    2 * (int64_t)wh, 0);
 }
 
 static const struct xdg_surface_listener xsurface_listener = {
@@ -508,17 +579,27 @@ static const struct xdg_surface_listener xsurface_listener = {
 };
 
 static void
-toplevel_configure(void *data, struct xdg_toplevel *t, int32_t w, int32_t h,
-    struct wl_array *states)
+toplevel_configure(void *data, struct xdg_toplevel *t, int32_t width,
+    int32_t height, struct wl_array *states)
 {
+	struct pvd_window *w = data;
 
-	win_w = w;
-	win_h = h;
+	pthread_mutex_lock(&pvd_mtx);
+	if (w->open && w->toplevel == t) {
+		w->win_w = width;
+		w->win_h = height;
+	}
+	pthread_mutex_unlock(&pvd_mtx);
 }
 
+/* The window's close button: the guest's to act on (nothing closes here) */
 static void
 toplevel_close(void *data, struct xdg_toplevel *t)
 {
+	struct pvd_window *w = data;
+
+	if (input_fn != NULL)
+		input_fn(WINDOW_INDEX(w), PVD_INPUT_CLOSE, 0, 0, 0);
 }
 
 static const struct xdg_toplevel_listener toplevel_listener = {
@@ -540,15 +621,13 @@ dispatcher(void *arg)
 }
 
 /*
- * The display's subsurface over the window's surface, and the black
- * buffer the window's surface shows around it; on failure the display is
- * the window's surface (screen stays surface), stretched.
+ * The black buffer a window's surface shows around its display; without
+ * it (black stays NULL) a display is its window's surface, stretched.
  */
 static void
-screen_open(void)
+black_open(void)
 {
 	struct drm_asahi_gem_create gc;
-	struct wl_region *none;
 	int fd;
 
 	/*
@@ -576,28 +655,38 @@ screen_open(void)
 	black = dmabuf_buffer(fd, 0, BLACK_SIZE * 4, BLACK_SIZE, BLACK_SIZE,
 	    false);
 	close(fd);
-	screen = wl_compositor_create_surface(compositor);
-	screen_sub = wl_subcompositor_get_subsurface(subcompositor, screen,
-	    surface);
-	/* its own commits show a frame */
-	wl_subsurface_set_desync(screen_sub);
-	screen_vp = wp_viewporter_get_viewport(viewporter, screen);
-	/* the pointer's input is the window's surface's, in its coordinates
-	 * (the black around the display included) */
+}
+
+/*
+ * A layer of w: a subsurface over the window's surface whose own commits
+ * show it, scaled by *vp, taking no input (the pointer's input is the
+ * window's surface's, in its coordinates, the black around the display
+ * included).
+ */
+static struct wl_surface *
+layer_open(struct pvd_window *w, struct wl_subsurface **sub,
+    struct wp_viewport **vp)
+{
+	struct wl_surface *s;
+	struct wl_region *none;
+
+	s = wl_compositor_create_surface(compositor);
+	*sub = wl_subcompositor_get_subsurface(subcompositor, s, w->surface);
+	wl_subsurface_set_desync(*sub);
+	*vp = wp_viewporter_get_viewport(viewporter, s);
 	none = wl_compositor_create_region(compositor);
-	wl_surface_set_input_region(screen, none);
+	wl_surface_set_input_region(s, none);
 	wl_region_destroy(none);
-	wl_surface_commit(screen);
+	wl_surface_commit(s);
+	return (s);
 }
 
 int
-pvd_open(uint32_t width, uint32_t height, pvd_input_fn *input)
+pvd_init(pvd_input_fn *input)
 {
 	struct wl_registry *registry;
 	pthread_t t;
 
-	disp_w = width;
-	disp_h = height;
 	input_fn = input;
 	if ((display = wl_display_connect(NULL)) == NULL) {
 		fprintf(stderr, "pvgpuhost: display: no Wayland compositor "
@@ -620,46 +709,123 @@ pvd_open(uint32_t width, uint32_t height, pvd_input_fn *input)
 		return (-1);
 	}
 	xdg_wm_base_add_listener(wm_base, &wm_listener, NULL);
-	surface = wl_compositor_create_surface(compositor);
-	if (viewporter != NULL)
-		viewport = wp_viewporter_get_viewport(viewporter, surface);
-	xsurface = xdg_wm_base_get_xdg_surface(wm_base, surface);
-	xdg_surface_add_listener(xsurface, &xsurface_listener, NULL);
-	toplevel = xdg_surface_get_toplevel(xsurface);
-	xdg_toplevel_add_listener(toplevel, &toplevel_listener, NULL);
-	xdg_toplevel_set_title(toplevel, "Apple display");
-	xdg_toplevel_set_app_id(toplevel, "pvgpuhost");
-	screen = surface;
 	if (subcompositor != NULL && viewporter != NULL)
-		screen_open();
-	if (subcompositor != NULL && viewporter != NULL) {
-		struct wl_region *none;
-
-		cursor = wl_compositor_create_surface(compositor);
-		cursor_sub = wl_subcompositor_get_subsurface(subcompositor,
-		    cursor, surface);
-		/* its own commits show it, the display's or not */
-		wl_subsurface_set_desync(cursor_sub);
-		cursor_vp = wp_viewporter_get_viewport(viewporter, cursor);
-		/* the pointer's input is the window's, not the layer's */
-		none = wl_compositor_create_region(compositor);
-		wl_surface_set_input_region(cursor, none);
-		wl_region_destroy(none);
-		wl_surface_commit(cursor);
-	}
-	wl_surface_commit(surface);
-	while (!configured)
-		if (wl_display_dispatch(display) == -1)
-			return (-1);
+		black_open();
+	wl_display_roundtrip(display);		/* the seat's capabilities */
 	if (pthread_create(&t, NULL, dispatcher, NULL) != 0)
 		return (-1);
 	pthread_detach(t);
-	printf("pvgpuhost: display: a %ux%u window on the compositor%s%s%s\n",
-	    width, height, screen != surface ? ", fit to its size" :
-	    viewport != NULL ? ", stretched to its size" : "",
-	    cursor != NULL ? ", a pointer layer" : "",
-	    seat != NULL ? ", its input to the guest" : "");
+	printf("pvgpuhost: display: on the compositor; a display is %s%s%s\n",
+	    black != NULL ? "fit to its window's size" : viewporter != NULL ?
+	    "stretched to its window's size" : "its window's size",
+	    black != NULL ? ", with a pointer layer" : "",
+	    seat != NULL ? ", its window's input the guest's" : "");
 	return (0);
+}
+
+/* w's Wayland objects go; pvd_mtx held */
+static void
+window_close(struct pvd_window *w)
+{
+
+	if (w->cursor != NULL) {
+		wp_viewport_destroy(w->cursor_vp);
+		wl_subsurface_destroy(w->cursor_sub);
+		wl_surface_destroy(w->cursor);
+	}
+	if (w->screen != w->surface) {
+		wp_viewport_destroy(w->screen_vp);
+		wl_subsurface_destroy(w->screen_sub);
+		wl_surface_destroy(w->screen);
+	}
+	if (w->viewport != NULL)
+		wp_viewport_destroy(w->viewport);
+	xdg_toplevel_destroy(w->toplevel);
+	xdg_surface_destroy(w->xsurface);
+	wl_surface_destroy(w->surface);
+	if (ptr_win == w)
+		ptr_win = NULL;
+	if (key_win == w)
+		key_win = NULL;
+	memset(w, 0, sizeof(*w));
+}
+
+int
+pvd_open(uint32_t index, uint32_t width, uint32_t height)
+{
+	struct pvd_window *w;
+	char title[32];
+
+	if (display == NULL || index >= PVD_WINDOWS || width == 0 ||
+	    height == 0)
+		return (-1);
+	w = &windows[index];
+	pthread_mutex_lock(&pvd_mtx);
+	if (broken) {
+		pthread_mutex_unlock(&pvd_mtx);
+		return (-1);
+	}
+	if (w->open) {
+		/*
+		 * Resized: the guest's surfaces of the old size are no frames
+		 * of this one, so nothing shows until it swaps again.
+		 */
+		if (w->disp_w != width || w->disp_h != height) {
+			w->disp_w = width;
+			w->disp_h = height;
+			if (w->configured)
+				relayout(w, false);
+			wl_display_flush(display);
+		}
+		pthread_mutex_unlock(&pvd_mtx);
+		return (0);
+	}
+	w->open = true;
+	w->disp_w = width;
+	w->disp_h = height;
+	w->surface = wl_compositor_create_surface(compositor);
+	if (viewporter != NULL)
+		w->viewport = wp_viewporter_get_viewport(viewporter,
+		    w->surface);
+	w->xsurface = xdg_wm_base_get_xdg_surface(wm_base, w->surface);
+	xdg_surface_add_listener(w->xsurface, &xsurface_listener, w);
+	w->toplevel = xdg_surface_get_toplevel(w->xsurface);
+	xdg_toplevel_add_listener(w->toplevel, &toplevel_listener, w);
+	if (index == 0)
+		strlcpy(title, "Apple display", sizeof(title));
+	else
+		snprintf(title, sizeof(title), "Apple display %u", index);
+	xdg_toplevel_set_title(w->toplevel, title);
+	xdg_toplevel_set_app_id(w->toplevel, "pvgpuhost");
+	w->screen = w->surface;
+	if (black != NULL) {
+		w->screen = layer_open(w, &w->screen_sub, &w->screen_vp);
+		/* (over the display's: made after it) */
+		w->cursor = layer_open(w, &w->cursor_sub, &w->cursor_vp);
+	}
+	/* the first configure answers this; frames show from then on */
+	wl_surface_commit(w->surface);
+	wl_display_flush(display);
+	pthread_mutex_unlock(&pvd_mtx);
+	printf("pvgpuhost: display %u: a window for %ux%u\n", index, width,
+	    height);
+	return (0);
+}
+
+void
+pvd_close(uint32_t index)
+{
+	struct pvd_window *w;
+
+	if (display == NULL || index >= PVD_WINDOWS)
+		return;
+	w = &windows[index];
+	pthread_mutex_lock(&pvd_mtx);
+	if (w->open && !broken) {
+		window_close(w);
+		wl_display_flush(display);
+	}
+	pthread_mutex_unlock(&pvd_mtx);
 }
 
 static void
@@ -683,6 +849,19 @@ buffer_of(uint32_t sid)
 		if (buffers[i].sid == sid)
 			return (&buffers[i]);
 	return (NULL);
+}
+
+/* Whether a window shows sid, as its display or its pointer; pvd_mtx held */
+static bool
+buffer_on_screen(uint32_t sid)
+{
+	int i;
+
+	for (i = 0; i < PVD_WINDOWS; i++)
+		if (windows[i].open && (windows[i].shown == sid ||
+		    windows[i].cursor_sid == sid))
+			return (true);
+	return (false);
 }
 
 bool
@@ -778,10 +957,12 @@ pvd_surface(uint32_t sid, void *mem, uint64_t size, uint64_t offset,
 			old = b;
 			break;
 		}
-		if (b->sid != shown && b->sid != cursor_sid &&
+		if (!buffer_on_screen(b->sid) &&
 		    (old == NULL || b->used < old->used))
 			old = b;
 	}
+	if (old == NULL)
+		goto out;
 	buffer_free(old);
 	b = old;
 	b->sid = sid;
@@ -802,54 +983,68 @@ out:
 }
 
 void
-pvd_show(uint32_t sid)
+pvd_show(uint32_t index, uint32_t sid)
 {
+	struct pvd_window *w;
 	struct pvd_buffer *b;
 
+	if (index >= PVD_WINDOWS)
+		return;
+	w = &windows[index];
 	pthread_mutex_lock(&pvd_mtx);
-	if (!broken && (b = buffer_of(sid)) != NULL) {
+	if (!broken && w->open && (b = buffer_of(sid)) != NULL) {
 		b->used = ++shows;
-		shown = sid;
-		wl_surface_attach(screen, b->buffer, 0, 0);
-		wl_surface_damage_buffer(screen, 0, 0, INT32_MAX, INT32_MAX);
-		wl_surface_commit(screen);
-		wl_display_flush(display);
+		w->shown = sid;
+		/* (before the first configure: it puts the frame on) */
+		if (w->configured) {
+			wl_surface_attach(w->screen, b->buffer, 0, 0);
+			wl_surface_damage_buffer(w->screen, 0, 0, INT32_MAX,
+			    INT32_MAX);
+			wl_surface_commit(w->screen);
+			wl_display_flush(display);
+		}
 	}
 	pthread_mutex_unlock(&pvd_mtx);
 }
 
 void
-pvd_pointer(uint32_t sid, int32_t x, int32_t y, uint32_t w, uint32_t h)
+pvd_pointer(uint32_t index, uint32_t sid, int32_t x, int32_t y, uint32_t pw,
+    uint32_t ph)
 {
+	struct pvd_window *w;
 	struct pvd_buffer *b = NULL;
 
+	if (index >= PVD_WINDOWS)
+		return;
+	w = &windows[index];
 	pthread_mutex_lock(&pvd_mtx);
-	if (broken || cursor == NULL || (sid != 0 &&
-	    (b = buffer_of(sid)) == NULL)) {
+	if (broken || !w->open || !w->configured || w->cursor == NULL ||
+	    (sid != 0 && (b = buffer_of(sid)) == NULL)) {
 		pthread_mutex_unlock(&pvd_mtx);
 		return;
 	}
 	if (b == NULL) {
-		if (cursor_sid != 0) {
-			cursor_sid = 0;
-			wl_surface_attach(cursor, NULL, 0, 0);
-			wl_surface_commit(cursor);
+		if (w->cursor_sid != 0) {
+			w->cursor_sid = 0;
+			wl_surface_attach(w->cursor, NULL, 0, 0);
+			wl_surface_commit(w->cursor);
 		}
 	} else {
 		b->used = shows;	/* (not a frame of the display's) */
-		cursor_sid = sid;
-		cursor_rect[0] = x;
-		cursor_rect[1] = y;
-		cursor_rect[2] = (int32_t)w;
-		cursor_rect[3] = (int32_t)h;
-		cursor_place();
-		wl_surface_attach(cursor, b->buffer, 0, 0);
-		wl_surface_damage_buffer(cursor, 0, 0, INT32_MAX, INT32_MAX);
-		wl_surface_commit(cursor);
+		w->cursor_sid = sid;
+		w->cursor_rect[0] = x;
+		w->cursor_rect[1] = y;
+		w->cursor_rect[2] = (int32_t)pw;
+		w->cursor_rect[3] = (int32_t)ph;
+		cursor_place(w);
+		wl_surface_attach(w->cursor, b->buffer, 0, 0);
+		wl_surface_damage_buffer(w->cursor, 0, 0, INT32_MAX,
+		    INT32_MAX);
+		wl_surface_commit(w->cursor);
 		/* the position is the window's surface's state (which has a
 		 * buffer from the start, the black, or once a frame shows) */
-		if (screen != surface || shown != 0)
-			wl_surface_commit(surface);
+		if (w->screen != w->surface || w->shown != 0)
+			wl_surface_commit(w->surface);
 	}
 	wl_display_flush(display);
 	pthread_mutex_unlock(&pvd_mtx);

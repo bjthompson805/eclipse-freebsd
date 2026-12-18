@@ -57,6 +57,7 @@ extern kern_return_t host_get_io_master(host_t, mach_port_t *);
 #define	HOST_RES_DELETED 0x1001	/* darwin.ko's: a resource deleted (trap 1) */
 #define	HOST_GUEST_GONE	0x1002	/* darwin.ko's: a guest closed its device */
 #define	HOST_SWAP	0x1003	/* darwin.ko's: a display swap (IOMFB) */
+#define	HOST_DISPLAY	0x1004	/* darwin.ko's: a display's window opened, closed */
 
 static mach_port_t host;
 static id<MTLDevice> device;
@@ -1346,7 +1347,8 @@ guest_gone(uint32_t gid)
 /*
  * 0x1003 (darwin.ko's): a display swap, IOMFB SwapEnd's layers (darwin_
  * pvgpu.c, IOMFB_SWAP_FIRST): {u32 swap ID, u32 surface IDs[4], source
- * rects[4], u32 flags[4], u32[4], destination rects[4], u32 the layers set}.
+ * rects[4], u32 flags[4], u32[4], destination rects[4], u32 the layers set,
+ * u32 the display's index (0 from a darwin.ko with one display)}.
  * Layer 0 is the display: its IOSurface is made a buffer of the window once
  * (pvgpudisplay.c; the guest's own memory, no copy) and shown when the GPU
  * work submitted before the swap is done -- an empty command buffer behind
@@ -1357,6 +1359,7 @@ guest_gone(uint32_t gid)
 #define	SWAP_DST	0x74	/* rects {x, y, w, h}, a layer each */
 #define	SWAP_SET	0xb4
 #define	SWAP_LEN	0xb8
+#define	SWAP_DISPLAY	0xb8
 #define	SURFACE_BGRA	0x42475241
 
 static id<MTLCommandQueue> queue;	/* all GPU work, in order */
@@ -1364,14 +1367,25 @@ static bool display_on;			/* a window (not PVGPU_NODISPLAY) */
 static unsigned nswaps, nswapsurfaces, nswapfail;
 static unsigned ninput, ninputfail;
 
-/* The window's input, to the guest's pointer and keyboard (darwin.ko). */
+/*
+ * A window's input, to the guest's pointer and keyboard (darwin.ko): the
+ * kind, its three values and the window's display.  A window given the
+ * keyboard or asked to close is only said for now (PVGPU_TRACE): the
+ * guest's side of both isn't there yet.
+ */
 static void
-display_input(uint32_t kind, int64_t a, int64_t b, int64_t c)
+display_input(uint32_t disp, uint32_t kind, int64_t a, int64_t b, int64_t c)
 {
-	uint64_t in[4] = { kind, (uint64_t)a, (uint64_t)b, (uint64_t)c };
+	uint64_t in[5] = { kind, (uint64_t)a, (uint64_t)b, (uint64_t)c, disp };
 	kern_return_t kr;
 
-	kr = host_call(HOST_INPUT, in, 4, NULL, 0, NULL, NULL);
+	/* (the window's own events go to the guest's agent, as input does) */
+	if (trace && kind >= PVD_INPUT_FOCUS)
+		printf("pvgpuhost: display %u: its window %s (%lld, %lld)\n",
+		    disp, kind == PVD_INPUT_FOCUS ? "has the keyboard" :
+		    kind == PVD_INPUT_CLOSE ? "was asked to close" :
+		    "was given a size", (long long)a, (long long)b);
+	kr = host_call(HOST_INPUT, in, 5, NULL, 0, NULL, NULL);
 	ninput++;
 	if (kr != KERN_SUCCESS && ninputfail++ == 0)
 		fprintf(stderr, "pvgpuhost: display: input to the guest: 0x%x "
@@ -1423,7 +1437,7 @@ display_buffer(uint32_t sid, bool alpha)
 static void
 display_swap(const uint8_t *p, uint32_t len)
 {
-	uint32_t set, sid, psid;
+	uint32_t set, sid, psid, disp;
 	int32_t px, py, pw, ph;
 	bool ptr;
 	id<MTLCommandBuffer> cb;
@@ -1431,6 +1445,8 @@ display_swap(const uint8_t *p, uint32_t len)
 	if (!display_on || len < SWAP_LEN)
 		return;
 	nswaps++;
+	disp = len >= SWAP_DISPLAY + 4 ?
+	    *(const uint32_t *)(p + SWAP_DISPLAY) : 0;
 	set = *(const uint32_t *)(p + SWAP_SET);
 	/* a layer not set: what it shows stays */
 	sid = (set & 1) != 0 ? *(const uint32_t *)(p + SWAP_SURFACES) : 0;
@@ -1447,13 +1463,13 @@ display_swap(const uint8_t *p, uint32_t len)
 		ptr = false;
 	/* PVGPU_TRACE: the pointer layer, as WindowServer moves it */
 	if (trace && ptr) {
-		static int32_t last[5];
-		int32_t now[5] = { (int32_t)psid, px, py, pw, ph };
+		static int32_t last[6];
+		int32_t now[6] = { (int32_t)psid, px, py, pw, ph, (int32_t)disp };
 
 		if (memcmp(now, last, sizeof(now)) != 0) {
 			memcpy(last, now, sizeof(now));
-			printf("pvgpuhost: display: pointer layer: surface %u at "
-			    "%d,%d %dx%d\n", psid, px, py, pw, ph);
+			printf("pvgpuhost: display %u: pointer layer: surface %u "
+			    "at %d,%d %dx%d\n", disp, psid, px, py, pw, ph);
 		}
 	}
 	if (sid == 0 && !ptr)
@@ -1462,11 +1478,32 @@ display_swap(const uint8_t *p, uint32_t len)
 	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
 		(void)done;
 		if (sid != 0)
-			pvd_show(sid);
+			pvd_show(disp, sid);
 		if (ptr)
-			pvd_pointer(psid, px, py, (uint32_t)pw, (uint32_t)ph);
+			pvd_pointer(disp, psid, px, py, (uint32_t)pw,
+			    (uint32_t)ph);
 	}];
 	[cb commit];
+}
+
+/*
+ * 0x1004 (darwin.ko's): a display plugged in or resized, {u32 index, width,
+ * height}, or unplugged (width 0): its window opens, takes the size, or
+ * closes.  In its place among the swaps, so a display's first swap finds
+ * its window.
+ */
+static void
+display_state(const uint8_t *p, uint32_t len)
+{
+	const uint32_t *m = (const uint32_t *)p;
+
+	if (!display_on || len < 12)
+		return;
+	printf("pvgpuhost: display %u: %ux%u\n", m[0], m[1], m[2]);
+	if (m[1] == 0)
+		pvd_close(m[0]);
+	else if (pvd_open(m[0], m[1], m[2]) != 0)
+		fprintf(stderr, "pvgpuhost: display %u: no window\n", m[0]);
 }
 
 /*
@@ -3208,6 +3245,8 @@ handle_message(const uint8_t *rec, bool early)
 		guest_gone(gid);
 	else if (kind == MSG_METHOD && a == HOST_SWAP)
 		display_swap(rec + HOST_HEADER, plen);
+	else if (kind == MSG_METHOD && a == HOST_DISPLAY)
+		display_state(rec + HOST_HEADER, plen);
 	else if (kind == MSG_METHOD && a == OBJ_TEXTURE_RELEASED &&
 	    plen >= 4) {
 		/* 0x102: a texture (0x100's) let go; the GPU keeps its own */
@@ -3372,9 +3411,12 @@ main(int argc, char **argv)
 	}
 	printf("pvgpuhost: attached; Metal device %s\n",
 	    device.name.UTF8String);
-	/* the display's window (darwin_pvgpu.c's mode: 2880x1800) */
+	/*
+	 * The displays' windows: the built-in display's now (darwin_pvgpu.c's
+	 * mode: 2880x1800), the others' as they are plugged in (HOST_DISPLAY)
+	 */
 	display_on = getenv("PVGPU_NODISPLAY") == NULL &&
-	    pvd_open(2880, 1800, display_input) == 0;
+	    pvd_init(display_input) == 0 && pvd_open(0, 2880, 1800) == 0;
 	while (!stop && (end == 0 || time(NULL) < end)) {
 		@autoreleasepool {
 		static time_t said;
