@@ -43,6 +43,8 @@
 #include <sys/sysctl.h>
 #include <sys/time.h>
 
+int	proc_name(int, void *, uint32_t);	/* libproc's */
+
 typedef struct { double x, y, w, h; } rect_t;
 typedef void *config_t;
 
@@ -210,6 +212,7 @@ static void (*cf_release)(void *);
 static void (*cf_show)(void *);
 static int (*ax_act)(void *, void *);
 static int (*cf_cstring)(void *, char *, long, uint32_t);
+static int (*ax_settable)(void *, void *, unsigned char *);
 static void *s_windows, *s_position, *s_size, *s_title, *s_subrole,
     *s_standard, *s_pid, *s_layer, *s_close, *s_press, *s_raise, *s_main,
     *s_frontmost, *s_onscreen, *s_bounds, *cf_true;
@@ -230,7 +233,16 @@ static struct {
 	unsigned want_w, want_h; /* the size it was given, if not 0 */
 	uint64_t want_ms;	/* and when */
 	int moded, modetries;	/* the display's mode is set (2: can't be) */
+	uint64_t mode_ms;	/* tried since */
 	int close, focus;	/* its close button; it has the keyboard */
+	/*
+	 * A window of a fixed size (its AXSize can't be set: Settings, About
+	 * This Mac) is left that size at its display's top left, and the
+	 * host window shows that part alone (compat.darwin.pvgpu_crop):
+	 * crop_w x crop_h, the pixels asked for.
+	 */
+	int fixed;
+	unsigned crop_w, crop_h;
 } wins[WINS];
 static uint64_t now_ms;
 /*
@@ -240,8 +252,21 @@ static uint64_t now_ms;
  * window is on its way to its display (looked at again right away).
  */
 static pthread_mutex_t wins_lock = PTHREAD_MUTEX_INITIALIZER;
+static int hurry;
+/*
+ * What the host windows asked (agent_events' lines), queued by the main
+ * thread for that one under ev_lock alone: the main thread warps the
+ * cursor between displays, which waited for a whole look at the windows
+ * (Accessibility calls into every application) when it took wins_lock, and
+ * switching windows was choppy.  asked: something is queued (wins_asked,
+ * on ev_lock, wakes the windows thread).
+ */
+#define	EVQ	8
+#define	EVLEN	256
+static pthread_mutex_t ev_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t wins_asked = PTHREAD_COND_INITIALIZER;
-static int asked, hurry;
+static char evq[EVQ][EVLEN];
+static int evq_n, asked;
 
 static uint64_t
 clock_ms(void)
@@ -302,7 +327,8 @@ ax_init(void)
 	s_bounds = cf_str(NULL, "kCGWindowBounds", UTF8);
 	ax_act = dlsym(as, "AXUIElementPerformAction");
 	cf_cstring = dlsym(RTLD_DEFAULT, "CFStringGetCString");
-	if (ax_act == NULL || cf_cstring == NULL ||
+	ax_settable = dlsym(as, "AXUIElementIsAttributeSettable");
+	if (ax_act == NULL || cf_cstring == NULL || ax_settable == NULL ||
 	    dlsym(RTLD_DEFAULT, "kCFBooleanTrue") == NULL) {
 		fprintf(stderr, "pvgpuagent: Accessibility: a function is "
 		    "missing\n");
@@ -456,10 +482,12 @@ agent_window(int pid, void *app, void *win)
 {
 	struct pt pos, size, to, fill;
 	uint32_t wid = 0;
-	unsigned d, spare = 0, dw, dh;
+	unsigned d, spare = 0, dw, dh, cw, ch;
 	uint32_t id;
 	void *button, *v;
 	char wt[96], at[32], title[128], msg[144];
+	unsigned char settable;
+	int fixed;
 	rect_t r;
 
 	if (ax_window(win, &wid) != 0 || wid == 0)
@@ -478,8 +506,29 @@ agent_window(int pid, void *app, void *win)
 		    2 * ((unsigned)size.y + MENU_BAR), &dw, &dh);
 		r.w = 0;
 		(void)display_bounds(spare, &r, &id);
-		if (display_set(spare, dw, dh) != 0)
+		/*
+		 * A window of a fixed size: its host window's crop first, so
+		 * that window is fixed in size from its start (two pixels a
+		 * point, the mode display_mode sets; corrected below if not)
+		 */
+		settable = 1;
+		fixed = ax_settable(win, s_size, &settable) == 0 && !settable;
+		cw = ch = 0;
+		if (fixed) {
+			cw = 2 * (unsigned)size.x;
+			ch = 2 * ((unsigned)size.y + MENU_BAR);
+			snprintf(msg, sizeof(msg), "%u %u %u", spare, cw, ch);
+			(void)ksysctl("compat.darwin.pvgpu_crop", NULL, NULL,
+			    msg, strlen(msg) + 1);
+		}
+		if (display_set(spare, dw, dh) != 0) {
+			if (fixed) {
+				snprintf(msg, sizeof(msg), "%u 0 0", spare);
+				(void)ksysctl("compat.darwin.pvgpu_crop", NULL,
+				    NULL, msg, strlen(msg) + 1);
+			}
 			return;
+		}
 		/*
 		 * Off the display it opened on (another window's) at once,
 		 * to where its own is now; it is made to fill it below, once
@@ -497,8 +546,11 @@ agent_window(int pid, void *app, void *win)
 		wins[d].pid = pid;
 		wins[d].w = dw;
 		wins[d].h = dh;
-		printf("window %u of %d: display %u, %.0fx%.0f\n", wid, pid, d,
-		    size.x, size.y);
+		wins[d].fixed = fixed;
+		wins[d].crop_w = cw;
+		wins[d].crop_h = ch;
+		printf("window %u of %d: display %u, %.0fx%.0f%s\n", wid, pid, d,
+		    size.x, size.y, wins[d].fixed ? ", a fixed size" : "");
 	}
 	wins[d].seen = 1;
 	if (wins[d].close) {
@@ -541,8 +593,11 @@ agent_window(int pid, void *app, void *win)
 	}
 	/*
 	 * The host window's size, once it has stayed a quarter of a second:
-	 * the display at that size (display_size).
+	 * the display at that size (display_size).  (Not for a window of a
+	 * fixed size: its host window shows it as it is.)
 	 */
+	if (wins[d].fixed)
+		wins[d].want_w = 0;
 	if (wins[d].want_w != 0)
 		hurry = 1;
 	if (wins[d].want_w != 0 && now_ms - wins[d].want_ms >= 250) {
@@ -564,9 +619,15 @@ agent_window(int pid, void *app, void *win)
 	/* the mode of two pixels a point, which isn't WindowServer's choice */
 	if (wins[d].moded == 0) {
 		hurry = 1;
+		/*
+		 * (WindowServer may take a while to list a new size's modes:
+		 * 10 tries 50 ms apart weren't always enough, so 2 seconds)
+		 */
+		if (wins[d].modetries++ == 0)
+			wins[d].mode_ms = now_ms;
 		if (display_mode(id, wins[d].w, wins[d].h, 1, 0))
 			wins[d].moded = 1;
-		else if (++wins[d].modetries >= 10) {
+		else if (now_ms - wins[d].mode_ms >= 2000) {
 			/* (as WindowServer has it, then) */
 			printf("window %u: display %u has no mode of %ux%u "
 			    "pixels at 2x\n", wid, d, wins[d].w, wins[d].h);
@@ -574,13 +635,68 @@ agent_window(int pid, void *app, void *win)
 		}
 		return;
 	}
-	if ((wins[d].moded == 1 && r.w != wins[d].w / 2) ||
+	/* (the bounds of the mode set: a display that grew only in height
+	 * had the old height a while, and a fixed window's crop from it was
+	 * too high) */
+	if ((wins[d].moded == 1 && (r.w != wins[d].w / 2 ||
+	    r.h != wins[d].h / 2)) ||
 	    !ax_frame(win, &pos, &size))
 		return;
 	to.x = r.x;
 	to.y = r.y + MENU_BAR;
 	fill.x = r.w;
 	fill.y = r.h - MENU_BAR;
+	if (wins[d].fixed) {
+		/*
+		 * As it is, at the top left; the host window shows the menu
+		 * bar and it, as big as it has ever been: a window of a fixed
+		 * size that changes it (Safari's Settings, a pane at a time)
+		 * keeps its host window's size, not one change of the host
+		 * window (and a wait for it) a pane.  Two pixels a point, the
+		 * mode set (not from r: a display without that mode has its
+		 * bounds in another, and a crop from them grew it without end).
+		 */
+		fill = size;
+		cw = 2 * (unsigned)size.x;
+		ch = 2 * ((unsigned)size.y + MENU_BAR);
+		if (cw < wins[d].crop_w)
+			cw = wins[d].crop_w;
+		if (ch < wins[d].crop_h)
+			ch = wins[d].crop_h;
+		/*
+		 * Grown past its display: a bigger one, only from a display
+		 * with its mode (a display that got none isn't grown again)
+		 */
+		if ((cw > wins[d].w || ch > wins[d].h) && wins[d].moded == 1) {
+			display_size(cw > wins[d].w ? cw : wins[d].w,
+			    ch > wins[d].h ? ch : wins[d].h, &dw, &dh);
+			if (display_set(d, dw, dh) == 0) {
+				printf("window %u: display %u to %ux%u (%.0fx%.0f"
+				    " in %.0fx%.0f points, %ux%u pixels: "
+				    "%ux%u)\n", wid, d, dw, dh, size.x, size.y,
+				    r.w, r.h, wins[d].w, wins[d].h, cw, ch);
+				wins[d].w = dw;
+				wins[d].h = dh;
+				wins[d].placed = wins[d].moded = 0;
+				wins[d].modetries = 0;
+				hurry = 1;
+				return;
+			}
+		}
+		cw = cw > wins[d].w ? wins[d].w : cw;
+		ch = ch > wins[d].h ? wins[d].h : ch;
+		if (pos.x == to.x && pos.y == to.y &&
+		    (cw != wins[d].crop_w || ch != wins[d].crop_h)) {
+			snprintf(msg, sizeof(msg), "%u %u %u", d, cw, ch);
+			if (ksysctl("compat.darwin.pvgpu_crop", NULL, NULL, msg,
+			    strlen(msg) + 1) == 0) {
+				wins[d].crop_w = cw;
+				wins[d].crop_h = ch;
+				printf("window %u: display %u shows %ux%u\n",
+				    wid, d, cw, ch);
+			}
+		}
+	}
 	if (pos.x == to.x && pos.y == to.y && size.x == fill.x &&
 	    size.y == fill.y)
 		return;
@@ -671,6 +787,26 @@ app_leaving(int pid, int has)
  * window list says which) asked for its standard windows.  A display whose
  * window is gone is unplugged.
  */
+/*
+ * A process whose Accessibility answers took 150 ms or more (since t0):
+ * said, at most once in 5 seconds (a slow one delays every window).
+ */
+static void
+slow_app(int pid, uint64_t t0, const char *what)
+{
+	static uint64_t said;
+	uint64_t now = clock_ms();
+	char name[64];
+
+	if (now - t0 < 150 || now - said < 5000)
+		return;
+	said = now;
+	name[0] = '\0';
+	(void)proc_name(pid, name, sizeof(name));
+	printf("process %d (%s): %s in %llu ms\n", pid, name, what,
+	    (unsigned long long)(now - t0));
+}
+
 static void
 agent_windows(void)
 {
@@ -679,6 +815,7 @@ agent_windows(void)
 	    sym("CGRectMakeWithDictionaryRepresentation");
 	static int main_shown = 1, main_count, had, idle;
 	static uint64_t start_ms;
+	uint64_t t0;
 	int busy;
 	void *all, *app, *awins, *sub;
 	const void *n;
@@ -736,6 +873,7 @@ agent_windows(void)
 	for (d = 1; d < WINS; d++)
 		wins[d].seen = 0;
 	for (i = 0; i < npids; i++) {
+		t0 = clock_ms();
 		app = ax_app(pids[i]);
 		ax_timeout(app, 1.0);
 		awins = NULL;
@@ -745,6 +883,7 @@ agent_windows(void)
 				if (wins[d].pid == pids[i])
 					wins[d].seen = 1;
 			cf_release(app);
+			slow_app(pids[i], t0, "no windows");
 			continue;
 		}
 		count = cf_count(awins);
@@ -762,6 +901,7 @@ agent_windows(void)
 		}
 		cf_release(awins);
 		cf_release(app);
+		slow_app(pids[i], t0, "windows");
 	}
 	for (d = 1; d < WINS; d++)
 		if (wins[d].wid != 0 && !wins[d].seen) {
@@ -887,26 +1027,43 @@ static void *
 windows_thread(void *arg)
 {
 	struct timespec wait;
-	int trusted;
+	char evs[EVQ][EVLEN];
+	static uint64_t slow_ms;
+	uint64_t took;
+	int trusted, i, n;
 
-	pthread_mutex_lock(&wins_lock);
 	for (;;) {
-		/* (asked while not locked: looked at once more) */
+		/* what the host windows asked since the last look */
+		pthread_mutex_lock(&ev_lock);
+		n = evq_n;
+		memcpy(evs, evq, sizeof(evs[0]) * n);
+		evq_n = 0;
 		asked = 0;
-		/* (the calls wait for other processes: not under the lock) */
-		pthread_mutex_unlock(&wins_lock);
+		pthread_mutex_unlock(&ev_lock);
 		trusted = ax_trusted();
 		pthread_mutex_lock(&wins_lock);
 		now_ms = clock_ms();
+		for (i = 0; i < n; i++)
+			(void)agent_events(evs[i]);
 		hurry = 0;
 		if (trusted)
 			agent_windows();
 		cursor_keep();
+		took = clock_ms() - now_ms;
+		pthread_mutex_unlock(&wins_lock);
+		/* (a slow look delays what a host window asked; said seldom) */
+		if (took >= 200 && now_ms - slow_ms >= 10000) {
+			slow_ms = now_ms;
+			printf("the windows took %llu ms to look at\n",
+			    (unsigned long long)took);
+		}
 		wait.tv_sec = 0;
 		wait.tv_nsec = hurry ? 50000000 : 330000000;
+		pthread_mutex_lock(&ev_lock);
 		if (!asked)
 			(void)pthread_cond_timedwait_relative_np(&wins_asked,
-			    &wins_lock, &wait);
+			    &ev_lock, &wait);
+		pthread_mutex_unlock(&ev_lock);
 	}
 	return (arg);
 }
@@ -937,8 +1094,8 @@ agent(void)
 	void *ev;
 	char buf[512], ack[16];
 	uint32_t ids[32], n, i;
-	unsigned want, on;
-	int x, y, ev_at, lock;
+	unsigned want, on, focus, mask, last_focus = 0;
+	int x, y, ev_at, n_at, lock;
 	size_t len;
 	rect_t r;
 
@@ -977,14 +1134,26 @@ agent(void)
 		if (sscanf(buf, "%u %u %d %d%n", &want, &on, &x, &y,
 		    &ev_at) != 4)
 			continue;
-		/* (what a host window asks is done at once) */
-		pthread_mutex_lock(&wins_lock);
-		now_ms = clock_ms();
-		if (agent_events(buf + ev_at)) {
+		/*
+		 * What a host window asks: to the windows thread at once,
+		 * without waiting for it (see evq; a full queue loses its
+		 * oldest line)
+		 */
+		if (sscanf(buf + ev_at, "%u %x%n", &focus, &mask, &n_at) == 2 &&
+		    (focus != last_focus || mask != 0 ||
+		    strchr(buf + ev_at + n_at, ':') != NULL)) {
+			last_focus = focus;
+			pthread_mutex_lock(&ev_lock);
+			if (evq_n == EVQ) {
+				memmove(evq[0], evq[1], sizeof(evq[0]) *
+				    (EVQ - 1));
+				evq_n--;
+			}
+			strlcpy(evq[evq_n++], buf + ev_at, EVLEN);
 			asked = 1;
 			pthread_cond_signal(&wins_asked);
+			pthread_mutex_unlock(&ev_lock);
 		}
-		pthread_mutex_unlock(&wins_lock);
 		cursor_x = x;
 		cursor_y = y;
 		cursor_on = want == on ? (int)want : -1;
@@ -1028,10 +1197,37 @@ agent(void)
 #define	AS	"/System/Library/Frameworks/ApplicationServices.framework/" \
 		"ApplicationServices"
 
+/* The element under el (depth first) whose AXTitle is title, or NULL. */
+static void *
+ax_find(int (*copy)(void *, void *, void **),
+    void *(*str)(void *, const char *, uint32_t), void *el, const char *title,
+    int depth)
+{
+	int (*cstr)(void *, char *, long, uint32_t) =
+	    dlsym(RTLD_DEFAULT, "CFStringGetCString");
+	long (*count)(void *) = dlsym(RTLD_DEFAULT, "CFArrayGetCount");
+	void *(*at)(void *, long) = dlsym(RTLD_DEFAULT, "CFArrayGetValueAtIndex");
+	void *v = NULL, *kids = NULL, *found = NULL;
+	char t[128];
+	long i;
+
+	if (copy(el, str(NULL, "AXTitle", 0x08000100), &v) == 0 && v != NULL &&
+	    cstr(v, t, sizeof(t), 0x08000100) && strcmp(t, title) == 0)
+		return (el);
+	if (depth >= 6 || copy(el, str(NULL, "AXChildren", 0x08000100),
+	    &kids) != 0 || kids == NULL)
+		return (NULL);
+	for (i = 0; i < count(kids) && found == NULL; i++)
+		found = ax_find(copy, str, at(kids, i), title, depth + 1);
+	return (found);
+}
+
 /*
  * "pvgpuagent ax PID [X Y W H]": whether this process may use the
- * Accessibility API (TCC), process PID's windows as it gives them, and
- * with a rectangle, the first window moved and sized to it.
+ * Accessibility API (TCC), process PID's windows as it gives them (role,
+ * subrole, title), and with a rectangle, the first window moved and sized
+ * to it.  "pvgpuagent menu PID ITEM": the same, then ITEM in its menus
+ * pressed.
  */
 static void
 ax(int argc, char **argv)
@@ -1079,10 +1275,37 @@ ax(int argc, char **argv)
 		    size.a, size.b);
 		fflush(stdout);
 		v = NULL;
+		if (copy(win, str(NULL, "AXRole", 0x08000100), &v) == 0)
+			show(v);
+		v = NULL;
+		if (copy(win, str(NULL, "AXSubrole", 0x08000100), &v) == 0)
+			show(v);
+		v = NULL;
 		if (copy(win, str(NULL, "AXTitle", 0x08000100), &v) == 0)
 			show(v);
 		else
 			printf("\n");
+	}
+	if (argc == 4 && strcmp(argv[1], "menu") == 0) {
+		/*
+		 * "menu PID ITEM": the menu item titled ITEM pressed, or else
+		 * the element of its windows titled so (a toolbar's button)
+		 */
+		int (*act)(void *, void *) = dlsym(as, "AXUIElementPerformAction");
+		void *bar = NULL, *item = NULL;
+
+		if (copy(el, str(NULL, "AXMenuBar", 0x08000100), &bar) == 0 &&
+		    bar != NULL)
+			item = ax_find(copy, str, bar, argv[3], 0);
+		for (i = 0; item == NULL && i < n; i++)
+			item = ax_find(copy, str, at(wins, i), argv[3], 0);
+		if (item == NULL) {
+			printf("no element %s\n", argv[3]);
+			return;
+		}
+		printf("press %s: %d\n", argv[3], act(item, str(NULL, "AXPress",
+		    0x08000100)));
+		return;
 	}
 	if (argc == 4 && strcmp(argv[3], "close") == 0 && n > 0) {
 		/* "ax PID close": the first window's close button pressed */
@@ -1192,7 +1415,8 @@ main(int argc, char **argv)
 		    atoi(argv[3]) : 0, argc >= 5 ? atoi(argv[4]) : 0,
 		    argc >= 5, 1));
 	}
-	if (argc >= 3 && strcmp(argv[1], "ax") == 0) {
+	if (argc >= 3 && (strcmp(argv[1], "ax") == 0 ||
+	    strcmp(argv[1], "menu") == 0)) {
 		ax(argc, argv);
 		return (0);
 	}
