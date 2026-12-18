@@ -733,6 +733,26 @@ darwin_apfs_sys_device(struct thread *td, const struct statfs *sf)
 	return (NULL);
 }
 
+/*
+ * The same mount's volume name ("Macintosh HD" for the System volume,
+ * "Macintosh HD - Data" for Data and its firmlinks), or NULL: what the
+ * Finder shows for the startup disk, which was "/", the mount point's
+ * last name.
+ */
+const char *
+darwin_apfs_sys_name(struct thread *td, const struct statfs *sf)
+{
+	const char *dev = darwin_apfs_sys_device(td, sf);
+	u_int i;
+
+	if (dev == NULL)
+		return (NULL);
+	for (i = 0; i < nitems(apfs_sys_volumes); i++)
+		if (strcmp(dev, apfs_sys_volumes[i].dev) == 0)
+			return (apfs_sys_volumes[i].name);
+	return (NULL);
+}
+
 /* Whether dev ("/dev/disk3s4") is a volume of the system's container. */
 bool
 darwin_apfs_sys_volume(const char *dev)

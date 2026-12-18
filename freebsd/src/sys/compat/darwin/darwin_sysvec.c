@@ -854,7 +854,6 @@ static const struct {
 	{ 123,	SYS_fchown,	"fchown" },
 	{ 364,	SYS_lchown,	"lchown" },
 	{ 124,	SYS_fchmod,	"fchmod" },
-	{ 128,	SYS_rename,	"rename" },
 	{ 131,	SYS_flock,	"flock" },
 	{ 132,	SYS_mkfifo,	"mkfifo" },
 	{ 136,	SYS_mkdir,	"mkdir" },
@@ -1125,6 +1124,7 @@ darwin_sysvec_init(void)
 	darwin_sysent_set(346, darwin_fstatfs64, 2, "fstatfs64");
 	darwin_sysent_set(347, darwin_getfsstat64, 3, "getfsstat64");
 	darwin_sysent_set(284, darwin_access_extended, 4, "access_extended");
+	darwin_sysent_set(128, darwin_rename, 2, "rename");
 	darwin_sysent_set(465, darwin_renameat, 4, "renameat");
 	darwin_sysent_set(488, darwin_renameatx_np, 5, "renameatx_np");
 	darwin_sysent_set(466, darwin_faccessat, 4, "faccessat");

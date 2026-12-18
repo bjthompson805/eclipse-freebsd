@@ -554,6 +554,45 @@ gi_lastname(const char *path, char *buf, size_t size)
 }
 
 /*
+ * A volume's name, from its mount as the caller sees it (sf): an Apple
+ * root volume's own (darwin_apfs_sys_name), or else the mount point's last
+ * name.
+ */
+static void
+gi_volname(struct thread *td, const struct statfs *sf, char *buf, size_t size)
+{
+	const char *name = darwin_apfs_sys_name(td, sf);
+
+	if (name != NULL)
+		strlcpy(buf, name, size);
+	else
+		gi_lastname(darwin_path_view(sf->f_mntonname), buf, size);
+}
+
+/*
+ * The same for a mount (a volume's root directory is named as the volume).
+ * A firmlink's top is a directory of its volume, with its own name
+ * (/Users is "Users": named as the Data volume, opendirectoryd and tccd
+ * gave up at their start).
+ */
+static void
+gi_mountname(struct thread *td, struct mount *mp, char *buf, size_t size)
+{
+	struct statfs *sf;
+
+	if (!jailed(td->td_ucred) || darwin_firmlink(td, mp)) {
+		gi_lastname(darwin_path_view(mp->mnt_stat.f_mntonname), buf,
+		    size);
+		return;
+	}
+	sf = malloc(sizeof(*sf), M_TEMP, M_WAITOK);
+	*sf = mp->mnt_stat;
+	prison_enforce_statfs(td->td_ucred, mp, sf);
+	gi_volname(td, sf, buf, size);
+	free(sf, M_TEMP);
+}
+
+/*
  * What needs the vnode unlocked (and referenced): its name and parent
  * (vn_vptocnp), its paths.  A name or parent already set (getattrlistbulk:
  * the directory entry's) is kept.
@@ -571,8 +610,7 @@ gi_unlocked(struct ginfo *gi, struct vnode *vp, struct thread *td)
 
 	if (want_name) {
 		if ((vp->v_vflag & VV_ROOT) != 0) {
-			gi_lastname(darwin_path_view(
-			    vp->v_mount->mnt_stat.f_mntonname), gi->namebuf,
+			gi_mountname(td, vp->v_mount, gi->namebuf,
 			    sizeof(gi->namebuf));
 			gi->name = gi->namebuf;
 		} else {
@@ -742,7 +780,14 @@ gi_pack(struct gab *ab, struct ginfo *gi, bool use_fork)
 		GAB_VAL(ab, gi->parentid, G_CMN, D_ATTR_CMN_PARENTID,
 		    gi->parent_ok ? GV_VALID : GV_INVALID);
 	if (r[G_CMN] & D_ATTR_CMN_FULLPATH)
-		gab_str(ab, gi->path, G_CMN, D_ATTR_CMN_FULLPATH, GV_VALID);
+	{
+		/* through the firmlink, as F_GETPATH's */
+		char *firm = darwin_firmlink_path(curthread, gi->path);
+
+		gab_str(ab, firm != NULL ? firm : gi->path, G_CMN,
+		    D_ATTR_CMN_FULLPATH, GV_VALID);
+		free(firm, M_TEMP);
+	}
 	if (r[G_CMN] & D_ATTR_CMN_ADDEDTIME)
 		GAB_VAL(ab, zt, G_CMN, D_ATTR_CMN_ADDEDTIME, GV_INVALID);
 	if (r[G_CMN] & D_ATTR_CMN_DATA_PROTECT_FLAGS)
@@ -983,9 +1028,15 @@ gi_pack_volume(struct gab *ab, struct ginfo *gi)
 		    D_ATTR_VOL_MOUNTPOINT, GV_VALID);
 	if (r[G_VOL] & D_ATTR_VOL_NAME)
 		gab_str(ab, gi->volname, G_VOL, D_ATTR_VOL_NAME, GV_VALID);
-	if (r[G_VOL] & D_ATTR_VOL_MOUNTFLAGS)
-		GAB_VAL(ab, darwin_mntflags(sf->f_flags), G_VOL,
-		    D_ATTR_VOL_MOUNTFLAGS, GV_VALID);
+	if (r[G_VOL] & D_ATTR_VOL_MOUNTFLAGS) {
+		uint32_t mf = darwin_mntflags(sf->f_flags);
+
+		/* as statfs gives them (darwin_statfs_conv) */
+		if (darwin_apfs_sys_device(curthread, sf) != NULL)
+			mf = darwin_mntflags_apple(mf,
+			    darwin_path_view(sf->f_mntonname));
+		GAB_VAL(ab, mf, G_VOL, D_ATTR_VOL_MOUNTFLAGS, GV_VALID);
+	}
 	if (r[G_VOL] & D_ATTR_VOL_MOUNTEDDEVICE)
 		gab_str(ab, sf->f_mntfromname, G_VOL,
 		    D_ATTR_VOL_MOUNTEDDEVICE, GV_VALID);
@@ -1180,8 +1231,7 @@ gi_build(struct thread *td, struct vnode *vp, struct ginfo *gi,
 		vfs_unbusy(gi->mp);
 		if (error != 0)
 			goto out;
-		gi_lastname(darwin_path_view(gi->sf->f_mntonname),
-		    gi->volname, sizeof(gi->volname));
+		gi_volname(td, gi->sf, gi->volname, sizeof(gi->volname));
 		error = gi_locked(gi, rvp, td);
 		VOP_UNLOCK(rvp);
 		if (error != 0)

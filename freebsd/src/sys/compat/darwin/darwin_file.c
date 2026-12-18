@@ -553,6 +553,57 @@ darwin_firmlink_volume(struct thread *td, struct mount *mp)
 }
 
 /*
+ * A path on the Data volume (the caller's view: "/System/Volumes/Data/
+ * Users/x") as a Mac gives it: through the firmlink that covers it
+ * ("/Users/x"), as xnu's build_path does unless asked not to.  A file
+ * found by its id (fsgetpath, /.vol) is the Data volume's own vnode here,
+ * not the firmlink mount's, and its path came out as the former: the
+ * Finder took the home folder it had found that way for another folder
+ * than the user's home, and its sidebar's checkbox for it went off again.
+ * Returns the path to free (M_TEMP), or NULL for a path no firmlink covers.
+ */
+char *
+darwin_firmlink_path(struct thread *td, const char *path)
+{
+	struct prison *pr = td->td_ucred->cr_prison;
+	struct mount *mp;
+	const char *from, *on;
+	char *res;
+	size_t plen, flen, best = 0;
+
+	if (!jailed(td->td_ucred))
+		return (NULL);
+	plen = strcmp(pr->pr_path, "/") == 0 ? 0 : strlen(pr->pr_path);
+	res = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
+	mtx_lock(&mountlist_mtx);
+	TAILQ_FOREACH(mp, &mountlist, mnt_list) {
+		if (!darwin_firmlink(td, mp))
+			continue;
+		from = mp->mnt_stat.f_mntfromname;
+		on = mp->mnt_stat.f_mntonname;
+		if (strncmp(from, pr->pr_path, plen) != 0 ||
+		    strncmp(on, pr->pr_path, plen) != 0)
+			continue;
+		from += plen;
+		on += plen;
+		flen = strlen(from);
+		/* the longest source directory that holds the path */
+		if (flen <= best || strncmp(path, from, flen) != 0 ||
+		    (path[flen] != '/' && path[flen] != '\0') ||
+		    strlen(on) + strlen(path + flen) >= MAXPATHLEN)
+			continue;
+		snprintf(res, MAXPATHLEN, "%s%s", on, path + flen);
+		best = flen;
+	}
+	mtx_unlock(&mountlist_mtx);
+	if (best == 0) {
+		free(res, M_TEMP);
+		return (NULL);
+	}
+	return (res);
+}
+
+/*
  * A device (a mount's f_fsid.val[0]) as Darwin shows it: a firmlink's is
  * its volume's.  stat is frequent: kept, by device, as the root ids are.
  */
@@ -1249,7 +1300,7 @@ static int
 darwin_getpath(struct thread *td, int fd, void *ubuf)
 {
 	struct file *fp;
-	char *path, *freepath;
+	char *path, *freepath, *firm;
 	int error;
 
 	error = getvnode(td, fd, &cap_fcntl_rights, &fp);
@@ -1261,10 +1312,13 @@ darwin_getpath(struct thread *td, int fd, void *ubuf)
 		return (error);
 	/* Darwin's buffer is MAXPATHLEN (1024) bytes; paths as Darwin sees them. */
 	path = __DECONST(char *, darwin_path_view(path));
+	if ((firm = darwin_firmlink_path(td, path)) != NULL)
+		path = firm;
 	if (strlen(path) + 1 > MAXPATHLEN)
 		error = ENAMETOOLONG;
 	else
 		error = copyout(path, ubuf, strlen(path) + 1);
+	free(firm, M_TEMP);
 	free(freepath, M_TEMP);
 	return (error);
 }
@@ -1914,7 +1968,11 @@ darwin_fsgetpath(struct thread *td, void *argp)
 	}
 	vrele(vp);
 	if (error == 0) {
+		char *firm;
+
 		view = darwin_path_view(path);
+		if ((firm = darwin_firmlink_path(td, view)) != NULL)
+			view = firm;
 		len = strlen(view) + 1;
 		if (len > bufsize)
 			error = ENOSPC;
@@ -1922,6 +1980,7 @@ darwin_fsgetpath(struct thread *td, void *argp)
 			error = copyout(view, (void *)a[0], len);
 		if (error == 0)
 			td->td_retval[0] = len;
+		free(firm, M_TEMP);
 	}
 	free(freepath, M_TEMP);
 	return (error);
@@ -2022,14 +2081,131 @@ darwin_mkdirat(struct thread *td, void *argp)
 	    UIO_USERSPACE, (int)a[2]));
 }
 
+/*
+ * The path (fd, upath) of a file that may not exist, as a path on the
+ * volume its directory is on: for a directory on a firmlink (a nullfs
+ * mount of a directory of the Data volume's), that directory's own path on
+ * the Data volume, then the last name.  *pathp is a MAXPATHLEN buffer to
+ * free (M_TEMP).
+ */
+static int
+darwin_volume_path(struct thread *td, int fd, const char *upath, char **pathp)
+{
+	struct nameidata nd;
+	struct vnode *dvp;
+	char *buf, *dir, *freedir, *last;
+	size_t len;
+	int error;
+
+	buf = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
+	error = copyinstr(upath, buf, MAXPATHLEN, &len);
+	if (error != 0)
+		goto fail;
+	/* the last name, without the slashes after it */
+	len--;
+	while (len > 1 && buf[len - 1] == '/')
+		buf[--len] = '\0';
+	if (len == 0) {
+		error = ENOENT;
+		goto fail;
+	}
+	last = strrchr(buf, '/');
+	if (last == NULL) {
+		last = buf;
+		NDINIT_AT(&nd, LOOKUP, FOLLOW, UIO_SYSSPACE, ".", fd);
+	} else {
+		*last++ = '\0';
+		NDINIT_AT(&nd, LOOKUP, FOLLOW, UIO_SYSSPACE,
+		    buf[0] == '\0' ? "/" : buf, fd);
+	}
+	if (strcmp(last, ".") == 0 || strcmp(last, "..") == 0 ||
+	    last[0] == '\0') {
+		error = EINVAL;
+		goto fail;
+	}
+	error = namei(&nd);
+	if (error != 0)
+		goto fail;
+	NDFREE_PNBUF(&nd);
+	dvp = nd.ni_vp;
+	if (darwin_firmlink(td, dvp->v_mount)) {
+		dvp = NULLVPTOLOWERVP(dvp);
+		vref(dvp);
+		vrele(nd.ni_vp);
+	}
+	error = vn_fullpath(dvp, &dir, &freedir);
+	vrele(dvp);
+	if (error != 0)
+		goto fail;
+	/* last is in buf: the whole path goes together in another */
+	*pathp = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
+	len = snprintf(*pathp, MAXPATHLEN, "%s/%s",
+	    strcmp(dir, "/") == 0 ? "" : dir, last);
+	free(freedir, M_TEMP);
+	free(buf, M_TEMP);
+	if (len >= MAXPATHLEN) {
+		free(*pathp, M_TEMP);
+		return (ENAMETOOLONG);
+	}
+	return (0);
+fail:
+	free(buf, M_TEMP);
+	return (error);
+}
+
+/*
+ * A rename, as on a Mac's volumes.  The firmlinks (/Users, /private,
+ * /Applications ...) and the Data volume are one volume there, and a file
+ * moves between them; here each is a mount of its own, and that was EXDEV
+ * (errno 18).  Since the firmlinks show as the Data volume (darwin_dev_view),
+ * cfprefsd writes a preferences file under /private/var/folders (the
+ * volume's temporary directory, by its device) and renames it into
+ * ~/Library/Preferences: no preference was saved any more.  So an EXDEV in
+ * the Apple root is tried again by the two files' paths on their volumes,
+ * which for two firmlinks, or one and the Data volume, is one mount.
+ */
+static int
+darwin_rename1(struct thread *td, int fromfd, const char *from, int tofd,
+    const char *to, u_int flags)
+{
+	char *vfrom, *vto;
+	int error;
+
+	error = kern_renameat(td, fromfd, from, tofd, to, UIO_USERSPACE,
+	    flags);
+	if (error != EXDEV || !darwin_proc_apple(td->td_proc))
+		return (error);
+	if (darwin_volume_path(td, fromfd, from, &vfrom) != 0)
+		return (EXDEV);
+	if (darwin_volume_path(td, tofd, to, &vto) != 0) {
+		free(vfrom, M_TEMP);
+		return (EXDEV);
+	}
+	error = kern_renameat(td, AT_FDCWD, vfrom, AT_FDCWD, vto,
+	    UIO_SYSSPACE, flags);
+	free(vfrom, M_TEMP);
+	free(vto, M_TEMP);
+	return (error);
+}
+
+/* rename(from, to) */
+int
+darwin_rename(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+
+	return (darwin_rename1(td, AT_FDCWD, (const char *)a[0], AT_FDCWD,
+	    (const char *)a[1], 0));
+}
+
 /* renameat(fromfd, from, tofd, to) */
 int
 darwin_renameat(struct thread *td, void *argp)
 {
 	register_t *a = argp;
 
-	return (kern_renameat(td, darwin_atfd((int)a[0]), (const char *)a[1],
-	    darwin_atfd((int)a[2]), (const char *)a[3], UIO_USERSPACE, 0));
+	return (darwin_rename1(td, darwin_atfd((int)a[0]), (const char *)a[1],
+	    darwin_atfd((int)a[2]), (const char *)a[3], 0));
 }
 
 /* renameatx_np's flags (SDK sys/stdio.h) */
@@ -2065,8 +2241,8 @@ darwin_renameatx_np(struct thread *td, void *argp)
 	if ((flags & (D_RENAME_SECLUDE | D_RENAME_SWAP |
 	    D_RENAME_RESOLVE_BENEATH)) != 0)
 		return (ENOTSUP);
-	return (kern_renameat(td, darwin_atfd((int)a[0]), (const char *)a[1],
-	    darwin_atfd((int)a[2]), (const char *)a[3], UIO_USERSPACE,
+	return (darwin_rename1(td, darwin_atfd((int)a[0]), (const char *)a[1],
+	    darwin_atfd((int)a[2]), (const char *)a[3],
 	    (flags & D_RENAME_EXCL) != 0 ? AT_RENAME_NOREPLACE : 0));
 }
 
@@ -2394,6 +2570,7 @@ CTASSERT(sizeof(struct darwin_statfs64) == 2168);
 CTASSERT(offsetof(struct darwin_statfs64, f_mntfromname) == 1112);
 
 /* Darwin MNT_* bits that differ from FreeBSD's (SDK sys/mount.h) */
+#define	D_MNT_DONTBROWSE	0x00100000
 #define	D_MNT_AUTOMOUNTED	0x00400000
 #define	D_MNT_JOURNALED		0x00800000
 
@@ -2418,6 +2595,32 @@ darwin_mntflags(uint64_t f)
 	if (f & (MNT_SUJ | MNT_GJOURNAL))
 		r |= D_MNT_JOURNALED;
 	return (r);
+}
+
+/*
+ * The Apple root's own volumes (darwin_apfs.c) have the flags a Mac
+ * mounts them with.
+ *
+ * The System volume, at the jail's /, is the Mac's root file system
+ * (MNT_ROOTFS), though its dataset is not the host's: fseventsd keeps its
+ * global log on the volume that says so, and with none it never starts
+ * (every FSEvents client then waits on it: syspolicyd, so authd, so
+ * loginwindow).
+ *
+ * The volumes below /System/Volumes (Data, Preboot, VM, Update, xarts,
+ * iSCPreboot, Hardware) are mounted nobrowse there (MNT_DONTBROWSE):
+ * without it the Finder listed each among its sidebar's Locations.
+ */
+uint32_t
+darwin_mntflags_apple(uint32_t flags, const char *mntonname)
+{
+	static const char volumes[] = "/System/Volumes/";
+
+	if (strcmp(mntonname, "/") == 0)
+		flags |= MNT_ROOTFS;
+	else if (strncmp(mntonname, volumes, sizeof(volumes) - 1) == 0)
+		flags |= D_MNT_DONTBROWSE;
+	return (flags);
 }
 
 static void
@@ -2455,15 +2658,8 @@ darwin_statfs_conv(const struct statfs *sf, struct darwin_statfs64 *ds)
 	else if ((dev = darwin_apfs_sys_device(curthread, sf)) != NULL) {
 		strlcpy(ds->f_fstypename, "apfs", sizeof(ds->f_fstypename));
 		strlcpy(ds->f_mntfromname, dev, sizeof(ds->f_mntfromname));
-		/*
-		 * The System volume, at the jail's /, is the Mac's root file
-		 * system (MNT_ROOTFS), though its dataset is not the host's:
-		 * fseventsd keeps its global log on the volume that says so,
-		 * and with none it never starts (every FSEvents client then
-		 * waits on it: syspolicyd, so authd, so loginwindow).
-		 */
-		if (strcmp(ds->f_mntonname, "/") == 0)
-			ds->f_flags |= MNT_ROOTFS;
+		ds->f_flags = darwin_mntflags_apple(ds->f_flags,
+		    ds->f_mntonname);
 	}
 }
 
