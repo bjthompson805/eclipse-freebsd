@@ -1490,7 +1490,8 @@ display_swap(const uint8_t *p, uint32_t len)
 
 /*
  * 0x1004 (darwin.ko's): a display plugged in or resized, {u32 index, width,
- * height}, or unplugged (width 0): its window opens, takes the size, or
+ * height[, from + 1]}, or unplugged (width 0): its window opens (display
+ * from's, if it has one, becomes it: pvd_adopt), takes the size, or
  * closes.  In its place among the swaps, so a display's first swap finds
  * its window.
  */
@@ -1504,6 +1505,9 @@ display_state(const uint8_t *p, uint32_t len)
 	printf("pvgpuhost: display %u: %ux%u\n", m[0], m[1], m[2]);
 	if (m[1] == 0)
 		pvd_close(m[0]);
+	else if (len >= 16 && m[3] != 0 &&
+	    pvd_adopt(m[0], m[3] - 1, m[1], m[2]) == 0)
+		return;
 	else if (pvd_open(m[0], m[1], m[2]) != 0)
 		fprintf(stderr, "pvgpuhost: display %u: no window\n", m[0]);
 }

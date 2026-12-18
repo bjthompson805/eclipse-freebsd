@@ -176,7 +176,8 @@ static const char *const pvgpu_frame_info_names[] = {
 #define	IOMFB_SWAP_END		0x150
 
 static void pvgpu_host_swap(const uint8_t *rec, uint32_t len);
-static void pvgpu_host_display(u_int index, uint32_t width, uint32_t height);
+static void pvgpu_host_display(u_int index, uint32_t width, uint32_t height,
+    uint32_t from1);
 
 /*
  * GetBlock's block 0x41 (44 bytes), IOMobileFramebufferGetDigitalOutMode's:
@@ -2043,11 +2044,15 @@ pvgpu_host_swap(const uint8_t *rec, uint32_t len)
 	pvgpu_host_msg(PVGPU_HOST_SWAP, rec, len);
 }
 
-/* A display plugged in or resized (its size), or unplugged (0 x 0). */
+/*
+ * A display plugged in or resized (its size), or unplugged (0 x 0); from1,
+ * if not 0, is 1 + the display whose host window it is to take.
+ */
 static void
-pvgpu_host_display(u_int index, uint32_t width, uint32_t height)
+pvgpu_host_display(u_int index, uint32_t width, uint32_t height,
+    uint32_t from1)
 {
-	uint32_t msg[3] = { index, width, height };
+	uint32_t msg[4] = { index, width, height, from1 };
 
 	pvgpu_host_msg(PVGPU_HOST_DISPLAY, msg, sizeof(msg));
 }
@@ -2074,9 +2079,16 @@ pvgpu_host_display(u_int index, uint32_t width, uint32_t height)
  * 1600x1000 didn't (a blurred mode of half the pixels instead), and
  * displays of 1280x800 and smaller never came into the desktop at all.
  * The agent asks for no display that small.
+ *
+ * from1, if not 0, is 1 + a display whose host window this one is to take
+ * instead of a new one (the host does, if that one has a window and this
+ * one hasn't): the first Apple window's display takes the built-in
+ * display's, which showed the start up, so no window closes and another
+ * opens.
  */
 static int
-pvgpu_display_set(u_int index, uint32_t width, uint32_t height)
+pvgpu_display_set(u_int index, uint32_t width, uint32_t height,
+    uint32_t from1)
 {
 	struct pvgpu_display *d;
 	struct darwin_pvgpu_conn *pc;
@@ -2086,16 +2098,18 @@ pvgpu_display_set(u_int index, uint32_t width, uint32_t height)
 	if (index >= pvgpu_ndisplays)
 		return (ENXIO);
 	d = &pvgpu_displays[index];
+	if (from1 > pvgpu_ndisplays || from1 == index + 1)
+		return (EINVAL);
 	if (index == 0 || width == 0) {
 		pvgpu_host_display(index, width != 0 ? d->width : 0,
-		    width != 0 ? d->height : 0);
+		    width != 0 ? d->height : 0, 0);
 		return (0);
 	}
 	if (width < PVGPU_DISPLAY_MIN || width > PVGPU_DISPLAY_MAX ||
 	    height < PVGPU_DISPLAY_MIN || height > PVGPU_DISPLAY_MAX)
 		return (EINVAL);
 	if (d->width == width && d->height == height) {
-		pvgpu_host_display(index, width, height);
+		pvgpu_host_display(index, width, height, from1);
 		return (0);
 	}
 	surface = darwin_iosurface_create_kernel(width, height, 4,
@@ -2120,30 +2134,33 @@ pvgpu_display_set(u_int index, uint32_t width, uint32_t height)
 		darwin_iosurface_release(old);
 	darwin_log("darwin: pvgpu: display %u is %ux%u\n", index, width,
 	    height);
-	pvgpu_host_display(index, width, height);
+	pvgpu_host_display(index, width, height, from1);
 	return (0);
 }
 
 /*
- * compat.darwin.pvgpu_display: "index width height", see
- * pvgpu_display_set.  For the Apple jail too: the session's agent takes a
- * display for each window there and gives it back when the window closes.
+ * compat.darwin.pvgpu_display: "index width height [from]", see
+ * pvgpu_display_set (from: the display whose host window to take).  For
+ * the Apple jail too: the session's agent takes a display for each window
+ * there and gives it back when the window closes.
  */
 static int
 pvgpu_display_sysctl(SYSCTL_HANDLER_ARGS)
 {
 	char buf[64];
-	u_int index, width, height;
-	int error;
+	u_int index, width, height, from;
+	int error, n;
 
 	buf[0] = '\0';
 	error = sysctl_handle_string(oidp, buf, sizeof(buf), req);
 	if (error != 0 || req->newptr == NULL)
 		return (error);
 	height = 0;
-	if (sscanf(buf, "%u %u %u", &index, &width, &height) < 2)
+	if ((n = sscanf(buf, "%u %u %u %u", &index, &width, &height,
+	    &from)) < 2)
 		return (EINVAL);
-	return (pvgpu_display_set(index, width, height));
+	return (pvgpu_display_set(index, width, height, n == 4 ? from + 1 :
+	    0));
 }
 
 SYSCTL_DECL(_compat_darwin);

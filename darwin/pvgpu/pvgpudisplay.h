@@ -48,6 +48,14 @@ int	pvd_init(pvd_input_fn *input);
 int	pvd_open(uint32_t index, uint32_t width, uint32_t height);
 /* The display's window goes */
 void	pvd_close(uint32_t index);
+/*
+ * Display from's window becomes display index's (width x height pixels),
+ * which has none: the window stays open (the first Apple window's display
+ * takes the built-in display's, which showed the start up, with no window
+ * closed and another opened).  0 if done; else nothing changed.
+ */
+int	pvd_adopt(uint32_t index, uint32_t from, uint32_t width,
+	    uint32_t height);
 /* The title of display index's window, if it has one open (UTF-8). */
 void	pvd_title(uint32_t index, const char *title);
 /*

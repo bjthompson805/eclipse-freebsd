@@ -78,9 +78,14 @@ struct pvd_buffer {
 	uint64_t	used;		/* the last pvd_show, for eviction */
 };
 
-/* A display's window; pvd_mtx's, but for what the event thread alone uses */
+/*
+ * A display's window; pvd_mtx's, but for what the event thread alone uses.
+ * A window shows display disp: the one it was opened for, or one it was
+ * handed to (pvd_adopt), so windows[] is by slot, not by display.
+ */
 struct pvd_window {
 	bool		open;
+	uint32_t	disp;
 	struct wl_surface *surface;
 	struct xdg_surface *xsurface;
 	struct xdg_toplevel *toplevel;
@@ -88,8 +93,6 @@ struct pvd_window {
 	bool		configured;
 	int32_t		win_w, win_h;	/* the compositor's size; 0: ours */
 	uint32_t	disp_w, disp_h;
-	/* the part shown, from crop_x, crop_y (pvd_crop); 0 x 0: all of it */
-	uint32_t	crop_w, crop_h, crop_x, crop_y;
 	/*
 	 * The display's surface: a subsurface over the window's black one,
 	 * or (no subcompositor or viewporter) the window's surface itself,
@@ -117,6 +120,14 @@ static struct wp_viewporter *viewporter;
 static struct wl_subcompositor *subcompositor;
 static bool broken;
 static struct pvd_window windows[PVD_WINDOWS];
+/*
+ * The part of each display its window shows, by display (pvd_crop, which
+ * may come before the window opens): from x, y; 0 x 0, all of it.
+ */
+static struct {
+	uint32_t	w, h, x, y;
+} crops[PVD_WINDOWS];
+#define	CROP(w)		(&crops[(w)->disp])
 static struct wl_buffer *black;		/* the windows' surfaces' buffer */
 static uint32_t black_handle;
 #define	BLACK_SIZE	64		/* pixels a side: one 16K GPU page */
@@ -140,22 +151,22 @@ static bool
 cropped(struct pvd_window *w)
 {
 
-	return (w->crop_w != 0 && w->crop_h != 0 && w->screen != w->surface &&
-	    w->crop_x < w->disp_w && w->crop_y < w->disp_h);
+	return (CROP(w)->w != 0 && CROP(w)->h != 0 && w->screen != w->surface &&
+	    CROP(w)->x < w->disp_w && CROP(w)->y < w->disp_h);
 }
 
 static uint32_t
 shown_x(struct pvd_window *w)
 {
 
-	return (cropped(w) ? w->crop_x : 0);
+	return (cropped(w) ? CROP(w)->x : 0);
 }
 
 static uint32_t
 shown_y(struct pvd_window *w)
 {
 
-	return (cropped(w) ? w->crop_y : 0);
+	return (cropped(w) ? CROP(w)->y : 0);
 }
 
 static uint32_t
@@ -164,8 +175,8 @@ shown_w(struct pvd_window *w)
 
 	if (!cropped(w))
 		return (w->disp_w);
-	return (w->crop_w < w->disp_w - w->crop_x ? w->crop_w :
-	    w->disp_w - w->crop_x);
+	return (CROP(w)->w < w->disp_w - CROP(w)->x ? CROP(w)->w :
+	    w->disp_w - CROP(w)->x);
 }
 
 static uint32_t
@@ -174,8 +185,8 @@ shown_h(struct pvd_window *w)
 
 	if (!cropped(w))
 		return (w->disp_h);
-	return (w->crop_h < w->disp_h - w->crop_y ? w->crop_h :
-	    w->disp_h - w->crop_y);
+	return (CROP(w)->h < w->disp_h - CROP(w)->y ? CROP(w)->h :
+	    w->disp_h - CROP(w)->y);
 }
 
 /*
@@ -229,7 +240,20 @@ window_of(struct wl_surface *s)
 	return (NULL);
 }
 
-#define	WINDOW_INDEX(w)	((uint32_t)((w) - windows))
+/* (the display it shows: input is that display's) */
+#define	WINDOW_INDEX(w)	((w)->disp)
+
+/* The open window that shows display index, or NULL; pvd_mtx held */
+static struct pvd_window *
+window_shows(uint32_t index)
+{
+	int i;
+
+	for (i = 0; i < PVD_WINDOWS; i++)
+		if (windows[i].open && windows[i].disp == index)
+			return (&windows[i]);
+	return (NULL);
+}
 
 /*
  * evdev key codes (linux/input-event-codes.h) to HID keyboard usages
@@ -849,13 +873,12 @@ pvd_open(uint32_t index, uint32_t width, uint32_t height)
 	if (display == NULL || index >= PVD_WINDOWS || width == 0 ||
 	    height == 0)
 		return (-1);
-	w = &windows[index];
 	pthread_mutex_lock(&pvd_mtx);
 	if (broken) {
 		pthread_mutex_unlock(&pvd_mtx);
 		return (-1);
 	}
-	if (w->open) {
+	if ((w = window_shows(index)) != NULL) {
 		/*
 		 * Resized: the guest's surfaces of the old size are no frames
 		 * of this one, so nothing shows until it swaps again.
@@ -870,7 +893,15 @@ pvd_open(uint32_t index, uint32_t width, uint32_t height)
 		pthread_mutex_unlock(&pvd_mtx);
 		return (0);
 	}
+	/* a free slot (as many as displays: one is) */
+	for (w = windows; w < windows + PVD_WINDOWS && w->open; w++)
+		;
+	if (w == windows + PVD_WINDOWS) {
+		pthread_mutex_unlock(&pvd_mtx);
+		return (-1);
+	}
 	w->open = true;
+	w->disp = index;
 	w->disp_w = width;
 	w->disp_h = height;
 	w->surface = wl_compositor_create_surface(compositor);
@@ -893,7 +924,7 @@ pvd_open(uint32_t index, uint32_t width, uint32_t height)
 		/* (over the display's: made after it) */
 		w->cursor = layer_open(w, &w->cursor_sub, &w->cursor_vp);
 	}
-	if (w->crop_w != 0)
+	if (CROP(w)->w != 0)
 		fixed_size(w);
 	/* the first configure answers this; frames show from then on */
 	wl_surface_commit(w->surface);
@@ -911,13 +942,63 @@ pvd_close(uint32_t index)
 
 	if (display == NULL || index >= PVD_WINDOWS)
 		return;
-	w = &windows[index];
 	pthread_mutex_lock(&pvd_mtx);
-	if (w->open && !broken) {
+	/* (and its crop: pvd_crop comes again for the next window) */
+	memset(&crops[index], 0, sizeof(crops[index]));
+	if ((w = window_shows(index)) != NULL && !broken) {
 		window_close(w);
 		wl_display_flush(display);
 	}
 	pthread_mutex_unlock(&pvd_mtx);
+}
+
+int
+pvd_adopt(uint32_t index, uint32_t from, uint32_t width, uint32_t height)
+{
+	struct pvd_window *w;
+	int32_t ww = 0, wh = 0;
+	char title[32];
+
+	if (display == NULL || index >= PVD_WINDOWS || from >= PVD_WINDOWS ||
+	    index == from || width == 0 || height == 0)
+		return (-1);
+	pthread_mutex_lock(&pvd_mtx);
+	if (broken || window_shows(index) != NULL ||
+	    (w = window_shows(from)) == NULL) {
+		pthread_mutex_unlock(&pvd_mtx);
+		return (-1);
+	}
+	/*
+	 * The window, its title and its size stay; what it shows is the other
+	 * display's from now on.  The frame on it stays until that display
+	 * swaps (laid out at the new size), the pointer goes.
+	 */
+	w->disp = index;
+	w->disp_w = width;
+	w->disp_h = height;
+	snprintf(title, sizeof(title), "Apple display %u", index);
+	xdg_toplevel_set_title(w->toplevel, title);
+	fixed_size(w);
+	if (w->cursor != NULL && w->cursor_sid != 0) {
+		w->cursor_sid = 0;
+		wl_surface_attach(w->cursor, NULL, 0, 0);
+		wl_surface_commit(w->cursor);
+	}
+	if (w->configured) {
+		relayout(w, false);
+		ww = w->win_w;
+		wh = w->win_h;
+	} else
+		wl_surface_commit(w->surface);
+	wl_display_flush(display);
+	pthread_mutex_unlock(&pvd_mtx);
+	printf("pvgpuhost: display %u: display %u's window, for %ux%u\n", index,
+	    from, width, height);
+	/* (the window's size, for a display that fills it, as at a configure) */
+	if (ww > 0 && wh > 0 && input_fn != NULL)
+		input_fn(index, PVD_INPUT_SIZE, 2 * (int64_t)ww, 2 * (int64_t)wh,
+		    0);
+	return (0);
 }
 
 void
@@ -927,9 +1008,8 @@ pvd_title(uint32_t index, const char *title)
 
 	if (display == NULL || index >= PVD_WINDOWS)
 		return;
-	w = &windows[index];
 	pthread_mutex_lock(&pvd_mtx);
-	if (w->open && !broken) {
+	if ((w = window_shows(index)) != NULL && !broken) {
 		xdg_toplevel_set_title(w->toplevel, title);
 		wl_display_flush(display);
 	}
@@ -947,7 +1027,7 @@ fixed_size(struct pvd_window *w)
 {
 	int32_t mw = 0, mh = 0;
 
-	if (w->crop_w != 0 && w->crop_h != 0) {
+	if (CROP(w)->w != 0 && CROP(w)->h != 0) {
 		mw = (int32_t)(shown_w(w) + 1) / 2;
 		mh = (int32_t)(shown_h(w) + 1) / 2;
 	}
@@ -963,16 +1043,15 @@ pvd_crop(uint32_t index, uint32_t width, uint32_t height, uint32_t x,
 
 	if (display == NULL || index >= PVD_WINDOWS)
 		return;
-	w = &windows[index];
 	pthread_mutex_lock(&pvd_mtx);
-	if (!broken && (w->crop_w != width || w->crop_h != height ||
-	    w->crop_x != x || w->crop_y != y)) {
+	if (!broken && (crops[index].w != width || crops[index].h != height ||
+	    crops[index].x != x || crops[index].y != y)) {
 		/* (for a window not open yet: pvd_open's, see fixed_size) */
-		w->crop_w = width;
-		w->crop_h = height;
-		w->crop_x = x;
-		w->crop_y = y;
-		if (w->open) {
+		crops[index].w = width;
+		crops[index].h = height;
+		crops[index].x = x;
+		crops[index].y = y;
+		if ((w = window_shows(index)) != NULL) {
 			fixed_size(w);
 			if (w->configured)
 				relayout(w, false);
@@ -1151,9 +1230,9 @@ pvd_show(uint32_t index, uint32_t sid)
 
 	if (index >= PVD_WINDOWS)
 		return;
-	w = &windows[index];
 	pthread_mutex_lock(&pvd_mtx);
-	if (!broken && w->open && (b = buffer_of(sid)) != NULL) {
+	if (!broken && (w = window_shows(index)) != NULL &&
+	    (b = buffer_of(sid)) != NULL) {
 		b->used = ++shows;
 		w->shown = sid;
 		/* (before the first configure: it puts the frame on) */
@@ -1178,9 +1257,9 @@ pvd_pointer(uint32_t index, uint32_t sid, int32_t x, int32_t y, uint32_t pw,
 
 	if (index >= PVD_WINDOWS)
 		return;
-	w = &windows[index];
 	pthread_mutex_lock(&pvd_mtx);
-	if (broken || !w->open || !w->configured || w->cursor == NULL ||
+	if (broken || (w = window_shows(index)) == NULL || !w->configured ||
+	    w->cursor == NULL ||
 	    (sid != 0 && (b = buffer_of(sid)) == NULL)) {
 		pthread_mutex_unlock(&pvd_mtx);
 		return;

@@ -429,6 +429,38 @@ display_set(unsigned index, unsigned width, unsigned height)
 }
 
 /*
+ * Whether the built-in display's host window is shown (agent_windows);
+ * the first window's display takes it (display_take).
+ */
+static int main_shown = 1;
+
+/*
+ * Display index taken for a window: while the built-in display's host
+ * window is shown and no window has a display yet (the session starting:
+ * that window showed the Apple logo and its progress bar), the display
+ * takes that host window instead of opening one, and the built-in display
+ * has none; else display_set.
+ */
+static int
+display_take(unsigned index, unsigned width, unsigned height)
+{
+	char buf[48];
+	unsigned d;
+
+	for (d = 1; d < WINS && wins[d].wid == 0; d++)
+		;
+	if (!main_shown || d < WINS)
+		return (display_set(index, width, height));
+	snprintf(buf, sizeof(buf), "%u %u %u 0", index, width, height);
+	if (ksysctl("compat.darwin.pvgpu_display", NULL, NULL, buf,
+	    strlen(buf) + 1) != 0)
+		return (-1);
+	main_shown = 0;
+	printf("display %u: takes the built-in display's window\n", index);
+	return (0);
+}
+
+/*
  * The display for a host window (or an Apple window) of w x h pixels: of
  * that shape, and no smaller than WindowServer has a mode of two pixels a
  * point for (darwin_pvgpu.c's pvgpu_display_set: 1600x1200 and 1920x1080
@@ -569,7 +601,7 @@ agent_window(int pid, void *app, void *win)
 			ch = 2 * ((unsigned)size.y + (nomenu ? 0 : MENU_BAR));
 			(void)crop_set(spare, cw, ch, nomenu ? 2 * MENU_BAR : 0);
 		}
-		if (display_set(spare, dw, dh) != 0) {
+		if (display_take(spare, dw, dh) != 0) {
 			if (fixed)
 				(void)crop_set(spare, 0, 0, 0);
 			return;
@@ -861,7 +893,7 @@ agent_windows(void)
 	void *(*list)(uint32_t, uint32_t) = sym("CGWindowListCopyWindowInfo");
 	int (*cg_rect)(const void *, rect_t *) =
 	    sym("CGRectMakeWithDictionaryRepresentation");
-	static int main_shown = 1, main_count, had, idle;
+	static int main_count, had, idle;
 	static uint64_t start_ms;
 	uint64_t t0;
 	int busy;
