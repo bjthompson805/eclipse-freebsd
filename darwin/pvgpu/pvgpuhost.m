@@ -59,6 +59,7 @@ extern kern_return_t host_get_io_master(host_t, mach_port_t *);
 #define	HOST_SWAP	0x1003	/* darwin.ko's: a display swap (IOMFB) */
 #define	HOST_DISPLAY	0x1004	/* darwin.ko's: a display plugged, unplugged */
 #define	HOST_TITLE	0x1005	/* darwin.ko's: a display's window's title */
+#define	HOST_CROP	0x1006	/* darwin.ko's: the part of a display shown */
 
 static mach_port_t host;
 static id<MTLDevice> device;
@@ -3254,6 +3255,13 @@ handle_message(const uint8_t *rec, bool early)
 		    rec[HOST_HEADER + plen - 1] == '\0')
 			pvd_title(*(const uint32_t *)(rec + HOST_HEADER),
 			    (const char *)rec + HOST_HEADER + 4);
+	}
+	else if (kind == MSG_METHOD && a == HOST_CROP) {
+		/* {u32 display, width, height}: its top-left part shown */
+		const uint32_t *c = (const uint32_t *)(rec + HOST_HEADER);
+
+		if (display_on && plen >= 12)
+			pvd_crop(c[0], c[1], c[2]);
 	}
 	else if (kind == MSG_METHOD && a == OBJ_TEXTURE_RELEASED &&
 	    plen >= 4) {

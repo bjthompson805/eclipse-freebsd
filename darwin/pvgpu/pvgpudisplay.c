@@ -20,7 +20,11 @@
  * to whatever size the compositor gives the window; the display is a
  * subsurface over it, scaled with wp_viewporter to the largest rect of the
  * display's shape that fits, centered (a tiled window has any shape, and
- * the display stretched to it is distorted).  Events are dispatched on a
+ * the display stretched to it is distorted).  A display can be cropped
+ * (pvd_crop): the window then shows its top-left part alone, at a fixed
+ * size, by the viewport's source rect on the same buffers (an Apple window
+ * of a fixed size, smaller than any display WindowServer gives a mode of
+ * two pixels a point).  Events are dispatched on a
  * thread of their own (pings, configures, input); requests may come from
  * any thread (pvd_show from a Metal completion handler), under pvd_mtx.
  *
@@ -70,6 +74,7 @@ struct pvd_buffer {
 	uint32_t	sid;		/* the IOSurface; 0: free */
 	uint32_t	handle;		/* the agxdrm object */
 	struct wl_buffer *buffer;
+	uint32_t	w, h;		/* its pixels */
 	uint64_t	used;		/* the last pvd_show, for eviction */
 };
 
@@ -83,6 +88,8 @@ struct pvd_window {
 	bool		configured;
 	int32_t		win_w, win_h;	/* the compositor's size; 0: ours */
 	uint32_t	disp_w, disp_h;
+	/* the part shown, from the top left (pvd_crop); 0: all of it */
+	uint32_t	crop_w, crop_h;
 	/*
 	 * The display's surface: a subsurface over the window's black one,
 	 * or (no subcompositor or viewporter) the window's surface itself,
@@ -119,9 +126,55 @@ static int	mem_import(const char *, uint32_t, void *, uint64_t,
 static struct wl_buffer *dmabuf_buffer(int, uint64_t, uint32_t, uint32_t,
 		    uint32_t, bool);
 static struct pvd_buffer *buffer_of(uint32_t);
+static void	fixed_size(struct pvd_window *);
 static int drm_fd = -1;
 static struct pvd_buffer buffers[PVD_BUFFERS];
 static uint64_t shows;
+
+/*
+ * The part of w's display its window shows, in pixels from the top left:
+ * the crop (pvd_crop; within the display), or all of it.  A display that
+ * is its window's surface (no subsurfaces) is shown whole.
+ */
+static uint32_t
+shown_w(struct pvd_window *w)
+{
+
+	return (w->crop_w != 0 && w->screen != w->surface &&
+	    w->crop_w < w->disp_w ? w->crop_w : w->disp_w);
+}
+
+static uint32_t
+shown_h(struct pvd_window *w)
+{
+
+	return (w->crop_h != 0 && w->screen != w->surface &&
+	    w->crop_h < w->disp_h ? w->crop_h : w->disp_h);
+}
+
+/*
+ * The display surface's source rect for buffer b (the next commit applies
+ * it): the part shown, within b (a frame of an older size may still be on
+ * it, and a source past a buffer's edge is a protocol error); pvd_mtx held.
+ */
+static void
+crop_source(struct pvd_window *w, struct pvd_buffer *b)
+{
+	wl_fixed_t none = wl_fixed_from_int(-1);
+	uint32_t sw, sh;
+
+	if (w->screen == w->surface || b == NULL)
+		return;
+	sw = shown_w(w);
+	sh = shown_h(w);
+	if (sw == w->disp_w && sh == w->disp_h) {
+		wp_viewport_set_source(w->screen_vp, none, none, none, none);
+		return;
+	}
+	wp_viewport_set_source(w->screen_vp, 0, 0,
+	    wl_fixed_from_int(sw < b->w ? sw : b->w),
+	    wl_fixed_from_int(sh < b->h ? sh : b->h));
+}
 
 /* input (the event thread's alone) */
 static pvd_input_fn *input_fn;
@@ -205,6 +258,9 @@ pointer_send(void)
 	fy = (ptr_y - w->fit[1]) / w->fit[3];
 	fx = fx < 0 ? 0 : fx > 1 ? 1 : fx;
 	fy = fy < 0 ? 0 : fy > 1 ? 1 : fy;
+	/* (fit is the part shown: the fraction is the whole display's) */
+	fx = fx * shown_w(w) / w->disp_w;
+	fy = fy * shown_h(w) / w->disp_h;
 	input_fn(WINDOW_INDEX(w), PVD_INPUT_POINTER, (int64_t)(fx * 65536),
 	    (int64_t)(fy * 65536), ptr_buttons);
 }
@@ -470,12 +526,12 @@ cursor_place(struct pvd_window *w)
 
 	if (w->cursor == NULL || w->cursor_sid == 0)
 		return;
-	cw = (int32_t)((int64_t)w->cursor_rect[2] * w->fit[2] / w->disp_w);
-	ch = (int32_t)((int64_t)w->cursor_rect[3] * w->fit[3] / w->disp_h);
+	cw = (int32_t)((int64_t)w->cursor_rect[2] * w->fit[2] / shown_w(w));
+	ch = (int32_t)((int64_t)w->cursor_rect[3] * w->fit[3] / shown_h(w));
 	wl_subsurface_set_position(w->cursor_sub, w->fit[0] +
-	    (int32_t)((int64_t)w->cursor_rect[0] * w->fit[2] / w->disp_w),
+	    (int32_t)((int64_t)w->cursor_rect[0] * w->fit[2] / shown_w(w)),
 	    w->fit[1] +
-	    (int32_t)((int64_t)w->cursor_rect[1] * w->fit[3] / w->disp_h));
+	    (int32_t)((int64_t)w->cursor_rect[1] * w->fit[3] / shown_h(w)));
 	wp_viewport_set_destination(w->cursor_vp, cw > 0 ? cw : 1,
 	    ch > 0 ? ch : 1);
 }
@@ -489,8 +545,9 @@ cursor_place(struct pvd_window *w)
 static void
 layout(struct pvd_window *w)
 {
-	int32_t ww = w->win_w > 0 ? w->win_w : (int32_t)(w->disp_w + 1) / 2;
-	int32_t wh = w->win_h > 0 ? w->win_h : (int32_t)(w->disp_h + 1) / 2;
+	int32_t sw = (int32_t)shown_w(w), sh = (int32_t)shown_h(w);
+	int32_t ww = w->win_w > 0 ? w->win_w : (sw + 1) / 2;
+	int32_t wh = w->win_h > 0 ? w->win_h : (sh + 1) / 2;
 	int32_t *fit = w->fit;
 
 	if (w->screen == w->surface) {
@@ -502,13 +559,14 @@ layout(struct pvd_window *w)
 			wp_viewport_set_destination(w->viewport, ww, wh);
 		return;
 	}
-	if ((int64_t)ww * w->disp_h > (int64_t)wh * w->disp_w) {
+	/* (the part shown, which is the whole display but for a crop) */
+	if ((int64_t)ww * sh > (int64_t)wh * sw) {
 		/* wider than the display: black left and right */
 		fit[3] = wh;
-		fit[2] = (int32_t)((int64_t)wh * w->disp_w / w->disp_h);
+		fit[2] = (int32_t)((int64_t)wh * sw / sh);
 	} else {
 		fit[2] = ww;
-		fit[3] = (int32_t)((int64_t)ww * w->disp_h / w->disp_w);
+		fit[3] = (int32_t)((int64_t)ww * sh / sw);
 	}
 	if (fit[2] < 1)
 		fit[2] = 1;
@@ -541,8 +599,10 @@ relayout(struct pvd_window *w, bool first)
 		wl_surface_damage_buffer(w->screen, 0, 0, INT32_MAX, INT32_MAX);
 	}
 	if (w->screen != w->surface) {
-		if (w->shown != 0)
+		if (w->shown != 0) {
+			crop_source(w, buffer_of(w->shown));
 			wl_surface_commit(w->screen);
+		}
 		/* the black at the new size, and the subsurfaces' places */
 		wl_surface_attach(w->surface, black, 0, 0);
 		wl_surface_damage_buffer(w->surface, 0, 0, INT32_MAX,
@@ -803,6 +863,8 @@ pvd_open(uint32_t index, uint32_t width, uint32_t height)
 		/* (over the display's: made after it) */
 		w->cursor = layer_open(w, &w->cursor_sub, &w->cursor_vp);
 	}
+	if (w->crop_w != 0)
+		fixed_size(w);
 	/* the first configure answers this; frames show from then on */
 	wl_surface_commit(w->surface);
 	wl_display_flush(display);
@@ -840,6 +902,52 @@ pvd_title(uint32_t index, const char *title)
 	if (w->open && !broken) {
 		xdg_toplevel_set_title(w->toplevel, title);
 		wl_display_flush(display);
+	}
+	pthread_mutex_unlock(&pvd_mtx);
+}
+
+/*
+ * A cropped display's window has the crop's size, fixed (min = max), as
+ * the Apple window's is: a compositor floats such a window at that size,
+ * not tiled, but decides so when the window first shows, so a crop comes
+ * before pvd_open; pvd_mtx held.
+ */
+static void
+fixed_size(struct pvd_window *w)
+{
+	int32_t mw = 0, mh = 0;
+
+	if (w->crop_w != 0 && w->crop_h != 0) {
+		mw = (int32_t)(shown_w(w) + 1) / 2;
+		mh = (int32_t)(shown_h(w) + 1) / 2;
+	}
+	xdg_toplevel_set_min_size(w->toplevel, mw, mh);
+	xdg_toplevel_set_max_size(w->toplevel, mw, mh);
+}
+
+void
+pvd_crop(uint32_t index, uint32_t width, uint32_t height)
+{
+	struct pvd_window *w;
+
+	if (display == NULL || index >= PVD_WINDOWS)
+		return;
+	w = &windows[index];
+	pthread_mutex_lock(&pvd_mtx);
+	if (!broken && (w->crop_w != width || w->crop_h != height)) {
+		/* (for a window not open yet: pvd_open's, see fixed_size) */
+		w->crop_w = width;
+		w->crop_h = height;
+		if (w->open) {
+			fixed_size(w);
+			if (w->configured)
+				relayout(w, false);
+			else
+				wl_surface_commit(w->surface);
+			wl_display_flush(display);
+			printf("pvgpuhost: display %u: shows %ux%u of it\n",
+			    index, shown_w(w), shown_h(w));
+		}
 	}
 	pthread_mutex_unlock(&pvd_mtx);
 }
@@ -983,6 +1091,8 @@ pvd_surface(uint32_t sid, void *mem, uint64_t size, uint64_t offset,
 	b = old;
 	b->sid = sid;
 	b->handle = handle;
+	b->w = width;
+	b->h = height;
 	b->buffer = dmabuf_buffer(fd, offset, stride, width, height, alpha);
 	wl_display_flush(display);
 	handle = 0;
@@ -1013,6 +1123,7 @@ pvd_show(uint32_t index, uint32_t sid)
 		w->shown = sid;
 		/* (before the first configure: it puts the frame on) */
 		if (w->configured) {
+			crop_source(w, b);
 			wl_surface_attach(w->screen, b->buffer, 0, 0);
 			wl_surface_damage_buffer(w->screen, 0, 0, INT32_MAX,
 			    INT32_MAX);
