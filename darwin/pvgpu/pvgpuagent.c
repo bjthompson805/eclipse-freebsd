@@ -615,6 +615,34 @@ agent_window(int pid, void *app, void *win)
 		settable = 1;
 		fixed = ax_settable(win, s_size, &settable) == 0 && !settable;
 		nomenu = fixed && !app_has_menu(pid);
+		if (!fixed) {
+			/*
+			 * An alert (the Finder's "can't complete the operation")
+			 * says its size can be set and keeps it: asked to fill
+			 * its display it stayed a small panel in the corner of a
+			 * big host window.  So a window that doesn't take a
+			 * bigger size is one of a fixed size too, and such a one
+			 * is shown alone, without the menu bar.
+			 */
+			/*
+			 * (Nor a smaller one: a window as big as its screen
+			 * doesn't grow, and one at its smallest doesn't shrink.)
+			 */
+			struct pt other = size, got_pos, got;
+
+			other.x += 32;
+			other.y += 32;
+			ax_place(win, pos, other);
+			if (ax_frame(win, &got_pos, &got) && got.x == size.x &&
+			    got.y == size.y && size.x > 64 && size.y > 64) {
+				other.x = size.x - 32;
+				other.y = size.y - 32;
+				ax_place(win, pos, other);
+				if (ax_frame(win, &got_pos, &got) &&
+				    got.x == size.x && got.y == size.y)
+					fixed = nomenu = 1;
+			}
+		}
 		cw = ch = 0;
 		if (fixed) {
 			cw = 2 * (unsigned)size.x;
