@@ -147,6 +147,9 @@ int	darwin_access_extended(struct thread *, void *);
 struct mount;
 uint64_t darwin_fileid(struct mount *, uint64_t);
 void	darwin_fileid_prime(struct mount *);
+bool	darwin_firmlink(struct thread *, struct mount *);
+struct mount *darwin_firmlink_volume(struct thread *, struct mount *);
+uint32_t darwin_dev_view(struct thread *, uint32_t);
 
 /* darwin_fsevents.c */
 int	darwin_fsevents_init(void);

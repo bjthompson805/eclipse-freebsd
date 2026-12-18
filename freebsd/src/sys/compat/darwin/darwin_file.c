@@ -522,6 +522,82 @@ darwin_fileid_prime(struct mount *mp)
 	(void)darwin_rootid(mp);
 }
 
+/*
+ * Firmlinks.  A Mac's /Users, /Applications, /private ... are firmlinks
+ * into the Data volume: no mounts, their files on the Data volume, with its
+ * device (st_dev, getattrlist's DEVID and FSID) and its statfs, and
+ * getfsstat lists no such thing.  Here each is a nullfs mount of a
+ * directory of the Data volume's dataset (darwin_apfs_sys_device), with
+ * its own fsid; listed, each was one more /dev/disk3s5.  CarbonCore keeps
+ * its volumes by BSD name, so no device of disk3s5's, not even the Data
+ * volume's own, had a volume reference number, and DesktopServices crashed
+ * on the home folder's node (TGlobalNodes::HomeNode): every open and save
+ * panel's service died at its start.  So they are shown as on a Mac.
+ */
+bool
+darwin_firmlink(struct thread *td, struct mount *mp)
+{
+
+	return (mp != NULL && mp->mnt_data != NULL &&
+	    strcmp(mp->mnt_stat.f_fstypename, "nullfs") == 0 &&
+	    darwin_apfs_sys_device(td, &mp->mnt_stat) != NULL);
+}
+
+/* mp, or for a firmlink the Data volume's mount it is of. */
+struct mount *
+darwin_firmlink_volume(struct thread *td, struct mount *mp)
+{
+
+	return (darwin_firmlink(td, mp) ? MOUNTTONULLMOUNT(mp)->nullm_vfs :
+	    mp);
+}
+
+/*
+ * A device (a mount's f_fsid.val[0]) as Darwin shows it: a firmlink's is
+ * its volume's.  stat is frequent: kept, by device, as the root ids are.
+ */
+#define	DARWIN_DEVVIEW_N	64
+static struct {
+	uint32_t	dev, view;
+	bool		valid;
+} darwin_devviews[DARWIN_DEVVIEW_N];
+static u_int darwin_devview_next;
+
+uint32_t
+darwin_dev_view(struct thread *td, uint32_t dev)
+{
+	struct mount *mp;
+	uint32_t view = dev;
+	u_int i;
+
+	if (!jailed(td->td_ucred))
+		return (dev);
+	mtx_lock(&darwin_rootid_mtx);
+	for (i = 0; i < DARWIN_DEVVIEW_N; i++)
+		if (darwin_devviews[i].valid && darwin_devviews[i].dev == dev) {
+			view = darwin_devviews[i].view;
+			mtx_unlock(&darwin_rootid_mtx);
+			return (view);
+		}
+	mtx_unlock(&darwin_rootid_mtx);
+	mtx_lock(&mountlist_mtx);
+	TAILQ_FOREACH(mp, &mountlist, mnt_list)
+		if ((uint32_t)mp->mnt_stat.f_fsid.val[0] == dev) {
+			view = (uint32_t)darwin_firmlink_volume(td, mp)->
+			    mnt_stat.f_fsid.val[0];
+			break;
+		}
+	mtx_unlock(&mountlist_mtx);
+	/* (one jail shows firmlinks: the cache needn't know whose) */
+	mtx_lock(&darwin_rootid_mtx);
+	i = darwin_devview_next++ % DARWIN_DEVVIEW_N;
+	darwin_devviews[i].dev = dev;
+	darwin_devviews[i].view = view;
+	darwin_devviews[i].valid = true;
+	mtx_unlock(&darwin_rootid_mtx);
+	return (view);
+}
+
 /* The same from stat's st_dev. */
 static uint64_t
 darwin_fileid_dev(uint32_t dev, uint64_t id)
@@ -554,10 +630,11 @@ darwin_stat_out(const struct stat *sb, void *uaddr)
 	struct darwin_stat64 ds;
 
 	memset(&ds, 0, sizeof(ds));
-	ds.st_dev = (int32_t)sb->st_dev;
+	/* (a firmlink's file is on its volume: darwin_dev_view) */
+	ds.st_dev = (int32_t)darwin_dev_view(curthread, (uint32_t)sb->st_dev);
 	ds.st_mode = sb->st_mode;
 	ds.st_nlink = MIN(sb->st_nlink, UINT16_MAX);
-	ds.st_ino = darwin_fileid_dev((uint32_t)sb->st_dev, sb->st_ino);
+	ds.st_ino = darwin_fileid_dev((uint32_t)ds.st_dev, sb->st_ino);
 	ds.st_uid = sb->st_uid;
 	ds.st_gid = sb->st_gid;
 	ds.st_rdev = (int32_t)sb->st_rdev;
@@ -2451,6 +2528,32 @@ darwin_fsid_listed(struct thread *td, struct statfs *sf)
 	mtx_unlock(&mountlist_mtx);
 }
 
+/* Whether sf (the caller's view of a mount) is a firmlink's */
+static bool
+darwin_statfs_firmlink(struct thread *td, const struct statfs *sf)
+{
+
+	return (strcmp(sf->f_fstypename, "nullfs") == 0 &&
+	    darwin_apfs_sys_device(td, sf) != NULL);
+}
+
+/*
+ * A firmlink's statfs is its volume's (see darwin_firmlink): the Data
+ * volume's, at darwin_apfs.c's path for it.
+ */
+static void
+darwin_statfs_volume(struct thread *td, struct statfs *sf)
+{
+	struct statfs *vsf;
+
+	if (!darwin_statfs_firmlink(td, sf))
+		return;
+	vsf = malloc(sizeof(*vsf), M_STATFS, M_WAITOK);
+	if (kern_statfs(td, "/System/Volumes/Data", UIO_SYSSPACE, vsf) == 0)
+		*sf = *vsf;
+	free(vsf, M_STATFS);
+}
+
 static int
 darwin_statfs_out(const struct statfs *sf, void *uaddr)
 {
@@ -2483,8 +2586,10 @@ darwin_statfs64(struct thread *td, void *argp)
 			vrele(nd.ni_vp);
 		}
 	}
-	if (error == 0)
+	if (error == 0) {
+		darwin_statfs_volume(td, sf);
 		error = darwin_statfs_out(sf, (void *)a[1]);
+	}
 	free(sf, M_STATFS);
 	return (error);
 }
@@ -2505,8 +2610,10 @@ darwin_fstatfs64(struct thread *td, void *argp)
 		darwin_fsid_vnode(sf, fp->f_vnode);
 		fdrop(fp, td);
 	}
-	if (error == 0)
+	if (error == 0) {
+		darwin_statfs_volume(td, sf);
 		error = darwin_statfs_out(sf, (void *)a[1]);
+	}
 	free(sf, M_STATFS);
 	return (error);
 }
@@ -2523,28 +2630,40 @@ darwin_getfsstat64(struct thread *td, void *argp)
 	register_t *a = argp;
 	struct darwin_statfs64 *ds;
 	struct statfs *buf, *sp;
-	size_t count, i, max;
+	size_t count, i, n, max;
 	int error, mode;
 
 	mode = (int)a[2] == 4 ? MNT_WAIT : (int)a[2];
 	max = a[0] == 0 ? 0 : (size_t)a[1] / sizeof(struct darwin_statfs64);
+	/*
+	 * All of them (a buffer of the mounts there are, at most 1024), so
+	 * the count leaves out the firmlinks too, which a Mac doesn't list
+	 * (darwin_firmlink)
+	 */
 	buf = NULL;
-	error = kern_getfsstat(td, &buf, max * sizeof(struct statfs), &count,
+	error = kern_getfsstat(td, &buf, 1024 * sizeof(struct statfs), &count,
 	    UIO_SYSSPACE, mode);
+	n = 0;
 	if (error == 0 && buf != NULL) {
 		ds = malloc(sizeof(*ds), M_TEMP, M_WAITOK);
 		for (i = 0, sp = buf; i < count && error == 0; i++, sp++) {
-			if (darwin_fsid_hidden(sp))
-				darwin_fsid_listed(td, sp);
-			darwin_statfs_conv(sp, ds);
-			error = copyout(ds, (struct darwin_statfs64 *)a[0] + i,
-			    sizeof(*ds));
+			if (darwin_statfs_firmlink(td, sp))
+				continue;
+			if (n < max) {
+				if (darwin_fsid_hidden(sp))
+					darwin_fsid_listed(td, sp);
+				darwin_statfs_conv(sp, ds);
+				error = copyout(ds,
+				    (struct darwin_statfs64 *)a[0] + n,
+				    sizeof(*ds));
+			}
+			n++;
 		}
 		free(ds, M_TEMP);
 	}
 	free(buf, M_STATFS);
 	if (error == 0)
-		td->td_retval[0] = count;
+		td->td_retval[0] = a[0] == 0 ? n : MIN(n, max);
 	return (error);
 }
 

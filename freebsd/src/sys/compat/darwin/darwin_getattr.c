@@ -528,8 +528,10 @@ gi_locked(struct ginfo *gi, struct vnode *vp, struct thread *td)
 			pc = 0;
 		gi->case_sensitive = pc == 0;
 	}
-	gi->mntstatus = ((vp->v_vflag & VV_ROOT) != 0 ||
-	    vp->v_mountedhere != NULL) ? D_DIR_MNTSTATUS_MNTPOINT : 0;
+	/* (a firmlink's top is a directory of its volume: no mount point) */
+	gi->mntstatus = ((vp->v_vflag & VV_ROOT) != 0 &&
+	    !darwin_firmlink(td, vp->v_mount)) ||
+	    vp->v_mountedhere != NULL ? D_DIR_MNTSTATUS_MNTPOINT : 0;
 	return (0);
 }
 
@@ -579,6 +581,11 @@ gi_unlocked(struct ginfo *gi, struct vnode *vp, struct thread *td)
 	}
 	if (gi->parent_ok) {
 		/* given */
+	} else if ((vp->v_vflag & VV_ROOT) != 0 &&
+	    darwin_firmlink(td, vp->v_mount)) {
+		/* a firmlink's top: a directory in its volume's root (2) */
+		gi->parentid = 2;
+		gi->parent_ok = true;
 	} else if ((vp->v_vflag & VV_ROOT) != 0) {
 		gi->parentid = 1;	/* APFS and HFS's root parent */
 		gi->parent_ok = true;
@@ -644,8 +651,8 @@ gi_pack(struct gab *ab, struct ginfo *gi, bool use_fork)
 	if (r[G_CMN] & D_ATTR_CMN_NAME)
 		gab_str(ab, gi->name, G_CMN, D_ATTR_CMN_NAME, GV_VALID);
 	if (r[G_CMN] & D_ATTR_CMN_DEVID)
-		GAB_VAL(ab, (int32_t)va->va_fsid, G_CMN, D_ATTR_CMN_DEVID,
-		    GV_VALID);
+		GAB_VAL(ab, (int32_t)darwin_dev_view(curthread,
+		    (uint32_t)va->va_fsid), G_CMN, D_ATTR_CMN_DEVID, GV_VALID);
 	if (r[G_CMN] & D_ATTR_CMN_FSID)
 		gab_fixed(ab, fsid, sizeof(fsid), G_CMN, D_ATTR_CMN_FSID,
 		    GV_VALID);
@@ -1139,6 +1146,8 @@ gi_build(struct thread *td, struct vnode *vp, struct ginfo *gi,
 		error = EBADF;
 		goto out;
 	}
+	/* a firmlink's file is on its volume (darwin_file.c's darwin_firmlink) */
+	gi->mp = darwin_firmlink_volume(td, gi->mp);
 	gi->fsid[0] = gi->mp->mnt_stat.f_fsid.val[0];
 	gi->fsid[1] = gi->mp->mnt_stat.f_fsid.val[1];
 	/* no vnode is locked yet: the ids below are swapped under locks */
