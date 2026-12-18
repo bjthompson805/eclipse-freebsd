@@ -38,6 +38,7 @@
 #include <vm/vm_param.h>
 #include <vm/pmap.h>
 #include <vm/vm_map.h>
+#include <vm/vm_object.h>
 
 #include <machine/armreg.h>
 #include <machine/frame.h>
@@ -345,6 +346,70 @@ darwin_sigreturn(struct thread *td, void *argp)
 #define	D_TRAP_FRAMES	8
 #define	D_PAC_STRIP(a)	((a) & 0x0000007fffffffffUL)
 
+/*
+ * What is mapped at a fault's address, or around it: the entries (and an
+ * IOSurface's shape, if one is there).  A read past the end of a buffer
+ * faults on the page after it, so the entry before says whose it was.
+ */
+#define	D_TRAP_ENTRIES	2
+static void
+darwin_trap_log_map(struct proc *p, uint64_t addr)
+{
+	struct {
+		vm_map_entry_t ent;
+		vm_offset_t start, end;
+		vm_ooffset_t offset;
+		vm_object_t obj;
+		vm_prot_t prot;
+		const char *where;
+	} e[D_TRAP_ENTRIES];
+	vm_map_t map = &p->p_vmspace->vm_map;
+	vm_map_entry_t entry, next;
+	char desc[512];
+	int i, n = 0;
+
+	vm_map_lock_read(map);
+	if (vm_map_lookup_entry(map, addr, &entry)) {
+		e[n].where = "at";
+		e[n++].ent = entry;
+	} else {
+		if (entry != &map->header) {
+			e[n].where = "before";
+			e[n++].ent = entry;
+		}
+		next = vm_map_entry_succ(entry);
+		if (next != &map->header) {
+			e[n].where = "after";
+			e[n++].ent = next;
+		}
+	}
+	for (i = 0; i < n; i++) {
+		entry = e[i].ent;
+		e[i].start = entry->start;
+		e[i].end = entry->end;
+		e[i].offset = entry->offset;
+		e[i].prot = entry->protection;
+		e[i].obj = (entry->eflags & MAP_ENTRY_IS_SUB_MAP) != 0 ? NULL :
+		    entry->object.vm_object;
+		if (e[i].obj != NULL)
+			vm_object_reference(e[i].obj);
+	}
+	vm_map_unlock_read(map);
+	for (i = 0; i < n; i++) {
+		if (e[i].obj == NULL || !darwin_iosurface_describe(e[i].obj,
+		    desc, sizeof(desc)))
+			snprintf(desc, sizeof(desc), "object %p type %d",
+			    e[i].obj, e[i].obj != NULL ? e[i].obj->type : -1);
+		darwin_log("darwin: pid %d %s %#lx: %#lx-%#lx (%#lx bytes) "
+		    "prot %#x offset %#jx: %s\n", p->p_pid, e[i].where,
+		    (u_long)addr, (u_long)e[i].start, (u_long)e[i].end,
+		    (u_long)(e[i].end - e[i].start), e[i].prot,
+		    (uintmax_t)e[i].offset, desc);
+		if (e[i].obj != NULL)
+			vm_object_deallocate(e[i].obj);
+	}
+}
+
 static void
 darwin_trap_log(struct thread *td, int sig, uint64_t addr)
 {
@@ -379,6 +444,8 @@ darwin_trap_log(struct thread *td, int sig, uint64_t addr)
 	for (i = 0; i < n; i++)
 		darwin_log("darwin: pid %d frame %d %#lx\n", p->p_pid, i,
 		    (u_long)ret[i]);
+	if (sig == SIGSEGV || sig == SIGBUS)
+		darwin_trap_log_map(p, addr);
 }
 
 /*

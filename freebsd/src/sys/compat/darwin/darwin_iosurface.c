@@ -991,6 +991,51 @@ darwin_iosurface_object(uint32_t id, uint32_t plane, struct vm_object **objp,
 	return (s != NULL);
 }
 
+/*
+ * The surface whose memory obj is, described into buf (its id, pixel
+ * format, size, rows and planes); false if obj is no surface's.  For the
+ * fault log: a client reading past a surface's end faults at the end of
+ * its mapping (the data, then the state page).
+ */
+bool
+darwin_iosurface_describe(struct vm_object *obj, char *buf, size_t len)
+{
+	struct darwin_surface *s;
+	char fcc[5];
+	size_t n;
+	uint32_t i;
+	int c;
+
+	sx_xlock(&darwin_ios_sx);
+	LIST_FOREACH(s, &darwin_surfaces, link)
+		if (s->obj == obj)
+			break;
+	if (s != NULL) {
+		for (i = 0; i < 4; i++) {
+			c = (s->format >> (24 - 8 * i)) & 0xff;
+			fcc[i] = c >= 0x20 && c < 0x7f ? c : '.';
+		}
+		fcc[4] = '\0';
+		n = snprintf(buf, len, "IOSurface %u (parent %u) format %#x "
+		    "'%s' %jux%ju bpe %u elem %ux%u bpr %ju alloc %ju data %ju",
+		    s->id, s->parent, s->format, fcc, (uintmax_t)s->width,
+		    (uintmax_t)s->height, s->bpe, s->elemw, s->elemh,
+		    (uintmax_t)s->bpr, (uintmax_t)s->allocsize,
+		    (uintmax_t)s->datasize);
+		for (i = 0; i < s->nplanes && n < len; i++)
+			n += snprintf(buf + n, len - n, "; plane %u %jux%ju "
+			    "bpe %u elem %ux%u offset %ju bpr %ju size %ju", i,
+			    (uintmax_t)s->planes[i].width,
+			    (uintmax_t)s->planes[i].height, s->planes[i].bpe,
+			    s->planes[i].elemw, s->planes[i].elemh,
+			    (uintmax_t)s->planes[i].offset,
+			    (uintmax_t)s->planes[i].bpr,
+			    (uintmax_t)s->planes[i].size);
+	}
+	sx_xunlock(&darwin_ios_sx);
+	return (s != NULL);
+}
+
 /* A send right to s's port in the caller's space: its name, or 0. */
 uint32_t
 darwin_iosurface_port(struct darwin_surface *s)

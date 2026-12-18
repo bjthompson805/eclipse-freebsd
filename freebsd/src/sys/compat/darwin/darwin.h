@@ -488,6 +488,8 @@ void	darwin_pvgpu_cpu_access(void);
 /* shape: width, height, bytes per row, format, offset (of the plane) */
 bool	darwin_iosurface_object(uint32_t id, uint32_t plane,
 	    struct vm_object **objp, vm_size_t *sizep, uint64_t shape[5]);
+bool	darwin_iosurface_describe(struct vm_object *obj, char *buf,
+	    size_t len);
 /* darwin_necp.c: NECP clients, from FreeBSD's routing table */
 void	darwin_necp_init(void);
 void	darwin_necp_fini(void);
