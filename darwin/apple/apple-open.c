@@ -326,9 +326,19 @@ serve_open(int c, const char *app, int wl)
 		 * with the application open (the memory guard), and Safari
 		 * restoring that state came up with no window on the screen
 		 * (no Dock, so no spaces to restore onto).
+		 *
+		 * With none of this daemon's environment (env -i) and the
+		 * user's own HOME (sudo -H): open hands its environment to
+		 * the application, and with the host root's HOME (/root, no
+		 * such directory there) the application's sandboxed helpers
+		 * gave up at their start ("failed to resolve user's home
+		 * directory"; ImageIO's, every 10 seconds, which Safari's
+		 * About panel waited for).
 		 */
 		char *const argv[] = { "/usr/sbin/jexec", "apple",
-		    "/bin/launchctl", "asuser", uid, "/usr/bin/sudo", "-u",
+		    "/bin/launchctl", "asuser", uid, "/usr/bin/env", "-i",
+		    "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "/usr/bin/sudo",
+		    "-H", "-u",
 		    __DECONST(char *, user), "/usr/bin/open", "-a",
 		    __DECONST(char *, app), "--args",
 		    "-ApplePersistenceIgnoreState", "YES", NULL };
