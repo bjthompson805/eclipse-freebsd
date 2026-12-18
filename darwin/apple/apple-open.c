@@ -62,6 +62,7 @@
 #define	OPEN_GRACE	90	/* an open's window may take this long */
 #define	HOST_SECS	20	/* pvgpuhost attaches within this */
 #define	SESSION_SECS	300	/* the login session is up within this */
+#define	REGISTER_SECS	30	/* and LaunchServices knows its applications */
 
 static const char *user, *script, *root, *libexec;
 static pid_t host = -1;
@@ -347,8 +348,22 @@ serve_open(int c, const char *app, int wl)
 		    __DECONST(char *, user), "/usr/bin/open", "-a",
 		    __DECONST(char *, app), "--args",
 		    "-ApplePersistenceIgnoreState", "YES", NULL };
-		int status = run(argv);
+		struct stat sb;
+		int status;
 
+		/*
+		 * In a session's first seconds LaunchServices doesn't know
+		 * every application by name yet: open found those in
+		 * /Applications (it looks there itself) and no other ("Unable
+		 * to find application named 'Finder'", TextEdit, System
+		 * Information), then all of them some seconds later.  So a
+		 * failure in a young session (REGISTER_SECS from READY_FILE)
+		 * is tried again.
+		 */
+		while ((status = run(argv)) != 0 && !stop &&
+		    stat(READY_FILE, &sb) == 0 &&
+		    time(NULL) - sb.st_mtime < REGISTER_SECS)
+			sleep(1);
 		opened = time(NULL);
 		if (status != 0)
 			say(c, "error: open -a %s: exit status %d", app, status);
