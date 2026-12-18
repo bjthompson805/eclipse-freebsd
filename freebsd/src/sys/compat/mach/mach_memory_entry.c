@@ -407,6 +407,7 @@ mach_memory_entry_map(vm_map_t map, mach_vm_address_t *address,
 	struct mach_mem_entry *me;
 	vm_object_t obj;
 	vm_ooffset_t objoff;
+	memory_object_offset_t dstart;
 	bool mask_cur, mask_max;
 	int error;
 
@@ -426,22 +427,45 @@ mach_memory_entry_map(vm_map_t map, mach_vm_address_t *address,
 		mementry_release(me);
 		return (KERN_INVALID_RIGHT);
 	}
-	if (size == 0)
-		size = me->size - trunc_page(offset);	/* xnu: the rest */
-	if (offset + size < offset || round_page(offset + size) > me->size) {
+	/*
+	 * With VM_FLAGS_RETURN_DATA_ADDR, offset and size are the data's: it
+	 * starts data_offset (MAP_MEM_USE_DATA_ADDR's in-page offset) + offset
+	 * into the entry, and the mapping is the pages from the one its first
+	 * byte is on through the one its last byte is on (xnu's
+	 * offset_in_mapping + size, rounded).  Mapping only round_page(size)
+	 * left the data's tail on the page after the mapping, where the next
+	 * mapping went: CoreAnimation's images that apps share with
+	 * WindowServer start 0x940 into their first page, and WindowServer
+	 * died (2026-12-17) when freeing one image (with its full size) took
+	 * the first page of the image mapped after it, which VideoToolbox was
+	 * reading for AppKit's window snapshots.
+	 */
+	if (flags & VM_FLAGS_RETURN_DATA_ADDR)
+		dstart = me->data_offset + offset;
+	else
+		dstart = offset;
+	if (dstart < offset) {
+		mementry_release(me);
+		return (KERN_INVALID_ARGUMENT);
+	}
+	if (size == 0)			/* xnu: the rest */
+		size = me->size - ((flags & VM_FLAGS_RETURN_DATA_ADDR) ?
+		    MIN(dstart, me->size) : trunc_page(dstart));
+	if (dstart + size < dstart || round_page(dstart + size) > me->size ||
+	    size == 0) {
 		mementry_release(me);
 		return (KERN_INVALID_ARGUMENT);
 	}
 	obj = me->obj;
-	objoff = me->offset + trunc_page(offset);
+	objoff = me->offset + trunc_page(dstart);
 	vm_object_reference(obj);	/* the mapping's, on success */
-	error = mach_vm_map_object(map, address, round_page(offset + size) -
-	    trunc_page(offset), mask, flags, obj, objoff,
+	error = mach_vm_map_object(map, address, round_page(dstart + size) -
+	    trunc_page(dstart), mask, flags, obj, objoff,
 	    copy ? MAP_COPY_ON_WRITE : 0, cur, max, inh);
 	if (error != 0)
 		vm_object_deallocate(obj);
 	else if (flags & VM_FLAGS_RETURN_DATA_ADDR)
-		*address += me->data_offset + (offset & PAGE_MASK);
+		*address += dstart & PAGE_MASK;
 	mementry_release(me);
 	if (error != 0)
 		return (error == ENOMEM ? KERN_NO_SPACE :
