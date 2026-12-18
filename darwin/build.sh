@@ -16,6 +16,7 @@
 #            host, its windows) and pvgpuagent (the Apple session's agent
 #            for them), darwin/pvgpu/build.sh.  They link against the
 #            installed root with the GUI frameworks: after gui's install.
+#            And apple-open (darwin/apple), which starts the session.
 #   (default: the first four, in that order)
 #
 # The stages link against an installed Darling root ($DARLING_ROOT,
@@ -76,6 +77,10 @@ for stage; do
 	pvgpu)
 		sh "$ROOT/darwin/pvgpu/build.sh" pvgpuhost pvgpuagent \
 		    > "$LOGS/pvgpu.txt" 2>&1 || { tail -30 "$LOGS/pvgpu.txt"; exit 1; }
+		# apple-open, the command and the service's daemon (FreeBSD's)
+		cc -O2 -Wall -o "$ROOT/darwin/apple/apple-open" \
+		    "$ROOT/darwin/apple/apple-open.c" -ljail \
+		    >> "$LOGS/pvgpu.txt" 2>&1 || { tail -30 "$LOGS/pvgpu.txt"; exit 1; }
 		;;
 	*)
 		echo "unknown stage $stage" >&2

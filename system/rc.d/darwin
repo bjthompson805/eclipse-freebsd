@@ -9,7 +9,11 @@
 #   darwin_enable="YES"
 #   darwin_user="you"           # the user Darling's launchd and jobs run as
 #   darling_root="/compat/darling"
-#   darwin_apple_enable="NO"    # the Apple root (darwin/apple/mkroot.sh)
+#   darwin_apple_enable="NO"    # the Apple root (darwin/apple/mkroot.sh):
+#                               # YES runs the daemon that starts its
+#                               # session when darwin_user opens an
+#                               # application of it (apple-open APP) and
+#                               # stops it when nothing of it is open
 #   darwin_apple_root="/compat/apple"
 #   darwin_apple_ruleset="40"   # the devfs ruleset its jail gets
 #   darwin_apple_minfree="3072" # MB; below it the guard stops the jail
@@ -26,8 +30,8 @@
 #                               # in automatically ("": none, and macOS's
 #                               # first-run setup runs instead)
 #   darwin_apple_password="darwin"    # that user's macOS password
-#   darwin_apple_app="/Applications/Safari.app"  # opened when the user
-#                               # logs in ("": none)
+#   darwin_apple_displays="6"   # darwin.ko's displays: the built-in one
+#                               # and one for each window open at a time
 #   darwin_apple_minimal="YES"  # YES: launchd runs only the jobs the
 #                               # login and the app need (apple_trim);
 #                               # NO: every job again
@@ -80,8 +84,8 @@
 # can have run, so after a change the jail restarts once (the guard's
 # reboot path); the next start logs the user in.
 #
-# The session is the app's (darwin_apple_app, opened at login by a launchd
-# agent apple_user installs, darwin.app) and little else: a Mac starts
+# The session is for the applications the user opens (apple-open, below)
+# and little else: a Mac starts
 # some 200 daemons and agents (Finder, Dock, Siri, iCloud, Screen Time,
 # Spotlight, ...), which the app doesn't need and which made the start slow
 # and used most of the memory.  With darwin_apple_minimal, apple_user
@@ -101,8 +105,17 @@
 # reboot.  The session's agent for them (darwin/pvgpu/pvgpuagent.c, the
 # launchd agent darwin.displays) is copied into the Apple root from
 # darwin_libexec and given the Accessibility permission it moves windows
-# with (apple_user).  The host windows are pvgpuhost's, which the desktop
-# session starts: it isn't this service's.
+# with (apple_user).
+#
+# The host windows are pvgpuhost's (the paravirtual GPU's host), a Wayland
+# client of the user's desktop, whichever that is.  So the session isn't
+# started at boot: with darwin_apple_enable, apple_session runs apple-open's
+# daemon (darwin/apple/apple-open.c), and `apple-open APP`, run by
+# darwin_user in a Wayland session, hands it a connection to that session's
+# compositor.  The daemon starts pvgpuhost on it, then the jail
+# (apple_start), opens APP in the user's login session, and stops both
+# again when the session's agent says nothing of it is open.  apple_start
+# and apple_stop by hand start and stop the jail alone.
 
 # PROVIDE: darwin
 # REQUIRE: LOGIN
@@ -123,8 +136,9 @@ apple_guard_cmd="apple_guard"
 apple_restart_cmd="apple_restart"
 apple_net_cmd="apple_net"
 apple_user_cmd="apple_user"
+apple_session_cmd="apple_session"
 mach_watch_cmd="mach_watch"
-extra_commands="status apple_start apple_stop apple_guard apple_restart apple_net apple_user mach_watch"
+extra_commands="status apple_start apple_stop apple_guard apple_restart apple_net apple_user apple_session mach_watch"
 
 load_rc_config $name
 
@@ -142,7 +156,6 @@ load_rc_config $name
 : ${darwin_apple_env:=""}
 : ${darwin_apple_user=$darwin_user}
 : ${darwin_apple_password:="darwin"}
-: ${darwin_apple_app="/Applications/Safari.app"}
 : ${darwin_apple_minimal:="YES"}
 : ${darwin_apple_keep:=""}
 : ${darwin_apple_displays:="6"}
@@ -196,7 +209,7 @@ apple_keep_user="com.apple.cfprefsd.xpc.agent com.apple.distnoted.xpc.agent
     com.apple.backgroundtaskmanagement.agent com.apple.keyboardservicesd
     com.apple.Safari* com.apple.webprivacyd com.apple.webkit.* com.apple.WebKit.*
     com.apple.MenuBarAgent com.apple.SystemUIServer.agent com.apple.WindowManager.agent
-    darwin.app darwin.desktop darwin.displays"
+    darwin.desktop darwin.displays"
 # (loginwindow logs out at once unless 3 of its 6 system applications start:
 # Finder, Dock, WindowManager, Control Center, MenuBarAgent, SystemUIServer;
 # the three kept draw nothing but the menu bar.  Without the Dock, the
@@ -209,6 +222,7 @@ apple_guard_pidfile="/var/run/apple-guard.pid"
 apple_restart_pidfile="/var/run/apple-restart.pid"
 apple_net_pidfile="/var/run/apple-net.pid"
 apple_user_pidfile="/var/run/apple-user.pid"
+apple_session_pidfile="/var/run/apple-session.pid"
 # the changes apple_user restarted the jail for (not twice in a row for
 # the same ones)
 apple_user_restarted="/var/run/apple-user.restarted"
@@ -283,9 +297,26 @@ darwin_start()
 	else
 		darling_start
 	fi
+	# the Apple session starts when the user opens something of it
 	if checkyesno darwin_apple_enable; then
-		apple_start
+		if [ -z "$darwin_apple_user" ]; then
+			warn "darwin_apple_user is not set: no Apple session daemon"
+		elif [ ! -x "$darwin_libexec/apple-open" ]; then
+			warn "no $darwin_libexec/apple-open: no Apple session daemon"
+		elif [ ! -f "$apple_session_pidfile" ] ||
+		    ! pgrep -qF "$apple_session_pidfile" 2> /dev/null; then
+			darwin_helper "$apple_session_pidfile" oneapple_session
+		fi
 	fi
+}
+
+# The Apple session's daemon (daemon(8) runs it; see the top): apple-open
+# -d, serving darwin_apple_user.
+apple_session()
+{
+
+	exec "$darwin_libexec/apple-open" -d -u "$darwin_apple_user" \
+	    -s "$darwin_script" -r "$darwin_apple_root" -l "$darwin_libexec"
 }
 
 darling_start()
@@ -324,6 +355,13 @@ darwin_stop()
 {
 	local pid kids
 
+	# the session's daemon first: it stops the session it started
+	if [ -f "$apple_session_pidfile" ]; then
+		pid=$(cat "$apple_session_pidfile")
+		pkill -F "$apple_session_pidfile" 2> /dev/null &&
+		    pwait -t 60 "$pid" 2> /dev/null
+		rm -f "$apple_session_pidfile"
+	fi
 	if jls -j apple > /dev/null 2>&1; then
 		apple_stop
 	fi
@@ -792,58 +830,20 @@ apple_kcpassword()
 	    }
 }
 
-# apple_app_agent APP: darwin.app's launchd agent on stdout, which opens
-# APP (LaunchServices' open(1)) when a user logs in.  APP opens a new
-# window rather than restoring the last session's (-ApplePersistenceIgnoreState):
-# the jail stops with APP open, and Safari restoring that state came up
-# with no window on the screen (no Dock, so no spaces to restore onto).
-apple_app_agent()
-{
-
-	cat <<-EOF
-	<?xml version="1.0" encoding="UTF-8"?>
-	<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-	<plist version="1.0">
-	<dict>
-		<key>Label</key>
-		<string>darwin.app</string>
-		<key>ProgramArguments</key>
-		<array>
-			<string>/usr/bin/open</string>
-			<string>-a</string>
-			<string>$1</string>
-			<string>--args</string>
-			<string>-ApplePersistenceIgnoreState</string>
-			<string>YES</string>
-		</array>
-		<key>LimitLoadToSessionType</key>
-		<string>Aqua</string>
-		<key>RunAtLoad</key>
-		<true/>
-	</dict>
-	</plist>
-	EOF
-}
-
-# apple_agents: darwin.app (opens darwin_apple_app at login) and
-# darwin.desktop (apple_desktop_agent, in the minimal session) written into
-# the Apple root as the settings say, or removed; prints " app" and
-# " desktop" for those it changed.  Plain files, so apple_start writes them
+# apple_agents: darwin.desktop (apple_desktop_agent, in the minimal
+# session) and darwin.displays (apple_displays_agent) written into the
+# Apple root as the settings say, or removed; prints " desktop" and
+# " displays" for those it changed.  Plain files, so apple_start writes them
 # before launchd starts and launchd loads them as they are; apple_user,
 # which restarts the jail for what it changes, then finds them done.
 apple_agents()
 {
 	local d=$darwin_apple_root/System/Volumes/Data/Library/LaunchAgents f p
 
+	# (darwin.app opened an application at every login, before
+	# apple-open: an Apple root from then still has it)
 	f=$d/darwin.app.plist
-	if [ -z "$darwin_apple_app" ]; then
-		[ ! -e "$f" ] || { rm -f "$f"; echo -n " app"; }
-	elif ! apple_app_agent "$darwin_apple_app" | cmp -s - "$f"; then
-		mkdir -p "$d"
-		apple_app_agent "$darwin_apple_app" > "$f" &&
-		    chown root:wheel "$f" && chmod 644 "$f"
-		echo -n " app"
-	fi
+	[ ! -e "$f" ] || { rm -f "$f"; echo -n " app"; }
 	f=$d/darwin.desktop.plist
 	if ! checkyesno darwin_apple_minimal; then
 		[ ! -e "$f" ] || { rm -f "$f"; echo -n " desktop"; }
@@ -1180,12 +1180,11 @@ apple_user()
 			sleep 2; t=$((t + 2))
 		done
 	fi
-	# launchd loads darwin.desktop and darwin.app there with RunAtLoad but
-	# doesn't start them (runs stays 0), so each is started once it is
-	# loaded, if it hasn't run; darwin.desktop first, as the Dock starts
-	# before the app, and darwin.displays before the app has a window.
-	for f in ${darwin_apple_minimal:+desktop} displays \
-	    ${darwin_apple_app:+app}; do
+	# launchd loads darwin.desktop and darwin.displays there with
+	# RunAtLoad but doesn't start them (runs stays 0), so each is started
+	# once it is loaded, if it hasn't run; darwin.desktop first, as the
+	# Dock starts before anything else.
+	for f in ${darwin_apple_minimal:+desktop} displays; do
 		[ -n "$id" ] || break
 		[ $f != desktop ] || checkyesno darwin_apple_minimal || continue
 		[ $f != displays ] || [ -e "$darwin_apple_root/System/Volumes/Data/Library/LaunchAgents/darwin.displays.plist" ] || continue

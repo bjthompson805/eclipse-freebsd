@@ -1,0 +1,548 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * apple-open: open an application of the Apple root on this desktop.
+ *
+ *	apple-open APP			(Safari, /Applications/Notes.app, ...)
+ *	apple-open -d -u USER -s SCRIPT -r ROOT -l LIBEXEC	(the daemon)
+ *
+ * The Apple root's session (its jail, rc.d/darwin's apple_start) and its
+ * display (pvgpuhost, the paravirtual GPU's host, whose windows the
+ * session's windows are shown in) run only while something of the session
+ * is open.  Starting them takes root, and the windows are a Wayland
+ * client's, of the desktop of whoever asks.  So there are two halves:
+ *
+ * - The daemon (-d), root's, which the darwin service runs.  It listens on
+ *   SOCKET and serves USER alone (the peer's credentials).  For a request
+ *   it starts pvgpuhost, if it isn't running, on the Wayland connection
+ *   the request brought; then the jail, if it isn't running (SCRIPT
+ *   oneapple_start), and waits for USER's login session in it; then it
+ *   opens APP there (Apple's open -a).  When the session has stayed idle
+ *   (the session's agent, pvgpuagent, says so with a file in ROOT) it
+ *   stops the jail and pvgpuhost.
+ * - The command, anyone's, which connects to the compositor as any Wayland
+ *   client does (WAYLAND_DISPLAY in XDG_RUNTIME_DIR) and hands that
+ *   connection to the daemon with the application's name: no desktop
+ *   environment has a part in it, and root opens nothing of the user's.
+ *
+ * Messages: the command sends "open APP" with the connection's descriptor
+ * (SCM_RIGHTS); the daemon answers with lines of text, the last one "ok"
+ * or "error: ...".
+ */
+
+#include <sys/param.h>
+#include <sys/jail.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+
+#include <err.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <jail.h>
+#include <poll.h>
+#include <pwd.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <syslog.h>
+#include <time.h>
+#include <unistd.h>
+
+#define	SOCKET		"/var/run/apple-open.sock"
+#define	HOST_LOG	"/var/log/pvgpuhost.log"
+#define	IDLE_FILE	"/private/tmp/darwin.displays.idle"
+#define	IDLE_SECS	20	/* idle this long: the session stops */
+#define	OPEN_GRACE	90	/* an open's window may take this long */
+#define	HOST_SECS	20	/* pvgpuhost attaches within this */
+#define	SESSION_SECS	300	/* the login session is up within this */
+
+static const char *user, *script, *root, *libexec;
+static pid_t host = -1;
+static time_t opened;
+static volatile sig_atomic_t stop;
+
+static void
+on_signal(int sig __unused)
+{
+
+	stop = 1;
+}
+
+/* A line to the client (and none if it has gone). */
+static void
+say(int c, const char *fmt, ...)
+{
+	char line[512];
+	va_list ap;
+	int n;
+
+	va_start(ap, fmt);
+	n = vsnprintf(line, sizeof(line) - 1, fmt, ap);
+	va_end(ap);
+	if (n < 0)
+		return;
+	if (n > (int)sizeof(line) - 2)
+		n = sizeof(line) - 2;
+	line[n++] = '\n';
+	(void)send(c, line, n, MSG_NOSIGNAL);
+}
+
+/* argv run and waited for, its output to /dev/null; its exit status. */
+static int
+run(char *const argv[])
+{
+	pid_t pid;
+	int fd, status;
+
+	if ((pid = fork()) < 0)
+		return (-1);
+	if (pid == 0) {
+		if ((fd = open("/dev/null", O_RDWR)) >= 0) {
+			dup2(fd, 0);
+			dup2(fd, 1);
+			dup2(fd, 2);
+		}
+		closefrom(3);
+		execv(argv[0], argv);
+		_exit(127);
+	}
+	while (waitpid(pid, &status, 0) < 0)
+		if (errno != EINTR)
+			return (-1);
+	return (WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+}
+
+static bool
+jail_up(void)
+{
+
+	return (jail_getid("apple") >= 0);
+}
+
+static bool
+host_up(void)
+{
+	int status;
+
+	if (host > 0 && waitpid(host, &status, WNOHANG) == host)
+		host = -1;
+	return (host > 0);
+}
+
+/* Whether pvgpuhost's log has the line it prints once it is attached. */
+static bool
+host_attached(void)
+{
+	char buf[4096];
+	ssize_t n;
+	int fd;
+
+	if ((fd = open(HOST_LOG, O_RDONLY)) < 0)
+		return (false);
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0)
+		return (false);
+	buf[n] = '\0';
+	return (strstr(buf, "attached") != NULL);
+}
+
+/*
+ * pvgpuhost started on the Wayland connection wl (libwayland's
+ * WAYLAND_SOCKET), if it isn't running; false if it didn't attach.
+ */
+static bool
+host_start(int c, int wl)
+{
+	char path[MAXPATHLEN];
+	int fd, i;
+
+	if (host_up())
+		return (true);
+	if (wl < 0) {
+		say(c, "error: no Wayland connection came with the request");
+		return (false);
+	}
+	say(c, "starting the display");
+	snprintf(path, sizeof(path), "%s/pvgpuhost", libexec);
+	(void)unlink(HOST_LOG);
+	if ((host = fork()) < 0) {
+		say(c, "error: fork: %s", strerror(errno));
+		return (false);
+	}
+	if (host == 0) {
+		if ((fd = open(HOST_LOG, O_WRONLY | O_CREAT | O_TRUNC,
+		    0644)) >= 0) {
+			dup2(fd, 1);
+			dup2(fd, 2);
+		}
+		if ((fd = open("/dev/null", O_RDONLY)) >= 0)
+			dup2(fd, 0);
+		/* (3: the descriptor's flags are cleared by dup2) */
+		dup2(wl, 3);
+		closefrom(4);
+		setenv("WAYLAND_SOCKET", "3", 1);
+		unsetenv("WAYLAND_DISPLAY");
+		(void)chdir("/");
+		execl(path, path, (char *)NULL);
+		fprintf(stderr, "apple-open: %s: %s\n", path, strerror(errno));
+		_exit(127);
+	}
+	for (i = 0; i < HOST_SECS * 5 && !stop; i++) {
+		if (!host_up()) {
+			say(c, "error: pvgpuhost ended (%s)", HOST_LOG);
+			return (false);
+		}
+		if (host_attached())
+			return (true);
+		usleep(200000);
+	}
+	say(c, "error: pvgpuhost didn't attach (%s)", HOST_LOG);
+	return (false);
+}
+
+static void
+host_stop(void)
+{
+	int i;
+
+	if (!host_up())
+		return;
+	kill(host, SIGINT);
+	for (i = 0; i < 50 && host_up(); i++)
+		usleep(200000);
+	if (host_up()) {
+		kill(host, SIGKILL);
+		(void)waitpid(host, NULL, 0);
+		host = -1;
+	}
+}
+
+static void
+session_stop(const char *why)
+{
+	char *const stop_argv[] = { "/bin/sh", __DECONST(char *, script),
+	    "oneapple_stop", NULL };
+	char path[MAXPATHLEN];
+
+	syslog(LOG_NOTICE, "stopping the Apple session: %s", why);
+	if (jail_up())
+		(void)run(stop_argv);
+	host_stop();
+	snprintf(path, sizeof(path), "%s%s", root, IDLE_FILE);
+	(void)unlink(path);
+}
+
+/* USER's uid in the Apple root, as text in uid; false if there is none. */
+static bool
+apple_uid(char *uid, size_t size)
+{
+	char *const argv[] = { "/usr/sbin/jexec", "apple", "/usr/bin/id", "-u",
+	    __DECONST(char *, user), NULL };
+	int p[2], status;
+	pid_t pid;
+	ssize_t n;
+
+	if (pipe(p) != 0 || (pid = fork()) < 0)
+		return (false);
+	if (pid == 0) {
+		dup2(p[1], 1);
+		closefrom(3);
+		execv(argv[0], argv);
+		_exit(127);
+	}
+	close(p[1]);
+	n = read(p[0], uid, size - 1);
+	close(p[0]);
+	(void)waitpid(pid, &status, 0);
+	if (n <= 0)
+		return (false);
+	uid[n] = '\0';
+	uid[strcspn(uid, "\n")] = '\0';
+	return (uid[0] != '\0' && uid[strspn(uid, "0123456789")] == '\0');
+}
+
+/* The request "open APP" with the Wayland connection wl, for client c. */
+static void
+serve_open(int c, const char *app, int wl)
+{
+	char *const start_argv[] = { "/bin/sh", __DECONST(char *, script),
+	    "oneapple_start", NULL };
+	char uid[16], domain[32], path[MAXPATHLEN];
+	time_t until;
+	bool up = false;
+
+	if (app[0] == '\0' || app[0] == '-' || strlen(app) > 200 ||
+	    app[strcspn(app, "\n\r")] != '\0') {
+		say(c, "error: not an application's name");
+		return;
+	}
+	opened = time(NULL);
+	if (!host_start(c, wl))
+		return;
+	if (!jail_up()) {
+		say(c, "starting the Apple session");
+		snprintf(path, sizeof(path), "%s%s", root, IDLE_FILE);
+		(void)unlink(path);
+		if (run(start_argv) != 0 || !jail_up()) {
+			say(c, "error: the Apple jail didn't start (%s "
+			    "oneapple_start)", script);
+			host_stop();
+			return;
+		}
+	}
+	/*
+	 * The user's login session, launchd's gui/UID.  A first start sets
+	 * the user up and restarts the jail once (rc.d/darwin's apple_user):
+	 * the jail is gone for a moment then.
+	 */
+	until = time(NULL) + SESSION_SECS;
+	while (!up && !stop && time(NULL) < until) {
+		opened = time(NULL);
+		if (apple_uid(uid, sizeof(uid))) {
+			char *const argv[] = { "/usr/sbin/jexec", "apple",
+			    "/bin/launchctl", "print", domain, NULL };
+
+			snprintf(domain, sizeof(domain), "gui/%s", uid);
+			up = run(argv) == 0;
+		}
+		if (!up)
+			sleep(2);
+	}
+	if (!up) {
+		say(c, "error: no login session for %s in the Apple jail", user);
+		return;
+	}
+	say(c, "opening %s", app);
+	{
+		/*
+		 * A new window, not the last session's restored
+		 * (-ApplePersistenceIgnoreState): a session can be stopped
+		 * with the application open (the memory guard), and Safari
+		 * restoring that state came up with no window on the screen
+		 * (no Dock, so no spaces to restore onto).
+		 */
+		char *const argv[] = { "/usr/sbin/jexec", "apple",
+		    "/bin/launchctl", "asuser", uid, "/usr/bin/sudo", "-u",
+		    __DECONST(char *, user), "/usr/bin/open", "-a",
+		    __DECONST(char *, app), "--args",
+		    "-ApplePersistenceIgnoreState", "YES", NULL };
+		int status = run(argv);
+
+		opened = time(NULL);
+		if (status != 0)
+			say(c, "error: open -a %s: exit status %d", app, status);
+		else
+			say(c, "ok");
+	}
+}
+
+/* One client: its request read (with a descriptor, if it sent one). */
+static void
+serve(int c)
+{
+	union {
+		struct cmsghdr hdr;
+		char buf[CMSG_SPACE(sizeof(int))];
+	} cm;
+	char buf[512];
+	struct iovec iov = { buf, sizeof(buf) - 1 };
+	struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1,
+	    .msg_control = &cm, .msg_controllen = sizeof(cm) };
+	struct timeval tv = { 5, 0 };
+	struct cmsghdr *h;
+	struct passwd *pw;
+	uid_t uid;
+	gid_t gid;
+	ssize_t n;
+	int wl = -1;
+
+	(void)setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	n = recvmsg(c, &msg, MSG_CMSG_CLOEXEC);
+	for (h = n >= 0 ? CMSG_FIRSTHDR(&msg) : NULL; h != NULL;
+	    h = CMSG_NXTHDR(&msg, h))
+		if (h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_RIGHTS &&
+		    h->cmsg_len == CMSG_LEN(sizeof(int)))
+			memcpy(&wl, CMSG_DATA(h), sizeof(wl));
+	pw = getpwnam(user);
+	if (getpeereid(c, &uid, &gid) != 0 || pw == NULL || uid != pw->pw_uid)
+		say(c, "error: the Apple session is %s's", user);
+	else if (n <= 5 || strncmp(buf, "open ", 5) != 0)
+		say(c, "error: not a request");
+	else {
+		buf[n] = '\0';
+		serve_open(c, buf + 5, wl);
+	}
+	if (wl >= 0)
+		close(wl);
+}
+
+/* The session stopped once it has stayed idle (see the top). */
+static void
+idle_check(void)
+{
+	char path[MAXPATHLEN];
+	struct stat st;
+	time_t now = time(NULL);
+
+	if (!jail_up()) {
+		/* (stopped by someone else, or by its guard) */
+		if (host_up() && now - opened > OPEN_GRACE)
+			session_stop("the Apple jail is gone");
+		return;
+	}
+	if (!host_up() || now - opened <= OPEN_GRACE)
+		return;
+	snprintf(path, sizeof(path), "%s%s", root, IDLE_FILE);
+	if (stat(path, &st) == 0 && now - st.st_mtime >= IDLE_SECS)
+		session_stop("nothing of it is open");
+}
+
+static int
+daemon_main(void)
+{
+	struct sockaddr_un sun = { .sun_family = AF_UNIX };
+	struct sigaction sa = { .sa_handler = on_signal };
+	struct pollfd pfd;
+	int s, c;
+
+	if (user == NULL || script == NULL || root == NULL || libexec == NULL)
+		errx(2, "usage: apple-open -d -u USER -s SCRIPT -r ROOT "
+		    "-l LIBEXEC");
+	if (geteuid() != 0)
+		errx(1, "the daemon is root's");
+	openlog("apple-open", LOG_PID, LOG_DAEMON);
+	sigaction(SIGTERM, &sa, NULL);
+	sigaction(SIGINT, &sa, NULL);
+	signal(SIGPIPE, SIG_IGN);
+	strlcpy(sun.sun_path, SOCKET, sizeof(sun.sun_path));
+	(void)unlink(SOCKET);
+	if ((s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)) < 0 ||
+	    bind(s, (struct sockaddr *)&sun, sizeof(sun)) != 0 ||
+	    chmod(SOCKET, 0666) != 0 || listen(s, 8) != 0)
+		err(1, "%s", SOCKET);
+	pfd.fd = s;
+	pfd.events = POLLIN;
+	while (!stop) {
+		if (poll(&pfd, 1, 5000) > 0 &&
+		    (c = accept4(s, NULL, NULL, SOCK_CLOEXEC)) >= 0) {
+			serve(c);
+			close(c);
+		}
+		idle_check();
+	}
+	/* what this started goes with it */
+	if (host_up())
+		session_stop("the daemon is stopping");
+	(void)unlink(SOCKET);
+	return (0);
+}
+
+/* The compositor's socket, connected as libwayland-client would. */
+static int
+wayland_connect(void)
+{
+	struct sockaddr_un sun = { .sun_family = AF_UNIX };
+	const char *name = getenv("WAYLAND_DISPLAY");
+	const char *dir = getenv("XDG_RUNTIME_DIR");
+	int fd;
+
+	if (name == NULL || name[0] == '\0')
+		name = "wayland-0";
+	if (name[0] == '/')
+		strlcpy(sun.sun_path, name, sizeof(sun.sun_path));
+	else if (dir == NULL || dir[0] != '/')
+		errx(1, "no Wayland session here (XDG_RUNTIME_DIR is not set)");
+	else
+		snprintf(sun.sun_path, sizeof(sun.sun_path), "%s/%s", dir, name);
+	if ((fd = socket(AF_UNIX, SOCK_STREAM, 0)) < 0 ||
+	    connect(fd, (struct sockaddr *)&sun, sizeof(sun)) != 0)
+		err(1, "the Wayland compositor (%s)", sun.sun_path);
+	return (fd);
+}
+
+static int
+client_main(const char *app)
+{
+	union {
+		struct cmsghdr hdr;
+		char buf[CMSG_SPACE(sizeof(int))];
+	} cm;
+	struct sockaddr_un sun = { .sun_family = AF_UNIX };
+	char req[256], line[512];
+	struct iovec iov = { req, 0 };
+	struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1,
+	    .msg_control = &cm, .msg_controllen = sizeof(cm) };
+	FILE *f;
+	int s, wl, rc = 1;
+
+	wl = wayland_connect();
+	strlcpy(sun.sun_path, SOCKET, sizeof(sun.sun_path));
+	if ((s = socket(AF_UNIX, SOCK_STREAM, 0)) < 0 ||
+	    connect(s, (struct sockaddr *)&sun, sizeof(sun)) != 0)
+		err(1, "the darwin service's Apple session daemon (%s; "
+		    "darwin_apple_enable)", SOCKET);
+	iov.iov_len = snprintf(req, sizeof(req), "open %s", app);
+	if (iov.iov_len >= sizeof(req))
+		errx(1, "%s: too long a name", app);
+	memset(&cm, 0, sizeof(cm));
+	cm.hdr.cmsg_level = SOL_SOCKET;
+	cm.hdr.cmsg_type = SCM_RIGHTS;
+	cm.hdr.cmsg_len = CMSG_LEN(sizeof(int));
+	memcpy(CMSG_DATA(&cm.hdr), &wl, sizeof(wl));
+	if (sendmsg(s, &msg, 0) < 0)
+		err(1, "%s", SOCKET);
+	close(wl);
+	if ((f = fdopen(s, "r")) == NULL)
+		err(1, "fdopen");
+	while (fgets(line, sizeof(line), f) != NULL) {
+		line[strcspn(line, "\n")] = '\0';
+		if (strcmp(line, "ok") == 0)
+			rc = 0;
+		else if (strncmp(line, "error: ", 7) == 0)
+			warnx("%s", line + 7);
+		else
+			printf("%s\n", line);
+	}
+	return (rc);
+}
+
+int
+main(int argc, char **argv)
+{
+	bool dflag = false;
+	int ch;
+
+	while ((ch = getopt(argc, argv, "dl:r:s:u:")) != -1)
+		switch (ch) {
+		case 'd':
+			dflag = true;
+			break;
+		case 'l':
+			libexec = optarg;
+			break;
+		case 'r':
+			root = optarg;
+			break;
+		case 's':
+			script = optarg;
+			break;
+		case 'u':
+			user = optarg;
+			break;
+		default:
+			errx(2, "usage: apple-open APP");
+		}
+	argc -= optind;
+	argv += optind;
+	if (dflag)
+		return (daemon_main());
+	if (argc != 1)
+		errx(2, "usage: apple-open APP");
+	return (client_main(argv[0]));
+}

@@ -50,6 +50,13 @@ install_pvgpu() {
 		install -m 555 "$DARWIN_DIR/pvgpu/$p" "$d/$p"
 		echo "== $d/$p"
 	done
+	# apple-open: the service's daemon, and the user's command
+	if [ -x "$DARWIN_DIR/apple/apple-open" ]; then
+		mkdir -p "$d"
+		install -m 555 "$DARWIN_DIR/apple/apple-open" "$d/apple-open"
+		ln -sf "$d/apple-open" /usr/local/bin/apple-open
+		echo "== $d/apple-open (/usr/local/bin/apple-open)"
+	fi
 }
 if [ "${1:-}" = -g ]; then
 	[ "$(id -u)" = 0 ] || { echo "run as root (sudo)" >&2; exit 1; }
