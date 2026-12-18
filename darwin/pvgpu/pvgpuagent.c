@@ -261,6 +261,15 @@ static uint64_t now_ms;
 static pthread_mutex_t wins_lock = PTHREAD_MUTEX_INITIALIZER;
 static int hurry;
 /*
+ * Whether the built-in display's host window is shown (agent_windows);
+ * the first window's display takes it (display_take).
+ */
+static int main_shown = 1;
+/* whether any window has had a display (agent_windows) */
+static int took;
+/* the built-in display's host window's size, pixels (agent_events) */
+static unsigned main_w, main_h;
+/*
  * What the host windows asked (agent_events' lines), queued by the main
  * thread for that one under ev_lock alone: the main thread warps the
  * cursor between displays, which waited for a whole look at the windows
@@ -368,7 +377,13 @@ agent_events(const char *s)
 		if ((mask & (1u << d)) != 0 && wins[d].wid != 0)
 			wins[d].close = any = 1;
 	for (s += n; sscanf(s, " %u:%ux%u%n", &d, &w, &h, &n) == 3; s += n) {
-		if (d == 0 || d >= WINS || wins[d].wid == 0)
+		if (d == 0) {
+			/* (for the display that takes it: display_take) */
+			main_w = w & ~1u;
+			main_h = h & ~1u;
+			continue;
+		}
+		if (d >= WINS || wins[d].wid == 0)
 			continue;
 		/* (whole points) */
 		wins[d].want_w = w & ~1u;
@@ -428,30 +443,35 @@ display_set(unsigned index, unsigned width, unsigned height)
 	    strlen(buf) + 1));
 }
 
-/*
- * Whether the built-in display's host window is shown (agent_windows);
- * the first window's display takes it (display_take).
- */
-static int main_shown = 1;
 
 /*
  * Display index taken for a window: while the built-in display's host
  * window is shown and no window has a display yet (the session starting:
  * that window showed the Apple logo and its progress bar), the display
  * takes that host window instead of opening one, and the built-in display
- * has none; else display_set.
+ * has none; else display_set.  Taking it, the display is made the size of
+ * that host window at once (*wp, *hp), as for a host window's new size:
+ * the host tells that size as soon as it gives the window, and a display
+ * resized right after the window was moved onto it left the window placed
+ * 65 points low and moved again, with old pieces of it drawn over it
+ * (ghost toolbars, flickering).
  */
+static void display_size(unsigned, unsigned, unsigned *, unsigned *);
+
 static int
-display_take(unsigned index, unsigned width, unsigned height)
+display_take(unsigned index, unsigned *wp, unsigned *hp)
 {
 	char buf[48];
 	unsigned d;
 
 	for (d = 1; d < WINS && wins[d].wid == 0; d++)
 		;
+	took = 1;
 	if (!main_shown || d < WINS)
-		return (display_set(index, width, height));
-	snprintf(buf, sizeof(buf), "%u %u %u 0", index, width, height);
+		return (display_set(index, *wp, *hp));
+	if (main_w != 0 && main_h != 0)
+		display_size(main_w, main_h, wp, hp);
+	snprintf(buf, sizeof(buf), "%u %u %u 0", index, *wp, *hp);
 	if (ksysctl("compat.darwin.pvgpu_display", NULL, NULL, buf,
 	    strlen(buf) + 1) != 0)
 		return (-1);
@@ -601,7 +621,7 @@ agent_window(int pid, void *app, void *win)
 			ch = 2 * ((unsigned)size.y + (nomenu ? 0 : MENU_BAR));
 			(void)crop_set(spare, cw, ch, nomenu ? 2 * MENU_BAR : 0);
 		}
-		if (display_take(spare, dw, dh) != 0) {
+		if (display_take(spare, &dw, &dh) != 0) {
 			if (fixed)
 				(void)crop_set(spare, 0, 0, 0);
 			return;
@@ -939,9 +959,12 @@ agent_windows(void)
 	 * The built-in display's host window is there while a window is on
 	 * that display for a second or so (one no display was left for, or
 	 * not a standard one), and not for a new window on its way to its
-	 * own display.
+	 * own display.  Before any window had a display it stays (the
+	 * session starting: the first window's display takes it, see
+	 * display_take; hidden a second after the start, it closed before
+	 * that window came, and that display opened a window of its own).
 	 */
-	if (onmain == main_shown)
+	if (onmain == main_shown || (!onmain && !took))
 		main_count = 0;
 	else if (++main_count >= 3) {
 		main_shown = onmain;

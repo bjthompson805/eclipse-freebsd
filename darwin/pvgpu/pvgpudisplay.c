@@ -94,6 +94,12 @@ struct pvd_window {
 	int32_t		win_w, win_h;	/* the compositor's size; 0: ours */
 	uint32_t	disp_w, disp_h;
 	/*
+	 * Handed to this display (pvd_adopt): its size, taken at its first
+	 * frame; until then the frame of the display it showed is laid out
+	 * at that one's size (the Apple logo was stretched)
+	 */
+	uint32_t	next_w, next_h;
+	/*
 	 * The display's surface: a subsurface over the window's black one,
 	 * or (no subcompositor or viewporter) the window's surface itself,
 	 * stretched
@@ -883,7 +889,11 @@ pvd_open(uint32_t index, uint32_t width, uint32_t height)
 		 * Resized: the guest's surfaces of the old size are no frames
 		 * of this one, so nothing shows until it swaps again.
 		 */
-		if (w->disp_w != width || w->disp_h != height) {
+		if (w->next_w != 0) {
+			/* (handed over, no frame yet: the size it takes then) */
+			w->next_w = width;
+			w->next_h = height;
+		} else if (w->disp_w != width || w->disp_h != height) {
 			w->disp_w = width;
 			w->disp_h = height;
 			if (w->configured)
@@ -970,12 +980,12 @@ pvd_adopt(uint32_t index, uint32_t from, uint32_t width, uint32_t height)
 	}
 	/*
 	 * The window, its title and its size stay; what it shows is the other
-	 * display's from now on.  The frame on it stays until that display
-	 * swaps (laid out at the new size), the pointer goes.
+	 * display's from now on.  The frame on it stays, as it was, until that
+	 * display swaps (next_w), the pointer goes.
 	 */
 	w->disp = index;
-	w->disp_w = width;
-	w->disp_h = height;
+	w->next_w = width;
+	w->next_h = height;
 	snprintf(title, sizeof(title), "Apple display %u", index);
 	xdg_toplevel_set_title(w->toplevel, title);
 	fixed_size(w);
@@ -1227,6 +1237,7 @@ pvd_show(uint32_t index, uint32_t sid)
 {
 	struct pvd_window *w;
 	struct pvd_buffer *b;
+	bool sized = false;
 
 	if (index >= PVD_WINDOWS)
 		return;
@@ -1235,6 +1246,15 @@ pvd_show(uint32_t index, uint32_t sid)
 	    (b = buffer_of(sid)) != NULL) {
 		b->used = ++shows;
 		w->shown = sid;
+		/* the display it was handed to: its size from its first frame */
+		if (w->next_w != 0) {
+			w->disp_w = w->next_w;
+			w->disp_h = w->next_h;
+			w->next_w = w->next_h = 0;
+			if (w->configured)
+				layout(w);
+			sized = true;
+		}
 		/* (before the first configure: it puts the frame on) */
 		if (w->configured) {
 			crop_source(w, b);
@@ -1242,6 +1262,9 @@ pvd_show(uint32_t index, uint32_t sid)
 			wl_surface_damage_buffer(w->screen, 0, 0, INT32_MAX,
 			    INT32_MAX);
 			wl_surface_commit(w->screen);
+			/* (the layout's place and size are the window's state) */
+			if (sized && w->screen != w->surface)
+				wl_surface_commit(w->surface);
 			wl_display_flush(display);
 		}
 	}
