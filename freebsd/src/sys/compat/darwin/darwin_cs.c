@@ -1022,6 +1022,14 @@ darwin_csops_audittoken(struct thread *td, void *argp)
  * nothing enforced.  Call 51 (a query by audit token, secinitd too) stays
  * ENOPOLICY, which secinitd takes.
  *
+ * Call 31 is sandboxd's sandcastle_pattern_set(): the path patterns the
+ * kernel is to guard for TCC (app data protection), set again when TCC's
+ * database changes.  With ENOPOLICY sandboxd tried again at once, for
+ * ever: 100000 "sandcastle_pattern_set(3): [103: Policy not found]" log
+ * lines a second, a core busy, and 22 MB more memory every second (the
+ * memory guard stopped the jail twice, 2026-12-17).  Accepted, nothing
+ * enforced: no sandbox profile is, here.
+ *
  * Quarantine's call 87 is _qtn_proc_apply_to_pid(): arg points at { pid
  * (0: the caller); the qtn_proc; its identifier, metadata, metadata size,
  * path exclusion pattern and flags; tracking data and its size }, read
@@ -1043,7 +1051,8 @@ darwin_csops_audittoken(struct thread *td, void *argp)
  * fork and exec as xnu's.  183 (an audit token's process is responsible
  * for the caller: { pid; pid version }) sets it too; 184, 185 (the
  * caller's caller) and 186, 187 (hosted path, team ID) are accepted with
- * nothing kept.  182 (by audit token, with an identity) stays ENOPOLICY.
+ * nothing kept.  182 (the responsible process's audit token, by audit
+ * token) is darwin_responsibility_token below.
  * The other calls (80-83 files) stay ENOPOLICY, which their callers so
  * far have taken.
  *
@@ -1065,6 +1074,7 @@ darwin_csops_audittoken(struct thread *td, void *argp)
 #define	SANDBOX_PASSTHROUGH_ACCESS	12
 #define	D_O_ACCMODE			0x3	/* Darwin's O_RDONLY/O_WRONLY/O_RDWR */
 #define	SANDBOX_BUILTIN_QUERY		22
+#define	SANDBOX_PATTERN_SET		31
 #define	SANDBOX_ROOTLESS_PROTECT_DIR	261
 #define	SANDBOX_ROOTLESS_CHECK_DIR	264
 #define	SANDBOX_PRIVACY_ENABLE		75
@@ -1077,6 +1087,7 @@ darwin_csops_audittoken(struct thread *td, void *argp)
 #define	QTN_PROC_APPLY			87
 #define	QTN_RESP_GET_PID		180
 #define	QTN_RESP_SET_PID		181
+#define	QTN_RESP_GET_TOKEN		182
 #define	QTN_RESP_SET_TOKEN_SELF		183
 #define	QTN_RESP_SET_TOKEN_CALLER	184
 #define	QTN_RESP_SET_CALLER_SELF	185
@@ -1459,6 +1470,68 @@ darwin_responsibility(struct thread *td, int call, void *uarg)
 	return (0);
 }
 
+/*
+ * __mac_syscall("Quarantine", 182, arg): libquarantine's
+ * responsibility_get_responsible_audit_token_for_audit_token().  arg
+ * points at { pid; pid version (the token's val[5] and val[7]);
+ * audit_token_t *out; u64 *; ... } (read from macOS 27's libquarantine):
+ * the audit token of the process responsible for that one, the process's
+ * own when none was set.  tccd asks for every request ("Failed to create
+ * attribution chain" and the request refused when it fails), so with
+ * ENOPOLICY here nothing TCC guards was ever allowed: Accessibility, Apple
+ * events, posted events.  The token is mach.ko's
+ * (mach_audit_token_from_cred's layout).  The fourth word is left as it
+ * is.
+ */
+static int
+darwin_responsibility_token(struct thread *td, void *uarg)
+{
+	struct proc *p, *rp;
+	struct ucred *cred;
+	uint64_t a[3], uid;
+	uint32_t tok[8];
+	pid_t rpid;
+	int error;
+
+	if ((error = copyin(uarg, a, sizeof(a))) != 0)
+		return (error);
+	if ((p = darwin_resp_proc(td, (pid_t)a[0])) == NULL)
+		return (ESRCH);
+	if ((uint32_t)a[1] != (uint32_t)mach_proc_idversion(p)) {
+		PROC_UNLOCK(p);
+		return (ESRCH);
+	}
+	_PHOLD(p);
+	PROC_UNLOCK(p);
+	darwin_pdata_responsible(p, 0, &rpid, &uid);
+	rp = NULL;
+	if (rpid != 0 && (rp = pfind(rpid)) != NULL &&
+	    mach_proc_uniqueid(rp) != uid) {
+		/* a reused pid */
+		PROC_UNLOCK(rp);
+		rp = NULL;
+	}
+	if (rp == NULL) {
+		rp = p;
+		PROC_LOCK(rp);
+	}
+	cred = crhold(rp->p_ucred);
+	tok[5] = darwin_apple_pid(rp);
+	tok[7] = (uint32_t)mach_proc_idversion(rp);
+	PROC_UNLOCK(rp);
+	PRELE(p);
+	tok[0] = cred->cr_audit.ai_auid;
+	tok[1] = cred->cr_uid;
+	tok[2] = cred->cr_gid;
+	tok[3] = cred->cr_ruid;
+	tok[4] = cred->cr_rgid;
+	tok[6] = cred->cr_audit.ai_asid;
+	crfree(cred);
+	if (a[2] == 0)
+		return (0);
+	return (copyout(tok, (void *)(uintptr_t)a[2], sizeof(tok)));
+}
+
 int
 darwin_mac_syscall(struct thread *td, void *argp)
 {
@@ -1504,7 +1577,8 @@ darwin_mac_syscall(struct thread *td, void *argp)
 		return (darwin_sandbox_ext_issue(td, (void *)a[2]));
 	if (strcmp(policy, "Sandbox") == 0 && call == SANDBOX_EXT_CONSUME)
 		return (darwin_sandbox_ext_consume(td, (void *)a[2]));
-	if (strcmp(policy, "Sandbox") == 0 && call == SANDBOX_EXT_RELEASE)
+	if (strcmp(policy, "Sandbox") == 0 && (call == SANDBOX_EXT_RELEASE ||
+	    call == SANDBOX_PATTERN_SET))
 		return (0);
 	if (strcmp(policy, "Sandbox") == 0 && call == SANDBOX_PASSTHROUGH_ACCESS)
 		return (darwin_sandbox_passthrough(td, (void *)a[2]));
@@ -1520,6 +1594,8 @@ darwin_mac_syscall(struct thread *td, void *argp)
 	if (strcmp(policy, "Quarantine") == 0 && (call == QTN_RESP_GET_PID ||
 	    call == QTN_RESP_SET_PID || call == QTN_RESP_SET_TOKEN_SELF))
 		return (darwin_responsibility(td, call, (void *)a[2]));
+	if (strcmp(policy, "Quarantine") == 0 && call == QTN_RESP_GET_TOKEN)
+		return (darwin_responsibility_token(td, (void *)a[2]));
 	if (strcmp(policy, "Quarantine") == 0 &&
 	    (call == QTN_RESP_SET_TOKEN_CALLER ||
 	    call == QTN_RESP_SET_CALLER_SELF ||
