@@ -93,6 +93,12 @@ struct darwin_pdata {
 	 */
 	pid_t		responsible;
 	uint64_t	responsible_uid;
+	/*
+	 * The app sandbox's container (darwin_cs.c, the Sandbox profile
+	 * applied with one), "" for none; kept across fork and exec, as
+	 * xnu keeps a process's sandbox
+	 */
+	char		container[MAXPATHLEN];
 	/* the unimplemented calls logged for this image (darwin_nosys) */
 	uint64_t	nosys_seen[howmany(DARWIN_SYS_SIZE, 64)];
 	/* threads with any of xnu's uthread flags below set */
@@ -310,6 +316,28 @@ darwin_pdata_responsible(struct proc *p, int set, pid_t *pidp, uint64_t *uidp)
 }
 
 /*
+ * The app sandbox's container (see struct darwin_pdata): set from path,
+ * or get into path (size bytes, "" for none).
+ */
+void
+darwin_pdata_container(struct proc *p, int set, char *path, size_t size)
+{
+	struct darwin_pdata *pd;
+
+	if (!set) {
+		path[0] = '\0';
+		mtx_lock(&darwin_pmtx);
+		if ((pd = darwin_pdata_find(p)) != NULL)
+			strlcpy(path, pd->container, size);
+		mtx_unlock(&darwin_pmtx);
+		return;
+	}
+	pd = darwin_pdata_get(p);
+	strlcpy(pd->container, path, sizeof(pd->container));
+	mtx_unlock(&darwin_pmtx);
+}
+
+/*
  * Code signing state (darwin_cs.c), set by the image activator after
  * sv_onexec_old dropped the old entry; takes the reference on cs. A
  * process with no entry (not a Darwin one) has csflags 0 and no signature.
@@ -392,21 +420,32 @@ darwin_pdata_exec(struct proc *p)
 {
 	struct darwin_pdata *pd;
 	struct darwin_memstat ms;
+	char *container;
 	bool set = false;
 
+	/* (and its sandbox's container, as xnu keeps the sandbox) */
+	container = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
+	container[0] = '\0';
 	mtx_lock(&darwin_pmtx);
-	if ((pd = darwin_pdata_find(p)) != NULL && pd->memstat_set) {
-		ms = pd->memstat;
-		set = true;
+	if ((pd = darwin_pdata_find(p)) != NULL) {
+		if (pd->memstat_set) {
+			ms = pd->memstat;
+			set = true;
+		}
+		strlcpy(container, pd->container, MAXPATHLEN);
 	}
 	mtx_unlock(&darwin_pmtx);
 	darwin_pdata_drop(p);
-	if (set) {
+	if (set || container[0] != '\0') {
 		pd = darwin_pdata_get(p);
-		pd->memstat = ms;
-		pd->memstat_set = true;
+		if (set) {
+			pd->memstat = ms;
+			pd->memstat_set = true;
+		}
+		strlcpy(pd->container, container, sizeof(pd->container));
 		mtx_unlock(&darwin_pmtx);
 	}
+	free(container, M_TEMP);
 }
 
 /*

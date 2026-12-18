@@ -979,7 +979,14 @@ darwin_csops_audittoken(struct thread *td, void *argp)
  * and the daemons that sandbox themselves, notifyd first, exit when it
  * fails: "sandbox initialization failed: Policy not found").  The process
  * stays unsandboxed, and call 2 answers for it as for any other; the jail
- * around the Apple root is what confines it.
+ * around the Apple root is what confines it.  The container is kept,
+ * though (an app sandbox's: Safari's ~/Library/Containers/.../Data), and
+ * call 4 (sandbox_container_path_for_pid and _for_audit_token) gives it
+ * back, ENOPOLICY for a process without one.  libxpc calls a process
+ * app-sandboxed when it has one (_xpc_runtime_is_app_sandboxed), and
+ * HIToolbox sends a sandboxed app's Apple menu events (About This Mac,
+ * aevt/abtm) through HIServices' XPC service: sent by Safari itself,
+ * loginwindow refused them (errAEPrivilegeError, not entitled).
  *
  * Call 1 applies a built-in profile (Sandbox.kext's own, compiled in) by
  * name: arg points at { name; 0; 0 }.  Call 22 is sandbox_builtin_query(
@@ -1001,8 +1008,6 @@ darwin_csops_audittoken(struct thread *td, void *argp)
  * ENOPOLICY no daemon's preferences were ever saved (PowerLog's Mode among
  * them, so PerfPowerServices never ran and every synchronous PowerLog call
  * waited forever).  Answered as call 2: allowed, but writing to a SIP file.
- * Call 4 (sandbox_container_path_for_audit_token) stays ENOPOLICY: no
- * process here has a container.
  *
  * Calls 261 and 264 are rootless_mkdir_nounlink()'s ("rootless_mkdir_
  * protected"): 261 protects a new directory, 264 checks it is protected;
@@ -1068,6 +1073,7 @@ darwin_csops_audittoken(struct thread *td, void *argp)
 #define	SANDBOX_APPLY			0
 #define	SANDBOX_APPLY_BUILTIN		1
 #define	SANDBOX_CHECK			2
+#define	SANDBOX_CONTAINER_PATH		4
 #define	SANDBOX_EXT_ISSUE		5
 #define	SANDBOX_EXT_CONSUME		6
 #define	SANDBOX_EXT_RELEASE		7
@@ -1195,11 +1201,14 @@ darwin_sandbox_passthrough(struct thread *td, void *uarg)
 	return (0);
 }
 
+static struct proc *darwin_resp_proc(struct thread *, pid_t);
+
 /* __mac_syscall("Sandbox", 0, arg): see above. */
 static int
 darwin_sandbox_apply(struct thread *td, void *uarg)
 {
 	uint64_t a[4];
+	char *container;
 	int error;
 
 	if ((error = copyin(uarg, a, sizeof(a))) != 0)
@@ -1208,7 +1217,54 @@ darwin_sandbox_apply(struct thread *td, void *uarg)
 		return (EINVAL);
 	DARWIN_DPRINTF("pid %d: sandbox profile (%ju bytes) not enforced\n",
 	    td->td_proc->p_pid, (uintmax_t)a[1]);
+	/* its container, kept (call 4) */
+	if (a[2] != 0 && a[3] > 1 && a[3] <= MAXPATHLEN) {
+		container = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
+		if (copyinstr((void *)(uintptr_t)a[2], container, MAXPATHLEN,
+		    NULL) == 0 && container[0] == '/')
+			darwin_pdata_container(td->td_proc, 1, container, 0);
+		free(container, M_TEMP);
+	}
 	return (0);
+}
+
+/*
+ * __mac_syscall("Sandbox", 4, arg): sandbox_container_path_for_pid() and
+ * _for_audit_token().  arg points at { pid; pid version (by token); buffer;
+ * its size; 1 by token, else 0 } (macOS 27's libsystem_sandbox): the
+ * container the process's sandbox was applied with (call 0), with its NUL.
+ */
+static int
+darwin_sandbox_container(struct thread *td, void *uarg)
+{
+	struct proc *p;
+	uint64_t a[5];
+	char *path;
+	size_t len;
+	int error;
+
+	if ((error = copyin(uarg, a, sizeof(a))) != 0)
+		return (error);
+	if ((p = darwin_resp_proc(td, (pid_t)a[0])) == NULL)
+		return (ESRCH);
+	if (a[4] != 0 && (uint32_t)a[1] != (uint32_t)mach_proc_idversion(p)) {
+		PROC_UNLOCK(p);
+		return (ESRCH);
+	}
+	_PHOLD(p);
+	PROC_UNLOCK(p);
+	path = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
+	darwin_pdata_container(p, 0, path, MAXPATHLEN);
+	PRELE(p);
+	len = strlen(path) + 1;
+	if (len == 1)
+		error = D_ENOPOLICY;	/* no container: as before it was kept */
+	else if (a[2] == 0 || a[3] < len)
+		error = ERANGE;
+	else
+		error = copyout(path, (void *)(uintptr_t)a[2], len);
+	free(path, M_TEMP);
+	return (error);
 }
 
 /*
@@ -1570,6 +1626,8 @@ darwin_mac_syscall(struct thread *td, void *argp)
 		return (darwin_sandbox_check(td, (void *)a[2]));
 	if (strcmp(policy, "Sandbox") == 0 && call == SANDBOX_APPLY)
 		return (darwin_sandbox_apply(td, (void *)a[2]));
+	if (strcmp(policy, "Sandbox") == 0 && call == SANDBOX_CONTAINER_PATH)
+		return (darwin_sandbox_container(td, (void *)a[2]));
 	if (strcmp(policy, "Sandbox") == 0 && (call == SANDBOX_APPLY_BUILTIN ||
 	    call == SANDBOX_BUILTIN_QUERY))
 		return (darwin_sandbox_builtin(td, call, (void *)a[2]));
