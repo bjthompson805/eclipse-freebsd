@@ -1949,6 +1949,49 @@ darwin_pvgpu_create_resource(struct darwin_pvgpu_accel_conn *ac,
  * closed: the Language Chooser's animation made gigabytes of them in
  * minutes.
  */
+/*
+ * Remove the resource's mapping at [uaddr, uaddr + size) if it is still
+ * all there: one entry of obj from its start.  Once the client has unmapped
+ * the range itself, the range may hold something else, so it must not be
+ * removed by address alone.  WindowServer died of that (2026-12-17): a
+ * resource's old range, by then reused for CoreAnimation's CPU-drawn images
+ * (client ranges), was removed under VideoToolbox while it converted them
+ * for AppKit's window snapshots (About Safari, then Quit).
+ */
+static void
+pvgpu_res_unmap(struct darwin_pvgpu_accel_conn *ac, uint32_t id,
+    vm_offset_t uaddr, vm_size_t size, vm_object_t obj)
+{
+	static struct timeval lastlog;
+	static int curlog;
+	vm_map_t map = &ac->vm->vm_map;
+	vm_map_entry_t entry;
+	vm_offset_t start = 0, end = 0;
+	vm_object_t eobj = NULL;
+	bool ours, found;
+
+	vm_map_lock(map);
+	found = vm_map_lookup_entry(map, uaddr, &entry);
+	if (found) {
+		start = entry->start;
+		end = entry->end;
+		if ((entry->eflags & MAP_ENTRY_IS_SUB_MAP) == 0)
+			eobj = entry->object.vm_object;
+	}
+	ours = found && start == uaddr && end == uaddr + size && eobj == obj &&
+	    entry->offset == 0;
+	if (ours)
+		(void)vm_map_delete(map, uaddr, uaddr + size);
+	vm_map_unlock(map);
+	if (!ours && ppsratecheck(&lastlog, &curlog, 1))
+		darwin_log("darwin: AppleParavirtGPU: pid %d resource %u: its "
+		    "mapping %#lx-%#lx is no longer all there (%s %#lx-%#lx); "
+		    "left alone\n", ac->pid, id, (u_long)uaddr,
+		    (u_long)(uaddr + size), found ? (eobj == obj ?
+		    "partly, now" : "another mapping at") : "nothing at",
+		    (u_long)start, (u_long)end);
+}
+
 static int
 darwin_pvgpu_delete_resource(struct darwin_pvgpu_accel_conn *ac, uint32_t id)
 {
@@ -1956,6 +1999,7 @@ darwin_pvgpu_delete_resource(struct darwin_pvgpu_accel_conn *ac, uint32_t id)
 	struct pvgpu_res *r;
 	vm_offset_t uaddr = 0;
 	vm_size_t size = 0;
+	vm_object_t obj = NULL;
 	uint32_t known;
 	bool queued = false;
 
@@ -1970,13 +2014,19 @@ darwin_pvgpu_delete_resource(struct darwin_pvgpu_accel_conn *ac, uint32_t id)
 		uaddr = r->client ? 0 : r->uaddr;
 		size = r->size;
 		r->uaddr = 0;
+		if (uaddr != 0) {
+			obj = r->obj;
+			vm_object_reference(obj);
+		}
 	}
 	sx_xunlock(&ac->lock);
 	if (id == 0 || id > known)
 		return (0xe00002c2);		/* kIOReturnBadArgument */
 	/* the opener's own mapping (pvgpu_obj_map), if it is the caller */
 	if (uaddr != 0 && curproc->p_vmspace == ac->vm)
-		(void)vm_map_remove(&ac->vm->vm_map, uaddr, uaddr + size);
+		pvgpu_res_unmap(ac, id, uaddr, size, obj);
+	if (obj != NULL)
+		vm_object_deallocate(obj);
 
 	/* a resource without memory has nothing here; the host may */
 	s = malloc(sizeof(*s), M_TEMP, M_WAITOK | M_ZERO);
