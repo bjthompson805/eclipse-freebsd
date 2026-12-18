@@ -63,7 +63,9 @@
 #include <sys/mutex.h>
 #include <sys/proc.h>
 #include <sys/rwlock.h>
+#include <sys/sbuf.h>
 #include <sys/sx.h>
+#include <sys/sysctl.h>
 #include <sys/taskqueue.h>
 
 #include <vm/vm.h>
@@ -174,6 +176,7 @@ static const char *const pvgpu_frame_info_names[] = {
 #define	IOMFB_SWAP_END		0x150
 
 static void pvgpu_host_swap(const uint8_t *rec, uint32_t len);
+static void pvgpu_host_display(u_int index, uint32_t width, uint32_t height);
 
 /*
  * GetBlock's block 0x41 (44 bytes), IOMobileFramebufferGetDigitalOutMode's:
@@ -187,10 +190,55 @@ static void pvgpu_host_swap(const uint8_t *rec, uint32_t len);
 #define	PVGPU_COLOR_ID		1
 #define	PVGPU_RATE		(60 << 16)	/* 16.16, as PreciseSyncRate */
 
-static struct darwin_surface *darwin_pvgpu_surface;
+/*
+ * The displays.  Display 0 is the built-in one ("primary"), always on at
+ * PVGPU_WIDTH x PVGPU_HEIGHT.  The others are external displays, a fixed
+ * number of them (IOMobileFramebuffer counts the framebuffers once, at its
+ * start: DisplayPortCount), all plugged in from the start
+ * (pvgpu_display_set says why) with no host window.  One is taken at a
+ * size, resized or given back by sysctl compat.darwin.pvgpu_display
+ * ("index width height"; width 0 gives it back): its mode list becomes
+ * that size, its clients get the hot-plug notification (type 0: the state
+ * as a u64 in two 32-bit halves, which IOMobileFramebuffer's handler joins
+ * for the client's callback), and the host hears of it (PVGPU_HOST_DISPLAY:
+ * {u32 index, width, height}) to open, resize or close the display's
+ * window.  A display for each Apple window, each in a host window of its
+ * own: the Apple session's agent takes them.
+ *
+ * How many there are is the tunable compat.darwin.pvgpu_displays (kenv,
+ * read when darwin.ko loads): 1, the built-in one alone, until several
+ * are proven.
+ */
+#define	PVGPU_DISPLAYS_MAX	16
+#define	PVGPU_UNPLUGGED_WIDTH	1920	/* a display's size until it is taken */
+#define	PVGPU_UNPLUGGED_HEIGHT	1080
+#define	PVGPU_DISPLAY_MIN	64
+#define	PVGPU_DISPLAY_MAX	8192
+#define	IOMFB_NOTIFY_HOTPLUG	0
+
+struct pvgpu_display {
+	struct iokit_object *fb;
+	struct darwin_surface *surface;	/* the layer's default surface */
+	uint32_t	width, height;	/* the mode */
+	bool		on;		/* plugged in */
+};
+
+static struct pvgpu_display pvgpu_displays[PVGPU_DISPLAYS_MAX];
+static u_int pvgpu_ndisplays = 1;
+
+/*
+ * The cursor (see pvgpu_pointer): the display the host's pointer is in and
+ * the one WindowServer's cursor is on (PVGPU_DISPLAYS_MAX: not known), and
+ * the pointer's last event
+ */
+static struct mtx pvgpu_cursor_mtx;
+static u_int pvgpu_cursor_want, pvgpu_cursor_at;
+static int32_t pvgpu_cursor_x, pvgpu_cursor_y;
+static uint32_t pvgpu_cursor_buttons;
 
 struct darwin_pvgpu_conn {
 	LIST_ENTRY(darwin_pvgpu_conn) link;
+	struct pvgpu_display *disp;
 	uint32_t	type;
 	/* under pvgpu_fb_sx: per notification type, its port and callout */
 	void		*ports[IOMFB_NOTIFY_TYPES];
@@ -292,12 +340,13 @@ pvgpu_vsync(void *arg __unused, int pending __unused)
 }
 
 static int
-darwin_pvgpu_fb_open(void *arg __unused, uint32_t type,
+darwin_pvgpu_fb_open(void *arg, uint32_t type,
     struct proc *p __unused, void **privp)
 {
 	struct darwin_pvgpu_conn *pc;
 
 	pc = malloc(sizeof(*pc), M_TEMP, M_WAITOK | M_ZERO);
+	pc->disp = arg;
 	pc->type = type;
 	sx_xlock(&pvgpu_fb_sx);
 	LIST_INSERT_HEAD(&pvgpu_fbs, pc, link);
@@ -344,26 +393,31 @@ static int
 darwin_pvgpu_fb_method(void *priv, struct iokit_call *c)
 {
 	struct darwin_pvgpu_conn *pc = priv;
+	struct pvgpu_display *d = pc->disp;
+	struct darwin_surface *surface;
+	uint8_t swap[IOMFB_SWAP_END - IOMFB_SWAP_FIRST + 4];
 	uint32_t name;
 
 	switch (c->selector) {
 	case IOMFB_M_DISPLAY_SIZE:
 		if (c->scalar_out_cnt < 2)
 			break;
-		c->scalar_out[0] = PVGPU_WIDTH;
-		c->scalar_out[1] = PVGPU_HEIGHT;
+		sx_slock(&pvgpu_fb_sx);
+		c->scalar_out[0] = d->width;
+		c->scalar_out[1] = d->height;
+		sx_sunlock(&pvgpu_fb_sx);
 		c->scalar_out_cnt = 2;
 		c->struct_out_size = 0;
 		return (0);
 	case IOMFB_M_DIGITAL_OUT_STATE:
 		/*
-		 * On.  QuartzCore polls it every 50 us, up to a second at a
-		 * time, until it isn't 0 (16,000 calls in 25 s with the stub's
-		 * 0).
+		 * On, for a display plugged in.  QuartzCore polls the built-in
+		 * one's every 50 us, up to a second at a time, until it isn't 0
+		 * (16,000 calls in 25 s with the stub's 0).
 		 */
 		if (c->scalar_out_cnt < 1)
 			break;
-		c->scalar_out[0] = 1;
+		c->scalar_out[0] = d->on;
 		c->scalar_out_cnt = 1;
 		c->struct_out_size = 0;
 		return (0);
@@ -417,10 +471,17 @@ darwin_pvgpu_fb_method(void *priv, struct iokit_call *c)
 		c->struct_out_size = 0;
 		return (0);
 	case IOMFB_M_SWAP_END:
-		/* to the host, to show; done on the next vblank (pvgpu_vsync) */
-		if (c->struct_in_size >= IOMFB_SWAP_END)
-			pvgpu_host_swap((const uint8_t *)c->struct_in +
+		/*
+		 * To the host, to show: the record's layers, then the
+		 * display's index (u32).  Done on the next vblank (pvgpu_vsync).
+		 */
+		if (c->struct_in_size >= IOMFB_SWAP_END) {
+			memcpy(swap, (const uint8_t *)c->struct_in +
 			    IOMFB_SWAP_FIRST, IOMFB_SWAP_END - IOMFB_SWAP_FIRST);
+			*(uint32_t *)(swap + IOMFB_SWAP_END - IOMFB_SWAP_FIRST) =
+			    (uint32_t)(d - pvgpu_displays);
+			pvgpu_host_swap(swap, sizeof(swap));
+		}
 		sx_xlock(&pvgpu_fb_sx);
 		if (pc->nswaps < PVGPU_SWAPS_PENDING)
 			pc->swaps[pc->nswaps++] = pc->swap_next;
@@ -430,9 +491,15 @@ darwin_pvgpu_fb_method(void *priv, struct iokit_call *c)
 		c->struct_out_size = 0;
 		return (0);
 	case IOMFB_M_LAYER_SURFACE:
-		if (c->scalar_out_cnt < 1 || darwin_pvgpu_surface == NULL)
+		if (c->scalar_out_cnt < 1)
 			break;
-		name = darwin_iosurface_port(darwin_pvgpu_surface);
+		/* (held over the call: a resize replaces the surface) */
+		sx_slock(&pvgpu_fb_sx);
+		surface = d->surface;
+		name = surface != NULL ? darwin_iosurface_port(surface) : 0;
+		sx_sunlock(&pvgpu_fb_sx);
+		if (surface == NULL)
+			break;
 		if (name == 0)
 			return (0xe00002bd);		/* kIOReturnNoMemory */
 		c->scalar_out[0] = name;
@@ -450,9 +517,18 @@ dict_num(struct iokit_value *d, const char *key, uint64_t v)
 	iokit_value_dict_set(d, key, iokit_value_number(v, 32));
 }
 
-/* {Active, Total, FrontPorch, SyncWidth, BackPorch} of one direction */
+/*
+ * {Active, Total, FrontPorch, SyncWidth, BackPorch} of one direction, and
+ * its rate (16.16 Hz; 0: none said).  The vertical one's is the mode's
+ * refresh rate as QuartzCore reads it (as Asahi's DCP driver parses a
+ * timing element): without it a mode is "0hz", which is nothing to the
+ * built-in display but on an external one left WindowServer's update timer
+ * with no period: it spun ("Timer delayed by ...", 180% CPU, a million log
+ * lines a minute) and the display got three frames.
+ */
 static struct iokit_value *
-mode_attrs(uint32_t active, uint32_t front, uint32_t sync, uint32_t back)
+mode_attrs(uint32_t active, uint32_t front, uint32_t sync, uint32_t back,
+    uint64_t rate)
 {
 	struct iokit_value *d = iokit_value_dict();
 
@@ -461,6 +537,12 @@ mode_attrs(uint32_t active, uint32_t front, uint32_t sync, uint32_t back)
 	dict_num(d, "SyncWidth", sync);
 	dict_num(d, "BackPorch", back);
 	dict_num(d, "Total", active + front + sync + back);
+	if (rate != 0) {
+		iokit_value_dict_set(d, "SyncRate",
+		    iokit_value_number(rate, 64));
+		iokit_value_dict_set(d, "PreciseSyncRate",
+		    iokit_value_number(rate, 64));
+	}
 	return (d);
 }
 
@@ -475,7 +557,7 @@ mode_attrs(uint32_t active, uint32_t front, uint32_t sync, uint32_t back)
 static struct iokit_value *
 mode_timing(uint32_t id, uint32_t w, uint32_t hfp, uint32_t hsync,
     uint32_t hbp, uint32_t h, uint32_t vfp, uint32_t vsync, uint32_t vbp,
-    uint32_t pclk, bool preferred, uint32_t score)
+    uint32_t pclk, bool preferred, uint32_t score, bool rated)
 {
 	struct iokit_value *t, *cmodes, *cm;
 
@@ -488,9 +570,9 @@ mode_timing(uint32_t id, uint32_t w, uint32_t hfp, uint32_t hsync,
 	t = iokit_value_dict();
 	dict_num(t, "ID", id);
 	iokit_value_dict_set(t, "HorizontalAttributes",
-	    mode_attrs(w, hfp, hsync, hbp));
+	    mode_attrs(w, hfp, hsync, hbp, 0));
 	iokit_value_dict_set(t, "VerticalAttributes",
-	    mode_attrs(h, vfp, vsync, vbp));
+	    mode_attrs(h, vfp, vsync, vbp, rated ? PVGPU_RATE : 0));
 	dict_num(t, "PreciseSyncRate", PVGPU_RATE);
 	dict_num(t, "SyncRate", PVGPU_RATE);
 	dict_num(t, "PixelClock", pclk);
@@ -506,19 +588,28 @@ mode_timing(uint32_t id, uint32_t w, uint32_t hfp, uint32_t hsync,
  * Two timings: QuartzCore parses a display's modes only if it has more
  * than one color element or at least two timings (its mode builder skips
  * the parse otherwise, and the display keeps no mode at all).
+ *
+ * rated: the modes say their refresh rate where QuartzCore reads it
+ * (mode_attrs), which an external display's have to.  The built-in
+ * display's don't: with a rate WindowServer takes its modes as real ones
+ * and makes one pixel a point (2880x1800 points) its default, since the
+ * panel has no size on glass that it knows (its "physical size" stayed 0
+ * with DisplayAttributes too); without, it starts at two pixels a point
+ * and stays there.
  */
 static void
-darwin_pvgpu_modes(struct iokit_object *fb)
+darwin_pvgpu_modes(struct iokit_object *fb, uint32_t width, uint32_t height,
+    bool rated)
 {
 	struct iokit_value *timings, *colors, *col;
 
 	timings = iokit_value_array();
 	iokit_value_array_add(timings, mode_timing(PVGPU_TIMING_ID,
-	    PVGPU_WIDTH, 48, 32, 80, PVGPU_HEIGHT, 3, 6, 43,
-	    (PVGPU_WIDTH + 48 + 32 + 80) * (PVGPU_HEIGHT + 3 + 6 + 43) * 60,
-	    true, 100));
+	    width, 48, 32, 80, height, 3, 6, 43,
+	    (width + 48 + 32 + 80) * (height + 3 + 6 + 43) * 60,
+	    true, 100, rated));
 	iokit_value_array_add(timings, mode_timing(PVGPU_TIMING_ID + 1,
-	    1280, 110, 40, 220, 720, 5, 5, 20, 74250000, false, 50));
+	    1280, 110, 40, 220, 720, 5, 5, 20, 74250000, false, 50, rated));
 	iokit_entry_set_property(fb, "TimingElements", timings);
 
 	col = iokit_value_dict();
@@ -533,6 +624,62 @@ darwin_pvgpu_modes(struct iokit_object *fb)
 	colors = iokit_value_array();
 	iokit_value_array_add(colors, col);
 	iokit_entry_set_property(fb, "ColorElements", colors);
+}
+
+/*
+ * What an external display says of itself (a Mac's framebuffer has it from
+ * the display's EDID): DisplayAttributes, with the product (each display
+ * its own serial number, so each has its own UUID in WindowServer's
+ * books), the native size in pixels and the glass's in centimetres (220
+ * pixels an inch: a display to draw on at two pixels a point); Transport;
+ * IOMFBUUID.
+ */
+static void
+darwin_pvgpu_attrs(struct iokit_object *fb, u_int index, uint32_t width,
+    uint32_t height)
+{
+	struct iokit_value *attrs, *product, *transport;
+	char buf[40];
+
+	product = iokit_value_dict();
+	iokit_value_dict_set(product, "ManufacturerID",
+	    iokit_value_string("ECL"));
+	dict_num(product, "LegacyManufacturerID", 0x146c);	/* "ECL" */
+	dict_num(product, "ProductID", 0x5647);
+	dict_num(product, "SerialNumber", index);
+	snprintf(buf, sizeof(buf), "ECLIPSE%04u", index);
+	iokit_value_dict_set(product, "AlphanumericSerialNumber",
+	    iokit_value_string(buf));
+	iokit_value_dict_set(product, "ProductName",
+	    iokit_value_string("Eclipse Display"));
+	dict_num(product, "YearOfManufacture", 2026);
+	dict_num(product, "WeekOfManufacture", 1);
+
+	attrs = iokit_value_dict();
+	iokit_value_dict_set(attrs, "ProductAttributes", product);
+	dict_num(attrs, "NativeFormatHorizontalPixels", width);
+	dict_num(attrs, "NativeFormatVerticalPixels", height);
+	dict_num(attrs, "MaxHorizontalImageSize", howmany(width * 254, 22000));
+	dict_num(attrs, "MaxVerticalImageSize", howmany(height * 254, 22000));
+	dict_num(attrs, "MaximumRefreshRate", PVGPU_VSYNC_HZ);
+	dict_num(attrs, "MinimumRefreshRate", PVGPU_VSYNC_HZ);
+	iokit_value_dict_set(attrs, "HasHDMILegacyEDID",
+	    iokit_value_bool(false));
+	iokit_value_dict_set(attrs, "SupportsSuspend", iokit_value_bool(false));
+	iokit_value_dict_set(attrs, "SupportsActiveOff",
+	    iokit_value_bool(false));
+	iokit_value_dict_set(attrs, "SupportsStandby", iokit_value_bool(false));
+	dict_num(attrs, "PortID", index);
+	iokit_entry_set_property(fb, "DisplayAttributes", attrs);
+
+	transport = iokit_value_dict();
+	iokit_value_dict_set(transport, "Upstream", iokit_value_string("DP"));
+	iokit_value_dict_set(transport, "Downstream", iokit_value_string("DP"));
+	iokit_entry_set_property(fb, "Transport", transport);
+
+	snprintf(buf, sizeof(buf), "45434C50-5356-4750-5544-0000000000%02X",
+	    index);
+	iokit_entry_set_property(fb, "IOMFBUUID", iokit_value_string(buf));
 }
 
 /*
@@ -867,6 +1014,8 @@ struct pvgpu_submission {
  * IOMFB_SWAP_FIRST; guest 0, no answer), after the submissions before it
  */
 #define	PVGPU_HOST_SWAP		0x1003
+/* a pseudo-selector: a display's state, {u32 index, width, height} */
+#define	PVGPU_HOST_DISPLAY	0x1004
 #define	PVGPU_HOST_HEADER	32
 #define	PVGPU_HOST_PAYLOAD_MAX	(4096 - PVGPU_HOST_HEADER)
 TAILQ_HEAD(pvgpu_submissions, pvgpu_submission);
@@ -891,6 +1040,10 @@ pvgpu_msg_free(struct pvgpu_submission *s)
 #define	PVGPU_INPUT_POINTER	1	/* x, y (IOFixed, 0..1), buttons */
 #define	PVGPU_INPUT_SCROLL	2	/* dx, dy (IOFixed; y up) */
 #define	PVGPU_INPUT_KEY		3	/* usage page, usage, down */
+/* the display's host window (pvgpu_window_event): */
+#define	PVGPU_INPUT_FOCUS	4	/* has the keyboard */
+#define	PVGPU_INPUT_CLOSE	5	/* was asked to close */
+#define	PVGPU_INPUT_SIZE	6	/* was given a size: width, height */
 
 static struct sx pvgpu_sx;		/* the guest list; before ac->lock */
 static LIST_HEAD(, darwin_pvgpu_accel_conn) pvgpu_guests =
@@ -1846,12 +1999,11 @@ darwin_pvgpu_delete_resource(struct darwin_pvgpu_accel_conn *ac, uint32_t id)
 }
 
 /*
- * A display swap, to the host (PVGPU_HOST_SWAP): it shows the layers'
- * surfaces once the GPU work submitted before is done.  Nothing without a
- * host; the swap completes on the vblank either way.
+ * One of darwin.ko's own messages to the host (a pseudo-selector and its
+ * payload), in its place among the guests' work; nothing without a host.
  */
 static void
-pvgpu_host_swap(const uint8_t *rec, uint32_t len)
+pvgpu_host_msg(uint32_t what, const void *data, uint32_t len)
 {
 	struct pvgpu_submission *s;
 
@@ -1859,10 +2011,10 @@ pvgpu_host_swap(const uint8_t *rec, uint32_t len)
 		return;
 	s = malloc(sizeof(*s), M_TEMP, M_WAITOK | M_ZERO);
 	s->args = malloc(len, M_TEMP, M_WAITOK);
-	memcpy(s->args, rec, len);
+	memcpy(s->args, data, len);
 	s->argsize = len;
 	s->kind = PVGPU_MSG_METHOD;
-	s->queue = PVGPU_HOST_SWAP;
+	s->queue = what;
 	s->pid = curproc->p_pid;
 	mtx_lock(&pvgpu_host_mtx);
 	if (pvgpu_host_attached) {
@@ -1875,6 +2027,338 @@ pvgpu_host_swap(const uint8_t *rec, uint32_t len)
 	if (s != NULL)
 		pvgpu_msg_free(s);
 }
+
+/*
+ * A display swap, to the host (PVGPU_HOST_SWAP): it shows the layers'
+ * surfaces once the GPU work submitted before is done.  The swap completes
+ * on the vblank, host or no host.
+ */
+static void
+pvgpu_host_swap(const uint8_t *rec, uint32_t len)
+{
+
+	pvgpu_host_msg(PVGPU_HOST_SWAP, rec, len);
+}
+
+/* A display plugged in or resized (its size), or unplugged (0 x 0). */
+static void
+pvgpu_host_display(u_int index, uint32_t width, uint32_t height)
+{
+	uint32_t msg[3] = { index, width, height };
+
+	pvgpu_host_msg(PVGPU_HOST_DISPLAY, msg, sizeof(msg));
+}
+
+/*
+ * Display index taken at width x height, for a window of the Apple
+ * session's: the display at that size and a host window for it; or (width
+ * 0) given back: its host window closed.  The built-in display's host
+ * window is only opened and closed.  A new size takes a new default
+ * surface and is told as a hot plug of the display there already; its
+ * clients then read its state (25) and its modes again.
+ *
+ * The other displays stay plugged in from the start, taken or not.  One
+ * plugged in after WindowServer started came into the desktop but never
+ * had a menu bar (WindowServer's own "Menubar" window, one a display: only
+ * the displays it started with had it, a new size kept it, and unplugging
+ * and plugging one in lost it).
+ *
+ * The mode WindowServer then puts the display in is its own choice, and
+ * often not the one of two pixels a point at the new size (checked with
+ * dispprobe's "modes"): the session's agent sets that one
+ * (CGDisplaySetDisplayMode).  WindowServer has it only for a display of
+ * some size: 1600x1200 and 1920x1080 pixels had it, 1742x1016 and
+ * 1600x1000 didn't (a blurred mode of half the pixels instead), and
+ * displays of 1280x800 and smaller never came into the desktop at all.
+ * The agent asks for no display that small.
+ */
+static int
+pvgpu_display_set(u_int index, uint32_t width, uint32_t height)
+{
+	struct pvgpu_display *d;
+	struct darwin_pvgpu_conn *pc;
+	struct darwin_surface *surface = NULL, *old = NULL;
+	uint64_t args[2];
+
+	if (index >= pvgpu_ndisplays)
+		return (ENXIO);
+	d = &pvgpu_displays[index];
+	if (index == 0 || width == 0) {
+		pvgpu_host_display(index, width != 0 ? d->width : 0,
+		    width != 0 ? d->height : 0);
+		return (0);
+	}
+	if (width < PVGPU_DISPLAY_MIN || width > PVGPU_DISPLAY_MAX ||
+	    height < PVGPU_DISPLAY_MIN || height > PVGPU_DISPLAY_MAX)
+		return (EINVAL);
+	if (d->width == width && d->height == height) {
+		pvgpu_host_display(index, width, height);
+		return (0);
+	}
+	surface = darwin_iosurface_create_kernel(width, height, 4,
+	    PVGPU_FORMAT);
+	if (surface == NULL)
+		return (ENOMEM);
+	/* (the registry's lock isn't taken under pvgpu_fb_sx) */
+	darwin_pvgpu_modes(d->fb, width, height, true);
+	darwin_pvgpu_attrs(d->fb, index, width, height);
+	sx_xlock(&pvgpu_fb_sx);
+	old = d->surface;
+	d->surface = surface;
+	d->width = width;
+	d->height = height;
+	args[0] = 1;
+	args[1] = 0;
+	LIST_FOREACH(pc, &pvgpu_fbs, link)
+		if (pc->disp == d)
+			pvgpu_fb_notify(pc, IOMFB_NOTIFY_HOTPLUG, args, 2);
+	sx_xunlock(&pvgpu_fb_sx);
+	if (old != NULL)
+		darwin_iosurface_release(old);
+	darwin_log("darwin: pvgpu: display %u is %ux%u\n", index, width,
+	    height);
+	pvgpu_host_display(index, width, height);
+	return (0);
+}
+
+/*
+ * compat.darwin.pvgpu_display: "index width height", see
+ * pvgpu_display_set.  For the Apple jail too: the session's agent takes a
+ * display for each window there and gives it back when the window closes.
+ */
+static int
+pvgpu_display_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	char buf[64];
+	u_int index, width, height;
+	int error;
+
+	buf[0] = '\0';
+	error = sysctl_handle_string(oidp, buf, sizeof(buf), req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	height = 0;
+	if (sscanf(buf, "%u %u %u", &index, &width, &height) < 2)
+		return (EINVAL);
+	return (pvgpu_display_set(index, width, height));
+}
+
+SYSCTL_DECL(_compat_darwin);
+SYSCTL_PROC(_compat_darwin, OID_AUTO, pvgpu_display,
+    CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_ANYBODY | CTLFLAG_PRISON |
+    CTLFLAG_MPSAFE, NULL, 0, pvgpu_display_sysctl, "A",
+    "Plug in, resize or unplug an Apple display: \"index width height\"");
+
+/*
+ * The pointer in a display's window, at x, y (IOFixed, 0..1 across that
+ * display).  WindowServer takes the pointer device's 0..1 as across the
+ * display its cursor is on (checked with compat.darwin.pvgpu_pointer and a
+ * probe reading the cursor's place: on the built-in display 0.5, 0.5 is
+ * its middle, values outside 0..1 stop at its edges, and after the cursor
+ * is warped to another display the same 0.5, 0.5 is that one's middle).
+ * A mouse's relative moves could cross to another display, but they are
+ * accelerated, not a place.  So the cursor has to be taken to the display
+ * whose window the host's pointer came into, and that is the Apple
+ * session's agent's work (CGWarpMouseCursorPosition, which anyone in the
+ * session may call):
+ *
+ * sysctl compat.darwin.pvgpu_cursor, for a process in the jail too.
+ * Read: "want at x y": the display the host's pointer is in, the display
+ * the cursor is on as far as darwin.ko knows, and the place wanted on the
+ * first (thousandths of it); the read waits up to a second for the two to
+ * differ.  Write "N": the cursor is on display N now.
+ *
+ * While the two differ the pointer's events are kept back (the last one
+ * is sent when the cursor arrives): they would move the cursor on the
+ * wrong display.  With one display, or the pointer staying in one window,
+ * nothing is kept back and no agent is needed.
+ */
+static void
+pvgpu_pointer(u_int index, int32_t x, int32_t y, uint32_t buttons)
+{
+	bool there;
+
+	if (index >= pvgpu_ndisplays)
+		index = 0;
+	mtx_lock(&pvgpu_cursor_mtx);
+	pvgpu_cursor_x = x;
+	pvgpu_cursor_y = y;
+	pvgpu_cursor_buttons = buttons;
+	if (pvgpu_cursor_want != index) {
+		pvgpu_cursor_want = index;
+		wakeup(&pvgpu_cursor_want);
+	}
+	there = pvgpu_cursor_at == index;
+	mtx_unlock(&pvgpu_cursor_mtx);
+	if (there)
+		darwin_hidevent_pointer(x, y, buttons);
+}
+
+/*
+ * What the host's windows ask of the displays' windows, for the agent too
+ * (the same read; under pvgpu_cursor_mtx): the display whose host window
+ * has the keyboard, those whose host window was asked to close, and the
+ * sizes host windows were given (pixels).  The read's line goes on
+ * " focus closemask" and an " index:WIDTHxHEIGHT" for each new size; a
+ * close and a size are told once.
+ */
+static u_int pvgpu_win_focus, pvgpu_win_focus_told;
+static uint32_t pvgpu_win_close, pvgpu_win_sized;
+static uint32_t pvgpu_win_w[PVGPU_DISPLAYS_MAX], pvgpu_win_h[PVGPU_DISPLAYS_MAX];
+
+static void
+pvgpu_window_event(u_int index, uint64_t kind, uint32_t w, uint32_t h)
+{
+
+	if (index >= pvgpu_ndisplays)
+		return;
+	mtx_lock(&pvgpu_cursor_mtx);
+	switch (kind) {
+	case PVGPU_INPUT_FOCUS:
+		pvgpu_win_focus = index;
+		break;
+	case PVGPU_INPUT_CLOSE:
+		pvgpu_win_close |= 1u << index;
+		break;
+	case PVGPU_INPUT_SIZE:
+		pvgpu_win_w[index] = w;
+		pvgpu_win_h[index] = h;
+		pvgpu_win_sized |= 1u << index;
+		break;
+	}
+	wakeup(&pvgpu_cursor_want);
+	mtx_unlock(&pvgpu_cursor_mtx);
+}
+
+static int
+pvgpu_cursor_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	char buf[512];
+	u_int at, buttons = 0, i;
+	int error, x = 0, y = 0;
+	size_t n;
+	bool send = false;
+
+	mtx_lock(&pvgpu_cursor_mtx);
+	if (req->oldptr != NULL && req->newptr == NULL &&
+	    pvgpu_cursor_want == pvgpu_cursor_at && pvgpu_win_close == 0 &&
+	    pvgpu_win_sized == 0 && pvgpu_win_focus == pvgpu_win_focus_told)
+		(void)msleep(&pvgpu_cursor_want, &pvgpu_cursor_mtx, PCATCH,
+		    "pvcurs", hz);
+	n = snprintf(buf, sizeof(buf), "%u %u %d %d %u %#x", pvgpu_cursor_want,
+	    pvgpu_cursor_at, (int)((int64_t)pvgpu_cursor_x * 1000 / 65536),
+	    (int)((int64_t)pvgpu_cursor_y * 1000 / 65536), pvgpu_win_focus,
+	    pvgpu_win_close);
+	for (i = 0; i < PVGPU_DISPLAYS_MAX; i++)
+		if ((pvgpu_win_sized & (1u << i)) != 0 && n < sizeof(buf))
+			n += snprintf(buf + n, sizeof(buf) - n, " %u:%ux%u", i,
+			    pvgpu_win_w[i], pvgpu_win_h[i]);
+	if (req->oldptr != NULL && req->newptr == NULL) {
+		pvgpu_win_close = pvgpu_win_sized = 0;
+		pvgpu_win_focus_told = pvgpu_win_focus;
+	}
+	mtx_unlock(&pvgpu_cursor_mtx);
+	error = sysctl_handle_string(oidp, buf, sizeof(buf), req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if (sscanf(buf, "%u", &at) != 1 || at >= pvgpu_ndisplays)
+		return (EINVAL);
+	mtx_lock(&pvgpu_cursor_mtx);
+	pvgpu_cursor_at = at;
+	if (pvgpu_cursor_want == at) {
+		/* the place the host's pointer has got to meanwhile */
+		send = true;
+		x = pvgpu_cursor_x;
+		y = pvgpu_cursor_y;
+		buttons = pvgpu_cursor_buttons;
+	}
+	mtx_unlock(&pvgpu_cursor_mtx);
+	if (send)
+		darwin_hidevent_pointer(x, y, buttons);
+	return (0);
+}
+
+SYSCTL_PROC(_compat_darwin, OID_AUTO, pvgpu_cursor,
+    CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_PRISON |
+    CTLFLAG_MPSAFE, NULL, 0, pvgpu_cursor_sysctl, "A",
+    "The Apple display the pointer is wanted on and the one it is on");
+
+/*
+ * compat.darwin.pvgpu_status: each display's state and mode, and each of
+ * its clients' swaps and vblanks so far and which notification types it
+ * enabled and gave a port for (bit per type).
+ */
+static int
+pvgpu_status_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct sbuf sb;
+	struct pvgpu_display *d;
+	struct darwin_pvgpu_conn *pc;
+	u_int enabled, i, ports, t;
+	int error;
+
+	sbuf_new_for_sysctl(&sb, NULL, 1024, req);
+	sx_slock(&pvgpu_fb_sx);
+	for (i = 0; i < pvgpu_ndisplays; i++) {
+		d = &pvgpu_displays[i];
+		sbuf_printf(&sb, "\n%u: %s %ux%u", i, d->on ? "on" : "off",
+		    d->width, d->height);
+		LIST_FOREACH(pc, &pvgpu_fbs, link) {
+			if (pc->disp != d)
+				continue;
+			enabled = ports = 0;
+			for (t = 0; t < IOMFB_NOTIFY_TYPES; t++) {
+				if (pc->callout[t] != 0)
+					enabled |= 1u << t;
+				if (pc->ports[t] != NULL)
+					ports |= 1u << t;
+			}
+			sbuf_printf(&sb, "\n   client: %u swaps (%u pending), "
+			    "%ju vblanks, enabled %#x, ports %#x",
+			    pc->swap_next, pc->nswaps,
+			    (uintmax_t)pc->vsync_count, enabled, ports);
+		}
+	}
+	sx_sunlock(&pvgpu_fb_sx);
+	error = sbuf_finish(&sb);
+	sbuf_delete(&sb);
+	return (error);
+}
+
+SYSCTL_PROC(_compat_darwin, OID_AUTO, pvgpu_status,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0,
+    pvgpu_status_sysctl, "A", "The Apple displays and their clients");
+
+/*
+ * compat.darwin.pvgpu_pointer: "index x y buttons" with x, y in
+ * thousandths of the display: the pointer put there, as the host's window
+ * would (a test without a hand on the mouse).
+ */
+static int
+pvgpu_pointer_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	char buf[64];
+	u_int index, buttons;
+	int error, x, y;
+
+	if (jailed(req->td->td_ucred))
+		return (EPERM);
+	buf[0] = '\0';
+	error = sysctl_handle_string(oidp, buf, sizeof(buf), req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	buttons = 0;
+	if (sscanf(buf, "%u %d %d %u", &index, &x, &y, &buttons) < 3 ||
+	    x < -100000 || x > 100000 || y < -100000 || y > 100000)
+		return (EINVAL);
+	pvgpu_pointer(index, x * 65536 / 1000, y * 65536 / 1000, buttons);
+	return (0);
+}
+
+SYSCTL_PROC(_compat_darwin, OID_AUTO, pvgpu_pointer,
+    CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_MPSAFE, NULL, 0,
+    pvgpu_pointer_sysctl, "A",
+    "Put the Apple pointer on a display: \"index x y buttons\" (x, y 0..1000)");
 
 static int
 darwin_pvgpu_accel_method(void *priv, struct iokit_call *c)
@@ -2301,7 +2785,8 @@ pvgpu_host_select_surface(struct pvgpu_host_conn *hc, struct iokit_call *c)
 
 /*
  * Method 5: input from the host's window, to the Apple root's pointer and
- * keyboard (darwin_hidevent.c): scalars kind and its three values.
+ * keyboard (darwin_hidevent.c): scalars kind, its three values and (if
+ * there is a fifth) the display whose window it is from.
  */
 static int
 pvgpu_host_input(struct iokit_call *c)
@@ -2314,14 +2799,20 @@ pvgpu_host_input(struct iokit_call *c)
 	c->struct_out_size = 0;
 	switch (a[0]) {
 	case PVGPU_INPUT_POINTER:
-		darwin_hidevent_pointer((int32_t)a[1], (int32_t)a[2],
-		    (uint32_t)a[3]);
+		pvgpu_pointer(c->scalar_in_cnt >= 5 ? (u_int)a[4] : 0,
+		    (int32_t)a[1], (int32_t)a[2], (uint32_t)a[3]);
 		return (0);
 	case PVGPU_INPUT_SCROLL:
 		darwin_hidevent_scroll((int32_t)a[1], (int32_t)a[2]);
 		return (0);
 	case PVGPU_INPUT_KEY:
 		darwin_hidevent_key((uint32_t)a[1], (uint32_t)a[2], a[3] != 0);
+		return (0);
+	case PVGPU_INPUT_FOCUS:
+	case PVGPU_INPUT_CLOSE:
+	case PVGPU_INPUT_SIZE:
+		pvgpu_window_event(c->scalar_in_cnt >= 5 ? (u_int)a[4] : 0,
+		    a[0], (uint32_t)a[1], (uint32_t)a[2]);
 		return (0);
 	}
 	return (0xe00002c2);
@@ -2382,6 +2873,14 @@ void
 darwin_pvgpu_init(struct iokit_object *pe)
 {
 	struct iokit_object *armio, *dev, *gpu, *fb, *host;
+	struct pvgpu_display *d;
+	int n;
+	u_int i;
+
+	n = 1;
+	TUNABLE_INT_FETCH("compat.darwin.pvgpu_displays", &n);
+	pvgpu_ndisplays = n < 1 ? 1 : n > PVGPU_DISPLAYS_MAX ?
+	    PVGPU_DISPLAYS_MAX : n;
 
 	armio = iokit_entry_create(ENTRY_CLASSES("AppleARMIO"), "arm-io");
 	PROP_CDATA(armio, "name", "arm-io");
@@ -2414,33 +2913,49 @@ darwin_pvgpu_init(struct iokit_object *pe)
 	iokit_entry_set_property(gpu, "MetalPluginClassName",
 	    iokit_value_string("AppleParavirtDevice"));
 	iokit_entry_set_property(gpu, "DisplayPortCount",
-	    iokit_value_number(1, 32));
+	    iokit_value_number(pvgpu_ndisplays, 32));
 	iokit_entry_set_userclient(gpu, darwin_pvgpu_accel.cls,
 	    &darwin_pvgpu_accel_ops, NULL);
 	iokit_entry_attach(gpu, dev, IOKIT_PLANE_SERVICE);
 
-	fb = iokit_entry_create(ENTRY_CLASSES("AppleParavirtFramebuffer\0"
-	    "IOMobileFramebuffer"), "AppleParavirtFramebuffer");
-	iokit_entry_set_property(fb, "external", iokit_value_bool(false));
-	/* 0: named "primary", which QuartzCore's display 0 has to be */
-	iokit_entry_set_property(fb, "primary", iokit_value_number(0, 32));
-	/*
-	 * IOMobileFramebufferRelbufInfo enables notification type 7 (a
-	 * swap's buffers released, see IOMFB_NOTIFY_SWAP_DONE) only when this
-	 * is set; without it QuartzCore logged "relbuf info notification
-	 * enable failed" and WindowServer never learned its buffers were free.
-	 */
-	iokit_entry_set_property(fb, "SupportRelbufInfoCb",
-	    iokit_value_number(1, 32));
-	darwin_pvgpu_modes(fb);
-	darwin_pvgpu_surface = darwin_iosurface_create_kernel(PVGPU_WIDTH,
-	    PVGPU_HEIGHT, 4, PVGPU_FORMAT);
-	iokit_entry_set_userclient(fb, darwin_pvgpu_fb.cls,
-	    &darwin_pvgpu_fb_ops, NULL);
-	iokit_entry_attach(fb, gpu, IOKIT_PLANE_SERVICE);
+	for (i = 0; i < pvgpu_ndisplays; i++) {
+		d = &pvgpu_displays[i];
+		fb = iokit_entry_create(ENTRY_CLASSES("AppleParavirtFramebuffer\0"
+		    "IOMobileFramebuffer"), "AppleParavirtFramebuffer");
+		iokit_entry_set_property(fb, "external",
+		    iokit_value_bool(i != 0));
+		/* 0: named "primary", which QuartzCore's display 0 has to be */
+		if (i == 0)
+			iokit_entry_set_property(fb, "primary",
+			    iokit_value_number(0, 32));
+		/*
+		 * IOMobileFramebufferRelbufInfo enables notification type 7 (a
+		 * swap's buffers released, see IOMFB_NOTIFY_SWAP_DONE) only
+		 * when this is set; without it QuartzCore logged "relbuf info
+		 * notification enable failed" and WindowServer never learned
+		 * its buffers were free.
+		 */
+		iokit_entry_set_property(fb, "SupportRelbufInfoCb",
+		    iokit_value_number(1, 32));
+		d->fb = fb;
+		/* (all plugged in from the start: pvgpu_display_set) */
+		d->on = true;
+		d->width = i == 0 ? PVGPU_WIDTH : PVGPU_UNPLUGGED_WIDTH;
+		d->height = i == 0 ? PVGPU_HEIGHT : PVGPU_UNPLUGGED_HEIGHT;
+		darwin_pvgpu_modes(fb, d->width, d->height, i != 0);
+		if (i != 0)
+			darwin_pvgpu_attrs(fb, i, d->width, d->height);
+		d->surface = darwin_iosurface_create_kernel(d->width,
+		    d->height, 4, PVGPU_FORMAT);
+		iokit_entry_set_userclient(fb, darwin_pvgpu_fb.cls,
+		    &darwin_pvgpu_fb_ops, d);
+		iokit_entry_attach(fb, gpu, IOKIT_PLANE_SERVICE);
+	}
 
 	sx_init(&pvgpu_sx, "darwin pvgpu guests");
 	mtx_init(&pvgpu_host_mtx, "darwin pvgpu host", NULL, MTX_DEF);
+	mtx_init(&pvgpu_cursor_mtx, "darwin pvgpu cursor", NULL, MTX_DEF);
+	pvgpu_cursor_want = pvgpu_cursor_at = 0;
 	sx_init(&pvgpu_fb_sx, "darwin pvgpu displays");
 	TIMEOUT_TASK_INIT(taskqueue_thread, &pvgpu_vsync_task, 0, pvgpu_vsync,
 	    NULL);
@@ -2456,6 +2971,7 @@ darwin_pvgpu_init(struct iokit_object *pe)
 void
 darwin_pvgpu_fini(void)
 {
+	u_int i;
 
 	/* no vblank left armed or running (every connection is closed) */
 	sx_xlock(&pvgpu_fb_sx);
@@ -2468,9 +2984,10 @@ darwin_pvgpu_fini(void)
 	sx_destroy(&pvgpu_fb_sx);
 	sx_destroy(&pvgpu_sx);
 	mtx_destroy(&pvgpu_host_mtx);
+	mtx_destroy(&pvgpu_cursor_mtx);
 
-	if (darwin_pvgpu_surface != NULL) {
-		darwin_iosurface_release(darwin_pvgpu_surface);
-		darwin_pvgpu_surface = NULL;
-	}
+	for (i = 0; i < PVGPU_DISPLAYS_MAX; i++)
+		if (pvgpu_displays[i].surface != NULL)
+			darwin_iosurface_release(pvgpu_displays[i].surface);
+	memset(pvgpu_displays, 0, sizeof(pvgpu_displays));
 }
