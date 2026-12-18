@@ -174,7 +174,10 @@ load_rc_config $name
 # install-log line at the end of the boot progress hung it (the Apple logo
 # stayed over the desktop).  And softwareupdated, started only when asked:
 # an application's About panel asks it for updates (Safari's does), and
-# with it disabled Safari asked again ten times a second and hung.
+# with it disabled Safari asked again ten times a second and hung.  And
+# filecoordinationd: the Finder moves and copies files under
+# NSFileCoordinator, and without the daemon every move ended in "The
+# Finder can't complete the operation ... (Error code -36)".
 apple_keep_system="com.apple.logd com.apple.logd_helper com.apple.diagnosticd
     com.apple.syslogd com.apple.notifyd com.apple.cfprefsd.xpc.daemon
     com.apple.configd com.apple.opendirectoryd com.apple.securityd
@@ -197,13 +200,18 @@ apple_keep_system="com.apple.logd com.apple.logd_helper com.apple.diagnosticd
     com.apple.ManagedClient* com.apple.backgroundtaskmanagementd
     com.apple.systemadministration.writeconfig com.apple.xpc.smd com.apple.GSSCred
     com.apple.webprivacyd com.apple.InstallerProgress com.apple.analyticsd
-    com.apple.softwareupdated darwin.nobluetooth"
+    com.apple.softwareupdated com.apple.FileCoordination darwin.nobluetooth"
 # The user agents: their own preferences, notifications, events and
 # pasteboard, LaunchServices and its UI agent, icons, privacy, sandbox and
 # containers, the keychain, URL sessions, fonts, window restoration (TAL),
 # the login items manager, keyboard services, Safari's and WebKit's, and
 # System Information's, started only when asked: the Apple menu's About
-# This Mac is its window (without it the menu item does nothing).
+# This Mac is its window (without it the menu item does nothing).  And the
+# Finder's, with File Provider's: an application launchd has a job for is
+# started as that job (RunningBoard's "Launchd could not find job" for the
+# disabled Finder), and without fileproviderd the Finder asked for its
+# com.apple.FileProvider service some 25000 times a second, growing by
+# 60 MB every 10 seconds.
 apple_keep_user="com.apple.cfprefsd.xpc.agent com.apple.distnoted.xpc.agent
     com.apple.UserEventAgent-Aqua com.apple.pboard com.apple.pbs com.apple.lsd
     com.apple.coreservices.uiagent com.apple.coreservices.sharedfilelistd
@@ -214,7 +222,8 @@ apple_keep_user="com.apple.cfprefsd.xpc.agent com.apple.distnoted.xpc.agent
     com.apple.backgroundtaskmanagement.agent com.apple.keyboardservicesd
     com.apple.Safari* com.apple.webprivacyd com.apple.webkit.* com.apple.WebKit.*
     com.apple.MenuBarAgent com.apple.SystemUIServer.agent com.apple.WindowManager.agent
-    com.apple.systemprofiler darwin.desktop darwin.displays"
+    com.apple.systemprofiler com.apple.Finder com.apple.FileProvider
+    darwin.desktop darwin.displays"
 # (loginwindow logs out at once unless 3 of its 6 system applications start:
 # Finder, Dock, WindowManager, Control Center, MenuBarAgent, SystemUIServer;
 # the three kept draw nothing but the menu bar.  Without the Dock, the
@@ -1212,6 +1221,18 @@ apple_user()
 		aj /usr/sbin/chown "$u:staff" "$f.plist"
 		changed="$changed ${s#*:}"
 	done
+	# A new Finder window shows the user's home (Finder > Settings >
+	# General > New Finder windows show), not Recents, which is a Spotlight
+	# search: there is no Spotlight here, and the window stayed on
+	# "Loading...".
+	f=/Users/$u/Library/Preferences/com.apple.finder
+	if [ "$(aj /usr/bin/defaults read "$f" NewWindowTarget 2> /dev/null)" != PfHm ]; then
+		aj /usr/bin/defaults write "$f" NewWindowTarget -string PfHm
+		aj /usr/bin/defaults write "$f" NewWindowTargetPath \
+		    -string "file:///Users/$u/"
+		aj /usr/sbin/chown "$u:staff" "$f.plist"
+		changed="$changed NewWindowTarget"
+	fi
 	# The displays' agent moves and sizes other applications' windows with
 	# the Accessibility API, which TCC allows a program the user checked
 	# in System Settings > Privacy & Security > Accessibility: the same
