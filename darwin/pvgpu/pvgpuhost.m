@@ -57,7 +57,8 @@ extern kern_return_t host_get_io_master(host_t, mach_port_t *);
 #define	HOST_RES_DELETED 0x1001	/* darwin.ko's: a resource deleted (trap 1) */
 #define	HOST_GUEST_GONE	0x1002	/* darwin.ko's: a guest closed its device */
 #define	HOST_SWAP	0x1003	/* darwin.ko's: a display swap (IOMFB) */
-#define	HOST_DISPLAY	0x1004	/* darwin.ko's: a display's window opened, closed */
+#define	HOST_DISPLAY	0x1004	/* darwin.ko's: a display plugged, unplugged */
+#define	HOST_TITLE	0x1005	/* darwin.ko's: a display's window's title */
 
 static mach_port_t host;
 static id<MTLDevice> device;
@@ -3247,6 +3248,13 @@ handle_message(const uint8_t *rec, bool early)
 		display_swap(rec + HOST_HEADER, plen);
 	else if (kind == MSG_METHOD && a == HOST_DISPLAY)
 		display_state(rec + HOST_HEADER, plen);
+	else if (kind == MSG_METHOD && a == HOST_TITLE) {
+		/* {u32 display, its window's title and a NUL} */
+		if (display_on && plen > 4 &&
+		    rec[HOST_HEADER + plen - 1] == '\0')
+			pvd_title(*(const uint32_t *)(rec + HOST_HEADER),
+			    (const char *)rec + HOST_HEADER + 4);
+	}
 	else if (kind == MSG_METHOD && a == OBJ_TEXTURE_RELEASED &&
 	    plen >= 4) {
 		/* 0x102: a texture (0x100's) let go; the GPU keeps its own */

@@ -1016,6 +1016,7 @@ struct pvgpu_submission {
 #define	PVGPU_HOST_SWAP		0x1003
 /* a pseudo-selector: a display's state, {u32 index, width, height} */
 #define	PVGPU_HOST_DISPLAY	0x1004
+#define	PVGPU_HOST_TITLE	0x1005	/* a display's window's title */
 #define	PVGPU_HOST_HEADER	32
 #define	PVGPU_HOST_PAYLOAD_MAX	(4096 - PVGPU_HOST_HEADER)
 TAILQ_HEAD(pvgpu_submissions, pvgpu_submission);
@@ -2148,6 +2149,39 @@ SYSCTL_PROC(_compat_darwin, OID_AUTO, pvgpu_display,
     CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_ANYBODY | CTLFLAG_PRISON |
     CTLFLAG_MPSAFE, NULL, 0, pvgpu_display_sysctl, "A",
     "Plug in, resize or unplug an Apple display: \"index width height\"");
+
+/*
+ * compat.darwin.pvgpu_title: "index title": the title for a display's host
+ * window (the agent: its Apple window's), told to the host
+ * (PVGPU_HOST_TITLE: {u32 index, then the title and its NUL}).
+ */
+static int
+pvgpu_title_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct {
+		uint32_t index;
+		char title[256];
+	} msg;
+	char buf[280], *p;
+	int error;
+
+	buf[0] = '\0';
+	error = sysctl_handle_string(oidp, buf, sizeof(buf), req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	msg.index = strtoul(buf, &p, 10);
+	if (p == buf || *p != ' ' || msg.index >= pvgpu_ndisplays)
+		return (EINVAL);
+	strlcpy(msg.title, p + 1, sizeof(msg.title));
+	pvgpu_host_msg(PVGPU_HOST_TITLE, &msg, sizeof(msg.index) +
+	    strlen(msg.title) + 1);
+	return (0);
+}
+
+SYSCTL_PROC(_compat_darwin, OID_AUTO, pvgpu_title,
+    CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_ANYBODY | CTLFLAG_PRISON |
+    CTLFLAG_MPSAFE, NULL, 0, pvgpu_title_sysctl, "A",
+    "The title of an Apple display's host window: \"index title\"");
 
 /*
  * The pointer in a display's window, at x, y (IOFixed, 0..1 across that

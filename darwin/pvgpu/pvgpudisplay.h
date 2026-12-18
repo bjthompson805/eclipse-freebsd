@@ -48,6 +48,8 @@ int	pvd_init(pvd_input_fn *input);
 int	pvd_open(uint32_t index, uint32_t width, uint32_t height);
 /* The display's window goes */
 void	pvd_close(uint32_t index);
+/* The title of display index's window, if it has one open (UTF-8). */
+void	pvd_title(uint32_t index, const char *title);
 /* Whether IOSurface sid has a buffer already */
 bool	pvd_has(uint32_t sid);
 /*

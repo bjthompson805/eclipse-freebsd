@@ -828,6 +828,22 @@ pvd_close(uint32_t index)
 	pthread_mutex_unlock(&pvd_mtx);
 }
 
+void
+pvd_title(uint32_t index, const char *title)
+{
+	struct pvd_window *w;
+
+	if (display == NULL || index >= PVD_WINDOWS)
+		return;
+	w = &windows[index];
+	pthread_mutex_lock(&pvd_mtx);
+	if (w->open && !broken) {
+		xdg_toplevel_set_title(w->toplevel, title);
+		wl_display_flush(display);
+	}
+	pthread_mutex_unlock(&pvd_mtx);
+}
+
 static void
 buffer_free(struct pvd_buffer *b)
 {
