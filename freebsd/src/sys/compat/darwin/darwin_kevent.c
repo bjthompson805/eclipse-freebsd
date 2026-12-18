@@ -8,9 +8,17 @@
  *
  *  - filters: Darwin's EVFILT_USER (-10) is FreeBSD's -11, EVFILT_MACHPORT
  *    (-8) mach.ko's -16, EVFILT_SOCK (-13) darwin_socket.c's in the
- *    kernel's EVFILT_DARWINSOCK slot (-18); the others Darwin has and
- *    FreeBSD lacks (VM, MEMORYSTATUS, EXCEPT, WORKLOOP) are refused with
- *    EINVAL;
+ *    kernel's EVFILT_DARWINSOCK slot (-18); EVFILT_MEMORYSTATUS (-14) is
+ *    taken and never fires (below); the others Darwin has and FreeBSD
+ *    lacks (VM, EXCEPT, WORKLOOP) are refused with EINVAL;
+ *  - EVFILT_MEMORYSTATUS: every libdispatch process adds one for memory
+ *    pressure as it starts.  Refused, that was a "BUG in libdispatch"
+ *    line in each process's log, and the end of one run with
+ *    LIBDISPATCH_STRICT (fileproviderd's launchd job sets it: the Finder
+ *    asked for it without end).  Nothing here reports memory pressure
+ *    yet, so the knote is one that stays quiet: FreeBSD's EVFILT_USER,
+ *    never triggered, its ident marked (D_MEMSTAT_IDENT) to keep it
+ *    apart from the caller's own EVFILT_USER knotes;
  *  - flags: EV_UDATA_SPECIFIC (0x100) is FreeBSD's 0x400 (kern_event.c
  *    keys such knotes by udata too, as xnu); EV_VANISHED and EV_FLAG0
  *    aren't passed (FreeBSD's EV_KEEPUDATA and EV_DROP are those bits);
@@ -60,6 +68,10 @@
 #define	D_EVFILT_MACHPORT	(-8)
 #define	D_EVFILT_USER		(-10)
 #define	D_EVFILT_SOCK		(-13)
+#define	D_EVFILT_MEMORYSTATUS	(-14)
+/* an EVFILT_MEMORYSTATUS knote's ident as FreeBSD's EVFILT_USER has it */
+#define	D_MEMSTAT_IDENT		0xffffffff4d454d00ULL
+#define	D_MEMSTAT_MASK		0xffULL
 #define	D_EV_UDATA_SPECIFIC	0x0100
 #define	D_EV_PASSED		(0x00ff | EV_FLAG1 | EV_ERROR | EV_EOF)
 #define	D_NOTE_SECONDS		0x00000001
@@ -245,6 +257,21 @@ dk_in(struct kevent *kev, uint64_t ident, int16_t filter, uint16_t flags,
 		kev->filter = darwin_sockfilt_ready ? EVFILT_DARWINSOCK :
 		    D_EVFILT_BAD;
 		break;
+	case D_EVFILT_MEMORYSTATUS:
+		/*
+		 * xnu's filt_memorystatusattach takes ident 0 alone.  The
+		 * pressure levels asked for (fflags) aren't EVFILT_USER's
+		 * to read: a receipt gets them back from the change.
+		 */
+		if (ident > D_MEMSTAT_MASK) {
+			kev->filter = D_EVFILT_BAD;
+			break;
+		}
+		kev->filter = EVFILT_USER;
+		kev->ident = D_MEMSTAT_IDENT | ident;
+		kev->fflags = 0;
+		kev->data = 0;
+		break;
 	default:
 		kev->filter = D_EVFILT_BAD;
 		break;
@@ -404,6 +431,11 @@ dk_copyout(void *arg, struct kevent *kevp, int count)
 			flags = c->flags | EV_ERROR;
 			fflags = c->fflags;
 			filter = c->filter;
+		}
+		if (k->filter == EVFILT_USER &&
+		    (k->ident & ~D_MEMSTAT_MASK) == D_MEMSTAT_IDENT) {
+			filter = D_EVFILT_MEMORYSTATUS;
+			k->ident &= D_MEMSTAT_MASK;
 		}
 		switch (da->kind) {
 		case DK_KEVENT:
