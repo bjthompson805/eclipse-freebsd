@@ -31,6 +31,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,6 +39,7 @@
 #include <unistd.h>
 
 #include <sys/types.h>
+#include <sys/file.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
 
@@ -231,6 +233,24 @@ static struct {
 	int close, focus;	/* its close button; it has the keyboard */
 } wins[WINS];
 static uint64_t now_ms;
+/*
+ * The windows are looked at by a thread of their own (windows_thread), as
+ * the main one waits in darwin.ko for the pointer: wins_lock is for wins[]
+ * and now_ms, wins_asked wakes that thread at once, and hurry says a
+ * window is on its way to its display (looked at again right away).
+ */
+static pthread_mutex_t wins_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t wins_asked = PTHREAD_COND_INITIALIZER;
+static int asked, hurry;
+
+static uint64_t
+clock_ms(void)
+{
+	struct timeval tv;
+
+	gettimeofday(&tv, NULL);
+	return ((uint64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000);
+}
 
 static void
 ax_init(void)
@@ -456,8 +476,21 @@ agent_window(int pid, void *app, void *win)
 		/* (2 pixels a point; no display left: ENXIO, and it stays) */
 		display_size(2 * (unsigned)size.x,
 		    2 * ((unsigned)size.y + MENU_BAR), &dw, &dh);
+		r.w = 0;
+		(void)display_bounds(spare, &r, &id);
 		if (display_set(spare, dw, dh) != 0)
 			return;
+		/*
+		 * Off the display it opened on (another window's) at once,
+		 * to where its own is now; it is made to fill it below, once
+		 * that display has its size and mode.
+		 */
+		if (r.w != 0) {
+			to.x = r.x;
+			to.y = r.y + MENU_BAR;
+			ax_place(win, to, size);
+		}
+		hurry = 1;
 		d = spare;
 		memset(&wins[d], 0, sizeof(wins[d]));
 		wins[d].wid = wid;
@@ -510,6 +543,8 @@ agent_window(int pid, void *app, void *win)
 	 * The host window's size, once it has stayed a quarter of a second:
 	 * the display at that size (display_size).
 	 */
+	if (wins[d].want_w != 0)
+		hurry = 1;
 	if (wins[d].want_w != 0 && now_ms - wins[d].want_ms >= 250) {
 		display_size(wins[d].want_w, wins[d].want_h, &dw, &dh);
 		wins[d].want_w = 0;
@@ -528,6 +563,7 @@ agent_window(int pid, void *app, void *win)
 		return;
 	/* the mode of two pixels a point, which isn't WindowServer's choice */
 	if (wins[d].moded == 0) {
+		hurry = 1;
 		if (display_mode(id, wins[d].w, wins[d].h, 1, 0))
 			wins[d].moded = 1;
 		else if (++wins[d].modetries >= 10) {
@@ -557,6 +593,7 @@ agent_window(int pid, void *app, void *win)
 	}
 	/* (a window that won't take the size is left after a few tries) */
 	if (wins[d].placed < 5) {
+		hurry = 1;
 		ax_place(win, to, fill);
 		wins[d].placed++;
 		printf("window %u: %.0f,%.0f %.0fx%.0f -> %.0f,%.0f %.0fx%.0f\n",
@@ -574,6 +611,8 @@ agent_window(int pid, void *app, void *win)
  */
 #define	LEAVING_MS	2000
 #define	IDLE_FILE	"/private/tmp/darwin.displays.idle"
+#define	NOTHING_MS	60000	/* nothing shown this long after the start */
+#define	LOCK_FILE	"/private/tmp/darwin.displays.lock"
 static struct {
 	int pid;
 	uint64_t ms;
@@ -639,6 +678,7 @@ agent_windows(void)
 	int (*cg_rect)(const void *, rect_t *) =
 	    sym("CGRectMakeWithDictionaryRepresentation");
 	static int main_shown = 1, main_count, had, idle;
+	static uint64_t start_ms;
 	int busy;
 	void *all, *app, *awins, *sub;
 	const void *n;
@@ -740,8 +780,14 @@ agent_windows(void)
 	/*
 	 * Nothing left to show, after there was something: the session is
 	 * idle, which IDLE_FILE says for as long as it is (the host's
-	 * apple-open stops a session that stays idle).
+	 * apple-open stops a session that stays idle).  So is a session
+	 * that showed nothing in its first NOTHING_MS (an application that
+	 * opens no window, or none at all).
 	 */
+	if (start_ms == 0)
+		start_ms = now_ms;
+	if (!had && now_ms - start_ms >= NOTHING_MS)
+		had = 1;
 	busy = onmain;
 	for (d = 1; d < WINS; d++)
 		if (wins[d].wid != 0 || leaving[d].pid != 0)
@@ -765,6 +811,107 @@ agent_windows(void)
 }
 
 /*
+ * The display the cursor was taken to and acknowledged on (agent), -1
+ * while it is on its way, and where in it the pointer came in (in
+ * thousandths).
+ */
+static volatile int cursor_on = -1, cursor_x, cursor_y;
+
+/* A point of display rectangle r, x and y thousandths in: inside it. */
+static struct pt
+cursor_point(rect_t r, int x, int y)
+{
+	struct pt at;
+
+	/*
+	 * The host's pointer comes in at an edge, and the far edges'
+	 * coordinates (x + width, y + height) are the next display's or
+	 * nobody's, where a warp leaves the cursor on the display it was
+	 * on.
+	 */
+	at.x = r.x + r.w * x / 1000;
+	at.y = r.y + r.h * y / 1000;
+	if (at.x < r.x + 2)
+		at.x = r.x + 2;
+	if (at.x > r.x + r.w - 3)
+		at.x = r.x + r.w - 3;
+	if (at.y < r.y + 2)
+		at.y = r.y + 2;
+	if (at.y > r.y + r.h - 3)
+		at.y = r.y + r.h - 3;
+	return (at);
+}
+
+/*
+ * The cursor kept on the display it was acknowledged on: the displays
+ * change places and sizes as windows come and go (a new window's display
+ * right after the pointer went into its host window), which leaves the
+ * cursor where another display is now, and darwin.ko's pointer events are
+ * for the display the cursor is on.
+ */
+static void
+cursor_keep(void)
+{
+	int (*warp)(struct pt) = sym("CGWarpMouseCursorPosition");
+	int (*associate)(int) = sym("CGAssociateMouseAndMouseCursorPosition");
+	void *(*evcreate)(void *) = sym("CGEventCreate");
+	struct pt (*evloc)(void *) = sym("CGEventGetLocation");
+	void (*release)(void *) = dlsym(RTLD_DEFAULT, "CFRelease");
+	int on = cursor_on;
+	struct pt now;
+	uint32_t id;
+	void *ev;
+	rect_t r;
+
+	if (on < 0 || !display_bounds((unsigned)on, &r, &id))
+		return;
+	ev = evcreate(NULL);
+	now = evloc(ev);
+	release(ev);
+	if (now.x >= r.x && now.x < r.x + r.w && now.y >= r.y &&
+	    now.y < r.y + r.h)
+		return;
+	if (on != cursor_on)
+		return;
+	warp(cursor_point(r, cursor_x, cursor_y));
+	associate(1);
+	printf("the cursor: back on display %d\n", on);
+}
+
+/*
+ * The windows looked at three times a second; right away when a host
+ * window asked for something (asked), and 20 times a second while a
+ * window is on its way to its display (hurry).
+ */
+static void *
+windows_thread(void *arg)
+{
+	struct timespec wait;
+	int trusted;
+
+	pthread_mutex_lock(&wins_lock);
+	for (;;) {
+		/* (asked while not locked: looked at once more) */
+		asked = 0;
+		/* (the calls wait for other processes: not under the lock) */
+		pthread_mutex_unlock(&wins_lock);
+		trusted = ax_trusted();
+		pthread_mutex_lock(&wins_lock);
+		now_ms = clock_ms();
+		hurry = 0;
+		if (trusted)
+			agent_windows();
+		cursor_keep();
+		wait.tv_sec = 0;
+		wait.tv_nsec = hurry ? 50000000 : 330000000;
+		if (!asked)
+			(void)pthread_cond_timedwait_relative_np(&wins_asked,
+			    &wins_lock, &wait);
+	}
+	return (arg);
+}
+
+/*
  * The agent: a display for each window (agent_windows), and the
  * cursor taken to the display the host's pointer is
  * in (darwin_pvgpu.c's pvgpu_pointer and its sysctl
@@ -780,9 +927,7 @@ agent(void)
 	rect_t (*bounds)(uint32_t) = sym("CGDisplayBounds");
 	int (*builtin)(uint32_t) = sym("CGDisplayIsBuiltin");
 	uint32_t (*serial)(uint32_t) = sym("CGDisplaySerialNumber");
-	struct pt at;
-	struct timeval tv;
-	uint64_t looked = 0, ms;
+	pthread_t thread;
 	int (*warp)(struct pt) = sym("CGWarpMouseCursorPosition");
 	int (*associate)(int) = sym("CGAssociateMouseAndMouseCursorPosition");
 	void *(*evcreate)(void *) = sym("CGEventCreate");
@@ -793,30 +938,34 @@ agent(void)
 	char buf[512], ack[16];
 	uint32_t ids[32], n, i;
 	unsigned want, on;
-	int x, y, ev_at;
+	int x, y, ev_at, lock;
 	size_t len;
 	rect_t r;
 
-	ax_init();
-	(void)unlink(IDLE_FILE);
 	/* (its log is a file, launchd's StandardOutPath) */
 	setvbuf(stdout, NULL, _IOLBF, 0);
+	/*
+	 * One agent at a time (two give each window two displays in turn):
+	 * one started while another still runs waits for it to go.
+	 */
+	if ((lock = open(LOCK_FILE, O_RDWR | O_CREAT, 0644)) >= 0 &&
+	    flock(lock, LOCK_EX | LOCK_NB) != 0) {
+		printf("agent: waiting for the agent that is running\n");
+		(void)flock(lock, LOCK_EX);
+	}
+	ax_init();
+	(void)unlink(IDLE_FILE);
 	printf("agent: Accessibility %s\n", ax_trusted() ? "allowed" :
 	    "REFUSED (no windows moved)");
 	/* displays an agent before this one took */
 	for (i = 1; i < WINS; i++)
 		(void)display_set(i, 0, 0);
+	if (pthread_create(&thread, NULL, windows_thread, NULL) != 0) {
+		perror("pvgpuagent: pthread_create");
+		exit(1);
+	}
 	for (;;) {
-		/*
-		 * The windows at most three times a second; the read below
-		 * waits a second at most.
-		 */
-		gettimeofday(&tv, NULL);
-		now_ms = ms = (uint64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
-		if (ms - looked > 330 && ax_trusted()) {
-			agent_windows();
-			looked = ms;
-		}
+		/* (the read waits a second at most) */
 		len = sizeof(buf) - 1;
 		if (ksysctl("compat.darwin.pvgpu_cursor", buf, &len, NULL,
 		    0) != 0) {
@@ -829,8 +978,16 @@ agent(void)
 		    &ev_at) != 4)
 			continue;
 		/* (what a host window asks is done at once) */
-		if (agent_events(buf + ev_at))
-			looked = 0;
+		pthread_mutex_lock(&wins_lock);
+		now_ms = clock_ms();
+		if (agent_events(buf + ev_at)) {
+			asked = 1;
+			pthread_cond_signal(&wins_asked);
+		}
+		pthread_mutex_unlock(&wins_lock);
+		cursor_x = x;
+		cursor_y = y;
+		cursor_on = want == on ? (int)want : -1;
 		if (want == on)
 			continue;
 		n = 0;
@@ -844,24 +1001,8 @@ agent(void)
 			usleep(100000);
 			continue;
 		}
-		/*
-		 * A point inside the display: the host's pointer comes in at
-		 * an edge, and the far edges' coordinates (x + width, y +
-		 * height) are the next display's or nobody's, where a warp
-		 * leaves the cursor on the display it was on.
-		 */
 		r = bounds(ids[i]);
-		at.x = r.x + r.w * x / 1000;
-		at.y = r.y + r.h * y / 1000;
-		if (at.x < r.x + 2)
-			at.x = r.x + 2;
-		if (at.x > r.x + r.w - 3)
-			at.x = r.x + r.w - 3;
-		if (at.y < r.y + 2)
-			at.y = r.y + 2;
-		if (at.y > r.y + r.h - 3)
-			at.y = r.y + r.h - 3;
-		warp(at);
+		warp(cursor_point(r, x, y));
 		/* (a warp holds the pointer device's events back a quarter
 		 * of a second; this lets them through at once) */
 		associate(1);
