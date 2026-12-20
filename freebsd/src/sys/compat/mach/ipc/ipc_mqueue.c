@@ -1043,6 +1043,29 @@ restart:
 }
 
 /*
+ * A message ipc_mqueue_post_on_thread() took off a queue for thread and
+ * that its buffer can't hold (MACH_RCV_TOO_LARGE without MACH_RCV_LARGE),
+ * for the caller: mach_msg_receive() destroys it (msg_receive_error), as
+ * xnu does.  Left in ith_kmsg, it was the thread's next receive's message,
+ * on whatever port that receive named: a reply port got another port's
+ * message and every MIG call after it on that thread the previous call's
+ * reply (WindowManager's main thread: "wrong reply message ID", then
+ * "msg too large" for each of its WindowServer and notifyd calls, so no
+ * Spaces for the Dock and no desktop, 2026-12-19).
+ */
+static void
+ipc_mqueue_take_unreceived(thread_t thread, ipc_kmsg_t *kmsgp,
+    mach_port_seqno_t *seqnop)
+{
+
+	if (thread->ith_kmsg == IKM_NULL)
+		return;
+	*kmsgp = thread->ith_kmsg;
+	*seqnop = thread->ith_seqno;
+	thread->ith_kmsg = IKM_NULL;
+}
+
+/*
  *	Routine:	ipc_mqueue_receive
  *	Purpose:
  *		Receive a message from a message queue.
@@ -1154,6 +1177,7 @@ ipc_mqueue_receive(
 		rc = ipc_mqueue_pset_receive(bits, option, max_size, timeout, thread);
 		if (rc == THREAD_NOT_WAITING) {
 			if (thread->ith_state == MACH_RCV_TIMED_OUT || thread->ith_state == MACH_RCV_TOO_LARGE) {
+				ipc_mqueue_take_unreceived(thread, kmsgp, seqnop);
 				ips_unlock(pset);
 				ips_release(pset);
 				return (thread->ith_state);
@@ -1180,9 +1204,10 @@ ipc_mqueue_receive(
 		/* a message is already on the queue */
 		if (kmsg != IKM_NULL) {
 			ipc_mqueue_post_on_thread(port, option, max_size, thread);
-			if (thread->ith_state == MACH_MSG_SUCCESS) 
+			if (thread->ith_state == MACH_MSG_SUCCESS)
 				goto rx_done;
 			else {
+				ipc_mqueue_take_unreceived(thread, kmsgp, seqnop);
 				io_unlock(thread->ith_object);
 				io_release(thread->ith_object);
 				return (thread->ith_state);
