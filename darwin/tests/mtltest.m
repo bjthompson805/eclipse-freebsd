@@ -1497,6 +1497,172 @@ derivatives(id<MTLDevice> dev)
 	    " fwidth of a sample %u pixels wrong", bad[0], bad[1], bad[2], bad[3]]);
 }
 
+/*
+ * A command buffer of more passes than one kernel submission holds (64
+ * commands, 64 KB: WindowServer's when an app comes to the front): 80
+ * render passes, pass i clearing an 8x8 RGBA8 target to red i, a blit
+ * reading it back after pass 39 and after pass 79.  Refused whole, the
+ * work was dropped: neither copy written.
+ */
+static void
+manyPasses(id<MTLDevice> dev)
+{
+	MTLTextureDescriptor *td = [MTLTextureDescriptor
+	    texture2DDescriptorWithPixelFormat: MTLPixelFormatRGBA8Unorm width: 8 height: 8
+	    mipmapped: NO];
+	td.usage = MTLTextureUsageRenderTarget;
+	td.storageMode = MTLStorageModePrivate;
+	id<MTLTexture> t = [dev newTextureWithDescriptor: td];
+	id<MTLBuffer> rb = [dev newBufferWithLength: 2 * 8 * 8 * 4 options: MTLResourceStorageModeShared];
+	memset(rb.contents, 0xee, rb.length);
+	id<MTLCommandQueue> queue = [dev newCommandQueue];
+	id<MTLCommandBuffer> cb = [queue commandBuffer];
+	for (unsigned i = 0; i < 80; i++) {
+		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+		rp.colorAttachments[0].texture = t;
+		rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+		rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+		rp.colorAttachments[0].clearColor = MTLClearColorMake(i / 255.0, 0, 0, 1);
+		[[cb renderCommandEncoderWithDescriptor: rp] endEncoding];
+		if (i == 39 || i == 79) {
+			id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+			[be copyFromTexture: t sourceSlice: 0 sourceLevel: 0
+			    sourceOrigin: MTLOriginMake(0, 0, 0) sourceSize: MTLSizeMake(8, 8, 1)
+			    toBuffer: rb destinationOffset: i == 39 ? 0 : 256
+			    destinationBytesPerRow: 32 destinationBytesPerImage: 256];
+			[be endEncoding];
+		}
+	}
+	[cb commit];
+	[cb waitUntilCompleted];
+	const uint32_t *v = rb.contents;
+	unsigned bad = 0;
+	for (unsigned k = 0; k < 128; k++)
+		bad += v[k] != rgba(k < 64 ? 39 : 79, 0, 0, 255);
+	expect(cb.status == MTLCommandBufferStatusCompleted && bad == 0, [NSString stringWithFormat:
+	    @"80 render passes in one command buffer: %u of 128 texels wrong (%08x, %08x)",
+	    bad, v[0], v[64]]);
+}
+
+/*
+ * CoreAnimation's menu-bar pass: a BGRA8 target 0 (loaded) and an
+ * RGBA16Float target 1 (load and store DontCare, the pass's scratch); a
+ * draw writes only [[color(1)]] (a mask: alpha = u), then a draw of another
+ * pipeline reads both by framebuffer fetch and writes target 0: r = the
+ * mask, g = target 0's g (cleared 0.5), b = target 1's b (0.25).  At 64x64
+ * and at the menu bar's 2880x60.
+ */
+static void
+fetchColor1(id<MTLDevice> dev)
+{
+	NSString *src =
+	    @"#include <metal_stdlib>\n"
+	    "using namespace metal;\n"
+	    "struct V { float4 p [[position]]; float2 uv; };\n"
+	    "vertex V fc_vs(uint vid [[vertex_id]])\n"
+	    "{ float2 q = float2((vid << 1) & 2, vid & 2);\n"
+	    "  V o; o.p = float4(q * 2.0 - 1.0, 0, 1); o.uv = float2(q.x, 1.0 - q.y); return o; }\n"
+	    "struct M { half4 c1 [[color(1)]]; };\n"
+	    "fragment M fc_mask(V i [[stage_in]]) { M m; m.c1 = half4(0, 0, 0.25, i.uv.x); return m; }\n"
+	    "struct M2 { half4 c0 [[color(0)]]; half4 c1 [[color(1)]]; };\n"
+	    "fragment M2 fc_mask2(V i [[stage_in]])\n"
+	    "{ M2 m; m.c0 = half4(0, 0.5, 0, 1); m.c1 = half4(0, 0, 0.25, i.uv.x); return m; }\n"
+	    "fragment half4 fc_read(V i [[stage_in]], half4 d0 [[color(0)]], half4 d1 [[color(1)]])\n"
+	    "{ return half4(d1.a, d0.g, d1.b, 1); }\n"
+	    "struct R { half4 c0 [[color(0)]]; half4 c1 [[color(1)]]; };\n"
+	    "fragment R fc_read2(V i [[stage_in]], half4 d0 [[color(0)]], half4 d1 [[color(1)]])\n"
+	    "{ R r; r.c0 = half4(d1.a, d0.g, d1.b, 1); r.c1 = d1; return r; }\n";
+	NSError *err = nil;
+	id<MTLLibrary> lib = [dev newLibraryWithSource: src options: nil error: &err];
+	expect(lib != nil, [NSString stringWithFormat: @"fetch color 1: newLibraryWithSource (%@)",
+	    err ? err.localizedDescription : @"no error"]);
+	if (!lib)
+		return;
+	id<MTLRenderPipelineState> pso[4];
+	NSString *const fs[4] = { @"fc_mask", @"fc_read", @"fc_read2", @"fc_mask2" };
+	for (unsigned k = 0; k < 4; k++) {
+		MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+		d.vertexFunction = [lib newFunctionWithName: @"fc_vs"];
+		d.fragmentFunction = [lib newFunctionWithName: fs[k]];
+		d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+		d.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
+		err = nil;
+		pso[k] = [dev newRenderPipelineStateWithDescriptor: d error: &err];
+		expect(pso[k] != nil, [NSString stringWithFormat: @"fetch color 1: %@ pipeline (%@)",
+		    fs[k], err ? err.localizedDescription : @"no error"]);
+		if (!pso[k])
+			return;
+	}
+	/* writer and reader as CoreAnimation's (the writer writes target 1
+	 * alone, the reader target 0 alone), then a reader that writes target 1
+	 * back too, and a writer of both targets with either reader */
+	static const unsigned sizes[][4] = { { S, S, 0, 1 }, { 2880, 60, 0, 1 },
+	    { 2880, 60, 0, 2 }, { 2880, 60, 3, 1 }, { 2880, 60, 3, 2 } };
+	for (unsigned z = 0; z < 5; z++) {
+		const unsigned W = sizes[z][0], H = sizes[z][1];
+		const unsigned writer = sizes[z][2], reader = sizes[z][3];
+		MTLTextureDescriptor *td = [MTLTextureDescriptor
+		    texture2DDescriptorWithPixelFormat: MTLPixelFormatBGRA8Unorm width: W height: H
+		    mipmapped: NO];
+		td.usage = MTLTextureUsageRenderTarget;
+		td.storageMode = MTLStorageModeShared;
+		id<MTLTexture> c0 = [dev newTextureWithDescriptor: td];
+		td.pixelFormat = MTLPixelFormatRGBA16Float;
+		td.storageMode = MTLStorageModePrivate;
+		id<MTLTexture> c1 = [dev newTextureWithDescriptor: td];
+		id<MTLCommandQueue> queue = [dev newCommandQueue];
+		/* the race is intermittent: repeat, and count the bad runs */
+		unsigned bad = 0, badruns = 0, x0 = W, y0 = H, x1 = 0, y1 = 0;
+		bool done = true;
+		for (unsigned rep = 0; rep < 16; rep++) {
+		const unsigned before = bad;
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+		rp.colorAttachments[0].texture = c0;
+		rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+		rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+		rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0.5, 0, 1);
+		rp.colorAttachments[1].texture = c1;
+		rp.colorAttachments[1].loadAction = MTLLoadActionDontCare;
+		rp.colorAttachments[1].storeAction = MTLStoreActionDontCare;
+		id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor: rp];
+		for (unsigned k = 0; k < 2; k++) {
+			[enc setRenderPipelineState: pso[k == 0 ? writer : reader]];
+			[enc drawPrimitives: MTLPrimitiveTypeTriangle vertexStart: 0 vertexCount: 3];
+		}
+		[enc endEncoding];
+		[cb commit];
+		[cb waitUntilCompleted];
+		uint32_t *got = malloc((size_t)W * H * 4);
+		[c0 getBytes: got bytesPerRow: W * 4 fromRegion: MTLRegionMake2D(0, 0, W, H)
+		    mipmapLevel: 0];
+		done = done && cb.status == MTLCommandBufferStatusCompleted;
+		for (unsigned y = 0; cb.status == MTLCommandBufferStatusCompleted && y < H; y++)
+			for (unsigned x = 0; x < W; x++) {
+				const uint32_t v = got[y * W + x];
+				/* BGRA in memory: b, g, r, a from the low byte */
+				const int b = v & 255, g = (v >> 8) & 255, r = (v >> 16) & 255;
+				const int wr = (int)lrint((x + 0.5) / W * 255);
+				if (abs(r - wr) > 2 || abs(g - 128) > 2 || abs(b - 64) > 2) {
+					x0 = MIN(x0, x);
+					y0 = MIN(y0, y);
+					x1 = MAX(x1, x);
+					y1 = MAX(y1, y);
+					if (bad++ < 3)
+						printf("  %ux%u pixel %u,%u = r %d g %d b %d, expected %d 128 64\n",
+						    W, H, x, y, r, g, b, wr);
+				}
+			}
+		free(got);
+		badruns += bad != before;
+		}
+		expect(done && bad == 0, [NSString
+		    stringWithFormat: @"fetch color 1 (RGBA16Float, DontCare) after a draw of "
+		    "another pipeline, %ux%u, %@ then %@: %u of 16 runs wrong, %u pixels "
+		    "(in %u,%u-%u,%u)", W, H, fs[writer], fs[reader], badruns, bad, x0, y0, x1, y1]);
+	}
+}
+
 static void blurChainAt(id<MTLDevice>, id<MTLLibrary>, __strong id<MTLRenderPipelineState> *,
     unsigned, unsigned);
 
@@ -2154,6 +2320,8 @@ main(int argc, char **argv)
 		textypes(dev);
 		blurChain(dev);
 		derivatives(dev);
+		manyPasses(dev);
+		fetchColor1(dev);
 
 		id<MTLLibrary> tri = [dev newLibraryWithURL: [NSURL fileURLWithPath: triPath] error: &err];
 		expect(tri != nil, [NSString stringWithFormat: @"newLibraryWithURL tritest (%@)",
