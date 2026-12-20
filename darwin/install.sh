@@ -12,7 +12,7 @@
 #     (darwin/apple/mkroot.sh), if it isn't there yet
 #   - the darwin rc.d service (system/rc.d/darwin) and its rc.conf lines
 #
-# Usage: sudo sh darwin/install.sh [-r] TRANSFER
+# Usage: sudo sh darwin/install.sh TRANSFER | -r [TRANSFER] | -g
 #   TRANSFER  the transfer partition, the FAT32 partition macOS's
 #             prepare-transfer.sh filled: its device, FAT label or mount
 #             point (darwin/transfer.sh). It's the only thing that differs
@@ -20,7 +20,9 @@
 #             script for macOS is put on it, and how to run it is printed.
 #   -r        the Darling root only, into $DARLING_ROOT (set it for a
 #             scratch root, e.g. to check that a fresh install matches
-#             /compat/darling): no Apple root, service or rc.conf lines
+#             /compat/darling): no Apple root, service or rc.conf lines.
+#             TRANSFER is optional here: it only brings Apple's Metal
+#             compiler (without it, one already installed stays)
 #   -g        (no TRANSFER) only the Apple root's display programs,
 #             pvgpuhost and pvgpuagent (darwin/build.sh pvgpu), and the
 #             service's script: they are built after the root they link
@@ -66,7 +68,9 @@ if [ "${1:-}" = -g ]; then
 	install -m 555 "$ROOT/system/rc.d/darwin" /usr/local/etc/rc.d/darwin
 	exit 0
 fi
-[ -n "${1:-}" ] || { echo "usage: sudo sh darwin/install.sh [-r] TRANSFER | -g" >&2; exit 2; }
+# (-r: TRANSFER is optional; it only brings the Metal compiler)
+$root_only || [ -n "${1:-}" ] ||
+    { echo "usage: sudo sh darwin/install.sh TRANSFER | -r [TRANSFER] | -g" >&2; exit 2; }
 [ "$(id -u)" = 0 ] || { echo "run as root (sudo)" >&2; exit 1; }
 user=${DARWIN_USER:-${SUDO_USER:-}}
 [ -n "$user" ] && [ "$user" != root ] ||
@@ -75,8 +79,12 @@ id "$user" > /dev/null
 [ -f "$DARLING_BUILD/build.ninja" ] ||
     { echo "no Darling build in $DARLING_BUILD: run darwin/setup.sh (or darwin/build.sh)" >&2; exit 1; }
 
-transfer_open "$1"
-trap transfer_close EXIT
+have_transfer=false
+if [ -n "${1:-}" ]; then
+	transfer_open "$1"
+	trap transfer_close EXIT
+	have_transfer=true
+fi
 if ! $root_only && ! transfer_prepared; then
 	transfer_put_scripts
 	exit 1
@@ -99,7 +107,15 @@ fi
 # Metal.framework runs it from Library/Developer/Toolchains/Metal.xctoolchain,
 # MTLDevice.mm). macOS's own metadata stays behind, as in the Apple root
 # (mkroot.sh).
-if transfer_has_metal; then
+if ! $have_transfer; then
+	# (-r without TRANSFER: the root's own, if it has one, stays)
+	if [ -d "$DARLING_ROOT/Library/Developer/Toolchains/Metal.xctoolchain" ]; then
+		echo "== Apple's Metal compiler: the one installed stays (no transfer partition given)"
+	else
+		echo "== no Metal compiler (no transfer partition given):" \
+		    "-newLibraryWithSource: won't work (compiled .metallib files do)"
+	fi
+elif transfer_has_metal; then
 	echo "== Apple's Metal compiler, from the transfer partition"
 	t=$DARLING_ROOT/Library/Developer/Toolchains
 	mkdir -p "$t"
