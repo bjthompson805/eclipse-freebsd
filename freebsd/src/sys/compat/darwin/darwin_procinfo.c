@@ -12,6 +12,16 @@
  *   DIRTYCONTROL memorystatus dirty tracking: the state is kept and reported
  *                (there is no jetsam or idle exit acting on it)
  *   PIDRUSAGE    proc_pid_rusage(): rusage_info v0 to v6, live or zombie
+ *   SET_DYLD_IMAGES  (newer xnu) the caller's dyld_all_image_infos, which
+ *                task_info(TASK_DYLD_INFO) reports from then on
+ *
+ * SET_DYLD_IMAGES: the dyld the kernel loads switches to the copy in the
+ * shared cache and unmaps itself, all but its __DATA_DIRTY (the
+ * __all_image_info the kernel was given at exec); the cache's dyld then
+ * names its own here.  Without it, TASK_DYLD_INFO kept the old one, whose
+ * image list and compact info point into the unmapped __TPRO_CONST
+ * allocator: PerfPowerServices died (SIGBUS) reading itself through
+ * dyld_process_create_for_task.
  *
  * launchd needs these to know a process it did not start (its "anonymous
  * jobs") and to list, track and stop its jobs.
@@ -69,6 +79,7 @@
 #define	D_CALL_TERMINATE	7
 #define	D_CALL_DIRTYCONTROL	8
 #define	D_CALL_PIDRUSAGE	9
+#define	D_CALL_SET_DYLD_IMAGES	15
 
 #define	D_PROC_ALL_PIDS		1
 #define	D_PROC_PGRP_ONLY	2
@@ -849,6 +860,13 @@ darwin_procinfo(struct thread *td, void *argp)
 		    flavor, (uint32_t)arg));
 	case D_CALL_PIDRUSAGE:
 		return (darwin_pid_rusage(td, pid, flavor, ubuf));
+	case D_CALL_SET_DYLD_IMAGES:
+		/* the caller's own; my choice: EINVAL for another or none */
+		if (pid != td->td_proc->p_pid || ubuf == NULL || bufsize == 0)
+			return (EINVAL);
+		darwin_pdata_set_dyld_info(td->td_proc, (uint64_t)ubuf,
+		    bufsize);
+		return (0);
 	default:
 		DARWIN_DPRINTF("pid %d: proc_info call %d pid %d flavor %d not "
 		    "supported\n", td->td_proc->p_pid, callnum, pid, flavor);
