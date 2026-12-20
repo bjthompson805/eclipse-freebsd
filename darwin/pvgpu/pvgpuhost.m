@@ -69,6 +69,42 @@ static volatile sig_atomic_t stop;
 static NSMutableDictionary *functions;
 static unsigned nlibs, nlibfail, nfuncs, nsubmits;
 
+/*
+ * The time compiling takes (a session's start waits on it: WindowServer's
+ * compute pipelines are answered only once made), by kind: libraries and
+ * their functions (0x104), render pipelines (0x101), compute pipelines
+ * (0x10a); a summary every 10 s while it grows (main), and a line for
+ * any one that took over CT_SLOW ms.
+ */
+enum { CT_LIB, CT_RENDER, CT_COMPUTE, CT_KINDS };
+static const char *ct_names[CT_KINDS] = { "libraries", "render pipelines",
+    "compute pipelines" };
+static uint64_t ct_ns[CT_KINDS];
+static unsigned ct_n[CT_KINDS];
+#define	CT_SLOW		100
+
+static uint64_t
+ct_now(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ((uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec);
+}
+
+/* One compile of kind, started at t0 (ct_now), of what. */
+static void
+ct_add(int kind, uint64_t t0, const char *what)
+{
+	uint64_t ns = ct_now() - t0;
+
+	ct_ns[kind] += ns;
+	ct_n[kind]++;
+	if (ns / 1000000 >= CT_SLOW)
+		printf("pvgpuhost: %s took %llu ms\n", what,
+		    (unsigned long long)(ns / 1000000));
+}
+
 static void
 on_signal(int sig)
 {
@@ -494,7 +530,14 @@ state_object(uint32_t gid, const uint8_t *p, uint32_t len)
 		npipefail++;
 		return;
 	}
-	ps = [device newRenderPipelineStateWithDescriptor:rp error:&err];
+	{
+		uint64_t t0 = ct_now();
+
+		ps = [device newRenderPipelineStateWithDescriptor:rp
+		    error:&err];
+		ct_add(CT_RENDER, t0, rp.label != nil ?
+		    rp.label.UTF8String : "a render pipeline");
+	}
 	printf("pvgpuhost: pipeline %#x %s: %s, %s + %s, color0 %lu, "
 	    "%lu samples%s%s\n", ref, ps != nil ? "made" : "NOT made",
 	    rp.label.UTF8String, rp.vertexFunction.name.UTF8String,
@@ -1900,7 +1943,13 @@ compute_pipeline(uint32_t gid, const uint8_t *p, uint32_t len)
 		npipefail++;
 		return;
 	}
-	ps = [device newComputePipelineStateWithFunction:fn error:&err];
+	{
+		uint64_t t0 = ct_now();
+
+		ps = [device newComputePipelineStateWithFunction:fn
+		    error:&err];
+		ct_add(CT_COMPUTE, t0, fn.name.UTF8String);
+	}
 	printf("pvgpuhost: compute pipeline %#x %s: %s%s%s\n", ref,
 	    ps != nil ? "made" : "NOT made", fn.name.UTF8String,
 	    ps == nil ? ": " : "",
@@ -1951,6 +2000,7 @@ function_variant(uint32_t gid, const uint8_t *p, uint32_t len)
 		nlibfail++;
 		return;
 	}
+	uint64_t t0 = ct_now();
 	dispatch_data_t dd = dispatch_data_create(code.bytes, code.length,
 	    NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
 	lib = [device newLibraryWithData:dd error:&err];
@@ -1982,6 +2032,8 @@ function_variant(uint32_t gid, const uint8_t *p, uint32_t len)
 			nfuncs++;
 		}
 	}
+	ct_add(CT_LIB, t0, lib.functionNames.count != 0 ?
+	    lib.functionNames[0].UTF8String : "a library");
 }
 
 /* ---- replaying a submission ---- */
@@ -3512,7 +3564,21 @@ main(int argc, char **argv)
 	    pvd_init(display_input) == 0 && pvd_open(0, 2880, 1800) == 0;
 	while (!stop && (end == 0 || time(NULL) < end)) {
 		@autoreleasepool {
-		static time_t said;
+		static time_t said, ct_said;
+		static unsigned ct_last;
+
+		/* the compiling's time, every 10 s while there is more */
+		if (time(NULL) >= ct_said + 10 &&
+		    ct_n[0] + ct_n[1] + ct_n[2] != ct_last) {
+			ct_said = time(NULL);
+			ct_last = ct_n[0] + ct_n[1] + ct_n[2];
+			printf("pvgpuhost: compiling:");
+			for (int k = 0; k < CT_KINDS; k++)
+				printf(" %u %s, %llu ms%s", ct_n[k],
+				    ct_names[k],
+				    (unsigned long long)(ct_ns[k] / 1000000),
+				    k + 1 < CT_KINDS ? ";" : "\n");
+		}
 
 		/* PVGPU_TRACE: what is held, every 10 s */
 		if (trace && time(NULL) >= said + 10) {
