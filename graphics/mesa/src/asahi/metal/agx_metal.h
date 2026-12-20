@@ -51,6 +51,9 @@
 struct nir_shader;
 
 /* agx_metal_compile */
+/* as many as there are sampler slots (AGX_METAL_MAX_SAMPLERS, below) */
+#define AGX_METAL_MAX_INLINE_SAMPLERS 16
+
 struct agx_metal_compile_options {
    /* fragment: the pipeline's rasterSampleCount (0 means 1) */
    unsigned samples;
@@ -93,6 +96,15 @@ struct agx_metal_shader {
    struct agx_fs_epilog_link_info epilog;
    /* fragment: the raster sample count it was compiled for (1, 2, 4, 8) */
    unsigned samples;
+   /* the samplers the shader declares itself (Metal's constexpr sampler):
+    * the sampler slot air_to_nir gave each (after the API's) and its AIR
+    * state word (air_decode_sampler_state).  The runtime binds them: an
+    * unwritten slot is the texel-fetch sampler, nearest filtering. */
+   unsigned nr_inline_samplers;
+   struct {
+      unsigned index;
+      uint64_t state;
+   } inline_samplers[AGX_METAL_MAX_INLINE_SAMPLERS];
    /* fragment: it reads the tile (framebuffer fetch), compiled for these
     * colour formats: a pipeline with others needs its own compile */
    bool reads_colour;

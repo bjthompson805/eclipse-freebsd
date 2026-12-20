@@ -137,6 +137,23 @@ struct agx_metal_shader *agx_metal_shader_compile_fragment(const void *bitcode, 
 struct agx_metal_shader *agx_metal_shader_compile_empty_fragment(unsigned samples, char **why);
 void agx_metal_shader_free(struct agx_metal_shader *shader);
 
+/* A sampler the shader declares itself (constexpr sampler): the sampler
+ * slot to bind it at, and its state in Metal's numbering
+ * (MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerAddressMode,
+ * MTLSamplerBorderColor, MTLCompareFunction), as a sampler descriptor
+ * takes them.  Unbound, the slot samples with nearest filtering. */
+struct agx_metal_inline_sampler {
+   unsigned index;
+   unsigned min_filter, mag_filter, mip_filter;
+   unsigned address[3];
+   unsigned border_color, compare_function, max_anisotropy;
+   float lod_min_clamp, lod_max_clamp;
+   bool normalized_coordinates;
+};
+/* The shader's constexpr samplers into OUT (at most MAX): how many. */
+unsigned agx_metal_shader_inline_samplers(const struct agx_metal_shader *shader,
+                                          struct agx_metal_inline_sampler *out, unsigned max);
+
 /* A function's arguments as Metal's pipeline reflection lists them, one
  * tab-separated line each (air_module_reflection: B/A buffer, T texture, S
  * sampler, G threadgroup, M a buffer's struct member): malloc'd (free it),

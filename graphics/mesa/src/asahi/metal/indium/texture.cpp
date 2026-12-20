@@ -606,6 +606,40 @@ std::shared_ptr<Indium::SamplerState> Device::newSamplerState(const Indium::Samp
    return std::make_shared<SamplerState>(shared_from_this(), descriptor, index, packed);
 }
 
+/* A shader's constexpr samplers as sampler states (one heap entry each,
+ * for as long as the pipeline holds them).  Unbound, their slots held the
+ * texel-fetch sampler: CoreAnimation's glass and blur passes sampled their
+ * quarter-size backdrops nearest, in hard 4-pixel blocks. */
+std::vector<std::pair<size_t, std::shared_ptr<Indium::SamplerState>>>
+Device::inlineSamplers(const struct agx_metal_shader *shader) {
+   std::vector<std::pair<size_t, std::shared_ptr<Indium::SamplerState>>> made;
+   /* (as many as there are sampler slots) */
+   struct agx_metal_inline_sampler s[16];
+   const unsigned n = agx_metal_shader_inline_samplers(shader, s, 16);
+   for (unsigned i = 0; i < n; i++) {
+      Indium::SamplerDescriptor d;
+      d.minFilter = Indium::SamplerMinMagFilter(s[i].min_filter);
+      d.magFilter = Indium::SamplerMinMagFilter(s[i].mag_filter);
+      d.mipFilter = Indium::SamplerMipFilter(s[i].mip_filter);
+      d.sAddressMode = Indium::SamplerAddressMode(s[i].address[0]);
+      d.tAddressMode = Indium::SamplerAddressMode(s[i].address[1]);
+      d.rAddressMode = Indium::SamplerAddressMode(s[i].address[2]);
+      d.borderColor = Indium::SamplerBorderColor(s[i].border_color);
+      d.compareFunction = Indium::CompareFunction(s[i].compare_function);
+      d.maxAnisotropy = s[i].max_anisotropy;
+      d.lodMinClamp = s[i].lod_min_clamp;
+      d.lodMaxClamp = s[i].lod_max_clamp;
+      d.normalizedCoordinates = s[i].normalized_coordinates;
+      auto state = newSamplerState(d);
+      if (!state) {
+         log("constexpr sampler at slot %u: not made (nearest filtering there)", s[i].index);
+         continue;
+      }
+      made.emplace_back(s[i].index, std::move(state));
+   }
+   return made;
+}
+
 SamplerState::SamplerState(std::shared_ptr<Device> device, const Indium::SamplerDescriptor &descriptor,
                            uint32_t heapIndex, const uint8_t *packed)
    : _device(std::move(device)), _descriptor(descriptor), _heapIndex(heapIndex) {

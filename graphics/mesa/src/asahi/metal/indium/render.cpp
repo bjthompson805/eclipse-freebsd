@@ -23,6 +23,10 @@ RenderPipelineState::RenderPipelineState(std::shared_ptr<Device> device, std::sh
                                          std::shared_ptr<CompiledShader> fs,
                                          struct agx_metal_render_pipeline *pipeline)
    : _device(std::move(device)), _vs(std::move(vs)), _fs(std::move(fs)), _pipeline(pipeline) {
+   if (_vs)
+      _vsSamplers = _device->inlineSamplers(_vs->shader);
+   if (_fs)
+      _fsSamplers = _device->inlineSamplers(_fs->shader);
    /* Metal's render pipeline limits (the compute ones do not apply) */
    _maxTotalThreadsPerThreadgroup = 0;
    _threadgroupSizeMatchesTileSize = false;
@@ -516,6 +520,13 @@ void RenderCommandEncoder::setRenderPipelineState(const std::shared_ptr<Indium::
    _pipeline = std::dynamic_pointer_cast<RenderPipelineState>(state);
    if (state && !_pipeline)
       log("setRenderPipelineState: not a pipeline of this device");
+   /* the shaders' own samplers at the slots past the API's */
+   if (_pipeline) {
+      for (const auto &s : _pipeline->vertexInlineSamplers())
+         bindSampler(_vertex, s.second, s.first);
+      for (const auto &s : _pipeline->fragmentInlineSamplers())
+         bindSampler(_fragment, s.second, s.first);
+   }
 }
 
 void RenderCommandEncoder::setFrontFacingWinding(Indium::Winding winding) { _winding = winding; }

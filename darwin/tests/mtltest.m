@@ -1414,6 +1414,10 @@ textypes(id<MTLDevice> dev)
 	    "kernel void tt_1d(texture1d<float> t [[texture(0)]], sampler s [[sampler(0)]],\n"
 	    "    device float *out [[buffer(0)]], uint id [[thread_position_in_grid]])\n"
 	    "{ out[id] = t.sample(s, (float(id % 16) + 0.5) / 16.0).x; }\n"
+	    "kernel void tt_cs(texture1d<float> t [[texture(0)]], sampler s [[sampler(0)]],\n"
+	    "    device float *out [[buffer(0)]], uint id [[thread_position_in_grid]])\n"
+	    "{ constexpr sampler cs(filter::linear, address::clamp_to_edge);\n"
+	    "  out[id] = t.sample(cs, float(id % 16) / 16.0).x + 1000.0 * t.sample(s, 0.5 / 16.0).x; }\n"
 	    "static float3 c3(uint i, float n) { return (float3(i % 4, (i / 4) % 4, i / 16) + 0.5) / n; }\n"
 	    "kernel void tt_3d(texture3d<float> t [[texture(0)]], sampler s [[sampler(0)]],\n"
 	    "    device float *out [[buffer(0)]], uint id [[thread_position_in_grid]])\n"
@@ -1511,6 +1515,28 @@ textypes(id<MTLDevice> dev)
 		v[i] = 2 * i + 1;
 	[t1 replaceRegion: MTLRegionMake1D(0, 16) mipmapLevel: 0 withBytes: v bytesPerRow: 64];
 	probe(@"tt_1d", t1, ^float (unsigned i) { return 2 * (i % 16) + 1; });
+
+	/* a constexpr sampler (linear, the slot after the API's nearest one):
+	 * at the edge between texels i-1 and i their mean, 2i (texel 0 alone
+	 * at 0, clamped), plus 1000 times texel 0 through the API's sampler.
+	 * R16Float: filterable everywhere, and the means are exact in it.
+	 * Unbound, the slot sampled nearest: 2i+1. */
+	{
+		MTLTextureDescriptor *hd = [MTLTextureDescriptor new];
+		hd.textureType = MTLTextureType1D;
+		hd.pixelFormat = MTLPixelFormatR16Float;
+		hd.width = 16;
+		hd.usage = MTLTextureUsageShaderRead;
+		hd.storageMode = MTLStorageModeShared;
+		id<MTLTexture> th = [dev newTextureWithDescriptor: hd];
+		__fp16 hv[16];
+		for (unsigned i = 0; i < 16; i++)
+			hv[i] = 2 * i + 1;
+		[th replaceRegion: MTLRegionMake1D(0, 16) mipmapLevel: 0 withBytes: hv bytesPerRow: 32];
+		probe(@"tt_cs", th, ^float (unsigned i) {
+			return (i % 16 == 0 ? 1 : 2 * (i % 16)) + 1000;
+		});
+	}
 
 	td.textureType = MTLTextureType3D;
 	td.width = td.height = td.depth = 4;

@@ -1206,6 +1206,8 @@ ComputePipelineState::ComputePipelineState(std::shared_ptr<Device> device, std::
                                            const struct agx_metal_kernel &kernel, size_t maxTotalThreads,
                                            Indium::Size requiredThreads, std::string name)
    : _device(std::move(device)), _compiled(std::move(compiled)), _kernel(kernel), _name(std::move(name)) {
+   if (_compiled)
+      _inlineSamplers = _device->inlineSamplers(_compiled->shader);
    _maxTotalThreadsPerThreadgroup = maxTotalThreads;
    /* hk's subgroupSize (hk_physical_device.c:1436): AGX runs 32 threads in
     * a SIMD group */

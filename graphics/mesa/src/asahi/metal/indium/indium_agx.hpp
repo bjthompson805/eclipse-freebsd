@@ -228,6 +228,10 @@ namespace IndiumAgx {
       bool supportsDMABufImport() const override;
       std::shared_ptr<Indium::Texture> newTextureWithDMABuf(const Indium::TextureDescriptor &descriptor, int fd, uint64_t offset, uint64_t bytesPerRow) override;
       std::shared_ptr<Indium::SamplerState> newSamplerState(const Indium::SamplerDescriptor &descriptor) override;
+      /* a compiled shader's constexpr samplers, made as sampler states, by
+       * the slot each is bound at (texture.cpp) */
+      std::vector<std::pair<size_t, std::shared_ptr<Indium::SamplerState>>>
+      inlineSamplers(const struct agx_metal_shader *shader);
       std::shared_ptr<Indium::DepthStencilState> newDepthStencilState(const Indium::DepthStencilDescriptor &descriptor) override;
       std::shared_ptr<Indium::Event> newEvent() override;
       std::shared_ptr<Indium::SharedEvent> newSharedEvent() override;
@@ -607,12 +611,16 @@ namespace IndiumAgx {
 
       const struct agx_metal_kernel &kernel() const { return _kernel; }
       const std::string &name() const { return _name; }
+      /* the kernel's constexpr samplers, bound with the pipeline */
+      const std::vector<std::pair<size_t, std::shared_ptr<Indium::SamplerState>>> &
+      inlineSamplers() const { return _inlineSamplers; }
 
    private:
       std::shared_ptr<Device> _device;
       std::shared_ptr<CompiledShader> _compiled;
       struct agx_metal_kernel _kernel;
       std::string _name;
+      std::vector<std::pair<size_t, std::shared_ptr<Indium::SamplerState>>> _inlineSamplers;
    };
 
    /* One encoder's work, ready to submit: a compute encoder's CDM stream, or
@@ -871,12 +879,17 @@ namespace IndiumAgx {
        * an indirect command buffer's draws give it */
       void setInputPrimitiveTopology(Indium::PrimitiveTopologyClass c) { _topology = c; }
       Indium::PrimitiveTopologyClass inputPrimitiveTopology() const { return _topology; }
+      /* the stages' constexpr samplers, bound with the pipeline */
+      using InlineSamplers = std::vector<std::pair<size_t, std::shared_ptr<Indium::SamplerState>>>;
+      const InlineSamplers &vertexInlineSamplers() const { return _vsSamplers; }
+      const InlineSamplers &fragmentInlineSamplers() const { return _fsSamplers; }
 
    private:
       std::shared_ptr<Device> _device;
       std::shared_ptr<CompiledShader> _vs, _fs;
       struct agx_metal_render_pipeline *_pipeline;
       Indium::PrimitiveTopologyClass _topology = Indium::PrimitiveTopologyClass::Unspecified;
+      InlineSamplers _vsSamplers, _fsSamplers;
    };
 
    class DepthStencilState : public Indium::DepthStencilState {

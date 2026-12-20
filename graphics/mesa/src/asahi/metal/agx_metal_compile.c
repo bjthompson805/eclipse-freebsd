@@ -175,6 +175,21 @@ compile_nir(void *memctx, void *ctx, nir_shader *nir, struct air_shader_info *in
       ralloc_free(ctx);
       return fail(memctx, why, "bindings", err);
    }
+   /* the shader's own samplers, for the runtime to bind at their slots */
+   for (unsigned i = 0; i < info.num_resources; i++) {
+      const struct air_resource *r = &info.resources[i];
+      if (r->kind != AIR_RESOURCE_SAMPLER || !r->inline_sampler)
+         continue;
+      if (out->nr_inline_samplers == AGX_METAL_MAX_INLINE_SAMPLERS ||
+          r->index >= AGX_METAL_MAX_SAMPLERS) {
+         *why = "a constexpr sampler past the sampler slots";
+         ralloc_free(ctx);
+         return AGX_METAL_SKIP;
+      }
+      out->inline_samplers[out->nr_inline_samplers].index = r->index;
+      out->inline_samplers[out->nr_inline_samplers].state = r->sampler_state;
+      out->nr_inline_samplers++;
+   }
    /* load_constant now reads through the table's constant slot; only
     * air_to_nir makes constant data, so this is all of it (handed out below,
     * once the compile has succeeded) */

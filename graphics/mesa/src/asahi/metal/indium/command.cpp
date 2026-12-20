@@ -533,6 +533,10 @@ void ComputeCommandEncoder::setComputePipelineState(std::shared_ptr<Indium::Comp
    _pipeline = std::dynamic_pointer_cast<ComputePipelineState>(state);
    if (state && !_pipeline)
       log("setComputePipelineState: not a pipeline of this device");
+   /* the kernel's own samplers at the slots past the API's */
+   if (_pipeline)
+      for (const auto &s : _pipeline->inlineSamplers())
+         setSamplerState(s.second, s.first);
 }
 
 void ComputeCommandEncoder::bindAddress(size_t index, uint64_t va, uint64_t length) {

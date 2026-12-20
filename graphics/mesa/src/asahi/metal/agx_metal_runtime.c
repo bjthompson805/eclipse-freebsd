@@ -24,6 +24,8 @@
 #include "compiler/air/nir_air.h"
 #include "compiler/glsl_types.h"
 #include "drm-uapi/asahi_drm.h"
+#include "util/half_float.h"
+#include "util/macros.h"
 #include "util/mesa-blake3.h"
 #include "util/os_misc.h"
 #include "util/ralloc.h"
@@ -300,7 +302,7 @@ metal_stage(unsigned stage)
  * design: Mesa's disk_cache needs a compression library the Darwin build
  * does not have. */
 #define SHADER_CACHE_MAGIC   0x58474149u /* "IAGX" */
-#define SHADER_CACHE_VERSION 1u
+#define SHADER_CACHE_VERSION 2u /* 2: the shader's constexpr samplers */
 
 struct shader_cache_header {
    uint32_t magic, version;
@@ -553,6 +555,50 @@ agx_metal_shader_free(struct agx_metal_shader *shader)
    free(shader->part.binary);
    free(shader->constant_data);
    free(shader);
+}
+
+unsigned
+agx_metal_shader_inline_samplers(const struct agx_metal_shader *shader,
+                                 struct agx_metal_inline_sampler *out, unsigned max)
+{
+   /* AIR's numbering to Metal's (nir_air.h; air_run.c sampler_from_air
+    * reads the same fields for Gallium).  Compare: AIR has 0 for none and
+    * 8 for never, the default, and orders the rest otherwise. */
+   static const unsigned address[] = {
+      [AIR_SAMPLER_CLAMP_TO_ZERO] = 4,       /* MTLSamplerAddressModeClampToZero */
+      [AIR_SAMPLER_CLAMP_TO_EDGE] = 0,
+      [AIR_SAMPLER_REPEAT] = 2,
+      [AIR_SAMPLER_MIRRORED_REPEAT] = 3,
+      [AIR_SAMPLER_CLAMP_TO_BORDER] = 5,     /* ...ClampToBorderColor */
+   };
+   static const unsigned compare[] = {
+      [0] = 0, [1] = 1 /* less */, [2] = 3 /* less_equal */, [3] = 4 /* greater */,
+      [4] = 6 /* greater_equal */, [5] = 2 /* equal */, [6] = 5 /* not_equal */,
+      [7] = 7 /* always */, [8] = 0 /* never */,
+   };
+   unsigned n = 0;
+
+   for (unsigned i = 0; shader && i < shader->nr_inline_samplers && n < max; i++, n++) {
+      const struct air_sampler_state s =
+         air_decode_sampler_state(shader->inline_samplers[i].state);
+      struct agx_metal_inline_sampler *o = &out[n];
+
+      memset(o, 0, sizeof(*o));
+      o->index = shader->inline_samplers[i].index;
+      /* bicubic: linear, as air_run.c (AGX has no bicubic filter) */
+      o->min_filter = s.min_filter == AIR_SAMPLER_NEAREST ? 0 : 1;
+      o->mag_filter = s.mag_filter == AIR_SAMPLER_NEAREST ? 0 : 1;
+      o->mip_filter = s.mip_filter <= AIR_SAMPLER_MIP_LINEAR ? s.mip_filter : 0;
+      for (unsigned k = 0; k < 3; k++)
+         o->address[k] = s.address[k] < ARRAY_SIZE(address) ? address[s.address[k]] : 0;
+      o->border_color = s.border_color <= 2 ? s.border_color : 0;
+      o->compare_function = s.compare_func < ARRAY_SIZE(compare) ? compare[s.compare_func] : 0;
+      o->max_anisotropy = CLAMP(s.max_anisotropy, 1, 16);
+      o->lod_min_clamp = _mesa_half_to_float(s.lod_min);
+      o->lod_max_clamp = _mesa_half_to_float(s.lod_max);
+      o->normalized_coordinates = !s.pixel_coord;
+   }
+   return n;
 }
 
 unsigned
