@@ -377,6 +377,19 @@ static NSMutableDictionary *sdescs;	/* (guest, ref): the sampler, said */
 static NSMutableSet *watched;
 static NSMutableDictionary *rwatch;	/* ref: texture 3s to read back */
 static NSString *rpattach;		/* the pass's colour attachments */
+/*
+ * "snap:NAME" in the watch file: as NAME, and each render pass with a
+ * draw of a watched pipeline has its colour attachment 0 copied when the
+ * pass ends and written (when the submission is done) as
+ * /var/tmp/pvgpu-watch/snap-NNNN.ppm and -a.pgm, in the order the passes
+ * ran: what each of RenderBox's passes leaves, to find the one that
+ * draws wrong.  At most SNAP_MAX a run.
+ */
+#define	SNAP_MAX	600
+static id<MTLTexture> rcolor0;		/* the pass's colour attachment 0 */
+static id<MTLTexture> rsnap;		/* to copy when the pass ends */
+static NSMutableString *rsnapnames;	/* its watched pipelines */
+static unsigned nsnaps;
 static NSMutableDictionary *pstrides;	/* PVGPU_TRACE: vertex buffer 1's */
 static NSMutableDictionary *cpipelines;	/* (guest, ref): compute pipeline */
 static unsigned npipes, npipefail;
@@ -2374,10 +2387,19 @@ watch_draw(void)
 {
 	NSMutableString *s;
 	unsigned i;
+	const bool snap = strncmp(watch_draws, "snap:", 5) == 0;
 
 	if (watch_draws[0] == '\0' || rpname == nil ||
-	    ![rpname containsString:@(watch_draws)])
+	    ![rpname containsString:@(watch_draws + (snap ? 5 : 0))])
 		return;
+	if (snap && rcolor0 != nil && nsnaps < SNAP_MAX) {
+		if (rsnap == nil)
+			rsnapnames = [NSMutableString string];
+		rsnap = rcolor0;
+		if (![rsnapnames containsString:rpname])
+			[rsnapnames appendFormat:@"%@%@",
+			    rsnapnames.length != 0 ? @" | " : @"", rpname];
+	}
 	s = [NSMutableString stringWithFormat:@"%@: pass%@", rpname,
 	    rpattach != nil ? rpattach : @" ?;"];
 	for (i = 0; i < 16; i++) {
@@ -2507,6 +2529,30 @@ watch_readback(id<MTLCommandBuffer> cb)
 		}];
 		}
 	}
+}
+
+/* the watch's: a watched pipeline's draw call, once per distinct one */
+static void
+watch_call(const char *kind, uint64_t type, uint64_t start, uint64_t count,
+    uint64_t instances)
+{
+	const bool snap = strncmp(watch_draws, "snap:", 5) == 0;
+	NSString *s;
+
+	if (watch_draws[0] == '\0' || rpname == nil ||
+	    ![rpname containsString:@(watch_draws + (snap ? 5 : 0))])
+		return;
+	s = [NSString stringWithFormat:@"%@: %s type %llu start %llu count %llu "
+	    "instances %llu", rpname, kind, (unsigned long long)type,
+	    (unsigned long long)start, (unsigned long long)count,
+	    (unsigned long long)instances];
+	if (watched == nil)
+		watched = [NSMutableSet set];
+	if ([watched containsObject:s])
+		return;
+	[watched addObject:s];
+	printf("pvgpuhost: watch: draw %s\n", s.UTF8String);
+	fflush(stdout);
 }
 
 static bool
@@ -2643,13 +2689,103 @@ use_texture(uint32_t ref)
 	return (t);
 }
 
+/*
+ * The watch's snapshot of a pass's colour attachment 0 (RGBA16Float,
+ * BGRA8, RGBA8), copied into a buffer after the pass in its command
+ * buffer and written when that is done: snap-NNNN.ppm and -a.pgm.
+ */
+static void
+watch_snap(id<MTLCommandBuffer> cb)
+{
+	id<MTLTexture> x = rsnap;
+	NSString *names = rsnapnames;
+	const bool bgra = x.pixelFormat == MTLPixelFormatBGRA8Unorm ||
+	    x.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB;
+	const bool half = x.pixelFormat == MTLPixelFormatRGBA16Float;
+	const uint64_t bpp = half ? 8 : 4, w = x.width, h = x.height;
+	const unsigned n = nsnaps++;
+	id<MTLBuffer> b;
+	id<MTLBlitCommandEncoder> be;
+
+	rsnap = nil;
+	rsnapnames = nil;
+	if (!bgra && !half && x.pixelFormat != MTLPixelFormatRGBA8Unorm)
+		return;
+	b = [device newBufferWithLength:bpp * w * h
+	    options:MTLResourceStorageModeShared];
+	if (b == nil || (be = [cb blitCommandEncoder]) == nil)
+		return;
+	[be copyFromTexture:x sourceSlice:0 sourceLevel:0
+	    sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+	    toBuffer:b destinationOffset:0 destinationBytesPerRow:bpp * w
+	    destinationBytesPerImage:bpp * w * h];
+	[be endEncoding];
+	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+		char path[256];
+		const uint8_t *src = b.contents;
+		uint64_t opaque = 0;
+		FILE *f, *fa;
+
+		(void)done;
+		mkdir("/var/tmp/pvgpu-watch", 0755);
+		snprintf(path, sizeof(path), "/var/tmp/pvgpu-watch/snap-%04u.ppm",
+		    n);
+		f = fopen(path, "w");
+		snprintf(path, sizeof(path),
+		    "/var/tmp/pvgpu-watch/snap-%04u-a.pgm", n);
+		fa = fopen(path, "w");
+		if (f == NULL || fa == NULL) {
+			if (f != NULL)
+				fclose(f);
+			if (fa != NULL)
+				fclose(fa);
+			return;
+		}
+		fprintf(f, "P6\n%llu %llu\n255\n", w, h);
+		fprintf(fa, "P5\n%llu %llu\n255\n", w, h);
+		for (uint64_t i = 0; i < w * h; i++) {
+			uint8_t px[4];
+
+			for (unsigned c = 0; c < 4; c++) {
+				float v;
+
+				if (!half) {
+					px[c] = src[4 * i + c];
+					continue;
+				}
+				v = ((const __fp16 *)src)[4 * i + c];
+				px[c] = v <= 0 ? 0 : v >= 1 ? 255 :
+				    (uint8_t)(v * 255 + 0.5f);
+			}
+			const uint8_t rgb[3] = { px[bgra ? 2 : 0], px[1],
+			    px[bgra ? 0 : 2] };
+
+			fwrite(rgb, 1, 3, f);
+			fwrite(px + 3, 1, 1, fa);
+			opaque += px[3] != 0;
+		}
+		fclose(f);
+		fclose(fa);
+		printf("pvgpuhost: watch: snap %04u %llux%llu fmt %lu, %llu of "
+		    "%llu not transparent: %s\n", n, w, h,
+		    (unsigned long)x.pixelFormat, opaque, w * h,
+		    names.UTF8String);
+		fflush(stdout);
+	}];
+}
+
 static void
 end_encoder(void)
 {
 
-	if (renc != nil)
+	if (renc != nil) {
 		[renc endEncoding];
+		if (rsnap != nil)
+			watch_snap(rcb);
+	}
 	renc = nil;
+	rsnap = nil;
+	rcolor0 = nil;
 	rpipeline = false;
 	if (cenc != nil)
 		[cenc endEncoding];
@@ -2815,6 +2951,7 @@ render_pass(const uint8_t *p, uint32_t len)
 		}
 		rpattach = a;
 	}
+	rcolor0 = rp.colorAttachments[0].texture;
 	renc = [rcb renderCommandEncoderWithDescriptor:rp];
 	if (renc == nil)
 		printf("pvgpuhost: render pass: no encoder\n");
@@ -2937,6 +3074,7 @@ draw_indexed(uint32_t type, uint32_t itype, uint32_t ref, uint64_t count,
 			printf("\n");
 		}
 	}
+	watch_call("indexed", type, off, count, instances);
 	if (instances == 1)
 		[renc drawIndexedPrimitives:type indexCount:count
 		    indexType:itype indexBuffer:b indexBufferOffset:off];
@@ -3335,6 +3473,7 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 		if (rpipeline && draw_ok() && len >=8) {
 			const uint16_t *h = (const uint16_t *)p;
 
+			watch_call("inst", h[3], h[0], h[1], h[2]);
 			[renc drawPrimitives:h[3] vertexStart:h[0]
 			    vertexCount:h[1] instanceCount:h[2]];
 			ndraws++;
@@ -3344,6 +3483,8 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 		if (rpipeline && draw_ok() && len >=26) {
 			const uint64_t *w = (const uint64_t *)p;
 
+			watch_call("inst-wide", *(const uint16_t *)(p + 24), w[0],
+			    w[1], w[2]);
 			[renc drawPrimitives:*(const uint16_t *)(p + 24)
 			    vertexStart:w[0] vertexCount:w[1]
 			    instanceCount:w[2]];
@@ -3352,6 +3493,9 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 		break;
 	case PG_DRAW:
 		if (rpipeline && draw_ok() && len >=8) {
+			watch_call("plain", *(const uint32_t *)p,
+			    *(const uint16_t *)(p + 4), *(const uint16_t *)(p + 6),
+			    1);
 			[renc drawPrimitives:*(const uint32_t *)p
 			    vertexStart:*(const uint16_t *)(p + 4)
 			    vertexCount:*(const uint16_t *)(p + 6)];
@@ -3360,6 +3504,9 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 		break;
 	case PG_DRAW_WIDE:
 		if (rpipeline && draw_ok() && len >=20) {
+			watch_call("plain-wide", *(const uint32_t *)p,
+			    *(const uint64_t *)(p + 4), *(const uint64_t *)(p + 12),
+			    1);
 			[renc drawPrimitives:*(const uint32_t *)p
 			    vertexStart:*(const uint64_t *)(p + 4)
 			    vertexCount:*(const uint64_t *)(p + 12)];
