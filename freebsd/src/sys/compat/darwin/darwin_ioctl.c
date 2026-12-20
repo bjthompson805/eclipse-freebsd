@@ -241,8 +241,8 @@ darwin_drm_prime_handle_to_fd(struct thread *td, int fd, void *uaddr)
 int
 darwin_ioctl(struct thread *td, void *argp)
 {
-	static struct timeval last;
-	static int count;
+	/* commands logged, once each (by a hash; see the end) */
+	static darwin_seen_t seen;
 	register_t *a = argp;
 	struct ioctl_args ia;
 	struct darwin_termios dt;
@@ -357,7 +357,13 @@ darwin_ioctl(struct thread *td, void *argp)
 		return (sys_ioctl(td, &ia));
 	}
 
-	if (darwin_debug || ppsratecheck(&last, &count, 20))
+	/*
+	 * Once a command (by a hash into the set: a rare collision leaves one
+	 * unlogged).  It was 20 a second, and networkserviceproxy's retries
+	 * of a dozen commands filled the log.
+	 */
+	if (darwin_debug || darwin_first_seen(seen,
+	    ((u_int)com * 0x9e3779b1u >> 7) % DARWIN_SEEN_MAX))
 		darwin_log("darwin: pid %d (%s): ioctl %#x ('%c', %u, len %u) "
 		    "not translated\n", td->td_proc->p_pid,
 		    td->td_proc->p_comm, com, (int)IOCGROUP(com) & 0x7f,

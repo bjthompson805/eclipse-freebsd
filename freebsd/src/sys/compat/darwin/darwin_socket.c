@@ -82,13 +82,19 @@ union darwin_sabuf {
 static void	darwin_connect_necp(struct thread *td, int s,
 		    const struct sockaddr *dst, int error);
 
+/*
+ * Once a kind of call (by a hash of what, a and b into the set: a rare
+ * collision leaves one unlogged).  It was 20 a second, and
+ * networkserviceproxy's retries filled the log.
+ */
 static void
 darwin_sock_log(struct thread *td, const char *what, int a, int b)
 {
-	static struct timeval last;
-	static int count;
+	static darwin_seen_t seen;
+	u_int h = ((u_int)what[0] * 31 + (u_int)what[1]) * 0x9e3779b1u ^
+	    (u_int)a * 0x85ebca6bu ^ (u_int)b * 0xc2b2ae35u;
 
-	if (darwin_debug || ppsratecheck(&last, &count, 20))
+	if (darwin_debug || darwin_first_seen(seen, (h >> 7) % DARWIN_SEEN_MAX))
 		darwin_log("darwin: pid %d (%s): %s %d/%#x not translated\n",
 		    td->td_proc->p_pid, td->td_proc->p_comm, what, a, b);
 }

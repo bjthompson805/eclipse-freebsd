@@ -376,23 +376,50 @@ static uint64_t dict_num(const struct iokit_value *d, const char *key,
     uint64_t dflt);
 
 /*
+ * Whether format is one not refused before (darwin_ios_create's log line,
+ * once a format; the first few formats only).
+ */
+static bool
+darwin_ios_format_first(uint32_t format)
+{
+	static uint32_t formats[16];
+	static u_int n;
+	u_int i;
+
+	for (i = 0; i < atomic_load_int(&n) && i < nitems(formats); i++)
+		if (formats[i] == format)
+			return (false);
+	if (n >= nitems(formats))
+		return (false);
+	i = atomic_fetchadd_int(&n, 1);
+	if (i < nitems(formats))
+		formats[i] = format;
+	return (i < nitems(formats));
+}
+
+/*
  * IOSurfacePlaneInfo's planes into pl (at most IOS_MAX_PLANES); their
  * count, or -1 if one is malformed or doesn't fit in alloc bytes (alloc 0:
- * not given, and *allocp is set to the end of the last plane).
+ * not given, and *allocp is set to the end of the last plane).  On -1,
+ * *badp is the plane that was refused (pl[*badp] as far as it was read),
+ * or -1 for the allocation.
  */
 static int
 darwin_ios_planes(const struct iokit_value *planes, struct darwin_plane *pl,
-    uint64_t *allocp)
+    uint64_t *allocp, int *badp)
 {
-	uint64_t end = 0;
+	uint64_t end = 0, base;
 	uint32_t i;
 
+	*badp = -1;
 	if (planes->count > IOS_MAX_PLANES)
 		return (-1);
 	for (i = 0; i < planes->count; i++) {
 		const struct iokit_value *d = planes->items[i];
 		struct darwin_plane *p = &pl[i];
 
+		*badp = i;
+		memset(p, 0, sizeof(*p));
 		if (d == NULL || d->type != IOV_DICT)
 			return (-1);
 		p->width = dict_num(d, "IOSurfacePlaneWidth", 0);
@@ -411,13 +438,25 @@ darwin_ios_planes(const struct iokit_value *planes, struct darwin_plane *pl,
 		p->offset = dict_num(d, "IOSurfacePlaneOffset", end);
 		p->size = dict_num(d, "IOSurfacePlaneSize",
 		    p->bpr * howmany(p->height, p->elemh));
+		/*
+		 * A plane with a border of extended pixels (VideoToolbox's
+		 * decode surfaces: 71 a side for 4K) starts at its base, where
+		 * its size is counted from; its offset is pixel (0, 0) inside
+		 * it, past the border.  Its end is base + size: offset + size
+		 * put a 4K 10-bit frame's chroma past the allocation, and the
+		 * decoder had no surface for the Aerial wallpaper.  Without a
+		 * base, the plane starts at its offset.
+		 */
+		base = dict_num(d, "IOSurfacePlaneBase", p->offset);
 		if (p->bpr > IOS_MAX_DIM * 64 ||
 		    p->bpr < howmany(p->width, p->elemw) * p->bpe ||
 		    p->size < p->bpr * howmany(p->height, p->elemh) ||
-		    p->offset > IOS_MAX_ALLOC || p->size > IOS_MAX_ALLOC)
+		    p->offset > IOS_MAX_ALLOC || p->size > IOS_MAX_ALLOC ||
+		    base > p->offset || p->offset - base >= p->size)
 			return (-1);
-		end = MAX(end, p->offset + p->size);
+		end = MAX(end, base + p->size);
 	}
+	*badp = -1;		/* (the allocation, if anything) */
 	if (*allocp == 0)
 		*allocp = end;
 	if (*allocp < end)
@@ -611,16 +650,90 @@ darwin_ios_create(struct darwin_ios_conn *ic, struct iokit_call *c)
 	 */
 	planes = iokit_value_dict_get(props, "IOSurfacePlaneInfo");
 	if (planes != NULL && planes->type == IOV_ARRAY && planes->count > 0) {
+		uint32_t count = planes->count;
+		int bad = -1;
+		char plane_keys[384];
+
 		alloc = dict_num(props, "IOSurfaceAllocSize", 0);
-		np = darwin_ios_planes(planes, pl, &alloc);
+		np = darwin_ios_planes(planes, pl, &alloc, &bad);
 		bpr = dict_num(props, "IOSurfaceBytesPerRow", 0);
+		/*
+		 * The numbers each plane's dictionary has, for the refusal's
+		 * log line below (its keys are what darwin_ios_planes may be
+		 * missing)
+		 */
+		plane_keys[0] = '\0';
+		if (np < 0) {
+			size_t o = 0;
+
+			for (uint32_t i = 0; i < count && i < IOS_MAX_PLANES; i++) {
+				const struct iokit_value *d = planes->items[i];
+
+				if (d == NULL || d->type != IOV_DICT)
+					continue;
+				o += snprintf(plane_keys + o,
+				    o < sizeof(plane_keys) ? sizeof(plane_keys) - o : 0,
+				    "%s%u:", i ? " | " : "", i);
+				for (uint32_t k = 0; k + 1 < 2 * d->count &&
+				    o < sizeof(plane_keys); k += 2) {
+					const struct iokit_value *kv = d->items[k];
+					const struct iokit_value *vv = d->items[k + 1];
+
+					if (kv == NULL || kv->str == NULL ||
+					    vv == NULL || vv->type != IOV_NUMBER)
+						continue;
+					o += snprintf(plane_keys + o,
+					    sizeof(plane_keys) - o, " %s=%ju",
+					    kv->str + (strncmp(kv->str,
+					    "IOSurfacePlane", 14) == 0 ? 14 : 0),
+					    (uintmax_t)vv->num);
+				}
+			}
+		}
+		/* (planes is props': count is taken before it goes) */
 		iokit_value_rele(props);
 		if (np < 0) {
-			darwin_log("darwin: IOSurface: pid %d (%s): planar surface "
-			    "(%u planes, format %#x) refused: malformed, or "
-			    "more than %d planes\n", curproc->p_pid,
-			    curproc->p_comm, planes->count, format,
-			    IOS_MAX_PLANES);
+			/*
+			 * Once a format: the Aerial wallpaper's decoder asked
+			 * for its 10-bit surfaces 856 times a minute.
+			 */
+			if (darwin_ios_format_first(format)) {
+				if (bad < 0) {
+					darwin_log("darwin: IOSurface: pid %d "
+					    "(%s): planar surface (%u planes, "
+					    "format %#x) refused: more than %d "
+					    "planes, or past its allocation "
+					    "(%ju)\n", curproc->p_pid,
+					    curproc->p_comm, count, format,
+					    IOS_MAX_PLANES, (uintmax_t)alloc);
+					for (int i = 0; i < (int)count &&
+					    i < IOS_MAX_PLANES; i++)
+						darwin_log("darwin: IOSurface:   "
+						    "plane %d %jux%ju, %ju a row, "
+						    "%ju at %ju\n", i,
+						    (uintmax_t)pl[i].width,
+						    (uintmax_t)pl[i].height,
+						    (uintmax_t)pl[i].bpr,
+						    (uintmax_t)pl[i].size,
+						    (uintmax_t)pl[i].offset);
+					darwin_log("darwin: IOSurface:   %s\n",
+					    plane_keys);
+				} else
+					darwin_log("darwin: IOSurface: pid %d "
+					    "(%s): planar surface (%u planes, "
+					    "format %#x) refused: plane %d %jux%ju,"
+					    " %u bytes an element of %ux%u, %ju "
+					    "a row, %ju at %ju\n",
+					    curproc->p_pid, curproc->p_comm,
+					    count, format, bad,
+					    (uintmax_t)pl[bad].width,
+					    (uintmax_t)pl[bad].height,
+					    pl[bad].bpe, pl[bad].elemw,
+					    pl[bad].elemh,
+					    (uintmax_t)pl[bad].bpr,
+					    (uintmax_t)pl[bad].size,
+					    (uintmax_t)pl[bad].offset);
+			}
 			return (kIOReturnBadArgument);
 		}
 		if (width == 0 || height == 0 || width > IOS_MAX_DIM ||
