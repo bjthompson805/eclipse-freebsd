@@ -198,9 +198,9 @@ static TAILQ_HEAD(, iokit_object) iokit_entries =
     TAILQ_HEAD_INITIALIZER(iokit_entries);
 static struct iokit_object *iokit_root;
 /*
- * darwin.ko's open connections: an open or a call holds this shared,
- * closing one (its last right, or every one at darwin.ko's unload)
- * exclusive.  Opens add to the list under iokit_uc_mtx too.
+ * darwin.ko's open connections: an open, a call or a close (its last
+ * reference) holds this shared, darwin.ko's unload (iokit_registry_reset)
+ * exclusive.  The list and a connection's ops are iokit_uc_mtx's too.
  */
 static struct sx iokit_uc_sx;
 SX_SYSINIT(iokit_uc, &iokit_uc_sx, "iokit user clients");
@@ -648,22 +648,40 @@ iokit_entry_set_userclient(struct iokit_object *e, const char *cls,
 	    iokit_value_string(cls));
 }
 
-/* c's user client is gone: darwin.ko's close, once. */
+/*
+ * c's user client is gone: darwin.ko's close, once.  c's last reference
+ * went, and a call holds one, so no call to it is running: the lock is
+ * taken shared, as a call does, for darwin.ko's code to stay while the
+ * close runs (iokit_registry_reset); the list and c's ops are
+ * iokit_uc_mtx's, which iokit_registry_reset takes too.
+ *
+ * It was taken exclusive, and so waited for every call to any user
+ * client: a call can sleep (pvgpu's compute pipeline waits up to 10 s
+ * for its host), and the sx lock then held back each new call behind the
+ * waiting close, the host's own among them, so nothing moved until that
+ * call gave up (WindowServer's start, 10 s at a time, 2026-12-19).
+ */
 static void
 iok_uc_close(struct iokit_object *c)
 {
+	const struct iokit_uc_ops *ops;
+	void *priv;
 
 	if (c->c.ops == NULL)	/* only iokit_registry_reset clears it */
 		return;
-	sx_xlock(&iokit_uc_sx);
-	if (c->c.ops != NULL) {
+	sx_slock(&iokit_uc_sx);
+	mtx_lock(&iokit_uc_mtx);
+	ops = c->c.ops;
+	priv = c->c.priv;
+	if (ops != NULL) {
 		LIST_REMOVE(c, c.uclink);
-		if (c->c.ops->close != NULL)
-			c->c.ops->close(c->c.priv);
 		c->c.ops = NULL;
 		c->c.priv = NULL;
 	}
-	sx_xunlock(&iokit_uc_sx);
+	mtx_unlock(&iokit_uc_mtx);
+	if (ops != NULL && ops->close != NULL)
+		ops->close(priv);
+	sx_sunlock(&iokit_uc_sx);
 }
 
 /*
@@ -700,13 +718,20 @@ iokit_registry_reset(void)
 
 	/* darwin.ko's user clients go first: their code is leaving */
 	sx_xlock(&iokit_uc_sx);
+	mtx_lock(&iokit_uc_mtx);
 	while ((e = LIST_FIRST(&iokit_ucs)) != NULL) {
+		const struct iokit_uc_ops *ops = e->c.ops;
+		void *priv = e->c.priv;
+
 		LIST_REMOVE(e, c.uclink);
-		if (e->c.ops->close != NULL)
-			e->c.ops->close(e->c.priv);
 		e->c.ops = NULL;
 		e->c.priv = NULL;
+		mtx_unlock(&iokit_uc_mtx);
+		if (ops->close != NULL)
+			ops->close(priv);
+		mtx_lock(&iokit_uc_mtx);
 	}
+	mtx_unlock(&iokit_uc_mtx);
 	sx_xunlock(&iokit_uc_sx);
 
 	sx_xlock(&iokit_sx);
