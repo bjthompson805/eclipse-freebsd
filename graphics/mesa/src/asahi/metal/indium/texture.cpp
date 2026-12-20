@@ -133,13 +133,6 @@ void Device::releaseSampler(uint32_t index) {
 /* -- textures ------------------------------------------------------------- */
 
 namespace {
-   bool isSrgb(Indium::PixelFormat format) {
-      return format == Indium::PixelFormat::RGBA8Unorm_sRGB ||
-             format == Indium::PixelFormat::BGRA8Unorm_sRGB ||
-             format == Indium::PixelFormat::R8Unorm_sRGB ||
-             format == Indium::PixelFormat::RG8Unorm_sRGB;
-   }
-
    /* "not handled" once per pixel format */
    void refuseFormat(Indium::PixelFormat format, const char *why) {
       static std::mutex mutex;
@@ -194,11 +187,11 @@ struct agx_metal_image *Device::textureImage(const Indium::TextureDescriptor &de
       INDIUM_AGX_NOT_IMPLEMENTED("Device::newTexture (multisample with ShaderWrite)");
       return nullptr;
    }
-   if (writable && isSrgb(descriptor.pixelFormat)) {
-      /* no sRGB storage image in hk either (Vulkan has none) */
-      refuseFormat(descriptor.pixelFormat, "ShaderWrite of an sRGB format not handled");
-      return nullptr;
-   }
+   /* (sRGB with ShaderWrite: Metal has them, Vulkan, and so hk, none; the
+    * image's write descriptor carries the sRGB encoding (agx_metal_texture.c
+    * packs its PBE with srgb), checked by mtltest's tt_wsrgb.  Refused,
+    * Core Image's and CoreAnimation's sRGB targets were never made, nor
+    * their views.) */
    /* the rest of each type's rules agx_metal_image_create checks */
    if (descriptor.width > UINT32_MAX || descriptor.height > UINT32_MAX || descriptor.depth > UINT32_MAX ||
        descriptor.arrayLength > UINT32_MAX || descriptor.mipmapLevelCount > UINT32_MAX) {

@@ -1368,6 +1368,9 @@ textypes(id<MTLDevice> dev)
 	    "kernel void tt_wh(texture2d<half, access::write> t [[texture(0)]],\n"
 	    "    uint id [[thread_position_in_grid]])\n"
 	    "{ half v = half(id) / 32.0h; t.write(half4(v, 1.0h - v, 0.5h, 0.25h), uint2(id % 8, id / 8)); }\n"
+	    "kernel void tt_wsrgb(texture2d<float, access::write> t [[texture(0)]],\n"
+	    "    uint id [[thread_position_in_grid]])\n"
+	    "{ float v = float(id) / 31.0; t.write(float4(v, v, v, 1.0), uint2(id % 8, id / 8)); }\n"
 	    "kernel void tt_wu16(texture2d<ushort, access::write> t [[texture(0)]],\n"
 	    "    uint id [[thread_position_in_grid]])\n"
 	    "{ ushort u = ushort(id); t.write(ushort4(u + 1, u + 100, u + 1000, u + 30000), uint2(id % 8, id / 8)); }\n"
@@ -1601,6 +1604,43 @@ textypes(id<MTLDevice> dev)
 		}
 		expect(done && hbad == 0, [NSString stringWithFormat:
 		    @"%@ to %s: %u of 128 channels written right", hkernels[k], hnames[k], 128 - hbad]);
+	}
+
+	/* a shader write to an sRGB texture (Core Image's and CoreAnimation's
+	 * targets): linear i/31 stored sRGB-encoded, within one step */
+	{
+		MTLTextureDescriptor *sd = [MTLTextureDescriptor
+		    texture2DDescriptorWithPixelFormat: MTLPixelFormatRGBA8Unorm_sRGB
+		    width: 8 height: 4 mipmapped: NO];
+		sd.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+		sd.storageMode = MTLStorageModeShared;
+		id<MTLTexture> st = [dev newTextureWithDescriptor: sd];
+		expect(st != nil, @"newTextureWithDescriptor RGBA8Unorm_sRGB, shader write");
+		uint8_t sb[8 * 4 * 4];
+		memset(sb, 0, sizeof(sb));
+		BOOL done = st != nil;
+		if (st) {
+			[st replaceRegion: MTLRegionMake2D(0, 0, 8, 4) mipmapLevel: 0 withBytes: sb
+			    bytesPerRow: 32];
+			done = dispatch(dev, lib, @"tt_wsrgb", ^(id<MTLComputeCommandEncoder> e) {
+				[e setTexture: st atIndex: 0];
+			});
+			memset(sb, 0xee, sizeof(sb));
+			[st getBytes: sb bytesPerRow: 32 fromRegion: MTLRegionMake2D(0, 0, 8, 4)
+			    mipmapLevel: 0];
+		}
+		unsigned sbad = 0;
+		for (unsigned i = 0; st && i < 32; i++) {
+			float v = i / 31.0f;
+			float e = v <= 0.0031308f ? 12.92f * v : 1.055f * powf(v, 1 / 2.4f) - 0.055f;
+			int want = (int)lrintf(e * 255), alpha = sb[4 * i + 3];
+
+			if ((abs(sb[4 * i] - want) > 1 || alpha != 255) && sbad++ < 4)
+				printf("  tt_wsrgb texel %u = %u (alpha %u), expected %d (linear %d)\n",
+				    i, sb[4 * i], alpha, want, (int)lrintf(v * 255));
+		}
+		expect(done && sbad == 0, [NSString stringWithFormat:
+		    @"tt_wsrgb to RGBA8Unorm_sRGB: %u of 32 texels encoded right", 32 - sbad]);
 	}
 
 	/* texture views (WoW makes them for its shader resource views): an 8x4
