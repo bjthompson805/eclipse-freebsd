@@ -48,7 +48,9 @@
  *    darwin_xattr.c and darwin_setattr.c keep them).
  *  - The volume's name is its mount point's last component; its UUID is
  *    made from the fsid and type (FreeBSD's mounts have none), stable while
- *    mounted; its FSTYPE and FSTYPENAME are FreeBSD's, as in statfs64.
+ *    mounted; its FSTYPE, FSTYPENAME, MOUNTEDDEVICE and MOUNTFLAGS are as
+ *    statfs64 gives them (FreeBSD's type number; "apfs" and the APFS
+ *    device for the Apple root's volumes and darwin.ko's disks).
  * FSOPT_NOFOLLOW_ANY acts as FSOPT_NOFOLLOW (FreeBSD's namei has no
  * "no symlink anywhere"); FSOPT_RESOLVE_BENEATH is RBENEATH.
  */
@@ -657,17 +659,38 @@ gi_unlocked(struct ginfo *gi, struct vnode *vp, struct thread *td)
 		gi->path = __DECONST(char *, darwin_path_view(gi->path));
 	}
 	if (gi->req[G_FORK] & D_ATTR_CMNEXT_RELPATH) {
-		/* relative to the volume: the global path past the mount point */
+		/*
+		 * Relative to the volume: the global path past the mount
+		 * point.  A firmlink's file is on the Data volume, under the
+		 * directory the firmlink is of (its nullfs mount's source):
+		 * "/Library/Caches", not "/Caches" past the firmlink's own
+		 * mount point.
+		 */
+		struct mount *mp = vp->v_mount;
+		const char *dir = "";
+
 		error = vn_fullpath_global(vp, &gpath, &gfree);
 		if (error != 0)
 			return (error);
-		mnt = vp->v_mount->mnt_stat.f_mntonname;
+		mnt = mp->mnt_stat.f_mntonname;
 		len = strlen(mnt);
 		if (strcmp(mnt, "/") != 0 && strncmp(gpath, mnt, len) == 0 &&
 		    (gpath[len] == '/' || gpath[len] == '\0'))
 			gpath += len;
-		gi->relfree = gfree;
-		gi->relpath = *gpath == '\0' ? "/" : gpath;
+		if (darwin_firmlink(td, mp)) {
+			mnt = darwin_firmlink_volume(td, mp)->mnt_stat.f_mntonname;
+			dir = mp->mnt_stat.f_mntfromname;
+			len = strlen(mnt);
+			if (strcmp(mnt, "/") != 0 && strncmp(dir, mnt, len) == 0 &&
+			    dir[len] == '/')
+				dir += len;
+			else
+				dir = "";
+		}
+		gi->relfree = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
+		snprintf(gi->relfree, MAXPATHLEN, "%s%s", dir, gpath);
+		free(gfree, M_TEMP);
+		gi->relpath = *gi->relfree == '\0' ? "/" : gi->relfree;
 	}
 	return (0);
 }
@@ -689,8 +712,8 @@ gi_pack(struct gab *ab, struct ginfo *gi, bool use_fork)
 	if (r[G_CMN] & D_ATTR_CMN_NAME)
 		gab_str(ab, gi->name, G_CMN, D_ATTR_CMN_NAME, GV_VALID);
 	if (r[G_CMN] & D_ATTR_CMN_DEVID)
-		GAB_VAL(ab, (int32_t)darwin_dev_view(curthread,
-		    (uint32_t)va->va_fsid), G_CMN, D_ATTR_CMN_DEVID, GV_VALID);
+		GAB_VAL(ab, DARWIN_DEV(darwin_dev_view(curthread,
+		    (uint32_t)va->va_fsid)), G_CMN, D_ATTR_CMN_DEVID, GV_VALID);
 	if (r[G_CMN] & D_ATTR_CMN_FSID)
 		gab_fixed(ab, fsid, sizeof(fsid), G_CMN, D_ATTR_CMN_FSID,
 		    GV_VALID);
@@ -885,11 +908,17 @@ gi_pack(struct gab *ab, struct ginfo *gi, bool use_fork)
 	}
 }
 
-/* A UUID for a FreeBSD mount, from its fsid and type (RFC 9562 version 8). */
-static void
-gi_voluuid(const struct statfs *sf, uint8_t u[16])
+/*
+ * A UUID for a FreeBSD mount (getattrlist's VOL_UUID): an Apple root
+ * volume's is its AppleAPFSVolume's (darwin_apfs.c), any other mount's is
+ * made from its fsid and type (RFC 9562 version 8).
+ */
+void
+darwin_vol_uuid(const struct statfs *sf, uint8_t u[16])
 {
 
+	if (darwin_apfs_sys_uuid(curthread, sf, u))
+		return;
 	be32enc(u, sf->f_fsid.val[0]);
 	be32enc(u + 4, sf->f_fsid.val[1]);
 	memcpy(u + 8, "FBSD", 4);
@@ -1037,9 +1066,19 @@ gi_pack_volume(struct gab *ab, struct ginfo *gi)
 			    darwin_path_view(sf->f_mntonname));
 		GAB_VAL(ab, mf, G_VOL, D_ATTR_VOL_MOUNTFLAGS, GV_VALID);
 	}
-	if (r[G_VOL] & D_ATTR_VOL_MOUNTEDDEVICE)
-		gab_str(ab, sf->f_mntfromname, G_VOL,
+	if (r[G_VOL] & D_ATTR_VOL_MOUNTEDDEVICE) {
+		/*
+		 * As statfs gives it (darwin_statfs_conv): the Apple root's
+		 * volumes are APFS devices ("/dev/disk3s5"), not datasets.
+		 * CacheDelete takes a volume's APFS role from this device;
+		 * with the dataset's name it had none, made no volume, and
+		 * the wallpaper extensions died of the nil.
+		 */
+		const char *dev = darwin_apfs_sys_device(curthread, sf);
+
+		gab_str(ab, dev != NULL ? dev : sf->f_mntfromname, G_VOL,
 		    D_ATTR_VOL_MOUNTEDDEVICE, GV_VALID);
+	}
 	if (r[G_VOL] & D_ATTR_VOL_ENCODINGSUSED)	/* xnu: all, unreturned */
 		GAB_VAL(ab, ~(uint64_t)0, G_VOL, D_ATTR_VOL_ENCODINGSUSED,
 		    GV_INVALID);
@@ -1070,7 +1109,7 @@ gi_pack_volume(struct gab *ab, struct ginfo *gi)
 		    D_ATTR_VOL_CAPABILITIES, GV_VALID);
 	}
 	if (r[G_VOL] & D_ATTR_VOL_UUID) {
-		gi_voluuid(sf, u);
+		darwin_vol_uuid(sf, u);
 		gab_fixed(ab, u, sizeof(u), G_VOL, D_ATTR_VOL_UUID, GV_VALID);
 		memset(u, 0, sizeof(u));
 	}
@@ -1092,8 +1131,10 @@ gi_pack_volume(struct gab *ab, struct ginfo *gi)
 		    D_ATTR_VOL_ATTRIBUTES, GV_VALID);
 	}
 	if (r[G_VOL] & D_ATTR_VOL_FSTYPENAME)
-		gab_str(ab, sf->f_fstypename, G_VOL, D_ATTR_VOL_FSTYPENAME,
-		    GV_VALID);
+		/* as statfs gives it (darwin_statfs_conv) */
+		gab_str(ab, darwin_mount_is_disk(sf) ||
+		    darwin_apfs_sys_device(curthread, sf) != NULL ? "apfs" :
+		    sf->f_fstypename, G_VOL, D_ATTR_VOL_FSTYPENAME, GV_VALID);
 	if (r[G_VOL] & D_ATTR_VOL_FSSUBTYPE)
 		GAB_VAL(ab, (uint32_t)0, G_VOL, D_ATTR_VOL_FSSUBTYPE,
 		    GV_VALID);
@@ -1199,7 +1240,7 @@ gi_build(struct thread *td, struct vnode *vp, struct ginfo *gi,
 	}
 	/* a firmlink's file is on its volume (darwin_file.c's darwin_firmlink) */
 	gi->mp = darwin_firmlink_volume(td, gi->mp);
-	gi->fsid[0] = gi->mp->mnt_stat.f_fsid.val[0];
+	gi->fsid[0] = DARWIN_DEV(gi->mp->mnt_stat.f_fsid.val[0]);
 	gi->fsid[1] = gi->mp->mnt_stat.f_fsid.val[1];
 	/* no vnode is locked yet: the ids below are swapped under locks */
 	darwin_fileid_prime(gi->mp);

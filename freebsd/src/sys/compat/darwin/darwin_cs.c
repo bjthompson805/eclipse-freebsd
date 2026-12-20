@@ -597,6 +597,46 @@ darwin_cs_apple_strings(const struct darwin_csblob *cs, char *cdhash,
  * CodeDirectory carries a platform identifier, which Apple's system code
  * does and what a linker or codesign signs does not, is a platform binary.
  */
+/*
+ * Whether p's (checked) entitlements give key the value true: the XML
+ * entitlements' "<key>key</key>" followed by "<true/>".  Entitlements
+ * aren't parsed otherwise (see the top); this is enough for a boolean.
+ */
+bool
+darwin_cs_entitled(struct proc *p, const char *key)
+{
+	struct darwin_csblob *cs;
+	const char *xml, *end, *at;
+	char pat[160];
+	uint64_t textoff;
+	size_t len, plen;
+	bool yes = false;
+
+	darwin_pdata_cs(p, &cs, &textoff);
+	if (cs == NULL)
+		return (false);
+	if (cs->ents != NULL && cs->ents_error == 0 &&
+	    (len = be32toh(cs->ents->length)) > sizeof(*cs->ents)) {
+		xml = (const char *)(cs->ents + 1);
+		end = xml + len - sizeof(*cs->ents);
+		plen = snprintf(pat, sizeof(pat), "<key>%s</key>", key);
+		/* (the kernel exports no memmem) */
+		for (at = xml; plen < sizeof(pat) && (size_t)(end - at) >= plen;
+		    at++)
+			if (memcmp(at, pat, plen) == 0)
+				break;
+		if (plen < sizeof(pat) && (size_t)(end - at) >= plen) {
+			at += plen;
+			while (at < end && (*at == ' ' || *at == '\t' ||
+			    *at == '\n' || *at == '\r'))
+				at++;
+			yes = end - at >= 7 && memcmp(at, "<true/>", 7) == 0;
+		}
+	}
+	darwin_cs_rele(cs);
+	return (yes);
+}
+
 /* Whether p runs a platform binary (CS_PLATFORM_BINARY, as set below). */
 bool
 darwin_cs_platform(struct proc *p)
@@ -977,9 +1017,10 @@ darwin_csops_audittoken(struct thread *td, void *argp)
  * path or NULL; its length + 1 }, nothing comes back.  It is accepted and
  * not enforced (my choice: there is no Seatbelt here to run the profile,
  * and the daemons that sandbox themselves, notifyd first, exit when it
- * fails: "sandbox initialization failed: Policy not found").  The process
- * stays unsandboxed, and call 2 answers for it as for any other; the jail
- * around the Apple root is what confines it.  The container is kept,
+ * fails: "sandbox initialization failed: Policy not found").  Nothing
+ * confines the process but the jail around the Apple root, and call 2
+ * answers its checks as for any other; asked whether it is sandboxed at
+ * all (no operation), call 2 says it is.  The container is kept,
  * though (an app sandbox's: Safari's ~/Library/Containers/.../Data), and
  * call 4 (sandbox_container_path_for_pid and _for_audit_token) gives it
  * back, ENOPOLICY for a process without one.  libxpc calls a process
@@ -1101,30 +1142,87 @@ darwin_csops_audittoken(struct thread *td, void *argp)
 #define	QTN_RESP_SET_HOSTED_TEAM	187
 
 /*
- * Whether path (as the process sees it) is protected by SIP, after
- * rootless.conf's main entries: the system, its tools and libraries,
- * Apple's /Library/Apple; not /usr/local.
+ * rootless.conf's exceptions in the system's tree: "*" (class NULL), not
+ * protected; a storage class, protected but for a process entitled
+ * com.apple.rootless.storage.<class> (mobileassetd for the assets, which
+ * nsurlsessiond downloads for it only after asking: "not allowed to create
+ * /System/Library/AssetsV2/downloadDir/...", and no asset came).
+ */
+static const struct {
+	const char	*path;
+	const char	*class;
+} darwin_sip_except[] = {
+	{ "/System/Library/Assets", "MobileAsset" },
+	{ "/System/Library/AssetsV2", "MobileAsset" },
+	{ "/System/Library/Caches", NULL },
+	{ "/System/Library/Caches/com.apple.kext.caches",
+	    "KernelExtensionManagement" },
+	{ "/System/Library/PreinstalledAssets", "MobileAsset" },
+	{ "/System/Library/PreinstalledAssetsV2", "MobileAsset" },
+	{ "/System/Library/Speech", NULL },
+};
+
+#define	DARWIN_DATA_VOLUME	"/System/Volumes/Data"
+
+/*
+ * Whether path (as the process sees it) is protected by SIP for p (NULL:
+ * no process's entitlements count), after rootless.conf's main entries:
+ * the system, its tools and libraries, Apple's /Library/Apple, not
+ * /usr/local; and its exceptions above.  A path on the Data volume counts
+ * by its path there ("/System/Volumes/Data/Library/Apple/x" is
+ * "/Library/Apple/x"), as rootless.conf's entries are per volume; a
+ * "/.nofollow" prefix (see darwin_sysvec.c) is passed over.
  */
 static bool
-darwin_sip_path(const char *path)
+darwin_sip_path(const char *path, struct proc *p)
 {
 	static const char *const prot[] = {
 		"/System/", "/bin/", "/sbin/", "/usr/", "/Library/Apple/",
 		"/private/var/db/dyld/",
 	};
-	u_int i;
+	char key[96];
+	size_t len, best = 0;
+	u_int i, which = 0;
 
+	if (strncmp(path, "/.nofollow/", 11) == 0)
+		path += 10;
+	if (strncmp(path, DARWIN_DATA_VOLUME "/",
+	    sizeof(DARWIN_DATA_VOLUME)) == 0)
+		path += sizeof(DARWIN_DATA_VOLUME) - 1;
 	if (strncmp(path, "/usr/local/", 11) == 0)
 		return (false);
 	for (i = 0; i < nitems(prot); i++)
 		if (strncmp(path, prot[i], strlen(prot[i])) == 0)
-			return (true);
-	return (false);
+			break;
+	if (i == nitems(prot))
+		return (false);
+	/* the longest exception that holds the path */
+	for (i = 0; i < nitems(darwin_sip_except); i++) {
+		len = strlen(darwin_sip_except[i].path);
+		if (len > best &&
+		    strncmp(path, darwin_sip_except[i].path, len) == 0 &&
+		    (path[len] == '/' || path[len] == '\0')) {
+			best = len;
+			which = i;
+		}
+	}
+	if (best == 0)
+		return (true);
+	if (darwin_sip_except[which].class == NULL)
+		return (false);
+	if (p == NULL)
+		return (true);
+	snprintf(key, sizeof(key), "com.apple.rootless.storage.%s",
+	    darwin_sip_except[which].class);
+	return (!darwin_cs_entitled(p, key));
 }
 
-/* The file named by arg, a descriptor or a path pointer: SIP-protected? */
+/*
+ * The file named by arg, a descriptor or a path pointer: SIP-protected for
+ * p (see darwin_sip_path)?
+ */
 static bool
-darwin_sip_protected(struct thread *td, uint64_t arg)
+darwin_sip_protected(struct thread *td, uint64_t arg, struct proc *p)
 {
 	struct nameidata nd;
 	struct file *fp;
@@ -1145,7 +1243,7 @@ darwin_sip_protected(struct thread *td, uint64_t arg)
 			upath = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
 			if (copyinstr((const char *)arg, upath, MAXPATHLEN,
 			    NULL) == 0)
-				prot = darwin_sip_path(upath);
+				prot = darwin_sip_path(upath, p);
 			free(upath, M_TEMP);
 			return (prot);
 		}
@@ -1153,27 +1251,55 @@ darwin_sip_protected(struct thread *td, uint64_t arg)
 		vp = nd.ni_vp;
 	}
 	if (vn_fullpath(vp, &path, &freepath) == 0) {
-		prot = darwin_sip_path(darwin_path_view(path));
+		prot = darwin_sip_path(darwin_path_view(path), p);
 		free(freepath, M_TEMP);
 	}
 	vrele(vp);
 	return (prot);
 }
 
-/* __mac_syscall("Sandbox", 2, arg): see above. */
+static struct proc *darwin_resp_proc(struct thread *, pid_t);
+
+/*
+ * __mac_syscall("Sandbox", 2, arg): see above.  With no operation it asks
+ * whether the process is sandboxed at all (sandbox_check(pid, NULL, 0)), 1
+ * when a profile was applied to it (calls 0 and 1, not enforced): libxpc's
+ * xpc_main traps in an app extension that isn't (_xpc_objc_main's brk), and
+ * every ExtensionKit extension (the wallpapers, the speech synthesizers)
+ * died at its start.
+ */
 static int
 darwin_sandbox_check(struct thread *td, void *uarg)
 {
+	struct proc *p;
 	uint64_t a[8], denied = 0;
 	char op[64];
 	int error;
 
 	if ((error = copyin(uarg, a, sizeof(a))) != 0)
 		return (error);
-	if (a[2] != 0 && copyinstr((void *)(uintptr_t)a[2], op, sizeof(op),
+	if (a[2] == 0) {
+		if ((p = darwin_resp_proc(td, (pid_t)a[1])) == NULL)
+			return (ESRCH);
+		_PHOLD(p);
+		PROC_UNLOCK(p);
+		denied = darwin_pdata_sandboxed(p, 0) ? 1 : 0;
+		PRELE(p);
+		return (copyout(&denied, (void *)(uintptr_t)a[0],
+		    sizeof(denied)));
+	}
+	if (copyinstr((void *)(uintptr_t)a[2], op, sizeof(op),
 	    NULL) == 0 && strncmp(op, "file-write", 10) == 0 &&
-	    (a[3] == SANDBOX_FILTER_VNODE || a[3] == SANDBOX_FILTER_PATH))
-		denied = darwin_sip_protected(td, a[4]);
+	    (a[3] == SANDBOX_FILTER_VNODE || a[3] == SANDBOX_FILTER_PATH)) {
+		/* for the process asked about: its storage entitlements */
+		if ((p = darwin_resp_proc(td, (pid_t)a[1])) != NULL) {
+			_PHOLD(p);
+			PROC_UNLOCK(p);
+		}
+		denied = darwin_sip_protected(td, a[4], p);
+		if (p != NULL)
+			PRELE(p);
+	}
 	return (copyout(&denied, (void *)(uintptr_t)a[0], sizeof(denied)));
 }
 
@@ -1196,7 +1322,8 @@ darwin_sandbox_passthrough(struct thread *td, void *uarg)
 	if ((error = getvnode(td, fd, &cap_no_rights, &fp)) != 0)
 		return (error);
 	fdrop(fp, td);
-	if ((a[1] & D_O_ACCMODE) != 0 && darwin_sip_protected(td, fd))
+	if ((a[1] & D_O_ACCMODE) != 0 &&
+	    darwin_sip_protected(td, fd, td->td_proc))
 		return (EPERM);
 	return (0);
 }
@@ -1217,6 +1344,7 @@ darwin_sandbox_apply(struct thread *td, void *uarg)
 		return (EINVAL);
 	DARWIN_DPRINTF("pid %d: sandbox profile (%ju bytes) not enforced\n",
 	    td->td_proc->p_pid, (uintmax_t)a[1]);
+	darwin_pdata_sandboxed(td->td_proc, 1);
 	/* its container, kept (call 4) */
 	if (a[2] != 0 && a[3] > 1 && a[3] <= MAXPATHLEN) {
 		container = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
@@ -1285,9 +1413,11 @@ darwin_sandbox_builtin(struct thread *td, int call, void *uarg)
 	error = copyinstr((void *)(uintptr_t)name, buf, sizeof(buf), NULL);
 	if (error != 0)
 		return (error == ENAMETOOLONG ? EINVAL : error);
-	if (call == SANDBOX_APPLY_BUILTIN)
+	if (call == SANDBOX_APPLY_BUILTIN) {
 		DARWIN_DPRINTF("pid %d: built-in sandbox profile \"%s\" not "
 		    "enforced\n", td->td_proc->p_pid, buf);
+		darwin_pdata_sandboxed(td->td_proc, 1);
+	}
 	return (0);
 }
 

@@ -84,6 +84,12 @@ ordertest
 fetchtest
 readtest
 vmreadtest
+fileidtest
+lsextprobe
+cdprobe
+roleprobe
+dladdrprobe
+urlprobe
 iokitXtraceMig.c
 *.core
 *.o

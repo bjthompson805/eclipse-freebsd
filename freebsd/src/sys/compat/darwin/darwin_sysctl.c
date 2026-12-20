@@ -29,6 +29,7 @@
 #include <sys/jail.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
+#include <sys/mount.h>
 #include <sys/mutex.h>
 #include <sys/proc.h>
 #include <sys/ptrace.h>
@@ -83,6 +84,7 @@ enum {
 	DV_CAPS,		/* hw.optional.arm.caps, from the FEAT_ flags */
 	DV_MEMPATH,		/* hw.mempath, set by process 1 */
 	DV_BOOTSESSION,		/* kern.bootsessionuuid, from kern.boot_id */
+	DV_BOOTUUID,		/* kern.bootuuid, the root volume's UUID */
 	DV_WQ_MAX,		/* kern.wq_max_threads, darwin_workq.c's */
 	DV_WQ_MAX_CONSTRAINED,	/* kern.wq_max_constrained_threads */
 	DV_SANDBOX_SENTINEL,	/* security.mac.sandbox.sentinel */
@@ -144,6 +146,7 @@ static const struct darwin_sysctl_ent darwin_sysctls[] = {
 	K("hostid",		11, DS_INT,  DV_CONST, 0, NULL),
 	K("boottime",		21, DS_OPAQUE, DV_BOOTTIME, 0, NULL),
 	K("bootsessionuuid",	0,  DS_STR,  DV_BOOTSESSION, 0, NULL),
+	K("bootuuid",		0,  DS_STR,  DV_BOOTUUID, 0, NULL),
 	K("maxfilesperproc",	29, DS_INT,  DV_MAXFILESPERPROC, 0, NULL),
 	K("usrstack64",		59, DS_QUAD, DV_USRSTACK, 0, NULL),
 	/*
@@ -515,6 +518,24 @@ darwin_sysctl_bootsession(struct thread *td, void *oldp, void *oldlenp)
 	return (darwin_sysctl_out(oldp, oldlenp, buf, sizeof(buf)));
 }
 
+/*
+ * kern.bootuuid: the boot volume group's UUID, the System and Data volumes'
+ * VolGroupUUID (darwin_apfs.c).  PlatformSSO takes it at start ("Unable to
+ * get system volume len"), and without it AppSSODaemon died on a NULL
+ * string; every NSURLSession task waits for AppSSO's configuration first,
+ * and none ever connected.  apfs_boot_util (launchd's mount-phase-1) looks
+ * the boot volume up by it, as a volume's or a group's UUID: the root's
+ * fsid-made UUID matched none, the boot task aborted, and launchd panicked.
+ */
+static int
+darwin_sysctl_bootuuid(struct thread *td __unused, void *oldp,
+    void *oldlenp)
+{
+	const char *u = darwin_apfs_boot_uuid();
+
+	return (darwin_sysctl_out(oldp, oldlenp, u, strlen(u) + 1));
+}
+
 static int
 darwin_sysctl_answer(struct thread *td, const struct darwin_sysctl_ent *e,
     void *oldp, void *oldlenp, void *newp, size_t newlen)
@@ -550,6 +571,8 @@ darwin_sysctl_answer(struct thread *td, const struct darwin_sysctl_ent *e,
 		}
 		if (e->src == DV_BOOTSESSION)
 			return (darwin_sysctl_bootsession(td, oldp, oldlenp));
+		if (e->src == DV_BOOTUUID)
+			return (darwin_sysctl_bootuuid(td, oldp, oldlenp));
 		if (e->src == DV_SANDBOX_SENTINEL)
 			return (darwin_sysctl_out(oldp, oldlenp,
 			    darwin_sandbox_sentinel,

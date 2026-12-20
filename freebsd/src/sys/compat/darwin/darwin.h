@@ -153,6 +153,15 @@ void	darwin_fileid_prime(struct mount *);
 bool	darwin_firmlink(struct thread *, struct mount *);
 struct mount *darwin_firmlink_volume(struct thread *, struct mount *);
 uint32_t darwin_dev_view(struct thread *, uint32_t);
+/*
+ * A device (a mount's f_fsid.val[0]) as Darwin is given it: st_dev,
+ * getattrlist's DEVID and FSID, statfs's f_fsid.  A dev_t, which Darwin's
+ * code takes to be positive (FSEvents: "FSEventsCopyUUIDForDevice(): failed
+ * assertion 'dev > 0'", and the wallpaper extensions died of it); ZFS's
+ * fsids are hashes, with the top bit set as often as not.  fsgetpath
+ * matches a mount by the same.
+ */
+#define	DARWIN_DEV(d)	((int32_t)((uint32_t)(d) & 0x7fffffffU))
 
 /* darwin_fsevents.c */
 int	darwin_fsevents_init(void);
@@ -212,6 +221,7 @@ uint32_t darwin_pdata_dirty(struct proc *p, uint32_t set, uint32_t clear);
 int	darwin_pdata_pcontrol(struct proc *p, int set, int value);
 void	darwin_pdata_container(struct proc *p, int set, char *path,
 	    size_t size);
+bool	darwin_pdata_sandboxed(struct proc *p, int set);
 void	darwin_pdata_responsible(struct proc *p, int set, pid_t *pidp,
 	    uint64_t *uidp);
 struct darwin_csblob;
@@ -321,6 +331,9 @@ uint32_t darwin_cs_flags(const struct darwin_csblob *cs);
 bool	darwin_cs_apple_strings(const struct darwin_csblob *cs, char *cdhash,
 	    char *boothash);
 bool	darwin_cs_platform(struct proc *p);
+bool	darwin_cs_entitled(struct proc *p, const char *key);
+struct statfs;
+void	darwin_vol_uuid(const struct statfs *sf, uint8_t u[16]);
 uint32_t darwin_cs_exec_flags(uint32_t oldflags,
 	    const struct darwin_csblob *cs, bool apple);
 void	darwin_cs_hold(struct darwin_csblob *cs);
@@ -437,6 +450,9 @@ void	darwin_apfs_fini(void);
 void	darwin_apfs_init(struct iokit_object *res);
 struct statfs;
 const char *darwin_apfs_sys_device(struct thread *td, const struct statfs *sf);
+bool	darwin_apfs_sys_uuid(struct thread *td, const struct statfs *sf,
+	    uint8_t u[16]);
+const char *darwin_apfs_boot_uuid(void);
 const char *darwin_apfs_sys_name(struct thread *td, const struct statfs *sf);
 bool	darwin_apfs_sys_volume(const char *dev);
 void	darwin_pvgpu_init(struct iokit_object *pe);

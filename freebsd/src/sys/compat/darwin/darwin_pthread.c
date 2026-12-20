@@ -99,6 +99,12 @@ struct darwin_pdata {
 	 * xnu keeps a process's sandbox
 	 */
 	char		container[MAXPATHLEN];
+	/*
+	 * A Sandbox profile was applied (darwin_cs.c, calls 0 and 1, not
+	 * enforced): sandbox_check(pid, NULL, 0) says so; kept across fork
+	 * and exec with the container
+	 */
+	bool		sandboxed;
 	/* the unimplemented calls logged for this image (darwin_nosys) */
 	uint64_t	nosys_seen[howmany(DARWIN_SYS_SIZE, 64)];
 	/* threads with any of xnu's uthread flags below set */
@@ -338,6 +344,29 @@ darwin_pdata_container(struct proc *p, int set, char *path, size_t size)
 }
 
 /*
+ * Whether a Sandbox profile was applied to p (see struct darwin_pdata);
+ * set: mark it so.
+ */
+bool
+darwin_pdata_sandboxed(struct proc *p, int set)
+{
+	struct darwin_pdata *pd;
+	bool sandboxed = false;
+
+	if (!set) {
+		mtx_lock(&darwin_pmtx);
+		if ((pd = darwin_pdata_find(p)) != NULL)
+			sandboxed = pd->sandboxed;
+		mtx_unlock(&darwin_pmtx);
+		return (sandboxed);
+	}
+	pd = darwin_pdata_get(p);
+	pd->sandboxed = true;
+	mtx_unlock(&darwin_pmtx);
+	return (true);
+}
+
+/*
  * Code signing state (darwin_cs.c), set by the image activator after
  * sv_onexec_old dropped the old entry; takes the reference on cs. A
  * process with no entry (not a Darwin one) has csflags 0 and no signature.
@@ -421,9 +450,9 @@ darwin_pdata_exec(struct proc *p)
 	struct darwin_pdata *pd;
 	struct darwin_memstat ms;
 	char *container;
-	bool set = false;
+	bool set = false, sandboxed = false;
 
-	/* (and its sandbox's container, as xnu keeps the sandbox) */
+	/* (and its sandbox and container, as xnu keeps the sandbox) */
 	container = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
 	container[0] = '\0';
 	mtx_lock(&darwin_pmtx);
@@ -433,16 +462,18 @@ darwin_pdata_exec(struct proc *p)
 			set = true;
 		}
 		strlcpy(container, pd->container, MAXPATHLEN);
+		sandboxed = pd->sandboxed;
 	}
 	mtx_unlock(&darwin_pmtx);
 	darwin_pdata_drop(p);
-	if (set || container[0] != '\0') {
+	if (set || container[0] != '\0' || sandboxed) {
 		pd = darwin_pdata_get(p);
 		if (set) {
 			pd->memstat = ms;
 			pd->memstat_set = true;
 		}
 		strlcpy(pd->container, container, sizeof(pd->container));
+		pd->sandboxed = sandboxed;
 		mtx_unlock(&darwin_pmtx);
 	}
 	free(container, M_TEMP);

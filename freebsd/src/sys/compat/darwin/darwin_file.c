@@ -679,13 +679,15 @@ static int
 darwin_stat_out(const struct stat *sb, void *uaddr)
 {
 	struct darwin_stat64 ds;
+	uint32_t dev;
 
 	memset(&ds, 0, sizeof(ds));
 	/* (a firmlink's file is on its volume: darwin_dev_view) */
-	ds.st_dev = (int32_t)darwin_dev_view(curthread, (uint32_t)sb->st_dev);
+	dev = darwin_dev_view(curthread, (uint32_t)sb->st_dev);
+	ds.st_dev = DARWIN_DEV(dev);
 	ds.st_mode = sb->st_mode;
 	ds.st_nlink = MIN(sb->st_nlink, UINT16_MAX);
-	ds.st_ino = darwin_fileid_dev((uint32_t)ds.st_dev, sb->st_ino);
+	ds.st_ino = darwin_fileid_dev(dev, sb->st_ino);
 	ds.st_uid = sb->st_uid;
 	ds.st_gid = sb->st_gid;
 	ds.st_rdev = (int32_t)sb->st_rdev;
@@ -1937,7 +1939,8 @@ darwin_fsgetpath(struct thread *td, void *argp)
 		return (error);
 	mtx_lock(&mountlist_mtx);
 	TAILQ_FOREACH(mp, &mountlist, mnt_list)
-		if ((int32_t)mp->mnt_stat.f_fsid.val[0] == fsid[0])
+		if (DARWIN_DEV(mp->mnt_stat.f_fsid.val[0]) ==
+		    DARWIN_DEV(fsid[0]))
 			break;
 	if (mp == NULL) {
 		mtx_unlock(&mountlist_mtx);
@@ -2637,7 +2640,7 @@ darwin_statfs_conv(const struct statfs *sf, struct darwin_statfs64 *ds)
 	ds->f_bavail = sf->f_bavail < 0 ? 0 : sf->f_bavail;
 	ds->f_files = sf->f_files;
 	ds->f_ffree = sf->f_ffree < 0 ? 0 : sf->f_ffree;
-	ds->f_fsid[0] = sf->f_fsid.val[0];
+	ds->f_fsid[0] = DARWIN_DEV(sf->f_fsid.val[0]);
 	ds->f_fsid[1] = sf->f_fsid.val[1];
 	ds->f_owner = sf->f_owner;
 	/* FreeBSD's type number and name (ufs, zfs, ...), not Apple's (my choice). */

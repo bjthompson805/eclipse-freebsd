@@ -179,6 +179,16 @@ static struct sysent darwin_canceled_sysent = {
  */
 #define	DARWIN_RESOLVE		"/.resolve/"
 #define	DARWIN_RESOLVE_LEN	(sizeof(DARWIN_RESOLVE) - 1)
+/*
+ * And xnu's "/.nofollow/path": path, with no symbolic link followed on the
+ * way (O_NOFOLLOW_ANY).  nsurlsessiond makes its download directories
+ * through it, and mobileassetd its assets: "/.nofollow/Users/..." was
+ * looked up as a directory ".nofollow" on the read-only System volume, and
+ * every background download failed ("You don't have permission").  Moved
+ * past in the same way, not applied either.
+ */
+#define	DARWIN_NOFOLLOW		"/.nofollow/"
+#define	DARWIN_NOFOLLOW_LEN	(sizeof(DARWIN_NOFOLLOW) - 1)
 
 /* the calls that take paths, and which arguments (a bit for each) */
 static const struct {
@@ -208,7 +218,10 @@ static const struct {
 };
 static uint8_t darwin_path_args[DARWIN_SYS_SIZE];	/* by call number */
 
-/* *argp, a path in user memory: past a "/.resolve/N" prefix, if it has one */
+/*
+ * *argp, a path in user memory: past a "/.resolve/N" or "/.nofollow"
+ * prefix, if it has one
+ */
 static void
 darwin_resolve_prefix(register_t *argp)
 {
@@ -222,6 +235,10 @@ darwin_resolve_prefix(register_t *argp)
 	error = copyinstr((const void *)*argp, buf, sizeof(buf), NULL);
 	if (error != 0 && error != ENAMETOOLONG)
 		return;		/* the call itself reports the fault */
+	if (strncmp(buf, DARWIN_NOFOLLOW, DARWIN_NOFOLLOW_LEN) == 0) {
+		*argp += DARWIN_NOFOLLOW_LEN - 1;	/* at the path's '/' */
+		return;
+	}
 	if (strncmp(buf, DARWIN_RESOLVE, DARWIN_RESOLVE_LEN) != 0)
 		return;
 	for (i = DARWIN_RESOLVE_LEN; i < sizeof(buf) && buf[i] >= '0' &&

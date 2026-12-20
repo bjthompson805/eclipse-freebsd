@@ -183,19 +183,25 @@ apfs_uuid_random(char *uuid, size_t len)
 /*
  * A volume as apfs.kext publishes it: AppleAPFSVolume diskMsK (K = index
  * + 1) under the container, role (APFS_VOL_ROLE_*) and its name in Role.
+ * Its UUID is uuid, or a new one when that is NULL; group, if not NULL,
+ * the volume group's (VolGroupUUID).
  */
 static void
 apfs_volume_publish(struct apfs_container *ct, uint32_t index,
-    const char *vname, uint16_t role, const char *rolename)
+    const char *vname, uint16_t role, const char *rolename, const char *uuid,
+    const char *group)
 {
 	struct iokit_object *v;
 	struct iokit_value *roles;
-	char bsd[24], uuid[40];
+	char bsd[24], newuuid[40];
 
 	if (index < APFS_ROLES)
 		ct->role[index] = role;
 	snprintf(bsd, sizeof(bsd), "%ss%u", ct->name, index + 1);
-	apfs_uuid_random(uuid, sizeof(uuid));
+	if (uuid == NULL) {
+		apfs_uuid_random(newuuid, sizeof(newuuid));
+		uuid = newuuid;
+	}
 	v = iokit_entry_create(STORAGE_CLASSES("AppleAPFSVolume\0IOMedia"),
 	    bsd);
 	apfs_set_media(v, ct->unit, bsd, ct->size, ct->block_size, uuid);
@@ -216,6 +222,9 @@ apfs_volume_publish(struct apfs_container *ct, uint32_t index,
 	iokit_entry_set_property(v, "Role", roles);
 	iokit_entry_set_property(v, "Status", iokit_value_string("Online"));
 	iokit_entry_set_property(v, "FullName", iokit_value_string(vname));
+	if (group != NULL)
+		iokit_entry_set_property(v, "VolGroupUUID",
+		    iokit_value_string(group));
 	/* its location, K: APFSVolumeRoleFind takes the fs index from it */
 	snprintf(bsd, sizeof(bsd), "%u", index + 1);
 	iokit_entry_set_location(v, bsd);
@@ -257,7 +266,7 @@ apfs_volume_create(struct apfs_container *ct, struct iokit_call *c)
 	    role, ct->name, bsd, index);
 	if (darwin_diskimage_alias(ct->disk, bsd, ct->unit) != 0)
 		return (kIOReturnNoMemory);
-	apfs_volume_publish(ct, index, vname, role, NULL);
+	apfs_volume_publish(ct, index, vname, role, NULL, NULL, NULL);
 
 	memcpy(c->struct_out, &index, sizeof(index));
 	c->struct_out_size = sizeof(index);
@@ -530,7 +539,18 @@ static const struct {
 	{ SYS_MAIN, "Update",		  0x00c0, "Update",
 	    "/System/Volumes/Update",		"/dev/disk3s6" },
 };
+#define	SYS_SYSTEM		4	/* apfs_sys_volumes[]: the System volume */
 #define	SYS_DATA		8	/* apfs_sys_volumes[]: the Data volume */
+
+/*
+ * Each system volume's UUID, made at load: its AppleAPFSVolume's UUID and
+ * getattrlist's VOL_UUID for its mount (darwin_apfs_sys_uuid).  The System
+ * and Data volumes are one volume group, as on a Mac (VolGroupUUID), and
+ * the group's UUID is kern.bootuuid, which apfs_boot_util looks the boot
+ * volume up by (darwin_apfs_boot_uuid).
+ */
+static char apfs_sys_uuid[10][40];
+static char apfs_sys_group[40];
 
 /* The internal disk the system container is on: device, driver, disk0. */
 static struct iokit_object *
@@ -674,6 +694,10 @@ darwin_apfs_init(struct iokit_object *res)
 	sf = &rootvnode->v_mount->mnt_stat;
 	size = MAX((uint64_t)sf->f_blocks * sf->f_bsize, 2ULL << 30);
 	scheme = apfs_sys_scheme(apfs_sys_disk(res, size));
+	CTASSERT(nitems(apfs_sys_uuid) == nitems(apfs_sys_volumes));
+	for (v = 0; v < nitems(apfs_sys_volumes); v++)
+		apfs_uuid_random(apfs_sys_uuid[v], sizeof(apfs_sys_uuid[v]));
+	apfs_uuid_random(apfs_sys_group, sizeof(apfs_sys_group));
 	for (i = 0; i < nitems(apfs_sys_parts); i++) {
 		csize = i == SYS_ISC ? ISC_SIZE : size - ISC_SIZE;
 		ct = malloc(sizeof(*ct), M_DARWIN_APFS, M_WAITOK | M_ZERO);
@@ -694,8 +718,49 @@ darwin_apfs_init(struct iokit_object *res)
 				apfs_volume_publish(ct, n++,
 				    apfs_sys_volumes[v].name,
 				    apfs_sys_volumes[v].role,
-				    apfs_sys_volumes[v].rolename);
+				    apfs_sys_volumes[v].rolename,
+				    apfs_sys_uuid[v],
+				    v == SYS_SYSTEM || v == SYS_DATA ?
+				    apfs_sys_group : NULL);
 	}
+}
+
+/* kern.bootuuid: the System and Data volumes' group (see above). */
+const char *
+darwin_apfs_boot_uuid(void)
+{
+
+	return (apfs_sys_group);
+}
+
+/*
+ * The UUID of a mount of the Apple root's (darwin_apfs_sys_device), in u;
+ * false for any other mount.
+ */
+bool
+darwin_apfs_sys_uuid(struct thread *td, const struct statfs *sf,
+    uint8_t u[16])
+{
+	const char *dev, *s;
+	u_int i, n;
+	int hi, lo;
+
+	if ((dev = darwin_apfs_sys_device(td, sf)) == NULL)
+		return (false);
+	for (i = 0; i < nitems(apfs_sys_volumes); i++)
+		if (strcmp(apfs_sys_volumes[i].dev, dev) == 0)
+			break;
+	if (i == nitems(apfs_sys_volumes) || apfs_sys_uuid[i][0] == '\0')
+		return (false);
+	for (s = apfs_sys_uuid[i], n = 0; *s != '\0' && n < 16; s++) {
+		if (*s == '-')
+			continue;
+		hi = s[0] <= '9' ? s[0] - '0' : s[0] - 'A' + 10;
+		lo = s[1] <= '9' ? s[1] - '0' : s[1] - 'A' + 10;
+		u[n++] = hi << 4 | lo;
+		s++;
+	}
+	return (n == 16);
 }
 
 /*
