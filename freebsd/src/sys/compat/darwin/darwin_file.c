@@ -313,6 +313,23 @@ darwin_open_dprotected_np(struct thread *td, void *argp)
 }
 
 /*
+ * openat_dprotected_np(fd, path, flags, class, dpflags, mode) (218, xnu
+ * 10002 on; "old lstatv" before): openat, the class ignored as above.
+ * Foundation's atomic writes with a file protection open their temporary
+ * file this way: iconservicesagent's __cache_info__ was never written
+ * (NSCocoaErrorDomain 512), so every login reset its icon cache and drew
+ * every icon again, on a GPU host with nothing compiled yet.
+ */
+int
+darwin_openat_dprotected_np(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	register_t b[4] = { a[0], a[1], a[2], a[5] };
+
+	return (darwin_openat(td, b));
+}
+
+/*
  * guarded_write_np(fd, guard, buf, nbyte) (485), guarded_pwrite_np(fd,
  * guard, buf, nbyte, offset) (486), guarded_writev_np(fd, guard, iov,
  * iovcnt) (487): the guard is read (EFAULT), as xnu does, then the write;

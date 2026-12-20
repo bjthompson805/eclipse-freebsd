@@ -108,6 +108,7 @@ int	darwin_guarded_close_np(struct thread *, void *);
 int	darwin_change_fdguard_np(struct thread *, void *);
 int	darwin_guarded_open_dprotected_np(struct thread *, void *);
 int	darwin_open_dprotected_np(struct thread *, void *);
+int	darwin_openat_dprotected_np(struct thread *, void *);
 int	darwin_guarded_write_np(struct thread *, void *);
 int	darwin_guarded_pwrite_np(struct thread *, void *);
 int	darwin_guarded_writev_np(struct thread *, void *);

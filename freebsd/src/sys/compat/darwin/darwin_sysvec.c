@@ -208,7 +208,8 @@ static const struct {
 	{ "lstat64_extended", 0x1 }, { "mkdir", 0x1 }, { "mkdirat", 0x2 },
 	{ "mkfifo", 0x1 }, { "mount", 0x2 }, { "open", 0x1 },
 	{ "open_dprotected_np", 0x1 }, { "open_nocancel", 0x1 },
-	{ "openat", 0x2 }, { "openat_nocancel", 0x2 }, { "pathconf", 0x1 },
+	{ "openat", 0x2 }, { "openat_dprotected_np", 0x2 },
+	{ "openat_nocancel", 0x2 }, { "pathconf", 0x1 },
 	{ "posix_spawn", 0x2 }, { "readlink", 0x1 }, { "readlinkat", 0x2 },
 	{ "removexattr", 0x1 }, { "rename", 0x3 }, { "renameat", 0xa },
 	{ "renameatx_np", 0xa }, { "rmdir", 0x1 }, { "setattrlist", 0x1 },
@@ -1135,6 +1136,8 @@ darwin_sysvec_init(void)
 	darwin_sysent_set(5, darwin_open, 3, "open");
 	darwin_sysent_set(216, darwin_open_dprotected_np, 5,
 	    "open_dprotected_np");
+	darwin_sysent_set(218, darwin_openat_dprotected_np, 6,
+	    "openat_dprotected_np");
 	darwin_sysent_set(398, darwin_open, 3, "open_nocancel");
 	darwin_sysent_set(463, darwin_openat, 4, "openat");
 	darwin_sysent_set(464, darwin_openat, 4, "openat_nocancel");
