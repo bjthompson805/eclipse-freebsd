@@ -20,12 +20,14 @@
 #include <sys/imgact.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
+#include <sys/mman.h>
 #include <sys/mutex.h>
 #include <sys/namei.h>
 #include <sys/proc.h>
 #include <sys/vnode.h>
 #include <sys/signalvar.h>
 #include <sys/syscall.h>
+#include <sys/syscallsubr.h>
 #include <sys/sysctl.h>
 #include <sys/sysent.h>
 
@@ -782,6 +784,37 @@ darwin_generate_activity_id(struct thread *td, void *argp)
 	return (0);
 }
 
+/*
+ * msync(addr, len, flags) (65, and msync_nocancel 405): xnu's flags are
+ * MS_ASYNC 1, MS_INVALIDATE 2, MS_KILLPAGES 4, MS_DEACTIVATE 8 and MS_SYNC
+ * 0x10; FreeBSD's MS_SYNC is 0.  Both MS_ASYNC and MS_SYNC is EINVAL, as in
+ * xnu; MS_KILLPAGES and MS_DEACTIVATE (page hints) are taken and dropped.
+ * IconServices' cache (CoreFSCache) msyncs what it writes and logged
+ * "msync() failed with errno = 78" for each element without it.
+ */
+#define	DARWIN_MS_ASYNC		0x01
+#define	DARWIN_MS_INVALIDATE	0x02
+#define	DARWIN_MS_KILLPAGES	0x04
+#define	DARWIN_MS_DEACTIVATE	0x08
+#define	DARWIN_MS_SYNC		0x10
+
+static int
+darwin_msync(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	int dflags = (int)a[2], flags = 0;
+
+	if ((dflags & ~(DARWIN_MS_ASYNC | DARWIN_MS_INVALIDATE |
+	    DARWIN_MS_KILLPAGES | DARWIN_MS_DEACTIVATE | DARWIN_MS_SYNC)) != 0 ||
+	    ((dflags & DARWIN_MS_ASYNC) && (dflags & DARWIN_MS_SYNC)))
+		return (EINVAL);
+	if (dflags & DARWIN_MS_ASYNC)
+		flags |= MS_ASYNC;
+	if (dflags & DARWIN_MS_INVALIDATE)
+		flags |= MS_INVALIDATE;
+	return (kern_msync(td, (uintptr_t)a[0], (size_t)a[1], flags));
+}
+
 /* mach_timebase_info_trap(info): nanoseconds per tick as numer/denom. */
 static int
 darwin_mach_timebase_info(struct thread *td, void *argp)
@@ -1052,6 +1085,8 @@ darwin_sysvec_init(void)
 	    mach_darwin_voucher_extract_attr_recipe, 4,
 	    "mach_voucher_extract_attr_recipe_trap");
 	darwin_sysent_set(372, darwin_thread_selfid, 0, "thread_selfid");
+	darwin_sysent_set(65, darwin_msync, 3, "msync");
+	darwin_sysent_set(405, darwin_msync, 3, "msync_nocancel");
 	darwin_sysent_set(38, darwin_crossarch_trap, 1, "crossarch_trap");
 
 	/* darwin_file.c: different flags, structures or semantics */
