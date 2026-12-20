@@ -18,6 +18,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -1364,6 +1365,12 @@ textypes(id<MTLDevice> dev)
 	    "kernel void tt_wv2d(texture2d<float, access::write> t [[texture(0)]],\n"
 	    "    uint id [[thread_position_in_grid]])\n"
 	    "{ if (id < 32) t.write(float4(7000 + id), uint2(id % 8, id / 8)); }\n"
+	    "kernel void tt_wh(texture2d<half, access::write> t [[texture(0)]],\n"
+	    "    uint id [[thread_position_in_grid]])\n"
+	    "{ half v = half(id) / 32.0h; t.write(half4(v, 1.0h - v, 0.5h, 0.25h), uint2(id % 8, id / 8)); }\n"
+	    "kernel void tt_wu16(texture2d<ushort, access::write> t [[texture(0)]],\n"
+	    "    uint id [[thread_position_in_grid]])\n"
+	    "{ ushort u = ushort(id); t.write(ushort4(u + 1, u + 100, u + 1000, u + 30000), uint2(id % 8, id / 8)); }\n"
 	    "kernel void tt_bc(texture2d<float> t [[texture(0)]],\n"
 	    "    device float *out [[buffer(0)]], uint id [[thread_position_in_grid]])\n"
 	    "{ float4 c = t.read(uint2(id % 8, (id / 8) % 8)); out[id] = dot(c, float4(1, 2, 4, 8)); }\n";
@@ -1532,6 +1539,68 @@ textypes(id<MTLDevice> dev)
 		}
 		expect(done && wbad == 0, [NSString stringWithFormat: @"%@: %u of %u texels written right",
 		    wkernels[k], planes * plane - wbad, planes * plane]);
+	}
+
+	/* shader writes of 16-bit data (half4, ushort4: Core Image's and
+	 * VideoToolbox's kernels; the M5 stages them packed, imgwci f71 1):
+	 * an 8x4 texture, texel i gets (i/32, 1 - i/32, 0.5, 0.25) as half to
+	 * RGBA16Float and to RGBA8Unorm, and (i+1, i+100, i+1000, i+30000) as
+	 * ushort to RGBA16Uint, all four channels read back */
+	const MTLPixelFormat hfmts[3] = {MTLPixelFormatRGBA16Float, MTLPixelFormatRGBA8Unorm,
+	    MTLPixelFormatRGBA16Uint};
+	NSString *hkernels[3] = {@"tt_wh", @"tt_wh", @"tt_wu16"};
+	const char *hnames[3] = {"RGBA16Float", "RGBA8Unorm", "RGBA16Uint"};
+	for (unsigned k = 0; k < 3; k++) {
+		MTLTextureDescriptor *hd = [MTLTextureDescriptor
+		    texture2DDescriptorWithPixelFormat: hfmts[k] width: 8 height: 4 mipmapped: NO];
+		hd.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+		hd.storageMode = MTLStorageModeShared;
+		id<MTLTexture> ht = [dev newTextureWithDescriptor: hd];
+		const unsigned bpp = k == 1 ? 4 : 8;
+		uint8_t hb[8 * 4 * 8];
+		memset(hb, 0, sizeof(hb));
+		[ht replaceRegion: MTLRegionMake2D(0, 0, 8, 4) mipmapLevel: 0 withBytes: hb
+		    bytesPerRow: 8 * bpp];
+		BOOL done = ht != nil && dispatch(dev, lib, hkernels[k], ^(id<MTLComputeCommandEncoder> e) {
+			[e setTexture: ht atIndex: 0];
+		});
+		memset(hb, 0xee, sizeof(hb));
+		[ht getBytes: hb bytesPerRow: 8 * bpp fromRegion: MTLRegionMake2D(0, 0, 8, 4)
+		    mipmapLevel: 0];
+		unsigned hbad = 0;
+		for (unsigned i = 0; i < 32; i++) {
+			float want[4], have[4];
+			float v = i / 32.0f;
+
+			for (unsigned c = 0; c < 4; c++) {
+				if (k == 2) {
+					const unsigned add[4] = {1, 100, 1000, 30000};
+					uint16_t u;
+
+					memcpy(&u, hb + i * bpp + 2 * c, 2);
+					have[c] = u;
+					want[c] = i + add[c];
+				} else {
+					const float w[4] = {v, 1.0f - v, 0.5f, 0.25f};
+
+					if (k == 0) {
+						__fp16 h;
+
+						memcpy(&h, hb + i * bpp + 2 * c, 2);
+						have[c] = h;
+					} else
+						have[c] = hb[i * bpp + c] / 255.0f;
+					want[c] = w[c];
+				}
+				/* (8-bit unorm: within one step) */
+				if (fabsf(have[c] - want[c]) > (k == 1 ? 0.5f / 255 + 1e-3f : 1e-3f) &&
+				    hbad++ < 4)
+					printf("  %s %s texel %u channel %u = %g, expected %g\n",
+					    hkernels[k].UTF8String, hnames[k], i, c, have[c], want[c]);
+			}
+		}
+		expect(done && hbad == 0, [NSString stringWithFormat:
+		    @"%@ to %s: %u of 128 channels written right", hkernels[k], hnames[k], 128 - hbad]);
 	}
 
 	/* texture views (WoW makes them for its shader resource views): an 8x4

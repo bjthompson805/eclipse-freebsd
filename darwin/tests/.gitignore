@@ -98,6 +98,9 @@ opstateprobe
 reconfprobe
 codeprobe
 notifyprobe
+iconprobe
+imgwprobe
+symprobe
 iokitXtraceMig.c
 *.core
 *.o
