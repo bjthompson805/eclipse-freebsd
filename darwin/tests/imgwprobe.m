@@ -118,7 +118,11 @@ main(int argc, char **argv)
 		    "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:"
 		    "sourceSize:toBuffer:destinationOffset:"
 		    "destinationBytesPerRow:destinationBytesPerImage:"), tex, 0, 0,
-		    (size3){0, 0, 0}, (size3){4, 1, 1}, rb, 0,
+		    /* (a 5th argument: texels 1..3 to offset 16, to tell the
+		     * copy's fields apart in the host's dump of it) */
+		    argc > 4 ? (size3){1, 0, 0} : (size3){0, 0, 0},
+		    argc > 4 ? (size3){3, 1, 1} : (size3){4, 1, 1}, rb,
+		    argc > 4 ? 16 : 0,
 		    (fmt == 125 ? 16 : fmt == 70 ? 4 : 8) * 4,
 		    (fmt == 125 ? 16 : fmt == 70 ? 4 : 8) * 4);
 		msg(blit, "endEncoding");
