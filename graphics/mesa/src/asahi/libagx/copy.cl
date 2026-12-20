@@ -311,6 +311,107 @@ libagx_mipmap_unorm16x4(global uint8_t *dest, global uint8_t *src,
    }
 }
 
+/* An IEEE half's bits as a float: exact (subnormals scaled by 2^-24) */
+static float
+libagx_half_bits_to_float(uint h)
+{
+   uint e = (h >> 10) & 0x1fu, m = h & 0x3ffu;
+   float f;
+
+   if (e == 0u)
+      f = (float)m * 5.9604644775390625e-8f;
+   else if (e == 31u)
+      f = as_float(0x7f800000u | (m << 13));
+   else
+      f = as_float(((e + 112u) << 23) | (m << 13));
+   return (h & 0x8000u) ? -f : f;
+}
+
+/* A float as an IEEE half's bits, rounded to nearest even */
+static uint
+libagx_float_to_half_bits(float f)
+{
+   uint x = as_uint(f);
+   uint sign = (x >> 16) & 0x8000u;
+
+   x &= 0x7fffffffu;
+   if (x >= 0x477ff000u) /* rounds to 65536 or more, or not a number */
+      return sign | (x > 0x7f800000u ? 0x7e00u : 0x7c00u);
+   if (x < 0x38800000u) /* below 2^-14: a subnormal, in units of 2^-24 */
+      return sign | (as_uint(as_float(x) * 16777216.0f + 8388608.0f) -
+                     0x4b000000u);
+   x += 0xfffu + ((x >> 13) & 1u);
+   return sign | ((x - 0x38000000u) >> 13);
+}
+
+/*
+ * libagx_mipmap_unorm16x4 for four-channel FLOAT16 images (CoreAnimation's
+ * mipmapped images, such as the Dock's icons): the same per-axis entries
+ * and weights, each half widened to float, the weighted sum scaled by
+ * 2^-16 and rounded to the nearest half.  The conversions are integer and
+ * float32 arithmetic, the loads and stores bytes, as the 16-bit kernel's.
+ */
+KERNEL(32)
+libagx_mipmap_float16x4(global uint8_t *dest, global uint8_t *src,
+                        global uint *axis,
+                        uint dest_width_px, uint dest_height_px,
+                        uint dest_tiles_per_row, uint src_tiles_per_row,
+                        uint dest_tile_width_log2,
+                        uint dest_tile_height_log2,
+                        uint src_tile_width_log2,
+                        uint src_tile_height_log2)
+{
+   uint x = cl_global_id.x;
+   uint y = cl_global_id.y;
+   if (x >= dest_width_px || y >= dest_height_px)
+      return;
+
+   uint x_entry = axis[x];
+   uint y_entry = axis[dest_width_px + y];
+   uint src_x0 = x_entry & 0xffffu;
+   uint src_y0 = y_entry & 0xffffu;
+   uint wx = (x_entry >> 16) & 0xffu;
+   uint wy = (y_entry >> 16) & 0xffu;
+   uint src_x1 = src_x0 + (wx != 0u);
+   uint src_y1 = src_y0 + (wy != 0u);
+
+   uint dest_offset = libagx_copy_image_offset_pow2(
+      x, y, 0, dest_tiles_per_row, dest_tile_width_log2,
+      dest_tile_height_log2, 8, 1);
+   uint src00 = libagx_copy_image_offset_pow2(
+      src_x0, src_y0, 0, src_tiles_per_row, src_tile_width_log2,
+      src_tile_height_log2, 8, 1);
+   uint src10 = libagx_copy_image_offset_pow2(
+      src_x1, src_y0, 0, src_tiles_per_row, src_tile_width_log2,
+      src_tile_height_log2, 8, 1);
+   uint src01 = libagx_copy_image_offset_pow2(
+      src_x0, src_y1, 0, src_tiles_per_row, src_tile_width_log2,
+      src_tile_height_log2, 8, 1);
+   uint src11 = libagx_copy_image_offset_pow2(
+      src_x1, src_y1, 0, src_tiles_per_row, src_tile_width_log2,
+      src_tile_height_log2, 8, 1);
+   float w00 = (float)((256u - wx) * (256u - wy));
+   float w10 = (float)(wx * (256u - wy));
+   float w01 = (float)((256u - wx) * wy);
+   float w11 = (float)(wx * wy);
+
+   for (uint channel = 0; channel < 8; channel += 2) {
+      float a = libagx_half_bits_to_float(
+         src[src00 + channel] | ((uint)src[src00 + channel + 1] << 8));
+      float b = libagx_half_bits_to_float(
+         src[src10 + channel] | ((uint)src[src10 + channel + 1] << 8));
+      float c = libagx_half_bits_to_float(
+         src[src01 + channel] | ((uint)src[src01 + channel + 1] << 8));
+      float d = libagx_half_bits_to_float(
+         src[src11 + channel] | ((uint)src[src11 + channel + 1] << 8));
+      uint out = libagx_float_to_half_bits(
+         (a * w00 + b * w10 + c * w01 + d * w11) * (1.0f / 65536.0f));
+
+      dest[dest_offset + channel] = (uint8_t)(out & 0xffu);
+      dest[dest_offset + channel + 1] = (uint8_t)(out >> 8);
+   }
+}
+
 /*
  * Resolve an unorm8x4 multisample surface into a single-sample surface.
  * AIL tiles one logical pixel as a block containing every sample. Averaging

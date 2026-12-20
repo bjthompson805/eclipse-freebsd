@@ -247,10 +247,11 @@ bool
 agx_metal_blit_mipmaps(struct agx_metal_blit *b, const struct ail_layout *l, uint64_t base,
                        const char **why)
 {
-   const bool wide = l->format == PIPE_FORMAT_R16G16B16A16_UNORM;
+   const bool half = l->format == PIPE_FORMAT_R16G16B16A16_FLOAT;
+   const bool wide = half || l->format == PIPE_FORMAT_R16G16B16A16_UNORM;
    if (!wide && l->format != PIPE_FORMAT_R8G8B8A8_UNORM &&
        l->format != PIPE_FORMAT_B8G8R8A8_UNORM)
-      REFUSE("mipmaps of a format other than RGBA8Unorm, BGRA8Unorm and RGBA16Unorm are not handled yet");
+      REFUSE("mipmaps of a format other than RGBA8Unorm, BGRA8Unorm, RGBA16Unorm and RGBA16Float are not handled yet");
    if (l->tiling != AIL_TILING_GPU || l->compressed || l->sample_count_sa != 1)
       REFUSE("mipmaps of an image that is not GPU-tiled, uncompressed, one sample");
    for (unsigned layer = 0; layer < l->depth_px; layer++) {
@@ -264,8 +265,10 @@ agx_metal_blit_mipmaps(struct agx_metal_blit *b, const struct ail_layout *l, uin
          const uint64_t dst = base + ail_get_layer_level_B(l, layer, level);
          const uint64_t src = base + ail_get_layer_level_B(l, layer, level - 1);
          /* RGBA16Unorm (the Language Chooser's wallpaper texture, 3840x2160
-          * with 12 levels, sampled from the small ones): one kernel for
-          * every halving, by the per-axis entries of the odd 8-bit one */
+          * with 12 levels, sampled from the small ones) and RGBA16Float
+          * (CoreAnimation's mipmapped images: the Dock's icons): one kernel
+          * for every halving, by the per-axis entries of the odd 8-bit one.
+          * The two kernels' arguments are the same. */
          if (wide) {
             void *cpu;
             const uint64_t axis = b->alloc->alloc(b->alloc->ctx, AGX_METAL_MEM_DATA,
@@ -279,7 +282,8 @@ agx_metal_blit_mipmaps(struct agx_metal_blit *b, const struct ail_layout *l, uin
                .dest_tile_width_log2 = dwl, .dest_tile_height_log2 = dhl,
                .src_tile_width_log2 = swl, .src_tile_height_log2 = shl,
             };
-            if (!launch(b, LIBAGX_MIPMAP_UNORM16X4, w, h, &args, sizeof(args), why))
+            if (!launch(b, half ? LIBAGX_MIPMAP_FLOAT16X4 : LIBAGX_MIPMAP_UNORM16X4, w, h,
+                        &args, sizeof(args), why))
                return false;
             continue;
          }
