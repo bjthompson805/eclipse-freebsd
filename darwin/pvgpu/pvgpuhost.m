@@ -23,6 +23,7 @@
 #import <Metal/Metal.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <sys/stat.h>
 #include <execinfo.h>
 #include <signal.h>
 #include <unistd.h>
@@ -364,6 +365,18 @@ static char skip_draws[128];
 static volatile sig_atomic_t skip_reread;
 static NSMutableDictionary *pnames;	/* (guest, ref): "label fragment" */
 static bool skipping(uint32_t, uint32_t);
+/*
+ * And to see what a pipeline's draws read: for draws with a pipeline whose
+ * name has the first line of /var/run/pvgpu-watch (read on SIGUSR1 too),
+ * fragment textures 0-7 and samplers 0-3 as bound, once per distinct set.
+ */
+static char watch_draws[128];
+static NSString *rpname;		/* the pass's pipeline: its name */
+static uint32_t rftex[16], rfsamp[4];	/* fragment textures', samplers' refs */
+static NSMutableDictionary *sdescs;	/* (guest, ref): the sampler, said */
+static NSMutableSet *watched;
+static NSMutableDictionary *rwatch;	/* ref: texture 3s to read back */
+static NSString *rpattach;		/* the pass's colour attachments */
 static NSMutableDictionary *pstrides;	/* PVGPU_TRACE: vertex buffer 1's */
 static NSMutableDictionary *cpipelines;	/* (guest, ref): compute pipeline */
 static unsigned npipes, npipefail;
@@ -668,9 +681,11 @@ state_object(uint32_t gid, const uint8_t *p, uint32_t len)
 				    (unsigned long)vd.layouts[
 				    vd.attributes[i].bufferIndex].stepFunction);
 	}
-	pnames[@[@(gid), @(ref)]] = [NSString stringWithFormat:@"%@ %@",
-	    rp.label != nil ? rp.label : @"", rp.fragmentFunction != nil ?
-	    rp.fragmentFunction.name : @"(none)"];
+	pnames[@[@(gid), @(ref)]] = [NSString stringWithFormat:@"%@ %@ "
+	    "(colour formats %lu %lu)", rp.label != nil ? rp.label : @"",
+	    rp.fragmentFunction != nil ? rp.fragmentFunction.name : @"(none)",
+	    (unsigned long)rp.colorAttachments[0].pixelFormat,
+	    (unsigned long)rp.colorAttachments[1].pixelFormat];
 	if (skipping(gid, ref))
 		printf("pvgpuhost: pipeline %#x: its draws are SKIPPED "
 		    "(PVGPU_SKIP)\n", ref);
@@ -702,6 +717,16 @@ skip_load(void)
 	}
 	printf("pvgpuhost: draws skipped now: %s\n",
 	    skip_draws[0] != '\0' ? skip_draws : "none");
+	watch_draws[0] = '\0';
+	if ((f = fopen("/var/run/pvgpu-watch", "r")) != NULL) {
+		if (fgets(watch_draws, sizeof(watch_draws), f) == NULL)
+			watch_draws[0] = '\0';
+		watch_draws[strcspn(watch_draws, "\r\n")] = '\0';
+		fclose(f);
+	}
+	printf("pvgpuhost: draws watched now: %s\n",
+	    watch_draws[0] != '\0' ? watch_draws : "none");
+	watched = nil;
 	fflush(stdout);
 }
 
@@ -1956,6 +1981,15 @@ sampler_object(uint32_t gid, const uint8_t *p, uint32_t len)
 	}
 	samplers[@[@(gid), @(*(const uint32_t *)p)]] = s;
 	nsamplers++;
+	if (sdescs == nil)
+		sdescs = [NSMutableDictionary dictionary];
+	sdescs[@[@(gid), @(*(const uint32_t *)p)]] = [NSString stringWithFormat:
+	    @"bits %#llx: min %lu mag %lu mip %lu, address %lu %lu, lod %g-%g, "
+	    "aniso %lu, %s", (unsigned long long)b, (unsigned long)sd.minFilter,
+	    (unsigned long)sd.magFilter, (unsigned long)sd.mipFilter,
+	    (unsigned long)sd.sAddressMode, (unsigned long)sd.tAddressMode,
+	    sd.lodMinClamp, sd.lodMaxClamp, (unsigned long)sd.maxAnisotropy,
+	    sd.normalizedCoordinates ? "normalized" : "pixel"];
 }
 
 /*
@@ -2248,10 +2282,132 @@ static uint64_t rvb1_off, rstride;	/* its offset, the pipeline's stride */
  */
 static unsigned first_draws, rpass_draws;
 
+static void dump_guest_texture(PVTexture *, uint32_t);
+
+/* PVGPU's watch (above): what this draw reads, if not said yet */
+static void
+watch_draw(void)
+{
+	NSMutableString *s;
+	unsigned i;
+
+	if (watch_draws[0] == '\0' || rpname == nil ||
+	    ![rpname containsString:@(watch_draws)])
+		return;
+	s = [NSMutableString stringWithFormat:@"%@: pass%@", rpname,
+	    rpattach != nil ? rpattach : @" ?;"];
+	for (i = 0; i < 16; i++) {
+		PVTexture *t = rftex[i] != 0 ? lookup(textures, rgid, rftex[i]) : nil;
+		id<MTLTexture> x = t.texture;
+
+		if (x != nil)
+			[s appendFormat:@" tex%u %#x %lux%lu fmt %lu levels %lu%s%s;",
+			    i, rftex[i], (unsigned long)x.width,
+			    (unsigned long)x.height, (unsigned long)x.pixelFormat,
+			    (unsigned long)x.mipmapLevelCount,
+			    x.parentTexture != nil ? " view" : "",
+			    t.copied ? " copied" : ""];
+	}
+	for (i = 0; i < 4; i++)
+		if (rfsamp[i] != 0 && sdescs[@[@(rgid), @(rfsamp[i])]] != nil)
+			[s appendFormat:@" samp%u %#x %@;", i, rfsamp[i],
+			    sdescs[@[@(rgid), @(rfsamp[i])]]];
+	if (watched == nil)
+		watched = [NSMutableSet set];
+	if ([watched containsObject:s])
+		return;
+	[watched addObject:s];
+	printf("pvgpuhost: watch: %s\n", s.UTF8String);
+	fflush(stdout);
+	/* and textures 3 and 9 (CoreAnimation's img_tex_0A and noise_tex),
+	 * read back by the GPU once the submission is done (watch_readback) */
+	for (i = 3; i <= 9; i += 6) {
+		PVTexture *t = rftex[i] != 0 ? lookup(textures, rgid, rftex[i]) : nil;
+
+		if (t != nil) {
+			if (rwatch == nil)
+				rwatch = [NSMutableDictionary dictionary];
+			rwatch[@(rftex[i])] = t;
+		}
+	}
+}
+
+/*
+ * The watch's textures (BGRA8, RGBA8): blitted into shared buffers in this
+ * submission, written when it is done as /var/tmp/pvgpu-watch/tex-REF.ppm
+ * (colour) and tex-REF-a.pgm (alpha).
+ */
+static void
+watch_readback(id<MTLCommandBuffer> cb)
+{
+	NSDictionary *want = rwatch;
+
+	rwatch = nil;
+	for (NSNumber *ref in want) {
+		PVTexture *t = want[ref];
+		id<MTLTexture> x = t.texture;
+		const uint64_t w = x.width, h = x.height;
+		const bool bgra = x.pixelFormat == MTLPixelFormatBGRA8Unorm ||
+		    x.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB;
+		id<MTLBuffer> b;
+		id<MTLBlitCommandEncoder> be;
+		const uint32_t r = ref.unsignedIntValue;
+
+		if (!bgra && x.pixelFormat != MTLPixelFormatRGBA8Unorm)
+			continue;
+		b = [device newBufferWithLength:4 * w * h
+		    options:MTLResourceStorageModeShared];
+		if (b == nil || (be = [cb blitCommandEncoder]) == nil)
+			continue;
+		[be copyFromTexture:x sourceSlice:0 sourceLevel:0
+		    sourceOrigin:MTLOriginMake(0, 0, 0)
+		    sourceSize:MTLSizeMake(w, h, 1) toBuffer:b
+		    destinationOffset:0 destinationBytesPerRow:4 * w
+		    destinationBytesPerImage:4 * w * h];
+		[be endEncoding];
+		[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+			char path[256];
+			const uint8_t *px = b.contents;
+			FILE *f, *fa;
+
+			(void)done;
+			mkdir("/var/tmp/pvgpu-watch", 0755);
+			snprintf(path, sizeof(path),
+			    "/var/tmp/pvgpu-watch/tex-%#x.ppm", r);
+			f = fopen(path, "w");
+			snprintf(path, sizeof(path),
+			    "/var/tmp/pvgpu-watch/tex-%#x-a.pgm", r);
+			fa = fopen(path, "w");
+			if (f == NULL || fa == NULL) {
+				if (f != NULL)
+					fclose(f);
+				if (fa != NULL)
+					fclose(fa);
+				return;
+			}
+			fprintf(f, "P6\n%llu %llu\n255\n", w, h);
+			fprintf(fa, "P5\n%llu %llu\n255\n", w, h);
+			for (uint64_t i = 0; i < w * h; i++, px += 4) {
+				const uint8_t rgb[3] = { px[bgra ? 2 : 0], px[1],
+				    px[bgra ? 0 : 2] };
+
+				fwrite(rgb, 1, 3, f);
+				fwrite(px + 3, 1, 1, fa);
+			}
+			fclose(f);
+			fclose(fa);
+			printf("pvgpuhost: watch: texture %#x (%llux%llu) "
+			    "written\n", r, w, h);
+			fflush(stdout);
+		}];
+	}
+}
+
 static bool
 draw_ok(void)
 {
 
+	watch_draw();
 	return (first_draws == 0 || rpass_draws++ < first_draws);
 }
 static id<MTLComputeCommandEncoder> cenc;	/* or a compute encoder */
@@ -2499,6 +2655,28 @@ render_pass(const uint8_t *p, uint32_t len)
 		rp.renderTargetWidth = *(const uint64_t *)(p + 0x238);
 		rp.renderTargetHeight = *(const uint64_t *)(p + 0x240);
 	}
+	/* the watch's: the pass's colour attachments */
+	if (watch_draws[0] != '\0') {
+		NSMutableString *a = [NSMutableString string];
+
+		for (unsigned i = 0; i < 4; i++) {
+			MTLRenderPassColorAttachmentDescriptor *c =
+			    rp.colorAttachments[i];
+
+			if (c.texture != nil)
+				[a appendFormat:@" color%u %lux%lu fmt %lu level %lu "
+				    "load %lu store %lu%s;", i,
+				    (unsigned long)c.texture.width,
+				    (unsigned long)c.texture.height,
+				    (unsigned long)c.texture.pixelFormat,
+				    (unsigned long)c.level,
+				    (unsigned long)c.loadAction,
+				    (unsigned long)c.storeAction,
+				    c.texture.storageMode ==
+				    MTLStorageModeMemoryless ? " memoryless" : ""];
+		}
+		rpattach = a;
+	}
 	renc = [rcb renderCommandEncoderWithDescriptor:rp];
 	if (renc == nil)
 		printf("pvgpuhost: render pass: no encoder\n");
@@ -2516,6 +2694,10 @@ bind_refs(uint32_t op, const uint8_t *p, uint32_t len)
 	count = *(const uint32_t *)(p + 4);
 	for (i = 0; i < count && 8 + 4 * (i + 1) <= len; i++) {
 		ref = *(const uint32_t *)(p + 8 + 4 * i);
+		if (op == PG_FRAG_TEXTURES && first + i < 16)
+			rftex[first + i] = ref;
+		if (op == PG_FRAG_SAMPLERS && first + i < 4)
+			rfsamp[first + i] = ref;
 		switch (op) {
 		case PG_FRAG_TEXTURES:
 			[renc setFragmentTexture:use_texture(ref).texture
@@ -2963,6 +3145,8 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 			    unsignedLongLongValue];
 		if (len >= 4 && skipping(rgid, *(const uint32_t *)p))
 			rpipeline = false;
+		if (len >= 4)
+			rpname = pnames[@[@(rgid), @(*(const uint32_t *)p)]];
 		break;
 	}
 	case PG_VERT_BUFFERS:
@@ -3489,6 +3673,8 @@ replay(uint32_t gid, uint32_t kcid, uint32_t slid, uint64_t seq)
 			[readback setObject: b forKey: t];
 		}
 
+		if (rwatch != nil)
+			watch_readback(rcb);
 		__sync_fetch_and_add(&rpending, 1);
 		[rcb addCompletedHandler:^(id<MTLCommandBuffer> cb) {
 			uint64_t done[2] = { seq, 0 };
