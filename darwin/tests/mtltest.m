@@ -255,6 +255,94 @@ renderPipeline(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *vs, NSString *fs
 	return pso;
 }
 
+/*
+ * Rendering into a mip level (CoreAnimation's variable blur draws its
+ * chain so): a 64x64 RGBA8 target with 7 levels, level 0 cleared grey,
+ * then tri_vs/tri_fs_colour into level 1 (32x32) over a clear to black
+ * and into level 2 (16x16) over a clear to white.  Each level is read
+ * back: level 0 still grey, the triangle in the lower-left half of 1 and
+ * 2 (x < y), the clear colour in the rest.
+ */
+static void
+renderLevels(id<MTLDevice> dev, id<MTLLibrary> lib)
+{
+	id<MTLCommandQueue> queue = [dev newCommandQueue];
+	id<MTLRenderPipelineState> pso = renderPipeline(dev, lib, @"tri_vs", @"tri_fs_colour", nil, NO);
+	MTLTextureDescriptor *td = [MTLTextureDescriptor
+	    texture2DDescriptorWithPixelFormat: MTLPixelFormatRGBA8Unorm width: S height: S
+	    mipmapped: YES];
+	td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	td.storageMode = MTLStorageModePrivate;
+	id<MTLTexture> t = [dev newTextureWithDescriptor: td];
+	static const double clears[3] = { 0.5, 0, 1 };
+	static uint32_t got[S * S];
+	unsigned level, bad[3] = { 0, 0, 0 };
+	BOOL done = pso != nil && t != nil;
+
+	expect(t != nil, @"mipmapped render target RGBA8Unorm");
+	if (!done)
+		return;
+	id<MTLCommandBuffer> cb = [queue commandBuffer];
+	for (level = 0; level < 3; level++) {
+		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+		rp.colorAttachments[0].texture = t;
+		rp.colorAttachments[0].level = level;
+		rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+		rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+		rp.colorAttachments[0].clearColor = MTLClearColorMake(clears[level],
+		    clears[level], clears[level], 1);
+		id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor: rp];
+		if (level > 0) {
+			[enc setRenderPipelineState: pso];
+			[enc drawPrimitives: MTLPrimitiveTypeTriangle vertexStart: 0 vertexCount: 3];
+		}
+		[enc endEncoding];
+	}
+	/* private: read through a blit into a shared buffer, level by level */
+	id<MTLBuffer> rb = [dev newBufferWithLength: 3 * S * S * 4 options: MTLResourceStorageModeShared];
+	id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+	for (level = 0; level < 3; level++) {
+		unsigned n = S >> level;
+		[be copyFromTexture: t sourceSlice: 0 sourceLevel: level
+		    sourceOrigin: MTLOriginMake(0, 0, 0) sourceSize: MTLSizeMake(n, n, 1)
+		    toBuffer: rb destinationOffset: level * S * S * 4
+		    destinationBytesPerRow: n * 4 destinationBytesPerImage: n * n * 4];
+	}
+	[be endEncoding];
+	[cb commit];
+	[cb waitUntilCompleted];
+	done = cb.status == MTLCommandBufferStatusCompleted;
+	for (level = 0; done && level < 3; level++) {
+		unsigned n = S >> level, x, y;
+		unsigned c = (unsigned)lrint(clears[level] * 255);
+
+		memcpy(got, (const uint8_t *)rb.contents + level * S * S * 4, n * n * 4);
+		for (y = 0; y < n; y++)
+			for (x = 0; x < n; x++) {
+				uint32_t want = rgba(c, c, c, 255), v = got[y * n + x];
+				if (level > 0 && x < y) {
+					double nx = (x + 0.5) / (n / 2) - 1,
+					    ny = 1 - (y + 0.5) / (n / 2);
+					double g = (nx + 1) / 2, b = (ny + 1) / 2, r = 1 - g - b;
+					want = rgba(r * 255 + 0.5, g * 255 + 0.5, b * 255 + 0.5, 255);
+				}
+				/* the diagonal is either; channels within 2 */
+				if (x == y && level > 0)
+					continue;
+				for (unsigned k = 0; k < 32; k += 8)
+					if (abs((int)((v >> k) & 255) - (int)((want >> k) & 255)) > 2) {
+						if (bad[level]++ < 3)
+							printf("  level %u texel %u,%u = %08x, expected %08x\n",
+							    level, x, y, v, want);
+						break;
+					}
+			}
+	}
+	expect(done && bad[0] + bad[1] + bad[2] == 0, [NSString stringWithFormat:
+	    @"render into levels 0, 1, 2: %u, %u, %u texels wrong (status %ld)", bad[0], bad[1],
+	    bad[2], (long)cb.status]);
+}
+
 /* rendering through Metal, with tools/wow/darwin/metal/test/tritest.metal:
  * tri_vs + tri_fs_colour draws (-1,-1) red, (1,-1) green, (-1,1) blue over
  * a clear to (0,0,0,1): the texels x < y hold the interpolated colour.
@@ -1790,6 +1878,7 @@ main(int argc, char **argv)
 		    err ? err.localizedDescription : @"no error"]);
 		if (tri) {
 			render(dev, tri);
+			renderLevels(dev, tri);
 			visibility(dev, tri);
 			depthonly(dev);
 			scratch(dev);
