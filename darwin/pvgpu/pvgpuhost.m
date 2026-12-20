@@ -70,6 +70,19 @@ static NSMutableDictionary *functions;
 static unsigned nlibs, nlibfail, nfuncs, nsubmits;
 
 /*
+ * What was made once, for every guest that asks for the same again: a
+ * library's functions by its code (function_variant), render pipelines by
+ * what their descriptor sets (render_key), compute pipelines by their
+ * function; NSNull for one that couldn't be made, not tried again.  Each
+ * process makes the frameworks' shaders itself, and the host made them
+ * all again, one at a time: 100-280 ms for each of RenderBox's render
+ * pipelines, so the icon renderer's icon came after its own deadline
+ * (9 s) and every application got the generic icon.
+ */
+static NSMutableDictionary *libcache, *rpcache, *cpcache;
+static unsigned nlibcached, nrpcached, ncpcached;
+
+/*
  * The time compiling takes (a session's start waits on it: WindowServer's
  * compute pipelines are answered only once made), by kind: libraries and
  * their functions (0x104), render pipelines (0x101), compute pipelines
@@ -489,6 +502,72 @@ static void sampler_object(uint32_t gid, const uint8_t *p, uint32_t len);
 static void depth_stencil_object(uint32_t gid, const uint8_t *p,
     uint32_t len);
 
+/*
+ * rp's key in rpcache: what render_descriptor sets in a descriptor, its
+ * functions by object (one per code, function_variant's cache), not the
+ * label.  Two descriptors with the same key make the same pipeline.
+ */
+static NSData *
+render_key(MTLRenderPipelineDescriptor *rp)
+{
+	NSMutableData *k = [NSMutableData data];
+	uint64_t v;
+	unsigned i;
+
+#define	KEY(x)	(v = (uint64_t)(x), [k appendBytes:&v length:sizeof(v)])
+	KEY((uintptr_t)(__bridge const void *)rp.vertexFunction);
+	KEY((uintptr_t)(__bridge const void *)rp.fragmentFunction);
+	KEY(rp.rasterSampleCount);
+	KEY(rp.alphaToCoverageEnabled);
+	KEY(rp.alphaToOneEnabled);
+	KEY(rp.rasterizationEnabled);
+	KEY(rp.depthAttachmentPixelFormat);
+	KEY(rp.stencilAttachmentPixelFormat);
+	KEY(rp.inputPrimitiveTopology);
+	KEY(rp.supportIndirectCommandBuffers);
+	for (i = 0; i < 8; i++) {
+		MTLRenderPipelineColorAttachmentDescriptor *c =
+		    rp.colorAttachments[i];
+
+		if (c.pixelFormat == MTLPixelFormatInvalid)
+			continue;
+		KEY(i);
+		KEY(c.pixelFormat);
+		KEY(c.blendingEnabled);
+		KEY(c.sourceRGBBlendFactor);
+		KEY(c.destinationRGBBlendFactor);
+		KEY(c.rgbBlendOperation);
+		KEY(c.sourceAlphaBlendFactor);
+		KEY(c.destinationAlphaBlendFactor);
+		KEY(c.alphaBlendOperation);
+		KEY(c.writeMask);
+	}
+	KEY(~0ULL);
+	if (rp.vertexDescriptor != nil) {
+		MTLVertexDescriptor *vd = rp.vertexDescriptor;
+
+		for (i = 0; i < 31; i++) {
+			MTLVertexAttributeDescriptor *a = vd.attributes[i];
+			MTLVertexBufferLayoutDescriptor *l = vd.layouts[i];
+
+			if (a.format != MTLVertexFormatInvalid) {
+				KEY(i);
+				KEY(a.format);
+				KEY(a.offset);
+				KEY(a.bufferIndex);
+			}
+			if (l.stride != 0) {
+				KEY(0x100 + i);
+				KEY(l.stride);
+				KEY(l.stepFunction);
+				KEY(l.stepRate);
+			}
+		}
+	}
+#undef KEY
+	return (k);
+}
+
 static void
 state_object(uint32_t gid, const uint8_t *p, uint32_t len)
 {
@@ -530,21 +609,28 @@ state_object(uint32_t gid, const uint8_t *p, uint32_t len)
 		npipefail++;
 		return;
 	}
-	{
+	NSData *rkey = render_key(rp);
+	id cached = rpcache[rkey];
+	if (cached != nil) {
+		ps = cached == [NSNull null] ? nil : cached;
+		nrpcached++;
+	} else {
 		uint64_t t0 = ct_now();
 
 		ps = [device newRenderPipelineStateWithDescriptor:rp
 		    error:&err];
 		ct_add(CT_RENDER, t0, rp.label != nil ?
 		    rp.label.UTF8String : "a render pipeline");
+		rpcache[rkey] = ps != nil ? (id)ps : (id)[NSNull null];
+		printf("pvgpuhost: pipeline %#x %s: %s, %s + %s, color0 %lu, "
+		    "%lu samples%s%s\n", ref, ps != nil ? "made" : "NOT made",
+		    rp.label.UTF8String, rp.vertexFunction.name.UTF8String,
+		    rp.fragmentFunction != nil ?
+		    rp.fragmentFunction.name.UTF8String : "(none)",
+		    (unsigned long)rp.colorAttachments[0].pixelFormat,
+		    (unsigned long)rp.rasterSampleCount, ps == nil ? ": " : "",
+		    ps == nil ? err.localizedDescription.UTF8String : "");
 	}
-	printf("pvgpuhost: pipeline %#x %s: %s, %s + %s, color0 %lu, "
-	    "%lu samples%s%s\n", ref, ps != nil ? "made" : "NOT made",
-	    rp.label.UTF8String, rp.vertexFunction.name.UTF8String,
-	    rp.fragmentFunction != nil ? rp.fragmentFunction.name.UTF8String :
-	    "(none)", (unsigned long)rp.colorAttachments[0].pixelFormat,
-	    (unsigned long)rp.rasterSampleCount, ps == nil ? ": " : "",
-	    ps == nil ? err.localizedDescription.UTF8String : "");
 	if (ps == nil) {
 		npipefail++;
 		return;
@@ -1943,17 +2029,23 @@ compute_pipeline(uint32_t gid, const uint8_t *p, uint32_t len)
 		npipefail++;
 		return;
 	}
-	{
+	NSValue *ckey = [NSValue valueWithPointer:(__bridge const void *)fn];
+	id cached = cpcache[ckey];
+	if (cached != nil) {
+		ps = cached == [NSNull null] ? nil : cached;
+		ncpcached++;
+	} else {
 		uint64_t t0 = ct_now();
 
 		ps = [device newComputePipelineStateWithFunction:fn
 		    error:&err];
 		ct_add(CT_COMPUTE, t0, fn.name.UTF8String);
+		cpcache[ckey] = ps != nil ? (id)ps : (id)[NSNull null];
+		printf("pvgpuhost: compute pipeline %#x %s: %s%s%s\n", ref,
+		    ps != nil ? "made" : "NOT made", fn.name.UTF8String,
+		    ps == nil ? ": " : "",
+		    ps == nil ? err.localizedDescription.UTF8String : "");
 	}
-	printf("pvgpuhost: compute pipeline %#x %s: %s%s%s\n", ref,
-	    ps != nil ? "made" : "NOT made", fn.name.UTF8String,
-	    ps == nil ? ": " : "",
-	    ps == nil ? err.localizedDescription.UTF8String : "");
 	if (ps == nil) {
 		npipefail++;
 		return;
@@ -2000,6 +2092,19 @@ function_variant(uint32_t gid, const uint8_t *p, uint32_t len)
 		nlibfail++;
 		return;
 	}
+	/*
+	 * The same code again (each process loads the frameworks' shaders
+	 * itself: RenderBox's in the Dock, Control Center, the icon renderer
+	 * ...): its functions as made the first time, the same objects, so
+	 * the pipelines made of them are found in the caches below too.
+	 */
+	NSArray *made = libcache[code];
+	if (made != nil) {
+		for (id<MTLFunction> f in made)
+			functions[@[@(gid), @(ref)]] = f;
+		nlibcached++;
+		return;
+	}
 	uint64_t t0 = ct_now();
 	dispatch_data_t dd = dispatch_data_create(code.bytes, code.length,
 	    NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
@@ -2012,6 +2117,7 @@ function_variant(uint32_t gid, const uint8_t *p, uint32_t len)
 		return;
 	}
 	nlibs++;
+	NSMutableArray *fns = [NSMutableArray array];
 	for (NSString *name in lib.functionNames) {
 		id<MTLFunction> f = [lib newFunctionWithName:name];
 
@@ -2029,9 +2135,11 @@ function_variant(uint32_t gid, const uint8_t *p, uint32_t len)
 		}
 		if (f != nil) {
 			functions[@[@(gid), @(ref)]] = f;
+			[fns addObject:f];
 			nfuncs++;
 		}
 	}
+	libcache[code] = fns;
 	ct_add(CT_LIB, t0, lib.functionNames.count != 0 ?
 	    lib.functionNames[0].UTF8String : "a library");
 }
@@ -3529,6 +3637,9 @@ main(int argc, char **argv)
 	first_draws = getenv("PVGPU_FIRST") != NULL ?
 	    (unsigned)atoi(getenv("PVGPU_FIRST")) : 0;
 	cpipelines = [NSMutableDictionary dictionary];
+	libcache = [NSMutableDictionary dictionary];
+	rpcache = [NSMutableDictionary dictionary];
+	cpcache = [NSMutableDictionary dictionary];
 	textures = [NSMutableDictionary dictionary];
 	pools = [NSMutableDictionary dictionary];
 	resmaps = [NSMutableDictionary dictionary];
@@ -3574,10 +3685,11 @@ main(int argc, char **argv)
 			ct_last = ct_n[0] + ct_n[1] + ct_n[2];
 			printf("pvgpuhost: compiling:");
 			for (int k = 0; k < CT_KINDS; k++)
-				printf(" %u %s, %llu ms%s", ct_n[k],
+				printf(" %u %s, %llu ms;", ct_n[k],
 				    ct_names[k],
-				    (unsigned long long)(ct_ns[k] / 1000000),
-				    k + 1 < CT_KINDS ? ";" : "\n");
+				    (unsigned long long)(ct_ns[k] / 1000000));
+			printf(" made before: %u, %u, %u\n", nlibcached,
+			    nrpcached, ncpcached);
 		}
 
 		/* PVGPU_TRACE: what is held, every 10 s */
