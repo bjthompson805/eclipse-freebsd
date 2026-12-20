@@ -901,6 +901,8 @@ static volatile uint64_t maps_bytes;
 @property uint8_t *bytes;		/* the guest's memory, or NULL */
 @property uint64_t bytesPerRow;
 @property BOOL copied;			/* a copy of it (see texture_made) */
+@property uint64_t memSize;		/* its guest memory's bytes, from bytes */
+@property (strong) PVTexture *parent;	/* a view's texture: its copy is that */
 @property uint32_t big;			/* host-owned and large: its guest + 1 */
 @end
 
@@ -1005,12 +1007,54 @@ static volatile unsigned big_dropped, big_gone;
 	}
 }
 
+/*
+ * The levels of a copied texture's guest memory, and where each starts
+ * (offs[l], rows bpr[l] apart): the guest's driver packs a 2D texture's
+ * levels one after the other, each row as long as its pixels (a 256x256
+ * RGBA16Float of 6 levels: 698880 bytes, in 704512, 43 pages of 16 KB; a
+ * 640x360 RGBA8 of 4: 1224000 in 1228800).  Only level 0 when the memory
+ * doesn't bear that out (more than a page left over, or too small).
+ * Before, only level 0 was copied: the Dock's icons are mipmapped and
+ * sampled smaller, so they read levels the host never had.
+ */
+- (unsigned)levels:(uint64_t *)offs rows:(uint64_t *)bpr max:(unsigned)max
+{
+	id<MTLTexture> x = self.texture;
+	const uint64_t w = x.width, bpp = w != 0 ? self.bytesPerRow / w : 0;
+	uint64_t off = 0;
+	unsigned n = (unsigned)MIN(x.mipmapLevelCount, max), l;
+
+	offs[0] = 0;
+	bpr[0] = self.bytesPerRow;
+	if (n <= 1 || x.textureType != MTLTextureType2D ||
+	    bpp * w != self.bytesPerRow || (bpp & (bpp - 1)) != 0 ||
+	    bpp == 0 || bpp > 16)
+		return (1);
+	for (l = 0; l < n; l++) {
+		offs[l] = off;
+		bpr[l] = bpp * MAX(w >> l, 1);
+		off += bpr[l] * MAX(x.height >> l, 1);
+	}
+	if (off > self.memSize || self.memSize - off >= 16384)
+		return (1);
+	return (n);
+}
+
 - (void)upload
 {
+	if (self.parent != nil) {
+		[self.parent upload];
+		return;
+	}
 	if (self.copied) {
-		[self.texture replaceRegion:MTLRegionMake2D(0, 0,
-		    self.texture.width, self.texture.height) mipmapLevel:0
-		    withBytes:self.bytes bytesPerRow:self.bytesPerRow];
+		uint64_t offs[16], bpr[16];
+		const unsigned n = [self levels:offs rows:bpr max:16];
+
+		for (unsigned l = 0; l < n; l++)
+			[self.texture replaceRegion:MTLRegionMake2D(0, 0,
+			    MAX(self.texture.width >> l, 1),
+			    MAX(self.texture.height >> l, 1)) mipmapLevel:l
+			    withBytes:self.bytes + offs[l] bytesPerRow:bpr[l]];
 		/* PVGPU_TRACE: whether the guest's memory holds anything */
 		if (trace && self.texture.width >= 256) {
 			uint64_t n = 0, i, total = self.bytesPerRow *
@@ -1030,10 +1074,20 @@ static volatile unsigned big_dropped, big_gone;
 
 - (void)download
 {
-	if (self.copied)
-		[self.texture getBytes:self.bytes bytesPerRow:self.bytesPerRow
-		    fromRegion:MTLRegionMake2D(0, 0, self.texture.width,
-		    self.texture.height) mipmapLevel:0];
+	if (self.parent != nil) {
+		[self.parent download];
+		return;
+	}
+	if (self.copied) {
+		uint64_t offs[16], bpr[16];
+		const unsigned n = [self levels:offs rows:bpr max:16];
+
+		for (unsigned l = 0; l < n; l++)
+			[self.texture getBytes:self.bytes + offs[l]
+			    bytesPerRow:bpr[l] fromRegion:MTLRegionMake2D(0, 0,
+			    MAX(self.texture.width >> l, 1),
+			    MAX(self.texture.height >> l, 1)) mipmapLevel:l];
+	}
 }
 @end
 
@@ -1194,11 +1248,14 @@ texture_made(uint32_t gid, uint32_t ref, MTLTextureDescriptor *td,
 			    bytesPerRow:bpr];
 		if (tex == nil) {
 			printf("pvgpuhost: texture %#x (%lux%lu, format %lu, "
-			    "%lu levels): not on the guest's memory: COPIED\n",
+			    "%lu levels; %llu bytes per row, %llu of memory): "
+			    "not on the guest's memory: COPIED\n",
 			    ref, (unsigned long)td.width,
 			    (unsigned long)td.height,
 			    (unsigned long)td.pixelFormat,
-			    (unsigned long)td.mipmapLevelCount);
+			    (unsigned long)td.mipmapLevelCount,
+			    (unsigned long long)bpr,
+			    (unsigned long long)(size - offset));
 			t.copied = YES;
 			ntexcopied++;
 		}
@@ -1215,6 +1272,7 @@ texture_made(uint32_t gid, uint32_t ref, MTLTextureDescriptor *td,
 	t.map = map;
 	t.surface = surface;
 	t.bytes = bytes != NULL ? bytes + offset : NULL;	/* the plane's */
+	t.memSize = bytes != NULL ? size - offset : 0;
 	t.bytesPerRow = bpr;
 	if (mem == nil && td.width * td.height >= 1000000) {
 		unsigned live = __sync_add_and_fetch(&big_live, 1);
@@ -1393,6 +1451,19 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 			}
 			if (trace && o != TEX_OP_PREFIX)
 				hexdump("texture prefix", ref, op, o);
+			if (strstr(watch_draws, "copies") != NULL &&
+			    td.mipmapLevelCount > 1) {
+				printf("pvgpuhost: copies: guest %u texture %#x: "
+				    "resource %u type %#x kind %u (before: %u), "
+				    "length %llu, %lux%lu %lu levels, storage %lu\n",
+				    gid, ref, rid, *(const uint32_t *)(p + 4),
+				    kind, prev, (unsigned long long)length,
+				    (unsigned long)td.width,
+				    (unsigned long)td.height,
+				    (unsigned long)td.mipmapLevelCount,
+				    (unsigned long)td.storageMode);
+				hexdump("copies: prefix", ref, op, o);
+			}
 		}
 		mem = NULL;
 		map = nil;
@@ -1934,6 +2005,19 @@ texture_view(uint32_t gid, const uint8_t *p, uint32_t len)
 		}
 		t = [PVTexture new];
 		t.texture = tex;
+		/*
+		 * A view of a copied texture is that copy: what is drawn into
+		 * the view goes back to the guest as the texture's, and the
+		 * guest's memory comes in through it.  Before, a draw into the
+		 * view never went back, and the texture's next use copied the
+		 * guest's (empty) memory over it: the Dock's icons were blank.
+		 */
+		t.parent = pt.parent != nil ? pt.parent : pt.copied ? pt : nil;
+		if (strstr(watch_draws, "copies") != NULL && t.parent != nil)
+			printf("pvgpuhost: copies: guest %u view %#x of %#x, "
+			    "levels %llu+%llu\n", gid, ref, parent,
+			    *(const unsigned long long *)(op + 20),
+			    *(const unsigned long long *)(op + 28));
 		texture_dropped(@[@(gid), @(ref)]);
 		textures[@[@(gid), @(ref)]] = t;
 		ntextures++;
@@ -2346,43 +2430,63 @@ watch_readback(id<MTLCommandBuffer> cb)
 	for (NSNumber *ref in want) {
 		PVTexture *t = want[ref];
 		id<MTLTexture> x = t.texture;
-		const uint64_t w = x.width, h = x.height;
 		const bool bgra = x.pixelFormat == MTLPixelFormatBGRA8Unorm ||
 		    x.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB;
-		id<MTLBuffer> b;
-		id<MTLBlitCommandEncoder> be;
+		const bool half = x.pixelFormat == MTLPixelFormatRGBA16Float;
+		const uint64_t bpp = half ? 8 : 4;
 		const uint32_t r = ref.unsignedIntValue;
 
-		if (!bgra && x.pixelFormat != MTLPixelFormatRGBA8Unorm)
+		if (!bgra && !half && x.pixelFormat != MTLPixelFormatRGBA8Unorm)
 			continue;
-		b = [device newBufferWithLength:4 * w * h
+		/* the first three levels: a mipmapped one is sampled smaller */
+		for (uint32_t lv = 0; lv < MIN(x.mipmapLevelCount, 3); lv++) {
+		const uint64_t w = MAX(x.width >> lv, 1), h = MAX(x.height >> lv, 1);
+		id<MTLBuffer> b;
+		id<MTLBlitCommandEncoder> be;
+
+		b = [device newBufferWithLength:bpp * w * h
 		    options:MTLResourceStorageModeShared];
 		if (b == nil || (be = [cb blitCommandEncoder]) == nil)
 			continue;
-		[be copyFromTexture:x sourceSlice:0 sourceLevel:0
+		[be copyFromTexture:x sourceSlice:0 sourceLevel:lv
 		    sourceOrigin:MTLOriginMake(0, 0, 0)
 		    sourceSize:MTLSizeMake(w, h, 1) toBuffer:b
-		    destinationOffset:0 destinationBytesPerRow:4 * w
-		    destinationBytesPerImage:4 * w * h];
+		    destinationOffset:0 destinationBytesPerRow:bpp * w
+		    destinationBytesPerImage:bpp * w * h];
 		[be endEncoding];
 		[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
 			char path[256];
-			const uint8_t *px = b.contents;
+			const uint8_t *src = b.contents;
+			uint8_t *px8 = malloc(4 * w * h), *px = px8;
 			FILE *f, *fa;
 
 			(void)done;
+			/* RGBA16Float as 8 bits a channel, clamped */
+			for (uint64_t i = 0; i < w * h; i++) {
+				if (!half) {
+					memcpy(px8 + 4 * i, src + 4 * i, 4);
+					continue;
+				}
+				for (unsigned c = 0; c < 4; c++) {
+					const float v = ((const __fp16 *)src)[4 * i + c];
+
+					px8[4 * i + c] = v <= 0 ? 0 : v >= 1 ? 255 :
+					    (uint8_t)(v * 255 + 0.5f);
+				}
+			}
 			mkdir("/var/tmp/pvgpu-watch", 0755);
 			snprintf(path, sizeof(path),
-			    "/var/tmp/pvgpu-watch/tex-%#x.ppm", r);
+			    "/var/tmp/pvgpu-watch/tex-%#x-l%u.ppm", r, lv);
 			f = fopen(path, "w");
 			snprintf(path, sizeof(path),
-			    "/var/tmp/pvgpu-watch/tex-%#x-a.pgm", r);
+			    "/var/tmp/pvgpu-watch/tex-%#x-l%u-a.pgm", r, lv);
 			fa = fopen(path, "w");
 			if (f == NULL || fa == NULL) {
 				if (f != NULL)
 					fclose(f);
 				if (fa != NULL)
 					fclose(fa);
+				free(px8);
 				return;
 			}
 			fprintf(f, "P6\n%llu %llu\n255\n", w, h);
@@ -2396,10 +2500,12 @@ watch_readback(id<MTLCommandBuffer> cb)
 			}
 			fclose(f);
 			fclose(fa);
-			printf("pvgpuhost: watch: texture %#x (%llux%llu) "
-			    "written\n", r, w, h);
+			free(px8);
+			printf("pvgpuhost: watch: texture %#x level %u (%llux%llu) "
+			    "written\n", r, lv, w, h);
 			fflush(stdout);
 		}];
+		}
 	}
 }
 
@@ -2505,10 +2611,32 @@ static PVTexture *
 use_texture(uint32_t ref)
 {
 	PVTexture *t = lookup(textures, rgid, ref);
+	PVTexture *c = t.parent != nil ? t.parent : t;	/* the copy, if any */
 
-	if (t != nil && t.copied && ![ruploaded containsObject:t]) {
-		[t upload];
-		[ruploaded addObject:t];
+	if (c != nil && c.copied && ![ruploaded containsObject:c]) {
+		[c upload];
+		[ruploaded addObject:c];
+		/* the watch "copies": whether the guest's memory holds anything,
+		 * said when that changes */
+		if (strstr(watch_draws, "copies") != NULL &&
+		    c.texture.mipmapLevelCount > 1) {
+			static NSMutableDictionary *was;
+			const uint64_t n = c.bytesPerRow * c.texture.height;
+			uint64_t nz = 0;
+
+			for (uint64_t i = 0; i + 8 <= n; i += 64)
+				nz += *(const uint64_t *)(c.bytes + i) != 0;
+			if (was == nil)
+				was = [NSMutableDictionary dictionary];
+			if (![was[@(ref)] isEqual:@(nz != 0)]) {
+				was[@(ref)] = @(nz != 0);
+				printf("pvgpuhost: copies: guest %u %#x uploaded: "
+				    "level 0 %s (%llu of %llu samples)\n", rgid,
+				    ref, nz != 0 ? "HAS DATA" : "empty",
+				    (unsigned long long)nz,
+				    (unsigned long long)(n / 64));
+			}
+		}
 	}
 	if (t != nil && dumpdir != NULL)
 		dump_guest_texture(t, ref);
@@ -2591,6 +2719,16 @@ render_pass(const uint8_t *p, uint32_t len)
 		}
 		c = rp.colorAttachments[i];
 		c.texture = pass_texture(t, seen);
+		if (strstr(watch_draws, "copies") != NULL &&
+		    (t.copied || t.parent != nil) &&
+		    c.texture.mipmapLevelCount > 1)
+			printf("pvgpuhost: copies: guest %u pass into %#x%s "
+			    "(%lux%lu, %lu levels), level %u, store %u\n", rgid,
+			    *(const uint32_t *)a, t.parent != nil ? " (view)" : "",
+			    (unsigned long)c.texture.width,
+			    (unsigned long)c.texture.height,
+			    (unsigned long)c.texture.mipmapLevelCount,
+			    *(const uint16_t *)(a + 8), *(const uint16_t *)(a + 0x16));
 		if (*(const uint16_t *)(a + 0x16) == MTLStoreActionStore &&
 		    t.pool == nil)
 			[rwritten addObject:t];
@@ -3042,6 +3180,11 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 		if (t != nil && t.texture.mipmapLevelCount > 1 &&
 		    (be = [rcb blitCommandEncoder]) != nil) {
 			[be generateMipmapsForTexture:t.texture];
+			if (strstr(watch_draws, "copies") != NULL)
+				printf("pvgpuhost: copies: guest %u mipmaps of "
+				    "%#x%s%s\n", rgid, *(const uint32_t *)p,
+				    t.copied ? " (copied)" : "",
+				    t.parent != nil ? " (view)" : "");
 			[be endEncoding];
 			[rwritten addObject:t];
 			nmipmaps++;
@@ -3808,6 +3951,20 @@ handle_message(const uint8_t *rec, bool early)
 			    rec + HOST_HEADER, plen);
 		compute_pipeline(gid, rec + HOST_HEADER, plen);
 	}
+	else if (kind == MSG_METHOD && a != OBJ_TEXTURE_RELEASED) {
+		/* a method not handled: said once, with its first bytes */
+		static uint64_t said[0x2000 / 64];
+
+		if (strstr(watch_draws, "copies") != NULL && plen <= 64)
+			hexdump("copies: method", a, rec + HOST_HEADER, plen);
+		else if (a < 0x2000 && (said[a / 64] & 1ULL << (a % 64)) == 0) {
+			said[a / 64] |= 1ULL << (a % 64);
+			printf("pvgpuhost: method %#x (%u bytes, waited %u) not "
+			    "handled\n", a, plen, MSG_NQ(rec));
+			hexdump("unhandled method", MSG_REF(rec),
+			    rec + HOST_HEADER, MIN(plen, 64));
+		}
+	}
 	/* a method whose caller waits for the answer (darwin_pvgpu.c
 	 * pvgpu_method_waits; nq 1): answered now, after its handler */
 	if (kind == MSG_METHOD && MSG_NQ(rec) == 1) {
@@ -3929,6 +4086,17 @@ main(int argc, char **argv)
 	pnames = [NSMutableDictionary dictionary];
 	if (getenv("PVGPU_SKIP") != NULL)
 		strlcpy(skip_draws, getenv("PVGPU_SKIP"), sizeof(skip_draws));
+	/* the watch from the start too: a session's first draws */
+	{
+		FILE *f = fopen("/var/run/pvgpu-watch", "r");
+
+		if (f != NULL) {
+			if (fgets(watch_draws, sizeof(watch_draws), f) == NULL)
+				watch_draws[0] = '\0';
+			watch_draws[strcspn(watch_draws, "\r\n")] = '\0';
+			fclose(f);
+		}
+	}
 	signal(SIGUSR1, on_usr1);
 	first_draws = getenv("PVGPU_FIRST") != NULL ?
 	    (unsigned)atoi(getenv("PVGPU_FIRST")) : 0;
