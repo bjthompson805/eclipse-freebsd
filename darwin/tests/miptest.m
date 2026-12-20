@@ -47,15 +47,40 @@ axis(uint32_t src, uint32_t dst, uint32_t *e)
 	}
 }
 
-int
-main(void)
+static float
+h2f(uint16_t v)
 {
-	@autoreleasepool {
-	id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-	id<MTLCommandQueue> q = [dev newCommandQueue];
+	__fp16 h;
+
+	memcpy(&h, &v, 2);
+	return ((float)h);
+}
+
+static uint16_t
+f2h(float f)
+{
+	__fp16 h = (__fp16)f;
+	uint16_t v;
+
+	memcpy(&v, &h, 2);
+	return (v);
+}
+
+/*
+ * One texture's chain: RGBA16Unorm (exact: the 16-bit kernel's sum), or
+ * RGBA16Float (CoreAnimation's mipmapped images, the Dock's icons: the
+ * same weights on the halves as floats, the sum rounded to a half; one
+ * unit in the last place either way is let pass, for the order of the
+ * float sum).
+ */
+static void
+chain(id<MTLDevice> dev, id<MTLCommandQueue> q, bool half, int *checksp,
+    int *failuresp)
+{
 	MTLTextureDescriptor *td = [MTLTextureDescriptor
-	    texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Unorm
-	    width:W height:H mipmapped:YES];
+	    texture2DDescriptorWithPixelFormat:half ? MTLPixelFormatRGBA16Float :
+	    MTLPixelFormatRGBA16Unorm width:W height:H mipmapped:YES];
+	const char *name = half ? "RGBA16Float" : "RGBA16Unorm";
 	id<MTLTexture> t;
 	id<MTLCommandBuffer> cb;
 	id<MTLBlitCommandEncoder> be;
@@ -63,7 +88,6 @@ main(void)
 	uint32_t pw = W, ph = H, w, h, x, y, c, level, ex[W], ey[H];
 	int checks = 0, failures = 0;
 
-	setvbuf(stdout, NULL, _IONBF, 0);
 	td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
 	td.storageMode = MTLStorageModeShared;
 	t = [dev newTextureWithDescriptor:td];
@@ -72,9 +96,14 @@ main(void)
 	got = malloc(W * H * 8);
 	for (y = 0; y < H; y++)
 		for (x = 0; x < W; x++)
-			for (c = 0; c < 4; c++)
-				prev[(y * W + x) * 4 + c] = (uint16_t)(x * 327 +
-				    y * 701 + c * 16001 + (x * y) % 97 * 31);
+			for (c = 0; c < 4; c++) {
+				uint16_t v = (uint16_t)(x * 327 + y * 701 +
+				    c * 16001 + (x * y) % 97 * 31);
+
+				/* floats: [0, 4), every exponent below */
+				prev[(y * W + x) * 4 + c] = half ?
+				    f2h((float)v / 16384.0f) : v;
+			}
 	[t replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0
 	    withBytes:prev bytesPerRow:W * 8];
 	cb = [q commandBuffer];
@@ -89,8 +118,8 @@ main(void)
 		printf("FAIL: the command buffer: %s\n",
 		    cb.error.localizedDescription.UTF8String);
 	} else
-		printf("ok: generateMipmapsForTexture: on RGBA16Unorm, %lu "
-		    "levels\n", (unsigned long)t.mipmapLevelCount);
+		printf("ok: generateMipmapsForTexture: on %s, %lu levels\n",
+		    name, (unsigned long)t.mipmapLevelCount);
 	for (level = 1; level < t.mipmapLevelCount; level++) {
 		unsigned bad = 0;
 
@@ -106,6 +135,19 @@ main(void)
 				uint32_t ix = 256 - wx, iy = 256 - wy;
 
 				for (c = 0; c < 4; c++) {
+					if (half) {
+						want[(y * w + x) * 4 + c] = f2h((
+						    h2f(prev[(y0 * pw + x0) * 4 + c]) *
+						    (float)(ix * iy) +
+						    h2f(prev[(y0 * pw + x1) * 4 + c]) *
+						    (float)(wx * iy) +
+						    h2f(prev[(y1 * pw + x0) * 4 + c]) *
+						    (float)(ix * wy) +
+						    h2f(prev[(y1 * pw + x1) * 4 + c]) *
+						    (float)(wx * wy)) *
+						    (1.0f / 65536.0f));
+						continue;
+					}
 					uint32_t v = prev[(y0 * pw + x0) * 4 + c] *
 					    ix * iy + prev[(y0 * pw + x1) * 4 + c] *
 					    wx * iy + prev[(y1 * pw + x0) * 4 + c] *
@@ -120,7 +162,8 @@ main(void)
 		[t getBytes:got bytesPerRow:w * 8 fromRegion:MTLRegionMake2D(0,
 		    0, w, h) mipmapLevel:level];
 		for (x = 0; x < w * h * 4; x++)
-			bad += got[x] != want[x];
+			bad += half ? abs((int)got[x] - (int)want[x]) > 1 :
+			    got[x] != want[x];
 		checks++;
 		failures += bad != 0;
 		printf("%s: level %u (%ux%u from %ux%u): %u of %u values "
@@ -133,6 +176,24 @@ main(void)
 		pw = w;
 		ph = h;
 	}
+	free(prev);
+	free(want);
+	free(got);
+	*checksp += checks;
+	*failuresp += failures;
+}
+
+int
+main(void)
+{
+	@autoreleasepool {
+	id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+	id<MTLCommandQueue> q = [dev newCommandQueue];
+	int checks = 0, failures = 0;
+
+	setvbuf(stdout, NULL, _IONBF, 0);
+	chain(dev, q, false, &checks, &failures);
+	chain(dev, q, true, &checks, &failures);
 	printf("miptest: %d/%d passed\n", checks - failures, checks);
 	return (failures != 0);
 	}

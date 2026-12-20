@@ -534,6 +534,78 @@ indirect(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLLibrary> tri)
 	}
 }
 
+/*
+ * primitiveRestart: an indexed triangle strip of two quads, x -1..-0.5 and
+ * 0.5..1, split by the all-ones index (Metal restarts every indexed strip
+ * there), drawn with 16-bit then 32-bit indices in one pass, so the
+ * stream's restart index changes between them.  Only the quads may be lit;
+ * drawn through the restart index as one strip, triangles cross the gap.
+ * RenderBox draws its shapes so: the Dock's icon glyphs came out as shards.
+ */
+static void
+primitiveRestart(id<MTLDevice> dev, id<MTLLibrary> lib)
+{
+	MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+	vd.attributes[0].format = MTLVertexFormatFloat3;
+	vd.attributes[0].offset = 0;
+	vd.attributes[0].bufferIndex = 0;
+	vd.attributes[1].format = MTLVertexFormatUChar4Normalized;
+	vd.attributes[1].offset = 12;
+	vd.attributes[1].bufferIndex = 0;
+	vd.layouts[0].stride = 16;
+	vd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+	id<MTLRenderPipelineState> pso = renderPipeline(dev, lib, @"tri_vs_depth", @"tri_fs_colour",
+	    vd, NO);
+	if (!pso)
+		return;
+	struct { float x, y, z; uint32_t c; } v[8];
+	const float x0[2] = {-1, 0.5f}, x1[2] = {-0.5f, 1};
+	for (unsigned q = 0; q < 2; q++)
+		for (unsigned i = 0; i < 4; i++) {
+			v[q * 4 + i].x = (i & 1) ? x1[q] : x0[q];
+			v[q * 4 + i].y = (i & 2) ? 1 : -1;
+			v[q * 4 + i].z = 0.5f;
+			v[q * 4 + i].c = rgba(0, 255, 0, 255);
+		}
+	const uint16_t idx16[9] = {0, 1, 2, 3, 0xffff, 4, 5, 6, 7};
+	const uint32_t idx32[9] = {0, 1, 2, 3, 0xffffffffu, 4, 5, 6, 7};
+	id<MTLBuffer> vb = [dev newBufferWithBytes: v length: sizeof(v) options: MTLResourceStorageModeShared];
+	id<MTLBuffer> ib16 = [dev newBufferWithBytes: idx16 length: sizeof(idx16)
+	    options: MTLResourceStorageModeShared];
+	id<MTLBuffer> ib32 = [dev newBufferWithBytes: idx32 length: sizeof(idx32)
+	    options: MTLResourceStorageModeShared];
+	for (unsigned k = 0; k < 3; k++) {
+		id<MTLTexture> colour = target(dev, MTLPixelFormatRGBA8Unorm);
+		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+		rp.colorAttachments[0].texture = colour;
+		rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+		rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+		rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+		id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+		id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor: rp];
+		[re setRenderPipelineState: pso];
+		[re setVertexBuffer: vb offset: 0 atIndex: 0];
+		/* k 0: 16-bit; 1: 32-bit; 2: 16-bit, 32-bit, 16-bit in one pass */
+		for (unsigned d = 0; d < (k == 2 ? 3 : 1); d++) {
+			const bool wide = k == 1 || (k == 2 && d == 1);
+			[re drawIndexedPrimitives: MTLPrimitiveTypeTriangleStrip indexCount: 9
+			    indexType: wide ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
+			    indexBuffer: wide ? ib32 : ib16 indexBufferOffset: 0];
+		}
+		[re endEncoding];
+		[cb commit];
+		[cb waitUntilCompleted];
+		BOOL done = cb.status == MTLCommandBufferStatusCompleted;
+		unsigned bad = done ? compare(colour, ^uint32_t(unsigned x, unsigned y) {
+			(void)y;
+			return x < 16 || x >= 48 ? rgba(0, 255, 0, 255) : rgba(0, 0, 0, 255);
+		}, 1, YES) : S * S;
+		expect(done && bad == 0, [NSString stringWithFormat:
+		    @"primitive restart, indexed triangle strip (%s): %u texels wrong",
+		    k == 0 ? "16-bit" : k == 1 ? "32-bit" : "16, 32, 16-bit in one pass", bad]);
+	}
+}
+
 /* heaps: an automatic shared heap's buffers through mul_add (out[i] =
  * in[i] * 3 + 7) and its texture as a render target (tri_vs/tri_fs_colour's
  * triangle), the heap's accounting (usedSize, a released buffer's room used
@@ -2328,6 +2400,7 @@ main(int argc, char **argv)
 		    err ? err.localizedDescription : @"no error"]);
 		if (tri) {
 			render(dev, tri);
+			primitiveRestart(dev, tri);
 			renderLevels(dev, tri);
 			visibility(dev, tri);
 			depthonly(dev);
