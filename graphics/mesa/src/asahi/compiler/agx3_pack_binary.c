@@ -9657,6 +9657,9 @@ agx3_g17p_mrt_class_pair(unsigned partition)
  * each other (e.g. an RGBA8 attachment at tile byte 2 behind an R16 one is
  * partition 1, not 0). Returns false when the partition cannot be
  * identified, so the program fails closed. */
+static bool agx3_g17p_tile_pair(const agx_context *ctx, const agx_instr *tile,
+                                unsigned *pair);
+
 static bool
 agx3_g17p_lone_colour_pair(agx_context *ctx, unsigned *pair)
 {
@@ -9672,7 +9675,36 @@ agx3_g17p_lone_colour_pair(agx_context *ctx, unsigned *pair)
    }
    if (!tile)
       return true;
+   return agx3_g17p_tile_pair(ctx, tile, pair);
+}
 
+/* Class pairs of the partitions a fragment outside every colour protocol
+ * (no MRT plan, no lone colour or blend transaction) loads, bit n for pair n.
+ * The IR waits on class 8 before its first tile load whatever the target, so
+ * a load of another partition -- framebuffer fetch of target 1 in a fragment
+ * whose colour goes to the epilog, as CoreAnimation's plus-darker blend
+ * reads its mask -- was not ordered after an earlier fragment's write of
+ * that partition (released as 48 by a target-1 epilog). Returns false when a
+ * load's partition cannot be identified. */
+static bool
+agx3_g17p_fetch_pairs(agx_context *ctx, unsigned *pairs)
+{
+   *pairs = 0;
+   agx_foreach_instr_global(ctx, I) {
+      unsigned pair;
+      if (I->op != AGX_OPCODE_LD_TILE)
+         continue;
+      if (!agx3_g17p_tile_pair(ctx, I, &pair))
+         return false;
+      *pairs |= BITFIELD_BIT(pair);
+   }
+   return true;
+}
+
+static bool
+agx3_g17p_tile_pair(const agx_context *ctx, const agx_instr *tile,
+                    unsigned *pair)
+{
    const BITSET_WORD *partitions = ctx->key->g17p_tile_partitions;
    if (__bitset_is_empty(partitions,
                          BITSET_WORDS(AGX_G17P_MAX_BYTES_PER_SAMPLE))) {
@@ -12985,6 +13017,17 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
        !g17p_mrt.valid && (g17p_colour_protocol || g17p_blend_protocol) &&
        !agx3_g17p_lone_colour_pair(ctx, &g17p_lone_pair))
       AGX3_PACK_FAIL();
+   /* Outside every colour protocol, the read classes of the other
+    * partitions the fragment loads, waited on beside the IR's class 8. */
+   unsigned g17p_fetch_pairs = 0;
+   if ((enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
+       ctx->stage == MESA_SHADER_FRAGMENT &&
+       !ctx->key->fs.ignore_tib_dependencies && !g17p_mrt.valid &&
+       !g17p_colour_protocol && !g17p_blend_protocol) {
+      if (!agx3_g17p_fetch_pairs(ctx, &g17p_fetch_pairs))
+         AGX3_PACK_FAIL();
+      g17p_fetch_pairs &= ~BITFIELD_BIT(0);
+   }
    /* The fused colour link template is the class-12 form only. */
    agx3_g17p_colour_link_info(ctx, g17p_colour_protocol &&
                                   g17p_deferred_write != NULL &&
@@ -15504,6 +15547,20 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                                  final_release || I == g17p_final_release,
                                  g17p_lone_pair, &ctx->agx3_colour_link, initial_size))
                AGX3_REFUSE(I);
+            /* One witnessed single-class wait per other loaded partition
+             * (32, 128): their union with 8 is not a witnessed mask. */
+            if (I->op == AGX_OPCODE_WAIT_PIX && (I->writeout & 8) &&
+                g17p_fetch_pairs) {
+               u_foreach_bit(pair, g17p_fetch_pairs) {
+                  uint32_t read_class, write_class, combined_class;
+                  uint8_t bytes[AGX3_PIXEL_MAX_LENGTH], len;
+                  if (!agx3_pixel_colour_partition_classes(
+                         pair, &read_class, &write_class, &combined_class) ||
+                      !agx3_pixel_wait(enc, read_class, 0, bytes, &len) ||
+                      !agx3_append(emission, bytes, len))
+                     AGX3_REFUSE(I);
+               }
+            }
             if (zs_loop_release && emission->size - release_at == AGX3_PIXEL_MAX_LENGTH) {
                ctx->agx3_colour_link.zs_loop_release = true;
                ctx->agx3_colour_link.zs_loop_release_offset =
