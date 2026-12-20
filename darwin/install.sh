@@ -50,12 +50,14 @@ install_pvgpu() {
 		install -m 555 "$DARWIN_DIR/pvgpu/$p" "$d/$p"
 		echo "== $d/$p"
 	done
-	# apple-open: the service's daemon, and the user's command
+	# apple-open: the service's daemon, and the user's commands (apple-open
+	# and apple-desktop, the whole desktop: the same program)
 	if [ -x "$DARWIN_DIR/apple/apple-open" ]; then
 		mkdir -p "$d"
 		install -m 555 "$DARWIN_DIR/apple/apple-open" "$d/apple-open"
 		ln -sf "$d/apple-open" /usr/local/bin/apple-open
-		echo "== $d/apple-open (/usr/local/bin/apple-open)"
+		ln -sf "$d/apple-open" /usr/local/bin/apple-desktop
+		echo "== $d/apple-open (/usr/local/bin/apple-open, apple-desktop)"
 	fi
 }
 if [ "${1:-}" = -g ]; then

@@ -15,7 +15,8 @@
  * - an application whose last window closed asked to quit;
  * - the cursor taken to the display whose host window the pointer is in;
  * - the built-in display's host window shown only while something is on
- *   that display.
+ *   that display; or, asked for by apple-desktop, kept shown as the whole
+ *   desktop, with the windows opened there (see desktop_window).
  * It needs the Accessibility permission (TCC) for its path.
  *
  * With arguments it is a probe of the same things instead, for a run in
@@ -36,6 +37,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <sys/types.h>
@@ -44,6 +47,7 @@
 #include <sys/time.h>
 
 int	proc_name(int, void *, uint32_t);	/* libproc's */
+int	proc_pidpath(int, void *, uint32_t);
 
 typedef struct { double x, y, w, h; } rect_t;
 typedef void *config_t;
@@ -267,6 +271,21 @@ static int hurry;
 static int main_shown = 1;
 /* whether any window has had a display (agent_windows) */
 static int took;
+/*
+ * The whole desktop, asked for by apple-desktop (apple-open.c): the
+ * built-in display's host window kept shown, and a window opened on that
+ * display left there (desktop_window).  DESKTOP_FILE's number, new for
+ * each request: one not seen before brings the host window to the
+ * workspace the command was run on (closed and opened again).  Its close
+ * button ends it (desktop_close, from agent_events): DESKTOP_CLOSED, the
+ * agent's own file, says which number was closed.
+ */
+#define	DESKTOP_FILE	"/private/tmp/darwin.displays.desktop"
+#define	DESKTOP_CLOSED	"/private/tmp/darwin.displays.desktop-closed"
+#define	OPENS_FILE	"/private/tmp/darwin.displays.opens"
+#define	OPENS_SECS	90	/* apple-open's OPEN_GRACE */
+static long desktop_gen, desktop_seen;
+static int desktop_on, desktop_close;
 /* the built-in display's host window's size, pixels (agent_events) */
 static unsigned main_w, main_h;
 /*
@@ -376,6 +395,9 @@ agent_events(const char *s)
 	for (d = 1; d < WINS; d++)
 		if ((mask & (1u << d)) != 0 && wins[d].wid != 0)
 			wins[d].close = any = 1;
+	/* the built-in display's: the desktop's, if it is shown */
+	if ((mask & 1u) != 0)
+		desktop_close = any = 1;
 	for (s += n; sscanf(s, " %u:%ux%u%n", &d, &w, &h, &n) == 3; s += n) {
 		if (d == 0) {
 			/* (for the display that takes it: display_take) */
@@ -467,7 +489,7 @@ display_take(unsigned index, unsigned *wp, unsigned *hp)
 	for (d = 1; d < WINS && wins[d].wid == 0; d++)
 		;
 	took = 1;
-	if (!main_shown || d < WINS)
+	if (!main_shown || d < WINS || desktop_on)
 		return (display_set(index, *wp, *hp));
 	if (main_w != 0 && main_h != 0)
 		display_size(main_w, main_h, wp, hp);
@@ -577,6 +599,98 @@ crop_set(unsigned d, unsigned w, unsigned h, unsigned y)
  * has none (and one is free), and kept filling that display under the
  * menu bar.
  */
+/* A number from file path (a line of text); 0 without. */
+static long
+file_number(const char *path)
+{
+	char buf[32];
+	ssize_t n;
+	int fd;
+
+	if ((fd = open(path, O_RDONLY)) < 0)
+		return (0);
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0)
+		return (0);
+	buf[n] = '\0';
+	return (strtol(buf, NULL, 10));
+}
+
+/* desktop_gen and desktop_on, from DESKTOP_FILE and DESKTOP_CLOSED */
+static void
+desktop_read(void)
+{
+
+	desktop_gen = file_number(DESKTOP_FILE);
+	desktop_on = desktop_gen != 0 &&
+	    desktop_gen != file_number(DESKTOP_CLOSED);
+}
+
+/*
+ * Whether process pid is an application apple-open opened lately (an
+ * OPENS_FILE line of the last OPENS_SECS): APP a name ("Safari": its path
+ * has /Safari.app/) or the application's path.
+ */
+static int
+opened_app(int pid)
+{
+	char path[1024], line[256], needle[260], *app;
+	time_t now = time(NULL);
+	size_t len;
+	long t;
+	int found = 0, n;
+	FILE *f;
+
+	if (proc_pidpath(pid, path, sizeof(path)) <= 0 ||
+	    (f = fopen(OPENS_FILE, "r")) == NULL)
+		return (0);
+	while (!found && fgets(line, sizeof(line), f) != NULL) {
+		n = 0;
+		if (sscanf(line, "%ld %n", &t, &n) < 1 || n == 0 ||
+		    now - t > OPENS_SECS)
+			continue;
+		app = line + n;
+		app[strcspn(app, "\n")] = '\0';
+		while ((len = strlen(app)) > 1 && app[len - 1] == '/')
+			app[--len] = '\0';
+		if (len == 0)
+			continue;
+		if (app[0] == '/')
+			snprintf(needle, sizeof(needle), "%s/", app);
+		else if (len > 4 && strcasecmp(app + len - 4, ".app") == 0)
+			snprintf(needle, sizeof(needle), "/%s/", app);
+		else
+			snprintf(needle, sizeof(needle), "/%s.app/", app);
+		found = app[0] == '/' ? strncmp(path, needle,
+		    strlen(needle)) == 0 : strcasestr(path, needle) != NULL;
+	}
+	fclose(f);
+	return (found);
+}
+
+/*
+ * Whether a new window of process pid at pos, size is to stay where it is,
+ * on the desktop: while the desktop is shown, one opened on the built-in
+ * display but not by apple-open (from the Dock, the Finder on the desktop,
+ * a menu there).  The others get a display of their own; and a window
+ * that finds no display left stays where it is (on the desktop, if it is
+ * shown; else the built-in display's host window is shown for it).
+ */
+static int
+desktop_window(int pid, struct pt pos, struct pt size)
+{
+	uint32_t id;
+	rect_t r;
+	double cx = pos.x + size.x / 2, cy = pos.y + size.y / 2;
+
+	if (!desktop_on || !display_bounds(0, &r, &id))
+		return (0);
+	if (cx < r.x || cx >= r.x + r.w || cy < r.y || cy >= r.y + r.h)
+		return (0);
+	return (!opened_app(pid));
+}
+
 static void
 agent_window(int pid, void *app, void *win)
 {
@@ -600,7 +714,8 @@ agent_window(int pid, void *app, void *win)
 			spare = d;
 	}
 	if (d == WINS) {
-		if (spare == 0 || !ax_frame(win, &pos, &size))
+		if (spare == 0 || !ax_frame(win, &pos, &size) ||
+		    desktop_window(pid, pos, size))
 			return;
 		/* (2 pixels a point; no display left: ENXIO, and it stays) */
 		display_size(2 * (unsigned)size.x,
@@ -992,7 +1107,44 @@ agent_windows(void)
 	 * display_take; hidden a second after the start, it closed before
 	 * that window came, and that display opened a window of its own).
 	 */
-	if (onmain == main_shown || (!onmain && !took))
+	desktop_read();
+	if (desktop_close) {
+		/* (the built-in display's close button: the desktop's) */
+		desktop_close = 0;
+		if (desktop_on) {
+			char text[32];
+
+			snprintf(text, sizeof(text), "%ld\n", desktop_gen);
+			if ((i = open(DESKTOP_CLOSED, O_WRONLY | O_CREAT |
+			    O_TRUNC, 0644)) >= 0) {
+				(void)write(i, text, strlen(text));
+				close(i);
+			}
+			desktop_on = 0;
+			desktop_seen = desktop_gen;
+			main_shown = 0;
+			main_count = 0;
+			(void)display_set(0, 0, 0);
+			printf("the desktop: closed\n");
+		}
+	}
+	if (desktop_on) {
+		/*
+		 * Shown, and a new request's on the workspace it was made on:
+		 * closed and opened again (a window the compositor places
+		 * anew).  The one the session started with is that already.
+		 */
+		if (desktop_gen != desktop_seen) {
+			if (main_shown && (desktop_seen != 0 || took))
+				(void)display_set(0, 0, 0);
+			if (!main_shown || desktop_seen != 0 || took)
+				(void)display_set(0, 1, 0);
+			main_shown = 1;
+			desktop_seen = desktop_gen;
+			printf("the desktop: shown\n");
+		}
+		main_count = 0;
+	} else if (onmain == main_shown || (!onmain && !took))
 		main_count = 0;
 	else if (++main_count >= 3) {
 		main_shown = onmain;
@@ -1059,7 +1211,7 @@ agent_windows(void)
 		start_ms = now_ms;
 	if (!had && now_ms - start_ms >= NOTHING_MS)
 		had = 1;
-	busy = onmain;
+	busy = onmain || desktop_on;
 	for (d = 1; d < WINS; d++)
 		if (wins[d].wid != 0 || leaving[d].pid != 0)
 			busy = 1;

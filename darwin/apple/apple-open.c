@@ -28,6 +28,16 @@
  * Messages: the command sends "open APP" with the connection's descriptor
  * (SCM_RIGHTS); the daemon answers with lines of text, the last one "ok"
  * or "error: ...".
+ *
+ * Run as apple-desktop (a link to this), the command asks for the whole
+ * desktop instead: "desktop", and the daemon starts what "open" starts,
+ * then writes DESKTOP_FILE in ROOT, a number new each time.  The session's
+ * agent then shows the built-in display (the macOS desktop, with its Dock)
+ * in a host window of its own, which it closes and opens again for a new
+ * number, so the window comes to the workspace the command was run on.
+ * Every "open APP" is written to OPENS_FILE (when, and APP) for the agent:
+ * a window of an application opened so gets a display of its own while the
+ * desktop is shown, and the others opened on the desktop stay there.
  */
 
 #include <sys/param.h>
@@ -56,6 +66,10 @@
 #define	SOCKET		"/var/run/apple-open.sock"
 #define	HOST_LOG	"/var/log/pvgpuhost.log"
 #define	IDLE_FILE	"/private/tmp/darwin.displays.idle"
+/* pvgpuagent's too: the desktop asked for, and the applications opened */
+#define	DESKTOP_FILE	"/private/tmp/darwin.displays.desktop"
+#define	DESKTOP_CLOSED	"/private/tmp/darwin.displays.desktop-closed"
+#define	OPENS_FILE	"/private/tmp/darwin.displays.opens"
 /* rc.d/darwin's apple_user is done and won't restart the jail */
 #define	READY_FILE	"/var/run/apple-user.ready"
 #define	IDLE_SECS	20	/* idle this long: the session stops */
@@ -239,6 +253,69 @@ session_stop(const char *why)
 	host_stop();
 	snprintf(path, sizeof(path), "%s%s", root, IDLE_FILE);
 	(void)unlink(path);
+	snprintf(path, sizeof(path), "%s%s", root, DESKTOP_FILE);
+	(void)unlink(path);
+	snprintf(path, sizeof(path), "%s%s", root, DESKTOP_CLOSED);
+	(void)unlink(path);
+	snprintf(path, sizeof(path), "%s%s", root, OPENS_FILE);
+	(void)unlink(path);
+}
+
+/*
+ * text written to ROOT's file name in place (a new file renamed over it,
+ * so the agent never reads half of it), readable by all; false if not.
+ */
+static bool
+root_write(const char *name, const char *text)
+{
+	char path[MAXPATHLEN], tmp[MAXPATHLEN];
+	size_t len = strlen(text);
+	int fd;
+
+	snprintf(path, sizeof(path), "%s%s", root, name);
+	snprintf(tmp, sizeof(tmp), "%s.new", path);
+	if ((fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW,
+	    0644)) < 0)
+		return (false);
+	if (write(fd, text, len) != (ssize_t)len) {
+		close(fd);
+		(void)unlink(tmp);
+		return (false);
+	}
+	close(fd);
+	return (rename(tmp, path) == 0);
+}
+
+/*
+ * app, opened now, added to OPENS_FILE ("SECONDS APP" lines), and the lines
+ * older than OPEN_GRACE dropped: a window of it on the desktop is to get a
+ * display of its own.
+ */
+static void
+opens_add(const char *app)
+{
+	char path[MAXPATHLEN], line[256], *text;
+	size_t len = 0, size = 4096;
+	time_t now = time(NULL);
+	long t;
+	FILE *f;
+
+	if ((text = malloc(size)) == NULL)
+		return;
+	text[0] = '\0';
+	snprintf(path, sizeof(path), "%s%s", root, OPENS_FILE);
+	if ((f = fopen(path, "r")) != NULL) {
+		while (fgets(line, sizeof(line), f) != NULL)
+			if (sscanf(line, "%ld ", &t) == 1 &&
+			    now - t <= OPEN_GRACE && len + strlen(line) < size)
+				len = strlcat(text, line, size);
+		fclose(f);
+	}
+	if (len + strlen(app) + 32 < size) {
+		snprintf(text + len, size - len, "%ld %s\n", (long)now, app);
+		(void)root_write(OPENS_FILE, text);
+	}
+	free(text);
 }
 
 /* USER's uid in the Apple root, as text in uid; false if there is none. */
@@ -270,24 +347,24 @@ apple_uid(char *uid, size_t size)
 	return (uid[0] != '\0' && uid[strspn(uid, "0123456789")] == '\0');
 }
 
-/* The request "open APP" with the Wayland connection wl, for client c. */
-static void
-serve_open(int c, const char *app, int wl)
+/*
+ * The display (pvgpuhost, on the Wayland connection wl) and the Apple
+ * session, started for client c if they aren't running, and USER's login
+ * session in it: its uid there in uid (uidsize bytes).  False, with c told
+ * why, if not.
+ */
+static bool
+session_ready(int c, int wl, char *uid, size_t uidsize)
 {
 	char *const start_argv[] = { "/bin/sh", __DECONST(char *, script),
 	    "oneapple_start", NULL };
-	char uid[16], domain[32], path[MAXPATHLEN];
+	char domain[32], path[MAXPATHLEN];
 	time_t until;
 	bool up = false;
 
-	if (app[0] == '\0' || app[0] == '-' || strlen(app) > 200 ||
-	    app[strcspn(app, "\n\r")] != '\0') {
-		say(c, "error: not an application's name");
-		return;
-	}
 	opened = time(NULL);
 	if (!host_start(c, wl))
-		return;
+		return (false);
 	if (!jail_up()) {
 		say(c, "starting the Apple session");
 		snprintf(path, sizeof(path), "%s%s", root, IDLE_FILE);
@@ -296,7 +373,7 @@ serve_open(int c, const char *app, int wl)
 			say(c, "error: the Apple jail didn't start (%s "
 			    "oneapple_start)", script);
 			host_stop();
-			return;
+			return (false);
 		}
 	}
 	/*
@@ -310,7 +387,7 @@ serve_open(int c, const char *app, int wl)
 	while (!up && !stop && time(NULL) < until) {
 		opened = time(NULL);
 		if (access(READY_FILE, F_OK) == 0 && jail_up() &&
-		    apple_uid(uid, sizeof(uid))) {
+		    apple_uid(uid, uidsize)) {
 			char *const argv[] = { "/usr/sbin/jexec", "apple",
 			    "/bin/launchctl", "print", domain, NULL };
 
@@ -320,11 +397,53 @@ serve_open(int c, const char *app, int wl)
 		if (!up)
 			sleep(2);
 	}
-	if (!up) {
+	if (!up)
 		say(c, "error: no login session for %s in the Apple jail", user);
+	return (up);
+}
+
+/*
+ * The request "desktop" with the Wayland connection wl, for client c: the
+ * session's agent told to show the whole desktop, in a host window on the
+ * workspace the command was run on (see the top).
+ */
+static void
+serve_desktop(int c, int wl)
+{
+	static long last;
+	char uid[16], text[32];
+	long gen;
+
+	if (!session_ready(c, wl, uid, sizeof(uid)))
+		return;
+	/* (new each time, and across daemons: the agent compares them) */
+	gen = (long)time(NULL);
+	if (gen <= last)
+		gen = last + 1;
+	last = gen;
+	snprintf(text, sizeof(text), "%ld\n", gen);
+	if (!root_write(DESKTOP_FILE, text)) {
+		say(c, "error: %s%s: %s", root, DESKTOP_FILE, strerror(errno));
 		return;
 	}
+	say(c, "ok");
+}
+
+/* The request "open APP" with the Wayland connection wl, for client c. */
+static void
+serve_open(int c, const char *app, int wl)
+{
+	char uid[16];
+
+	if (app[0] == '\0' || app[0] == '-' || strlen(app) > 200 ||
+	    app[strcspn(app, "\n\r")] != '\0') {
+		say(c, "error: not an application's name");
+		return;
+	}
+	if (!session_ready(c, wl, uid, sizeof(uid)))
+		return;
 	say(c, "opening %s", app);
+	opens_add(app);
 	{
 		/*
 		 * A new window, not the last session's restored
@@ -402,6 +521,8 @@ serve(int c)
 	pw = getpwnam(user);
 	if (getpeereid(c, &uid, &gid) != 0 || pw == NULL || uid != pw->pw_uid)
 		say(c, "error: the Apple session is %s's", user);
+	else if (n == 7 && strncmp(buf, "desktop", 7) == 0)
+		serve_desktop(c, wl);
 	else if (n <= 5 || strncmp(buf, "open ", 5) != 0)
 		say(c, "error: not a request");
 	else {
@@ -517,7 +638,8 @@ client_main(const char *app)
 	    connect(s, (struct sockaddr *)&sun, sizeof(sun)) != 0)
 		err(1, "the darwin service's Apple session daemon (%s; "
 		    "darwin_apple_enable)", SOCKET);
-	iov.iov_len = snprintf(req, sizeof(req), "open %s", app);
+	iov.iov_len = app == NULL ? strlcpy(req, "desktop", sizeof(req)) :
+	    (size_t)snprintf(req, sizeof(req), "open %s", app);
 	if (iov.iov_len >= sizeof(req))
 		errx(1, "%s: too long a name", app);
 	memset(&cm, 0, sizeof(cm));
@@ -572,6 +694,12 @@ main(int argc, char **argv)
 	argv += optind;
 	if (dflag)
 		return (daemon_main());
+	/* apple-desktop: the whole desktop (see the top) */
+	if (strcmp(getprogname(), "apple-desktop") == 0) {
+		if (argc != 0)
+			errx(2, "usage: apple-desktop");
+		return (client_main(NULL));
+	}
 	if (argc != 1)
 		errx(2, "usage: apple-open APP");
 	return (client_main(argv[0]));
