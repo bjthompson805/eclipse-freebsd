@@ -456,6 +456,34 @@ agx_metal_shader_compile_fragment(const void *bitcode, size_t size, unsigned sam
    return shader_compile(bitcode, size, false, samples, colour_formats, stage, why);
 }
 
+struct agx_metal_shader *
+agx_metal_shader_compile_empty_fragment(unsigned samples, char **why)
+{
+   struct agx_metal_shader *sh = calloc(1, sizeof(*sh));
+   void *ctx = ralloc_context(NULL);
+   const struct agx_metal_compile_options opts = { .samples = samples };
+   const char *err = NULL;
+
+   *why = NULL;
+   if (!sh || !ctx) {
+      free(sh);
+      ralloc_free(ctx);
+      *why = strdup("out of memory");
+      return NULL;
+   }
+   glsl_type_singleton_init_or_ref();
+   enum agx_metal_status status = agx_metal_compile_empty_fragment(ctx, &opts, sh, &err);
+   glsl_type_singleton_decref();
+   if (status != AGX_METAL_OK) {
+      *why = strdup(err ? err : "compile failed");
+      ralloc_free(ctx);
+      agx_metal_shader_free(sh);
+      return NULL;
+   }
+   ralloc_free(ctx);
+   return sh;
+}
+
 static struct agx_metal_shader *
 shader_compile(const void *bitcode, size_t size, bool no_cprog, unsigned samples,
                const unsigned *colour_formats, enum agx_metal_stage *stage, char **why)

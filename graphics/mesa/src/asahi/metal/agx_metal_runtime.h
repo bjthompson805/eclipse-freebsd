@@ -131,6 +131,10 @@ struct agx_metal_shader *agx_metal_shader_compile_fragment(const void *bitcode, 
                                                            const unsigned *colour_formats,
                                                            enum agx_metal_stage *stage,
                                                            char **why);
+/* A fragment shader with no inputs or outputs at SAMPLES samples, for a
+ * render pipeline without a fragment function (depth and stencil only, or
+ * no colour written).  NULL and *why (free it) if it didn't compile. */
+struct agx_metal_shader *agx_metal_shader_compile_empty_fragment(unsigned samples, char **why);
 void agx_metal_shader_free(struct agx_metal_shader *shader);
 
 /* A function's arguments as Metal's pipeline reflection lists them, one

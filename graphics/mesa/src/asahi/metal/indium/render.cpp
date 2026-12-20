@@ -12,6 +12,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <map>
+#include <mutex>
 
 using namespace IndiumAgx;
 
@@ -39,6 +41,34 @@ RenderPipelineState::~RenderPipelineState() {
 
 std::shared_ptr<Indium::Device> RenderPipelineState::device() { return _device; }
 
+/*
+ * The fragment shader of a pipeline without a fragment function, one a
+ * sample count: no inputs, no outputs.  Metal allows such a pipeline (it
+ * rasterizes for depth and stencil, and writes no colour), and RenderBox
+ * makes them for its paths (path_edges): refused, the icon renderer's
+ * icons and the menu bar's text came out with holes.
+ */
+static std::shared_ptr<CompiledShader> emptyFragment(unsigned samples, std::string *error) {
+   static std::mutex lock;
+   static std::map<unsigned, std::shared_ptr<CompiledShader>> made;
+   std::lock_guard<std::mutex> guard(lock);
+   auto it = made.find(samples);
+   if (it != made.end())
+      return it->second;
+   char *why = nullptr;
+   struct agx_metal_shader *sh = agx_metal_shader_compile_empty_fragment(samples, &why);
+   if (!sh) {
+      if (error)
+         *error = std::string("the empty fragment shader: ") + (why ? why : "not compiled");
+      free(why);
+      return nullptr;
+   }
+   auto c = std::make_shared<CompiledShader>();
+   c->shader = sh;
+   made[samples] = c;
+   return c;
+}
+
 /* MTLColorWriteMask (red 8, green 4, blue 2, alpha 1) -> red bit 0 .. */
 static uint8_t writeMaskOf(Indium::ColorWriteMask mask) {
    const unsigned m = unsigned(mask);
@@ -54,10 +84,7 @@ IndiumAgx::createRenderPipeline(std::shared_ptr<Device> device, const Indium::Re
           vsFunction ? ": " : "", vsFunction ? vsFunction->compileError().c_str() : "");
       return nullptr;
    }
-   if (!fsFunction) {
-      INDIUM_AGX_NOT_IMPLEMENTED("newRenderPipelineState without a fragment function");
-      return nullptr;
-   }
+   /* (no fragment function: emptyFragment's below) */
    if (!d.rasterizationEnabled || d.alphaToCoverageEnabled ||
        d.alphaToOneEnabled || d.vertexLinkedFunctions || d.fragmentLinkedFunctions ||
        !d.binaryArchives.empty()) {
@@ -117,13 +144,20 @@ IndiumAgx::createRenderPipeline(std::shared_ptr<Device> device, const Indium::Re
    for (unsigned i = 0; i < AGX_METAL_MAX_COLOUR_TARGETS; ++i)
       fsFormats[i] = unsigned(desc.colour_formats[i]);
    std::string fsError;
-   std::shared_ptr<CompiledShader> fsCompiled = fsFunction->compiledFor(samples, fsFormats, &fsError);
+   std::shared_ptr<CompiledShader> fsCompiled =
+      fsFunction ? fsFunction->compiledFor(samples, fsFormats, &fsError)
+                 : emptyFragment(samples, &fsError);
    if (!fsCompiled) {
       log("newRenderPipelineState: the fragment function at %u samples: %s", samples,
           fsError.c_str());
       return nullptr;
    }
    desc.fs = fsCompiled->shader;
+   /* without a fragment function no colour is written (Metal); the
+    * epilog is told so, not left to write the empty shader's nothing */
+   if (!fsFunction)
+      for (unsigned i = 0; i < AGX_METAL_MAX_COLOUR_TARGETS; ++i)
+         desc.blend[i].write_mask = 0;
 
    /* no colour target: a depth or stencil only pipeline (agx_metal_render's
     * empty tile layout) */

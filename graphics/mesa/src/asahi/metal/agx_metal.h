@@ -120,6 +120,12 @@ agx_metal_compile(void *memctx, const void *bitcode, size_t size,
                   const struct agx_metal_compile_options *opts,
                   struct agx_metal_shader *out, const char **why);
 
+/* A fragment shader with no inputs and no outputs, as agx_metal_compile
+ * gives one, for a render pipeline that has no fragment function. */
+enum agx_metal_status
+agx_metal_compile_empty_fragment(void *memctx, const struct agx_metal_compile_options *opts,
+                                 struct agx_metal_shader *out, const char **why);
+
 #define AGX_METAL_MAX_BUFFERS  31
 #define AGX_METAL_MAX_TEXTURES 128
 #define AGX_METAL_MAX_SAMPLERS 16

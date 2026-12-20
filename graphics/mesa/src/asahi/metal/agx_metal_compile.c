@@ -20,6 +20,7 @@
 #include "agx_debug.h"
 #include "agx_metal.h"
 #include "agx_nir.h"
+#include "nir_builder.h"
 #include "asahi/lib/agx_chip.h"
 #include "asahi/lib/agx_linker.h"
 #include "asahi/lib/agx_tilebuffer.h"
@@ -59,6 +60,11 @@ agx_metal_tilebuffer_layout(const enum pipe_format *formats, unsigned samples)
                                                AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
 }
 
+static enum agx_metal_status
+compile_nir(void *memctx, void *ctx, nir_shader *nir, struct air_shader_info *infop,
+            const struct agx_metal_compile_options *opts, struct agx_metal_shader *out,
+            const char **why);
+
 enum agx_metal_status
 agx_metal_compile(void *memctx, const void *bitcode, size_t size,
                   const struct agx_metal_compile_options *opts,
@@ -66,7 +72,6 @@ agx_metal_compile(void *memctx, const void *bitcode, size_t size,
 {
    void *ctx = ralloc_context(memctx);
    const char *err = NULL;
-   const unsigned samples = opts->samples ? opts->samples : 1;
    memset(out, 0, sizeof(*out));
    out->stage = MESA_SHADER_NONE;
 
@@ -78,7 +83,46 @@ agx_metal_compile(void *memctx, const void *bitcode, size_t size,
                                 &info, &err);
    if (!nir)
       return fail(memctx, why, "air_to_nir", err);
+   return compile_nir(memctx, ctx, nir, &info, opts, out, why);
+}
 
+/*
+ * A fragment shader that does nothing: no inputs, no outputs.  Metal lets
+ * a render pipeline have no fragment function (it rasterizes for depth and
+ * stencil, and writes no colour); the render API takes this one in its
+ * place.  RenderBox's path_edges pipelines are such ones (the icon
+ * renderer's and the menu bar's paths).
+ */
+enum agx_metal_status
+agx_metal_compile_empty_fragment(void *memctx, const struct agx_metal_compile_options *opts,
+                                 struct agx_metal_shader *out, const char **why)
+{
+   void *ctx = ralloc_context(memctx);
+   struct air_shader_info info;
+
+   memset(out, 0, sizeof(*out));
+   memset(&info, 0, sizeof(info));
+   info.stage = MESA_SHADER_FRAGMENT;
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &agx_nir_options,
+                                                  "empty fragment");
+   ralloc_steal(ctx, b.shader);
+   return compile_nir(memctx, ctx, b.shader, &info, opts, out, why);
+}
+
+/*
+ * The rest of agx_metal_compile, from NIR: ctx (memctx's) is freed here,
+ * nir and info's resources are its.
+ */
+static enum agx_metal_status
+compile_nir(void *memctx, void *ctx, nir_shader *nir, struct air_shader_info *infop,
+            const struct agx_metal_compile_options *opts, struct agx_metal_shader *out,
+            const char **why)
+{
+   const char *err = NULL;
+   const unsigned samples = opts->samples ? opts->samples : 1;
+   struct air_shader_info info = *infop;
+
+   out->stage = MESA_SHADER_NONE;
    const mesa_shader_stage stage = nir->info.stage;
    const bool graphics = stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_FRAGMENT;
    out->stage = stage;
