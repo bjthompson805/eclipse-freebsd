@@ -354,8 +354,16 @@ lookup(NSDictionary *dict, uint32_t gid, uint32_t ref)
 
 static NSMutableDictionary *pipelines;
 static bool trace;			/* PVGPU_TRACE (set in main) */
-static const char *skip_draws;		/* PVGPU_SKIP (set in main) */
-static NSMutableSet *skipped;		/* (guest, ref) of its pipelines */
+/*
+ * PVGPU_SKIP=text: draws with a pipeline whose label or fragment function
+ * has the text aren't made (to find which draw paints what).  Live:
+ * SIGUSR1 reads the text again from the first line of $PVGPU_SKIP_FILE
+ * (default /var/run/pvgpu-skip; empty or missing: nothing skipped).
+ */
+static char skip_draws[128];
+static volatile sig_atomic_t skip_reread;
+static NSMutableDictionary *pnames;	/* (guest, ref): "label fragment" */
+static bool skipping(uint32_t, uint32_t);
 static NSMutableDictionary *pstrides;	/* PVGPU_TRACE: vertex buffer 1's */
 static NSMutableDictionary *cpipelines;	/* (guest, ref): compute pipeline */
 static unsigned npipes, npipefail;
@@ -660,18 +668,55 @@ state_object(uint32_t gid, const uint8_t *p, uint32_t len)
 				    (unsigned long)vd.layouts[
 				    vd.attributes[i].bufferIndex].stepFunction);
 	}
-	/* PVGPU_SKIP=text: draws with a pipeline whose label or fragment
-	 * function has the text aren't made (to find which draw paints
-	 * what) */
-	if (skip_draws != NULL && ([rp.label containsString:@(skip_draws)] ||
-	    [rp.fragmentFunction.name containsString:@(skip_draws)])) {
-		if (skipped == nil)
-			skipped = [NSMutableSet set];
-		[skipped addObject:@[@(gid), @(ref)]];
+	pnames[@[@(gid), @(ref)]] = [NSString stringWithFormat:@"%@ %@",
+	    rp.label != nil ? rp.label : @"", rp.fragmentFunction != nil ?
+	    rp.fragmentFunction.name : @"(none)"];
+	if (skipping(gid, ref))
 		printf("pvgpuhost: pipeline %#x: its draws are SKIPPED "
 		    "(PVGPU_SKIP)\n", ref);
-	}
 	npipes++;
+}
+
+static void
+on_usr1(int sig)
+{
+
+	(void)sig;
+	skip_reread = 1;
+}
+
+/* PVGPU_SKIP's text again, from the file, after a SIGUSR1 */
+static void
+skip_load(void)
+{
+	const char *path = getenv("PVGPU_SKIP_FILE");
+	FILE *f;
+
+	skip_reread = 0;
+	skip_draws[0] = '\0';
+	if ((f = fopen(path != NULL ? path : "/var/run/pvgpu-skip", "r")) != NULL) {
+		if (fgets(skip_draws, sizeof(skip_draws), f) == NULL)
+			skip_draws[0] = '\0';
+		skip_draws[strcspn(skip_draws, "\r\n")] = '\0';
+		fclose(f);
+	}
+	printf("pvgpuhost: draws skipped now: %s\n",
+	    skip_draws[0] != '\0' ? skip_draws : "none");
+	fflush(stdout);
+}
+
+/* whether this pipeline's draws are skipped (PVGPU_SKIP) */
+static bool
+skipping(uint32_t gid, uint32_t ref)
+{
+	NSString *name;
+
+	if (skip_reread)
+		skip_load();
+	if (skip_draws[0] == '\0')
+		return (false);
+	name = pnames[@[@(gid), @(ref)]];
+	return (name != nil && [name containsString:@(skip_draws)]);
 }
 
 /*
@@ -2916,8 +2961,7 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 		if (trace && len >= 4)
 			rstride = [pstrides[@[@(rgid), @(*(const uint32_t *)p)]]
 			    unsignedLongLongValue];
-		if (skipped != nil && len >= 4 && [skipped containsObject:
-		    @[@(rgid), @(*(const uint32_t *)p)]])
+		if (len >= 4 && skipping(rgid, *(const uint32_t *)p))
 			rpipeline = false;
 		break;
 	}
@@ -3696,7 +3740,10 @@ main(int argc, char **argv)
 	functions = [NSMutableDictionary dictionary];
 	ahead = [NSMutableArray array];
 	pipelines = [NSMutableDictionary dictionary];
-	skip_draws = getenv("PVGPU_SKIP");
+	pnames = [NSMutableDictionary dictionary];
+	if (getenv("PVGPU_SKIP") != NULL)
+		strlcpy(skip_draws, getenv("PVGPU_SKIP"), sizeof(skip_draws));
+	signal(SIGUSR1, on_usr1);
 	first_draws = getenv("PVGPU_FIRST") != NULL ?
 	    (unsigned)atoi(getenv("PVGPU_FIRST")) : 0;
 	cpipelines = [NSMutableDictionary dictionary];
@@ -3779,6 +3826,13 @@ main(int argc, char **argv)
 		kr = host_call(HOST_WAIT, in, 1, NULL, 0, rec, &len);
 		if (kr == (kern_return_t)0xe00002d6)	/* timeout */
 			continue;
+		/* aborted: a signal (SIGUSR1, PVGPU_SKIP's file) came in the
+		 * wait; SIGINT and SIGTERM end the loop through stop */
+		if (kr == (kern_return_t)0xe00002eb && !stop) {
+			if (skip_reread)
+				skip_load();
+			continue;
+		}
 		if (kr != KERN_SUCCESS) {
 			fprintf(stderr, "pvgpuhost: wait: 0x%x\n", kr);
 			break;
