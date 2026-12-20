@@ -2824,7 +2824,70 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 			    "has one level");
 		return (true);
 	}
+	/*
+	 * 0x12e, -[PGSerializerBlitCommandEncoder copyFromTexture:
+	 * sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:
+	 * destinationOffset:destinationBytesPerRow:destinationBytesPerImage:
+	 * options:], 88 bytes: {u32 texture ref, u32 buffer ref, u64 origin
+	 * x, y, z, u64 size w, h, d, u64 offset, bytes per row, bytes per
+	 * image, then 8 bytes taken as u32 slice and u32 level} (seen from
+	 * imgwprobe's copy of texels 1..3 to offset 16; every copy seen had
+	 * zeros in the last 8).  The icon renderer reads its icon back so,
+	 * and found it empty: every application's icon was the generic one
+	 * and the Dock's were blank.
+	 */
+	if (op == 0x12e && len >= 88) {
+		const uint64_t *q = (const uint64_t *)(p + 8);
+		uint32_t slice = *(const uint32_t *)(p + 80);
+		uint32_t level = *(const uint32_t *)(p + 84);
+		id<MTLBlitCommandEncoder> be;
+		id<MTLTexture> tx;
+		id<MTLBuffer> b;
+		PVTexture *t;
+		uint64_t w, h, d, need;
+
+		end_encoder();
+		t = use_texture(*(const uint32_t *)p);
+		b = use_buffer(*(const uint32_t *)(p + 4));
+		tx = t.texture;
+		if (tx == nil || b == nil) {
+			note_op(op, "(texture to buffer) without its texture or "
+			    "buffer: skipped");
+			return (true);
+		}
+		w = MAX(tx.width >> level, 1);
+		h = MAX(tx.height >> level, 1);
+		d = tx.textureType == MTLTextureType3D ?
+		    MAX(tx.depth >> level, 1) : 1;
+		need = q[8] * (q[5] != 0 ? q[5] - 1 : 0) +
+		    q[7] * (q[4] != 0 ? q[4] - 1 : 0) + q[7];
+		if (level >= tx.mipmapLevelCount ||
+		    slice >= MAX(tx.arrayLength, 1) *
+		    (tx.textureType == MTLTextureTypeCube ? 6 : 1) ||
+		    q[0] + q[3] > w || q[1] + q[4] > h || q[2] + q[5] > d ||
+		    q[6] > b.length || need > b.length - q[6]) {
+			note_op(op, "(texture to buffer) out of range: skipped");
+			return (true);
+		}
+		if ((be = [rcb blitCommandEncoder]) != nil) {
+			[be copyFromTexture:tx sourceSlice:slice sourceLevel:level
+			    sourceOrigin:MTLOriginMake(q[0], q[1], q[2])
+			    sourceSize:MTLSizeMake(q[3], q[4], q[5])
+			    toBuffer:b destinationOffset:q[6]
+			    destinationBytesPerRow:q[7]
+			    destinationBytesPerImage:q[8]];
+			[be endEncoding];
+		}
+		return (true);
+	}
 	if (renc == nil) {
+		static bool dumped[512];
+
+		/* (an op's first payload, for working out its layout) */
+		if (op < 512 && !dumped[op]) {
+			dumped[op] = true;
+			hexdump("skipped op payload", op, p, MIN(len, 128));
+		}
 		note_op(op, "outside a render pass: skipped");
 		return (true);
 	}
