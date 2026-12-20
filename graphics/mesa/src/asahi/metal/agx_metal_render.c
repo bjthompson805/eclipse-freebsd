@@ -2488,16 +2488,69 @@ append_compute(struct agx_device *dev, struct util_dynarray *payload, uint64_t b
    return 0;
 }
 
+/* One submission's payload to the kernel; the out syncobj only on the
+ * last part of a split command buffer */
+static int
+submit_part(struct agx_device *dev, uint32_t queue_id, struct util_dynarray *payload,
+            uint32_t out_syncobj, bool last)
+{
+   struct drm_asahi_sync sync = {.sync_type = DRM_ASAHI_SYNC_SYNCOBJ, .handle = out_syncobj};
+   struct drm_asahi_submit submit = {
+      .queue_id = queue_id,
+      .out_sync_count = last ? 1 : 0,
+      .syncs = last ? (uintptr_t)&sync : 0,
+      .cmdbuf = (uintptr_t)payload->data,
+      .cmdbuf_size = payload->size,
+   };
+   return drmIoctl(dev->fd, DRM_IOCTL_ASAHI_SUBMIT, &submit) ? -errno : 0;
+}
+
+/* The kernel refuses a submission of more than this many bytes
+ * (agx_ioctl_submit, freebsd/drm-kmod/agx/agx_drv.c) */
+#define AGX_METAL_SUBMIT_MAX_BYTES 0x10000
+
 int
 agx_metal_submit_commands(struct agx_device *dev, uint32_t queue_id,
                           const struct agx_metal_command *commands, unsigned count,
                           uint32_t out_syncobj)
 {
+   /*
+    * A command buffer with many passes (WindowServer's, when an app comes
+    * to the front) is more than one submission may hold: the kernel's
+    * max_commands_per_submission commands and 64 KB.  Refused whole, its
+    * work was dropped and WindowServer waited on it for ever.  So it goes
+    * in parts, in order: a queue runs its jobs in order, and a barrier of 0
+    * in a later part means the earlier parts' work (agx_run_job).
+    */
+   const unsigned max_cmds = dev->params.max_commands_per_submission
+                                ? dev->params.max_commands_per_submission : 1;
    struct util_dynarray payload;
    util_dynarray_init(&payload, NULL);
    unsigned vdm_before = 0, cdm_before = 0;
    for (unsigned i = 0; i < count; ++i) {
       const struct agx_metal_command *c = &commands[i];
+      /* this command's kernel commands and (at most) its bytes: a compute
+       * is its resources header, records and command */
+      const size_t compute_bytes = 2 * sizeof(struct drm_asahi_cmd_header) +
+                                   sizeof(struct drm_asahi_cmd_compute);
+      const unsigned adds = c->render ? 1 + (c->pre_cdm_base != 0) : 1;
+      const size_t bytes =
+         c->render ? c->payload_size +
+                        (c->pre_cdm_base ? compute_bytes + c->nr_pre_resources *
+                                                              sizeof(struct drm_asahi_compute_program)
+                                         : 0)
+                   : compute_bytes +
+                        c->nr_compute_resources * sizeof(struct drm_asahi_compute_program);
+      if (payload.size != 0 && (vdm_before + cdm_before + adds > max_cmds ||
+                                payload.size + bytes > AGX_METAL_SUBMIT_MAX_BYTES)) {
+         const int ret = submit_part(dev, queue_id, &payload, out_syncobj, false);
+         if (ret) {
+            util_dynarray_fini(&payload);
+            return ret;
+         }
+         util_dynarray_clear(&payload);
+         vdm_before = cdm_before = 0;
+      }
       if (c->render && c->pre_cdm_base) {
          /* the pass's pre-pass (indirect command buffers' slots) */
          const int ret = append_compute(dev, &payload, c->pre_cdm_base, c->pre_cdm_end,
@@ -2537,15 +2590,7 @@ agx_metal_submit_commands(struct agx_device *dev, uint32_t queue_id,
          cdm_before++;
       }
    }
-   struct drm_asahi_sync sync = {.sync_type = DRM_ASAHI_SYNC_SYNCOBJ, .handle = out_syncobj};
-   struct drm_asahi_submit submit = {
-      .queue_id = queue_id,
-      .out_sync_count = 1,
-      .syncs = (uintptr_t)&sync,
-      .cmdbuf = (uintptr_t)payload.data,
-      .cmdbuf_size = payload.size,
-   };
-   const int ret = drmIoctl(dev->fd, DRM_IOCTL_ASAHI_SUBMIT, &submit) ? -errno : 0;
+   const int ret = submit_part(dev, queue_id, &payload, out_syncobj, true);
    util_dynarray_fini(&payload);
    return ret;
 }
