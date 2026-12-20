@@ -18,6 +18,7 @@
  *	        IOTimeSyncDaemonService
  *	        IOTimeSyncClockManager
  *	      IOSurfaceRoot	IOSurfaceRoot (darwin_iosurface.c)
+ *	      AppleSMCKeysEndpoint AppleSMC, no keys (darwin_smc.c)
  *	    arm-io		AppleARMIO (both planes; darwin_pvgpu.c)
  *	      gpu		  the paravirtual GPU and its display
  *	    n1w			IOEthernetController, one per interface
@@ -653,6 +654,7 @@ darwin_iokit_init(void)
 	darwin_diskimage_init(res);
 	darwin_lifs_init(res);
 	darwin_apfs_init(res);
+	darwin_smc_init(res);
 
 	/*
 	 * The power plane's top is IOPMrootDomain's patriarch, IORootParent

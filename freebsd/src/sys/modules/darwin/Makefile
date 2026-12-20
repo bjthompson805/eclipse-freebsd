@@ -18,6 +18,7 @@ SRCS=	darwin_apfs.c \
 	darwin_keystore.c \
 	darwin_diskimage.c \
 	darwin_lifs.c \
+	darwin_smc.c \
 	darwin_pvgpu.c \
 	darwin_iosurface.c \
 	darwin_iosevent.c \
