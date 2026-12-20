@@ -90,6 +90,14 @@ cdprobe
 roleprobe
 dladdrprobe
 urlprobe
+wallprobe
+bmprobe
+dispuuidprobe
+spaceprobe
+opstateprobe
+reconfprobe
+codeprobe
+notifyprobe
 iokitXtraceMig.c
 *.core
 *.o
