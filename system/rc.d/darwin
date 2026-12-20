@@ -32,10 +32,6 @@
 #   darwin_apple_password="darwin"    # that user's macOS password
 #   darwin_apple_displays="6"   # darwin.ko's displays: the built-in one
 #                               # and one for each window open at a time
-#   darwin_apple_minimal="YES"  # YES: launchd runs only the jobs the
-#                               # login and the app need (apple_trim);
-#                               # NO: every job again
-#   darwin_apple_keep=""        # more launchd labels (globs) to keep
 #
 # Darling's launchd starts as root only to publish its bootstrap port as
 # mach.ko's host-wide one (DARLING_HOST_BOOTSTRAP), then becomes
@@ -84,16 +80,10 @@
 # can have run, so after a change the jail restarts once (the guard's
 # reboot path); the next start logs the user in.
 #
-# The session is for the applications the user opens (apple-open, below)
-# and little else: a Mac starts
-# some 200 daemons and agents (Finder, Dock, Siri, iCloud, Screen Time,
-# Spotlight, ...), which the app doesn't need and which made the start slow
-# and used most of the memory.  With darwin_apple_minimal, apple_user
-# disables (launchctl disable, launchd's own overrides) every system
-# daemon and user agent not on the keep lists below, once the session is
-# up, and restarts the jail when it disabled any; what it disabled is
-# recorded (apple_trim_record), and darwin_apple_minimal="NO" enables
-# those again.
+# The session is a Mac's: launchd runs every daemon and agent a Mac does
+# (the Dock, the wallpaper, the Finder, ...), and what doesn't work here is
+# fixed, not turned off.  The one exception is bluetoothd, which stays
+# disabled, with darwin.nobluetooth in its place (apple_nobluetooth_daemon).
 #
 # An Apple window on the FreeBSD desktop is a display of its own, shown in
 # a host window of its own (darwin_pvgpu.c, "The displays"): the window
@@ -156,78 +146,8 @@ load_rc_config $name
 : ${darwin_apple_env:=""}
 : ${darwin_apple_user=$darwin_user}
 : ${darwin_apple_password:="darwin"}
-: ${darwin_apple_minimal:="YES"}
-: ${darwin_apple_keep:=""}
 : ${darwin_apple_displays:="6"}
 : ${darwin_libexec:="/usr/local/libexec/darwin"}
-
-# apple_trim's keep lists: launchd labels (globs).  The system daemons a
-# login and a window need: logging, preferences, notifications, Open
-# Directory, the keychain and trust, authorization and the login UI,
-# LaunchServices, WindowServer and loginwindow, input, power and color,
-# sandbox, containers and privacy, the network (configd, DNS, URL
-# sessions), code signing, Installer Progress (loginwindow's boot
-# progress: the Apple logo and its bar), and analyticsd: ASL hands a
-# message with message-tracer keys to its com.apple.analyticsd.messagetracer
-# over XPC and waits, holding ASL's lock; with analyticsd disabled that
-# service's port stayed launchd's, nothing answered, and loginwindow's
-# install-log line at the end of the boot progress hung it (the Apple logo
-# stayed over the desktop).  And softwareupdated, started only when asked:
-# an application's About panel asks it for updates (Safari's does), and
-# with it disabled Safari asked again ten times a second and hung.  And
-# filecoordinationd: the Finder moves and copies files under
-# NSFileCoordinator, and without the daemon every move ended in "The
-# Finder can't complete the operation ... (Error code -36)".
-apple_keep_system="com.apple.logd com.apple.logd_helper com.apple.diagnosticd
-    com.apple.syslogd com.apple.notifyd com.apple.cfprefsd.xpc.daemon
-    com.apple.configd com.apple.opendirectoryd com.apple.securityd
-    com.apple.securityd.system com.apple.systemkeychain com.apple.trustd
-    com.apple.trustdFileHelper com.apple.authd com.apple.security.agent*
-    com.apple.security.authhost* com.apple.security.authtrampoline
-    com.apple.security.syspolicy com.apple.CoreAuthentication.daemon
-    com.apple.ctkd com.apple.coreservicesd com.apple.coreservices.launchservicesd
-    com.apple.coreservices.appleevents com.apple.lsd com.apple.logind
-    com.apple.loginwindow* com.apple.WindowServer com.apple.UserEventAgent-System
-    com.apple.distnoted.xpc.daemon com.apple.fseventsd com.apple.diskarbitrationd
-    com.apple.runningboardd com.apple.sandboxd com.apple.secinitd
-    com.apple.containermanagerd.system com.apple.tccd.system
-    com.apple.mobile.usermanagerd com.apple.mobile.keybagd com.apple.applekeystored
-    com.apple.hidd com.apple.powerd com.apple.colorsync.displayservices
-    com.apple.colorsyncd com.apple.corebrightnessd com.apple.mDNSResponder*
-    com.apple.nsurlsessiond_privileged com.apple.symptomsd com.apple.nehelper
-    com.apple.timed com.apple.MobileFileIntegrity com.apple.CodeSigningHelper
-    com.apple.iconservices.iconservicesd com.apple.audio.coreaudiod
-    com.apple.ManagedClient* com.apple.backgroundtaskmanagementd
-    com.apple.systemadministration.writeconfig com.apple.xpc.smd com.apple.GSSCred
-    com.apple.webprivacyd com.apple.InstallerProgress com.apple.analyticsd
-    com.apple.softwareupdated com.apple.FileCoordination darwin.nobluetooth"
-# The user agents: their own preferences, notifications, events and
-# pasteboard, LaunchServices and its UI agent, icons, privacy, sandbox and
-# containers, the keychain, URL sessions, fonts, window restoration (TAL),
-# the login items manager, keyboard services, Safari's and WebKit's, and
-# System Information's, started only when asked: the Apple menu's About
-# This Mac is its window (without it the menu item does nothing).  And the
-# Finder's, with File Provider's: an application launchd has a job for is
-# started as that job (RunningBoard's "Launchd could not find job" for the
-# disabled Finder), and without fileproviderd the Finder asked for its
-# com.apple.FileProvider service some 25000 times a second, growing by
-# 60 MB every 10 seconds.
-apple_keep_user="com.apple.cfprefsd.xpc.agent com.apple.distnoted.xpc.agent
-    com.apple.UserEventAgent-Aqua com.apple.pboard com.apple.pbs com.apple.lsd
-    com.apple.coreservices.uiagent com.apple.coreservices.sharedfilelistd
-    com.apple.iconservices.iconservicesagent com.apple.tccd com.apple.secinitd
-    com.apple.containermanagerd com.apple.secd com.apple.trustd.agent
-    com.apple.security.agent* com.apple.nsurlsessiond com.apple.cfnetwork.*
-    com.apple.xtyped com.apple.FontWorker com.apple.fontd com.apple.talagent
-    com.apple.backgroundtaskmanagement.agent com.apple.keyboardservicesd
-    com.apple.Safari* com.apple.webprivacyd com.apple.webkit.* com.apple.WebKit.*
-    com.apple.MenuBarAgent com.apple.SystemUIServer.agent com.apple.WindowManager.agent
-    com.apple.systemprofiler com.apple.Finder com.apple.FileProvider
-    darwin.desktop darwin.displays"
-# (loginwindow logs out at once unless 3 of its 6 system applications start:
-# Finder, Dock, WindowManager, Control Center, MenuBarAgent, SystemUIServer;
-# the three kept draw nothing but the menu bar.  Without the Dock, the
-# darwin.desktop agent posts what the Dock would: apple_desktop_agent.)
 
 launchd="${darling_root}/sbin/launchd"
 pidfile="/var/run/darling-launchd.pid"
@@ -245,8 +165,6 @@ apple_user_restarted="/var/run/apple-user.restarted"
 # gui/UID domain alone was up already before a restart killed what was
 # opened in it)
 apple_user_ready="/var/run/apple-user.ready"
-# the jobs apple_trim disabled ("domain label" lines)
-apple_trim_record="/var/db/darwin-apple-disabled"
 mach_watch_pidfile="/var/run/mach-watch.pid"
 
 # This script's own path, for the helpers it runs under daemon(8). At boot
@@ -613,14 +531,10 @@ apple_start()
 	ln -s /private/var/log/console.log "$r/dev/console"
 	apple_private_logs ||
 	    warn "could not apply darwin_apple_private_logs in $r"
-	# Bluetooth is virtual, as in a VM: the host keeps its controller, and
-	# bluetoothd runs Apple's simulated one (BT_HCI_TRANSPORT=VIRT; left
-	# alone, it waits forever for this Mac's PCIe controller, and every
-	# CoreBluetooth client with it). launchd gives its daemons only what
-	# their sealed plists say: darwin.ko adds the variable at exec, with
-	# darwin_apple_env's entries.
-	sysctl -q compat.darwin.apple_env="/usr/sbin/bluetoothd BT_HCI_TRANSPORT=VIRT${darwin_apple_env:+
-$(echo "$darwin_apple_env" | tr '|' '\n')}" > /dev/null
+	# darwin_apple_env's variables: launchd gives its daemons only what
+	# their sealed plists say, so darwin.ko adds them at exec.
+	sysctl -q compat.darwin.apple_env="$(echo "$darwin_apple_env" |
+	    tr '|' '\n')" > /dev/null
 	# the login agents, before launchd reads them (no restart for them)
 	[ -z "$darwin_apple_user" ] || apple_agents > /dev/null
 	echo "Starting Apple launchd in $r."
@@ -850,29 +764,16 @@ apple_kcpassword()
 	    }
 }
 
-# apple_agents: darwin.desktop (apple_desktop_agent, in the minimal
-# session) and darwin.displays (apple_displays_agent) written into the
-# Apple root as the settings say, or removed; prints " desktop" and
-# " displays" for those it changed.  Plain files, so apple_start writes them
+# apple_agents: darwin.displays (apple_displays_agent) and darwin.nobluetooth
+# (apple_nobluetooth_daemon) written into the Apple root as the settings
+# say, or removed; prints " displays" and " nobluetooth" for those it
+# changed.  Plain files, so apple_start writes them
 # before launchd starts and launchd loads them as they are; apple_user,
 # which restarts the jail for what it changes, then finds them done.
 apple_agents()
 {
 	local d=$darwin_apple_root/System/Volumes/Data/Library/LaunchAgents f p
 
-	# (darwin.app opened an application at every login, before
-	# apple-open: an Apple root from then still has it)
-	f=$d/darwin.app.plist
-	[ ! -e "$f" ] || { rm -f "$f"; echo -n " app"; }
-	f=$d/darwin.desktop.plist
-	if ! checkyesno darwin_apple_minimal; then
-		[ ! -e "$f" ] || { rm -f "$f"; echo -n " desktop"; }
-	elif ! apple_desktop_agent | cmp -s - "$f"; then
-		mkdir -p "$d"
-		apple_desktop_agent > "$f" &&
-		    chown root:wheel "$f" && chmod 644 "$f"
-		echo -n " desktop"
-	fi
 	# the displays' agent and its program, when there are displays for
 	# windows and the program is installed
 	f=$d/darwin.displays.plist
@@ -893,12 +794,10 @@ apple_agents()
 			echo -n " displays"
 		fi
 	fi
-	# the stand-in for bluetoothd's name coreaudiod asks for, in the
-	# minimal session (which has no bluetoothd)
+	# the stand-in for bluetoothd's name coreaudiod asks for (bluetoothd
+	# is disabled)
 	f=$darwin_apple_root/System/Volumes/Data/Library/LaunchDaemons/darwin.nobluetooth.plist
-	if ! checkyesno darwin_apple_minimal; then
-		[ ! -e "$f" ] || { rm -f "$f"; echo -n " nobluetooth"; }
-	elif ! apple_nobluetooth_daemon | cmp -s - "$f"; then
+	if ! apple_nobluetooth_daemon | cmp -s - "$f"; then
 		mkdir -p "${f%/*}"
 		apple_nobluetooth_daemon > "$f" &&
 		    chown root:wheel "$f" && chmod 644 "$f"
@@ -913,8 +812,9 @@ apple_agents()
 # 30,000 times a second, launchd at 65% of a processor and coreaudiod at 35%
 # for as long as the session ran, coreaudiod growing 50 MB a minute.
 # (bluetoothd itself, with no Bluetooth hardware, exits and is started
-# again without end.)  This job has the name and never answers: launchd
-# starts it at the first connection, and it sleeps.
+# again without end, so apple_user keeps it disabled: two jobs can't have
+# one name.)  This job has the name and never answers: launchd starts it
+# at the first connection, and it sleeps.
 apple_nobluetooth_daemon()
 {
 
@@ -973,138 +873,13 @@ apple_displays_agent()
 	EOF
 }
 
-# apple_desktop_agent: darwin.desktop's launchd agent on stdout, for the
-# minimal session, which has no Dock, doing the Dock's two startup jobs with
-# Apple's osascript (JavaScript and its Objective-C bridge):
-# - WindowServer draws nothing after it starts (the boot screen stays up)
-#   until the Dock calls SLSInitialEnableOfDisplayUpdates, or 30 s have
-#   gone by (SkyLight's startupEnableUpdateTimeout): without a Dock the
-#   screen stayed black until 33 s in, every run.
-# - loginwindow holds the session's windows off the screen until the Dock
-#   says the desktop is drawn (the distributed notification
-#   com.apple.desktop.ready; DesktopIsPopulated for its ApplicationManager)
-#   or 15 s have gone by.  The agent posts both once a second for 30 s,
-#   since loginwindow only hears a post made after it starts listening,
-#   which is about when the session's agents start.
-apple_desktop_agent()
-{
-
-	cat <<-'EOF'
-	<?xml version="1.0" encoding="UTF-8"?>
-	<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-	<plist version="1.0">
-	<dict>
-		<key>Label</key>
-		<string>darwin.desktop</string>
-		<key>ProgramArguments</key>
-		<array>
-			<string>/usr/bin/osascript</string>
-			<string>-l</string>
-			<string>JavaScript</string>
-			<string>-e</string>
-			<string>ObjC.import("AppKit");
-	ObjC.bindFunction("SLSInitialEnableOfDisplayUpdates", ["int", []]);
-	$.SLSInitialEnableOfDisplayUpdates();
-	var c = $.NSDistributedNotificationCenter.defaultCenter;
-	for (var i = 0; i != 30; i++) {
-		c.postNotificationNameObjectUserInfoDeliverImmediately("com.apple.desktop.ready", $(), $(), true);
-		c.postNotificationNameObjectUserInfoDeliverImmediately("DesktopIsPopulated", $(), $(), true);
-		delay(1);
-	}</string>
-		</array>
-		<key>LimitLoadToSessionType</key>
-		<array>
-			<string>LoginWindow</string>
-			<string>Aqua</string>
-		</array>
-		<key>RunAtLoad</key>
-		<true/>
-	</dict>
-	</plist>
-	EOF
-}
-
-# apple_kept LABEL: whether LABEL is on a keep list (apple_trim's $keep and
-# darwin_apple_keep).
-apple_kept()
-{
-	local p
-
-	for p in $keep $darwin_apple_keep; do
-		case $1 in $p) return 0 ;; esac
-	done
-	return 1
-}
-
-# apple_trim DOMAIN KEEP: in launchd's DOMAIN (system, gui/UID), the jobs
-# not on KEEP (labels, globs) and not disabled already, disabled and
-# recorded; the recorded ones now on KEEP enabled again.  Apps
-# LaunchServices started (application.*) are left alone.  Fails when
-# there was nothing to change.
-apple_trim()
-{
-	local domain=$1 keep=$2 all dis l list="" on=""
-
-	set -f				# KEEP's globs are patterns, not paths
-	all=$(aj /bin/launchctl print "$domain" 2> /dev/null | awk '
-	    /^\tservices = \{/ { f = 1; next }
-	    f && /^\t\}/ { f = 0 }
-	    f { print $NF }')
-	dis=" $(aj /bin/launchctl print-disabled "$domain" 2> /dev/null |
-	    awk -F'"' '/=> (disabled|true)/ { print $2 }' | tr '\n' ' ') "
-	for l in $all; do
-		case $l in application.*) continue ;; esac
-		case $dis in *" $l "*) continue ;; esac
-		apple_kept "$l" || list="$list $l"
-	done
-	for l in $(awk -v d="$domain" '$1 == d { print $2 }' \
-	    "$apple_trim_record" 2> /dev/null); do
-		apple_kept "$l" && on="$on $l"
-	done
-	set +f
-	logger -t darwin "apple_trim: $domain: $(echo $all | wc -w) jobs," \
-	    "$(echo $dis | wc -w) disabled, $(echo $list | wc -w) to disable," \
-	    "$(echo $on | wc -w) to enable"
-	if [ -n "$on" ]; then
-		aj /bin/sh -c 'd=$1; shift; for l; do /bin/launchctl enable "$d/$l"; done' \
-		    sh "$domain" $on
-		for l in $on; do
-			awk -v d="$domain" -v l="$l" '!($1 == d && $2 == l)' \
-			    "$apple_trim_record" > "$apple_trim_record.new" &&
-			    mv "$apple_trim_record.new" "$apple_trim_record"
-		done
-	fi
-	[ -n "$list" ] || [ -n "$on" ] || return 1
-	[ -n "$list" ] || return 0
-	aj /bin/sh -c 'd=$1; shift; for l; do /bin/launchctl disable "$d/$l"; done' \
-	    sh "$domain" $list
-	for l in $list; do
-		echo "$domain $l"
-	done >> "$apple_trim_record"
-	return 0
-}
-
-# apple_untrim: the jobs apple_trim disabled enabled again.  Fails when
-# there were none.
-apple_untrim()
-{
-	local domain l
-
-	[ -s "$apple_trim_record" ] || return 1
-	while read -r domain l; do
-		aj /bin/launchctl enable "$domain/$l" < /dev/null
-	done < "$apple_trim_record"
-	rm -f "$apple_trim_record"
-	return 0
-}
-
 # apple_user (daemon(8) runs it): the automatic login described at the
 # top.  Every command but the restart and the kcpassword file is Apple's,
 # run in the jail.
 apple_user()
 {
 	local u=$darwin_apple_user p=$darwin_apple_password t=0 changed="" s
-	local f h id r keep
+	local f h id r
 
 	aj() { timeout 60 jexec apple "$@"; }
 	# opendirectoryd, which sysadminctl goes through
@@ -1161,14 +936,6 @@ apple_user()
 		    autoLoginUser -string "$u"
 		changed="$changed autoLoginUser"
 	fi
-	# softwareupdated (kept, see apple_keep_system) looks for no updates
-	# by itself
-	if [ "$(aj /usr/bin/defaults read /Library/Preferences/com.apple.SoftwareUpdate \
-	    AutomaticCheckEnabled 2> /dev/null)" != 0 ]; then
-		aj /usr/bin/defaults write /Library/Preferences/com.apple.SoftwareUpdate \
-		    AutomaticCheckEnabled -bool false
-		changed="$changed AutomaticCheckEnabled"
-	fi
 	f=$darwin_apple_root/System/Volumes/Data/private/etc/kcpassword
 	if ! apple_kcpassword "$p" | cmp -s - "$f"; then
 		(umask 077; apple_kcpassword "$p" > "$f") &&
@@ -1208,19 +975,6 @@ apple_user()
 		aj /usr/sbin/chown "$u:staff" "$f.plist"
 		changed="$changed MiniBuddyLaunch"
 	fi
-	# The menu bar is clear glass over the wallpaper, and nothing draws a
-	# wallpaper here (no Dock, no WallpaperAgent): it showed as text on
-	# black.  It gets its own background (System Settings > Menu Bar), and
-	# Reduce Transparency makes it and the menus opaque, with no blur.
-	for s in .GlobalPreferences:SLSMenuBarUseBlurredAppearance \
-	    com.apple.universalaccess:reduceTransparency; do
-		f=/Users/$u/Library/Preferences/${s%%:*}
-		[ "$(aj /usr/bin/defaults read "$f" "${s#*:}" 2> /dev/null)" = 1 ] &&
-		    continue
-		aj /usr/bin/defaults write "$f" "${s#*:}" -bool true
-		aj /usr/sbin/chown "$u:staff" "$f.plist"
-		changed="$changed ${s#*:}"
-	done
 	# A new Finder window shows the user's home (Finder > Settings >
 	# General > New Finder windows show), not Recents, which is a Spotlight
 	# search: there is no Spotlight here, and the window stayed on
@@ -1265,37 +1019,30 @@ apple_user()
 			sleep 2; t=$((t + 2))
 		done
 	fi
-	# launchd loads darwin.desktop and darwin.displays there with
-	# RunAtLoad but doesn't start them (runs stays 0), so each is started
-	# once it is loaded, if it hasn't run; darwin.desktop first, as the
-	# Dock starts before anything else.
-	for f in ${darwin_apple_minimal:+desktop} displays; do
-		[ -n "$id" ] || break
-		[ $f != desktop ] || checkyesno darwin_apple_minimal || continue
-		[ $f != displays ] || [ -e "$darwin_apple_root/System/Volumes/Data/Library/LaunchAgents/darwin.displays.plist" ] || continue
+	# launchd loads darwin.displays there with RunAtLoad but doesn't
+	# start it (runs stays 0), so it is started once it is loaded, if it
+	# hasn't run.
+	f=$darwin_apple_root/System/Volumes/Data/Library/LaunchAgents/darwin.displays.plist
+	if [ -n "$id" ] && [ -e "$f" ]; then
 		t=0
-		until r=$(aj /bin/launchctl print "gui/$id/darwin.$f" 2> /dev/null); do
+		until r=$(aj /bin/launchctl print "gui/$id/darwin.displays" 2> /dev/null); do
 			[ $t -ge 60 ] && break
 			sleep 1; t=$((t + 1))
 		done
 		case "$r" in
 		*"runs = 0"*)
-			aj /bin/launchctl kickstart "gui/$id/darwin.$f" ||
-			    logger -t darwin "apple_user: darwin.$f didn't start"
+			aj /bin/launchctl kickstart "gui/$id/darwin.displays" ||
+			    logger -t darwin "apple_user: darwin.displays didn't start"
 			;;
 		esac
-	done
-	# The jobs the session doesn't need (apple_trim), once the login works
-	# and its session is up: the user's agents are in its domain only.
-	if checkyesno darwin_apple_minimal; then
-		if [ -n "$id" ]; then
-			r=""
-			apple_trim system "$apple_keep_system" && r="$r system"
-			apple_trim "gui/$id" "$apple_keep_user" && r="$r gui/$id"
-			[ -z "$r" ] || changed="$changed jobs in$r"
-		fi
-	elif apple_untrim; then
-		changed="$changed jobs enabled"
+	fi
+	# Every job runs, but bluetoothd (darwin.nobluetooth has its name).
+	# launchctl disable keeps it from loading at the next start, so the
+	# jail restarts for it once.
+	if ! aj /bin/launchctl print-disabled system 2> /dev/null |
+	    grep -q -E '"com\.apple\.bluetoothd" => (disabled|true)'; then
+		aj /bin/launchctl disable system/com.apple.bluetoothd
+		changed="$changed bluetoothd"
 	fi
 	if [ -z "$changed" ]; then
 		rm -f "$apple_user_restarted"

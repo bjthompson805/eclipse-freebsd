@@ -179,8 +179,8 @@ darwin_apple_exec_env(struct image_params *imgp)
  * the Apple root, set by the darwin service: lines "PATH VAR=value", PATH
  * as the root sees it (it may have spaces: it ends at the last space
  * before the first '=').  launchd starts its daemons with only what their
- * (sealed) plists say, and some settings exist only as variables:
- * bluetoothd's HCI transport (BT_HCI_TRANSPORT) for the host's controller.
+ * (sealed) plists say, and some settings exist only as variables (Core
+ * Animation's CA_PRINT_*, for debugging).
  * A variable the exec already has is left alone.
  */
 static char darwin_apple_env[1024];
