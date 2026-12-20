@@ -341,49 +341,47 @@ mach_vm_msync(vm_map_t target_task, mach_vm_address_t addr, mach_vm_size_t size,
 	return (0);
 }
 
-/* XXX Do it for remote task */
+/*
+ * mach_vm_copy (xnu's vm_copy): size bytes at src copied to dst, in the
+ * calling task's map (XXX a remote task's isn't done), any alignment, as
+ * xnu's (vm_map_copyin, then overwrite: the source as it was, so
+ * overlapping ranges copy right).  This refused anything not on page
+ * boundaries with KERN_INVALID_ARGUMENT; CoreGraphics' bitmap copies
+ * don't check, and the Dock's icons, copied out of its icon cache file at
+ * offsets within pages, were left zero: every start with the cache there
+ * had a blank Dock.
+ */
+#define	MACH_VM_COPY_CHUNK	(16 * PAGE_SIZE)
+
 int
 mach_vm_copy(vm_map_t target_task, mach_vm_address_t src, mach_vm_size_t size,
 		mach_vm_address_t dst)
-		
 {
+	mach_vm_size_t done, n, off;
 	char *tmpbuf;
-	int error;
+	bool backward;
 
 	/* convert_port_to_map() gives VM_MAP_NULL for a bad port (#300). */
 	if (target_task == VM_MAP_NULL)
 		return (KERN_INVALID_ARGUMENT);
-#ifdef DEBUG_MACH_VM
-	printf("mach_vm_copy: src = 0x%08lx, size = 0x%08lx, addr = 0x%08lx\n",
-	    (long)req->req_src, (long)req->req_size, (long)req->req_addr);
-#endif
-	if ((src & (PAGE_SIZE - 1)) ||
-	    (dst & (PAGE_SIZE - 1)) ||
-	    (size & (PAGE_SIZE - 1)))
-		return (KERN_INVALID_ARGUMENT);
-
-
-	tmpbuf = malloc(PAGE_SIZE, M_TEMP, M_WAITOK);
-
-	/* Is there an easy way of dealing with that efficiently? */
-	do {
-		if ((error = copyin((void*)src, tmpbuf, PAGE_SIZE)) != 0)
-			goto out;
-
-		if ((error = copyout(tmpbuf, (void *)dst, PAGE_SIZE)) != 0)
-			goto out;
-
-		src += PAGE_SIZE;
-		dst += PAGE_SIZE;
-		size -= PAGE_SIZE;
-	} while (size > 0);
-
+	if (size == 0)
+		return (KERN_SUCCESS);
+	if (src + size < src || dst + size < dst)
+		return (KERN_INVALID_ADDRESS);
+	/* a destination over the source's tail: from the end */
+	backward = dst > src && dst < src + size;
+	tmpbuf = malloc(MACH_VM_COPY_CHUNK, M_TEMP, M_WAITOK);
+	for (done = 0; done < size; done += n) {
+		n = MIN(size - done, MACH_VM_COPY_CHUNK);
+		off = backward ? size - done - n : done;
+		if (copyin((void *)(src + off), tmpbuf, n) != 0 ||
+		    copyout(tmpbuf, (void *)(dst + off), n) != 0) {
+			free(tmpbuf, M_TEMP);
+			return (KERN_INVALID_ADDRESS);
+		}
+	}
 	free(tmpbuf, M_TEMP);
-	return (0);
-
-out:
-	free(tmpbuf, M_TEMP);
-	return (KERN_FAILURE);
+	return (KERN_SUCCESS);
 }
 
 int
