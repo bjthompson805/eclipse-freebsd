@@ -765,6 +765,9 @@ static const struct {
  * One object per connection: page 0 the RO part (mapped read-only), then
  * the RW head and, a cache line on, the ring.
  */
+#define	PVGPU_T_PURGEABLE	3	/* a resource's purgeable state: below */
+#define	PVGPU_T_REMOVE_CHILD	0x100	/* a heap's child resource taken out */
+#define	PVGPU_T_ADD_CHILD	0x103	/* and put in: below */
 #define	PVGPU_T_DIRTY_SETUP	0x101
 #define	PVGPU_T_DIRTY_DRAIN	0x102
 #define	PVGPU_DIRTY_ENTRIES	1024
@@ -1417,6 +1420,34 @@ darwin_pvgpu_accel_trap(void *priv, uint32_t index, const uint64_t *args)
 		return (darwin_pvgpu_delete_resource(ac, (uint32_t)args[0]));
 	case PVGPU_T_DIRTY_SETUP:
 		return (darwin_pvgpu_dirty_setup(ac, args));
+	case PVGPU_T_ADD_CHILD:
+	case PVGPU_T_REMOVE_CHILD:
+		/*
+		 * A heap's buffer (a resource of its own, with its own
+		 * memory here) put in the heap's resource and taken out:
+		 * {child, parent, offset, length} (WindowServer: resource 1,
+		 * 4096 bytes, in resource 2; 0x68 in 0x39 at 0, 20 MB).
+		 * Refused, the driver dropped the buffer ("Failed to add
+		 * child resource for heap buffer", in iconservicesagent among
+		 * others).  The child keeps its own memory, which is what the
+		 * host uses.
+		 */
+		return (0);
+	case PVGPU_T_PURGEABLE: {
+		/*
+		 * {resource, new state, where the old one goes}: Metal's
+		 * setPurgeableState (2 non-volatile, 3 volatile; WindowServer's
+		 * texture cache marks its idle textures volatile and back).
+		 * Nothing here is ever purged: the old state is non-volatile.
+		 */
+		uint32_t old = 2;		/* MTLPurgeableStateNonVolatile */
+
+		if (args[2] == 0)
+			return (0);
+		if (copyout(&old, (void *)(uintptr_t)args[2], sizeof(old)) != 0)
+			return (0xe00002c2);	/* kIOReturnBadArgument */
+		return (0);
+	}
 	case PVGPU_T_DIRTY_DRAIN:
 		m = (struct pvgpu_shm *)atomic_load_acq_ptr(
 		    (volatile uintptr_t *)&ac->dirty);
