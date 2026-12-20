@@ -2731,6 +2731,13 @@ agx3_emit_storage_image_write(struct util_dynarray *emission,
     * the selected mip level, unlike 3D depth.
     */
    const bool layer_operand = !m5 || chip == AGX_CHIP_G17C;
+   /* Four 16-bit components (half4, ushort4: Core Image's and VideoToolbox's
+    * kernels): G17G stages them packed, two halves to a 32-bit COPY, at
+    * the first two of the 32-bit data's halves (2D: 4 and 6; array: 4 and
+    * 10, the layer at 6), and imgwci says so with f71 1 (metal-nt witness,
+    * agx3_tex_encode_image_write_agx3c).  Not for 3D: Apple's 3D half4
+    * write stages another word at half 6 first, not understood yet. */
+   const bool data16 = m5 && I->src[0].size == AGX_SIZE_16;
    const bool array = I->dim == AGX_DIM_2D_ARRAY && layer_operand;
    const bool three_d = I->dim == AGX_DIM_3D ||
                         (!layer_operand && I->dim == AGX_DIM_2D_ARRAY);
@@ -2744,7 +2751,9 @@ agx3_emit_storage_image_write(struct util_dynarray *emission,
        I->nr_srcs != 5 ||
        (I->dim != AGX_DIM_2D && !array && !three_d) ||
        (wait_mask & ~((1u << slots) - 1)) != 0 ||
-       !agx3_tex_plain_reg(I->src[0]) || I->src[0].size != AGX_SIZE_32 ||
+       !agx3_tex_plain_reg(I->src[0]) ||
+       (I->src[0].size != AGX_SIZE_32 && !data16) ||
+       (data16 && three_d) ||
        agx_channels(I->src[0]) != 4 || (I->src[0].value & 1) ||
        I->src[0].value > (m5 ? 120 : 248) || !agx3_tex_plain_reg(I->src[1]) ||
        I->src[1].size != AGX_SIZE_32 || agx_channels(I->src[1]) != coords ||
@@ -2860,7 +2869,8 @@ agx3_emit_storage_image_write(struct util_dynarray *emission,
       goto fail;
    }
 
-   for (unsigned c = 0; c < 4; ++c) {
+   /* (16-bit data: two COPYs, each a 32-bit pair of halves) */
+   for (unsigned c = 0; c < (data16 ? 2 : 4); ++c) {
       uint8_t bytes[AGX3_STAGE_MAX_LENGTH], len = 0;
       const unsigned source = I->src[0].value + 2 * c;
       const bool index_alias = m5 && heap_state && source == I->src[4].value;
@@ -2887,6 +2897,7 @@ agx3_emit_storage_image_write(struct util_dynarray *emission,
       .dim = array     ? AGX3_IMAGE_WRITE_2D_ARRAY
              : three_d ? AGX3_IMAGE_WRITE_3D
                        : AGX3_IMAGE_WRITE_2D,
+      .data16 = data16,
    };
    bool encoded;
    if (m5) {
@@ -16943,9 +16954,17 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             uint8_t bytes[AGX3_ALU_MAX_LENGTH],len;
             /* The half-input leaf requires a retained source. Cache hints
              * are advisory, so retain even a last-use half after legalization
-             * has widened its other reads for the following multiply. */
+             * has widened its other reads for the following multiply.
+             *
+             * G17G too: metal-nt -arch applegpu_g17g (32023.922) for
+             * o[i] = sqrt(float(a[i])), a half that dies at the step, emits
+             * 2f8004382a20a2020800, f32sqrtstep with exactly the fields
+             * this leaf composes (no field tells a last use from a
+             * retained one).  CoreAnimation's glass_background shaders
+             * have such a half, and were refused. */
             const enum agx3_alu_hint half_hint =
-               ctx->key->dev.chip == AGX_CHIP_G17P
+               ctx->key->dev.chip == AGX_CHIP_G17P ||
+               enc == AGX_ISA_ENCODING_AGX3C
                   ? AGX3_ALU_HINT_CACHE : agx3_post_ra_hint(src);
             const bool ok =
                half ? agx3_alu_sqrt_step_half(enc, dest.value, src.value,

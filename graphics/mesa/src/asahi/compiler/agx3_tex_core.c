@@ -3366,12 +3366,18 @@ agx3_tex_encode_image_write_agx3c(
    /* Native compute-write corpus: float/uint differ only in f70; a
     * descriptor-set heap at uniform4 sets f79 independently of its index.
     * writes8/writes12 witness banks0..176 and result slots beyond four.
-    * reuse_index clears f103 until the index's final consumer. */
+    * reuse_index clears f103 until the index's final consumer.
+    *
+    * f71 is the data width: metal-nt -arch applegpu_g17g (32023.922) for
+    * t.write(d[g.x], g) with half4, ushort4, float4 and uint4 data gives
+    * f71 1 for the two 16-bit types and 2 for the 32-bit ones, all else
+    * equal but f70 (float or integer) and the staging (two 32-bit COPYs of
+    * packed halves to bank halves 4 and 6 instead of four to 4/6/12/14). */
    const struct agx3_field_kv fields[] = {
       KV(5, d->staging_bank), KV(9, 5), KV(10, 2), KV(12, result_slot),
       KV(13, 1), KV(24, 1), KV(38, 1), KV(51, 1), KV(52, 1),
       KV(56, 2), KV(58, 87), KV(58 + staging_slot, 1),
-      KV(70, d->normalized), KV(71, 2),
+      KV(70, d->normalized), KV(71, d->data16 ? 1 : 2),
       KV(72, d->dim == AGX3_IMAGE_WRITE_3D ? 3 : 1),
       KV(73, d->dim == AGX3_IMAGE_WRITE_2D_ARRAY ? 2 : 0), KV(74, 1),
       KV(79, uniform_base), KV(85, 3), KV(86, 3),

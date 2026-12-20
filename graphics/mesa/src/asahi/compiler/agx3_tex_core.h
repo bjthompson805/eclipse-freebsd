@@ -689,6 +689,9 @@ struct agx3_image_write_desc {
    bool image_kill;
    bool normalized;
    enum agx3_image_write_dim dim;
+   /* Four 16-bit data components (f71 1) rather than four 32-bit ones
+    * (f71 2); AGX3C only. */
+   bool data16;
 };
 
 /* Explicit PBE heap base in uniform halves, native descriptor index in
