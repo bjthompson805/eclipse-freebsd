@@ -1397,6 +1397,260 @@ depthonly(id<MTLDevice> dev)
 	expect(done && sbad == 0, [NSString stringWithFormat: @"stencil through X32_Stencil8: %u wrong", sbad]);
 }
 
+/*
+ * CoreAnimation's variable blur (QuartzCore's variable_blur_downsample_frag
+ * and variable_blur_frag) builds a mip chain in one texture: each level n+1
+ * drawn from level n of the same texture through a constexpr linear sampler
+ * (mip nearest, clamp to zero) at level(n), then read at fractional LODs
+ * with get_width(lod) and get_num_mip_levels.  Here: a 64x64 RGBA16Float
+ * target with 4 levels, level 0 drawn with a linear gradient (r = u, g = v,
+ * b = (u + v) / 2, a = 0), levels 1-3 so, alpha + 1 each time.  Bilinear
+ * sampling keeps a linear gradient, so every texel of every level holds
+ * the gradient at its centre and alpha = its level; nearest filtering, or
+ * a level read or laid out wrong, shows as texels off it.  Then a 64x64
+ * pass reads the chain at level(2.5), mip linear: the gradient, alpha 2.5
+ * (away from the edges, where clamp to edge bends it); and a kernel
+ * queries the level count and the size of levels 2 and 3.
+ */
+/*
+ * Derivatives in a fragment shader (CoreAnimation's glass anti-aliases its
+ * SDF edges with saturate(-d / fwidth(d) + 0.5): a zero fwidth makes them
+ * hard steps).  A 64x64 RGBA16Float pass: r = fwidth(x/4 + y/2) in float,
+ * 0.75; g = dfdx of half(u * 16), 0.25; b = dfdy of half(v * 8), 0.125; a =
+ * fwidth of a sample of a 64x64 R16Float texture holding u + v (linear
+ * sampler), 2/64.  Every pixel.
+ */
+static void
+derivatives(id<MTLDevice> dev)
+{
+	NSString *src =
+	    @"#include <metal_stdlib>\n"
+	    "using namespace metal;\n"
+	    "struct V { float4 p [[position]]; float2 uv; };\n"
+	    "vertex V dv_vs(uint vid [[vertex_id]])\n"
+	    "{ float2 q = float2((vid << 1) & 2, vid & 2);\n"
+	    "  V o; o.p = float4(q * 2.0 - 1.0, 0, 1); o.uv = float2(q.x, 1.0 - q.y); return o; }\n"
+	    "fragment half4 dv_fs(V i [[stage_in]], texture2d<half> t [[texture(0)]])\n"
+	    "{ constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
+	    "  float f = i.p.x * 0.25 + i.p.y * 0.5;\n"
+	    "  half d = t.sample(s, i.uv).r;\n"
+	    "  return half4(fwidth(f), dfdx(half(i.uv.x * 16.0)), dfdy(half(i.uv.y * 8.0)), fwidth(d)); }\n";
+	NSError *err = nil;
+	id<MTLLibrary> lib = [dev newLibraryWithSource: src options: nil error: &err];
+	expect(lib != nil, [NSString stringWithFormat: @"derivatives: newLibraryWithSource (%@)",
+	    err ? err.localizedDescription : @"no error"]);
+	if (!lib)
+		return;
+	MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+	d.vertexFunction = [lib newFunctionWithName: @"dv_vs"];
+	d.fragmentFunction = [lib newFunctionWithName: @"dv_fs"];
+	d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+	id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor: d error: &err];
+	expect(pso != nil, [NSString stringWithFormat: @"derivatives: pipeline (%@)",
+	    err ? err.localizedDescription : @"no error"]);
+	if (!pso)
+		return;
+	MTLTextureDescriptor *td = [MTLTextureDescriptor
+	    texture2DDescriptorWithPixelFormat: MTLPixelFormatR16Float width: S height: S
+	    mipmapped: NO];
+	td.usage = MTLTextureUsageShaderRead;
+	td.storageMode = MTLStorageModeShared;
+	id<MTLTexture> src2 = [dev newTextureWithDescriptor: td];
+	static __fp16 hv[S * S];
+	for (unsigned y = 0; y < S; y++)
+		for (unsigned x = 0; x < S; x++)
+			hv[y * S + x] = (x + 0.5) / S + (y + 0.5) / S;
+	[src2 replaceRegion: MTLRegionMake2D(0, 0, S, S) mipmapLevel: 0 withBytes: hv
+	    bytesPerRow: S * 2];
+	td.pixelFormat = MTLPixelFormatRGBA16Float;
+	td.usage = MTLTextureUsageRenderTarget;
+	td.storageMode = MTLStorageModeShared;
+	id<MTLTexture> out = [dev newTextureWithDescriptor: td];
+
+	id<MTLCommandQueue> queue = [dev newCommandQueue];
+	id<MTLCommandBuffer> cb = [queue commandBuffer];
+	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+	rp.colorAttachments[0].texture = out;
+	rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+	rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+	rp.colorAttachments[0].clearColor = MTLClearColorMake(9, 9, 9, 9);
+	id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor: rp];
+	[enc setRenderPipelineState: pso];
+	[enc setFragmentTexture: src2 atIndex: 0];
+	[enc drawPrimitives: MTLPrimitiveTypeTriangle vertexStart: 0 vertexCount: 3];
+	[enc endEncoding];
+	[cb commit];
+	[cb waitUntilCompleted];
+	static __fp16 got[S * S * 4];
+	[out getBytes: got bytesPerRow: S * 8 fromRegion: MTLRegionMake2D(0, 0, S, S) mipmapLevel: 0];
+	const double want[4] = { 0.75, 0.25, 0.125, 2.0 / S };
+	unsigned bad[4] = { 0, 0, 0, 0 };
+	for (unsigned i = 0; cb.status == MTLCommandBufferStatusCompleted && i < S * S; i++)
+		for (unsigned c = 0; c < 4; c++)
+			if (fabs((double)got[i * 4 + c] - want[c]) > want[c] / 16) {
+				if (bad[c]++ < 2)
+					printf("  derivatives: pixel %u,%u channel %u = %.5f, expected %.5f\n",
+					    i % S, i / S, c, (double)got[i * 4 + c], want[c]);
+			}
+	expect(cb.status == MTLCommandBufferStatusCompleted && bad[0] + bad[1] + bad[2] + bad[3] == 0,
+	    [NSString stringWithFormat: @"derivatives: fwidth float %u, dfdx half %u, dfdy half %u,"
+	    " fwidth of a sample %u pixels wrong", bad[0], bad[1], bad[2], bad[3]]);
+}
+
+static void blurChainAt(id<MTLDevice>, id<MTLLibrary>, __strong id<MTLRenderPipelineState> *,
+    unsigned, unsigned);
+
+static void
+blurChain(id<MTLDevice> dev)
+{
+	NSString *src =
+	    @"#include <metal_stdlib>\n"
+	    "using namespace metal;\n"
+	    "struct V { float4 p [[position]]; float2 uv; };\n"
+	    "vertex V bc_vs(uint vid [[vertex_id]])\n"
+	    "{ float2 q = float2((vid << 1) & 2, vid & 2);\n"
+	    "  V o; o.p = float4(q * 2.0 - 1.0, 0, 1); o.uv = float2(q.x, 1.0 - q.y); return o; }\n"
+	    "fragment half4 bc_base(V i [[stage_in]])\n"
+	    "{ return half4(i.uv.x, i.uv.y, (i.uv.x + i.uv.y) * 0.5, 0); }\n"
+	    "fragment half4 bc_down(V i [[stage_in]], texture2d<half> t [[texture(0)]],\n"
+	    "    constant float &lvl [[buffer(0)]])\n"
+	    "{ constexpr sampler s(filter::linear, mip_filter::nearest, address::clamp_to_zero);\n"
+	    "  half4 c = t.sample(s, i.uv, level(lvl)); c.a += 1.0h; return c; }\n"
+	    "fragment half4 bc_read(V i [[stage_in]], texture2d<half> t [[texture(0)]])\n"
+	    "{ constexpr sampler s(filter::linear, mip_filter::linear, address::clamp_to_edge);\n"
+	    "  return t.sample(s, i.uv, level(2.5)); }\n"
+	    "kernel void bc_q(texture2d<half> t [[texture(0)]], device uint *out [[buffer(0)]],\n"
+	    "    uint id [[thread_position_in_grid]])\n"
+	    "{ out[id] = id == 0 ? t.get_num_mip_levels() : id == 1 ? t.get_width(2) : t.get_height(3); }\n";
+	NSError *err = nil;
+	id<MTLLibrary> lib = [dev newLibraryWithSource: src options: nil error: &err];
+	expect(lib != nil, [NSString stringWithFormat: @"blur chain: newLibraryWithSource (%@)",
+	    err ? err.localizedDescription : @"no error"]);
+	if (!lib)
+		return;
+	id<MTLRenderPipelineState> pso[3];
+	NSString *const fs[3] = { @"bc_base", @"bc_down", @"bc_read" };
+	for (unsigned k = 0; k < 3; k++) {
+		MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+		d.vertexFunction = [lib newFunctionWithName: @"bc_vs"];
+		d.fragmentFunction = [lib newFunctionWithName: fs[k]];
+		d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+		err = nil;
+		pso[k] = [dev newRenderPipelineStateWithDescriptor: d error: &err];
+		expect(pso[k] != nil, [NSString stringWithFormat: @"blur chain: %@ pipeline (%@)",
+		    fs[k], err ? err.localizedDescription : @"no error"]);
+		if (!pso[k])
+			return;
+	}
+	/* square, then menu-bar strips (2880 wide, as the guest's display; and
+	 * a quarter of it): sizes that are not powers of two, levels that are
+	 * not half the one above, textures larger than a page of tiles */
+	static const unsigned sizes[][2] = { { S, S }, { 2880, 74 }, { 720, 37 }, { 1470, 148 } };
+	for (unsigned k = 0; k < sizeof(sizes) / sizeof(sizes[0]); k++)
+		blurChainAt(dev, lib, pso, sizes[k][0], sizes[k][1]);
+}
+
+static void
+blurChainAt(id<MTLDevice> dev, id<MTLLibrary> lib, __strong id<MTLRenderPipelineState> *pso,
+    unsigned W, unsigned H)
+{
+	MTLTextureDescriptor *td = [MTLTextureDescriptor
+	    texture2DDescriptorWithPixelFormat: MTLPixelFormatRGBA16Float width: W height: H
+	    mipmapped: YES];
+	td.mipmapLevelCount = 4;
+	td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	td.storageMode = MTLStorageModePrivate;
+	id<MTLTexture> t = [dev newTextureWithDescriptor: td];
+	td.mipmapLevelCount = 1;
+	id<MTLTexture> out = [dev newTextureWithDescriptor: td];
+	expect(t != nil && out != nil, [NSString stringWithFormat:
+	    @"blur chain %ux%u: RGBA16Float targets", W, H]);
+	if (!t || !out)
+		return;
+	unsigned w[5], h[5], at[6];
+	at[0] = 0;
+	for (unsigned l = 0; l < 5; l++) {
+		w[l] = l < 4 ? MAX(W >> l, 1u) : W;
+		h[l] = l < 4 ? MAX(H >> l, 1u) : H;
+		at[l + 1] = at[l] + w[l] * h[l];
+	}
+
+	id<MTLCommandQueue> queue = [dev newCommandQueue];
+	id<MTLCommandBuffer> cb = [queue commandBuffer];
+	for (unsigned level = 0; level < 5; level++) {
+		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+		rp.colorAttachments[0].texture = level < 4 ? t : out;
+		rp.colorAttachments[0].level = level < 4 ? level : 0;
+		rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+		rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+		rp.colorAttachments[0].clearColor = MTLClearColorMake(1, 0, 1, 9);
+		id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor: rp];
+		[enc setRenderPipelineState: pso[level == 0 ? 0 : level < 4 ? 1 : 2]];
+		if (level > 0) {
+			const float from = level - 1;
+			[enc setFragmentTexture: t atIndex: 0];
+			[enc setFragmentBytes: &from length: sizeof(from) atIndex: 0];
+		}
+		[enc drawPrimitives: MTLPrimitiveTypeTriangle vertexStart: 0 vertexCount: 3];
+		[enc endEncoding];
+	}
+	/* levels 0-3 of the chain, then the LOD 2.5 read, 8 bytes a texel */
+	id<MTLBuffer> rb = [dev newBufferWithLength: at[5] * 8 options: MTLResourceStorageModeShared];
+	id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+	for (unsigned level = 0; level < 5; level++) {
+		[be copyFromTexture: level < 4 ? t : out sourceSlice: 0
+		    sourceLevel: level < 4 ? level : 0
+		    sourceOrigin: MTLOriginMake(0, 0, 0) sourceSize: MTLSizeMake(w[level], h[level], 1)
+		    toBuffer: rb destinationOffset: at[level] * 8
+		    destinationBytesPerRow: w[level] * 8 destinationBytesPerImage: w[level] * h[level] * 8];
+	}
+	[be endEncoding];
+	[cb commit];
+	[cb waitUntilCompleted];
+	BOOL done = cb.status == MTLCommandBufferStatusCompleted;
+
+	unsigned bad[5] = { 0, 0, 0, 0, 0 };
+	for (unsigned level = 0; done && level < 5; level++) {
+		const unsigned n = w[level], m = h[level];
+		const __fp16 *p = (const __fp16 *)rb.contents + at[level] * 4;
+		for (unsigned y = 0; y < m; y++)
+			for (unsigned x = 0; x < n; x++) {
+				const double u = (x + 0.5) / n, v = (y + 0.5) / m;
+				const double want[4] = { u, v, (u + v) / 2, level < 4 ? level : 2.5 };
+				/* the LOD 2.5 read: only where level 3's texels surround */
+				if (level == 4 && (u < 0.5 / w[3] || v < 0.5 / h[3] ||
+				    u > 1 - 0.5 / w[3] || v > 1 - 0.5 / h[3]))
+					continue;
+				const __fp16 *g = p + (y * n + x) * 4;
+				for (unsigned c = 0; c < 4; c++)
+					if (fabs((double)g[c] - want[c]) > 0.004) {
+						if (bad[level]++ < 3)
+							printf("  %ux%u %s %u texel %u,%u = %.4f %.4f %.4f %.4f,"
+							    " expected %.4f %.4f %.4f %.4f\n", W, H,
+							    level < 4 ? "level" : "lod 2.5 read", level < 4 ? level : 0,
+							    x, y, (double)g[0], (double)g[1], (double)g[2], (double)g[3],
+							    want[0], want[1], want[2], want[3]);
+						break;
+					}
+			}
+	}
+	expect(done && bad[0] + bad[1] + bad[2] + bad[3] == 0, [NSString stringWithFormat:
+	    @"blur chain %ux%u: levels 0-3 drawn from the level above: %u, %u, %u, %u texels wrong"
+	    " (status %ld)", W, H, bad[0], bad[1], bad[2], bad[3], (long)cb.status]);
+	expect(done && bad[4] == 0, [NSString stringWithFormat:
+	    @"blur chain %ux%u: read at level(2.5): %u texels wrong", W, H, bad[4]]);
+
+	id<MTLBuffer> q = [dev newBufferWithLength: N * 4 options: MTLResourceStorageModeShared];
+	done = dispatch(dev, lib, @"bc_q", ^(id<MTLComputeCommandEncoder> e) {
+		[e setTexture: t atIndex: 0];
+		[e setBuffer: q offset: 0 atIndex: 0];
+	});
+	const uint32_t *qv = q.contents;
+	expect(done && qv[0] == 4 && qv[1] == w[2] && qv[2] == h[3], [NSString stringWithFormat:
+	    @"blur chain %ux%u: levels %u (4), width(2) %u (%u), height(3) %u (%u)",
+	    W, H, qv[0], qv[1], w[2], qv[2], h[3]]);
+}
+
 /* texture types other than 2D (WoW makes 3D and cube textures): a kernel
  * per type samples (or reads) texel i into out[i], from source through
  * Apple's compiler. 1D: 16 texels 2i+1. 3D: 4x4x4, two levels, level 0
@@ -1898,6 +2152,8 @@ main(int argc, char **argv)
 		source(dev);
 		nullphi(dev);
 		textypes(dev);
+		blurChain(dev);
+		derivatives(dev);
 
 		id<MTLLibrary> tri = [dev newLibraryWithURL: [NSURL fileURLWithPath: triPath] error: &err];
 		expect(tri != nil, [NSString stringWithFormat: @"newLibraryWithURL tritest (%@)",
