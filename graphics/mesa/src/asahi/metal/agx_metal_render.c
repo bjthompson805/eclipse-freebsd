@@ -692,6 +692,11 @@ struct agx_metal_pass {
     * VDM stream (struct icb_slot) and every execution (struct icb_exec),
     * filled on the GPU before the pass (libagx_metal_icb_patch) */
    struct util_dynarray icb_slots, icb_execs;
+   /* the stream's primitive restart index (VDM_STATE_RESTART_INDEX), when
+    * known: a HAL300 direct Index List compares its indices with it
+    * (hk_m5_emit_restart_index) */
+   bool restart_index_set;
+   uint32_t restart_index;
    bool failed;
 };
 
@@ -1935,10 +1940,17 @@ pass_draw(struct agx_metal_pass *pass, const struct agx_metal_draw *d, uint64_t 
     * (13966, 14082-14084), the index buffer range the bound one */
    const enum agx_index_size index_size =
       d->index_size == 2 ? AGX_INDEX_SIZE_U16 : AGX_INDEX_SIZE_U32;
+   /* Metal restarts every indexed line or triangle strip at the all-ones
+    * index of its type (0xFFFF, 0xFFFFFFFF); there is no switch for it.
+    * Without it a strip of several shapes was drawn through the restart
+    * index as one: RenderBox's icon glyphs (App Store's "A") came out as
+    * shards, and the icons with holes. */
+   const bool restart = d->index_size && (d->primitive == AGX_METAL_PRIM_LINE_STRIP ||
+                                          d->primitive == AGX_METAL_PRIM_TRIANGLE_STRIP);
    struct agx_draw draw;
    if (d->indirect && d->index_size) {
       draw = agx_draw_indexed_indirect(d->indirect, d->index_buffer, d->index_buffer_size,
-                                       index_size, false);
+                                       index_size, restart);
    } else if (d->indirect) {
       draw = agx_draw_indirect(d->indirect);
    } else {
@@ -1953,6 +1965,7 @@ pass_draw(struct agx_metal_pass *pass, const struct agx_metal_draw *d, uint64_t 
          draw.index_buffer = d->index_buffer;
          draw.index_buffer_range_B = d->index_buffer_size;
          draw.index_bias = d->base_vertex;
+         draw.restart = restart;
       }
    }
    const enum agx_chip record_chip = agx_vdm_index_list_record_chip(CHIP);
@@ -1972,11 +1985,33 @@ pass_draw(struct agx_metal_pass *pass, const struct agx_metal_draw *d, uint64_t 
       if (!zero)
          REFUSE("out of memory");
       memset(zero, 0, libagx_metal_icb_slot_size(record_chip));
+      /* what the GPU writes there may set the restart state */
+      pass->restart_index_set = false;
    } else {
       uint32_t words[32];
+      /* hk_m5_emit_restart_index (hk_cmd_draw.c:8352-8368, 13113-13125): a
+       * direct Index List restarts at the stream's restart state, set before
+       * it when the stream doesn't hold the draw's index; an indirect
+       * indexed packet carries its own update, which replaces it */
+      if (draw.indexed && draw.restart && !agx_is_indirect(draw.b) &&
+          (!pass->restart_index_set || pass->restart_index != restart_index)) {
+         uint8_t state[AGX_VDM_STATE_LENGTH + AGX_VDM_STATE_RESTART_INDEX_LENGTH];
+         uint8_t *out = state;
+         agx_push(out, VDM_STATE, cfg) {
+            cfg.restart_index_present = true;
+         }
+         agx_push(out, VDM_STATE_RESTART_INDEX, cfg) {
+            cfg.value = restart_index;
+         }
+         util_dynarray_append_array(&pass->vdm, uint8_t, state, (size_t)(out - state));
+         pass->restart_index = restart_index;
+         pass->restart_index_set = true;
+      }
       uint32_t *end = agx_vdm_draw(words, record_chip, draw, topology, restart_index);
       util_dynarray_append_array(&pass->vdm, uint8_t, words,
                                  (size_t)((uint8_t *)end - (uint8_t *)words));
+      if (draw.indexed && agx_is_indirect(draw.b))
+         pass->restart_index_set = false;
    }
 
    /* the render resources: hk_m5_note_render_resources (1750-1854) */
