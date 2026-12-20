@@ -815,6 +815,47 @@ darwin_msync(struct thread *td, void *argp)
 	return (kern_msync(td, (uintptr_t)a[0], (size_t)a[1], flags));
 }
 
+/*
+ * mincore(addr, len, vec) (78): a byte a page, Darwin's pages being the
+ * host's (the commpage's page shift).  Bits 0x1-0x10 mean the same in
+ * both; FreeBSD's superpage index (0x60) would read as xnu's
+ * MINCORE_PAGED_OUT and MINCORE_COPIED, so it is cleared afterwards.
+ * The address may carry a pointer-authentication signature above the
+ * 48-bit user address (SQLite checks each of a table of pointers, signed
+ * ones too, and traps on ENOMEM); xnu strips it, so it is dropped here.
+ * Without it, the system triald (in libsqlite3) trapped at every start;
+ * analyticsd, waiting on triald while holding a lock, then hung the ASL
+ * messages loginwindow logs at login (the boot screen never went away).
+ */
+#define	DARWIN_MINCORE_BITS	0x1f
+#define	DARWIN_USER_VA_MASK	((1UL << 48) - 1)
+
+static int
+darwin_mincore(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+	uintptr_t addr = (uintptr_t)a[0] & DARWIN_USER_VA_MASK;
+	size_t len = (size_t)a[1], n, off, i, chunk;
+	char *vec = (char *)a[2];
+	char buf[256];
+	int error;
+
+	error = kern_mincore(td, addr, len, vec);
+	if (error != 0)
+		return (error);
+	n = atop(round_page((addr & PAGE_MASK) + len));
+	for (off = 0; off < n; off += chunk) {
+		chunk = MIN(n - off, sizeof(buf));
+		if ((error = copyin(vec + off, buf, chunk)) != 0)
+			return (error);
+		for (i = 0; i < chunk; i++)
+			buf[i] &= DARWIN_MINCORE_BITS;
+		if ((error = copyout(buf, vec + off, chunk)) != 0)
+			return (error);
+	}
+	return (0);
+}
+
 /* mach_timebase_info_trap(info): nanoseconds per tick as numer/denom. */
 static int
 darwin_mach_timebase_info(struct thread *td, void *argp)
@@ -1087,6 +1128,7 @@ darwin_sysvec_init(void)
 	darwin_sysent_set(372, darwin_thread_selfid, 0, "thread_selfid");
 	darwin_sysent_set(65, darwin_msync, 3, "msync");
 	darwin_sysent_set(405, darwin_msync, 3, "msync_nocancel");
+	darwin_sysent_set(78, darwin_mincore, 3, "mincore");
 	darwin_sysent_set(38, darwin_crossarch_trap, 1, "crossarch_trap");
 
 	/* darwin_file.c: different flags, structures or semantics */
