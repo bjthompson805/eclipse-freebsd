@@ -370,6 +370,20 @@ void _os_crash(const char *message)
 	_os_crash_impl(message);
 }
 
+/*
+ * _os_crash_msg: newer libsystem_c exports it beside _os_crash (Apple's
+ * Metal toolchain's libapplegpu*-nt.dylib, built for macOS 14, links it
+ * and failed to load without it).  Its arguments aren't documented, so
+ * the message isn't taken from them: like _os_crash, the process stops
+ * here, which is all a caller can rely on.
+ */
+OS_NORETURN
+void _os_crash_msg(void)
+{
+	_os_crash_impl("_os_crash_msg");
+	__builtin_trap();
+}
+
 #if !TARGET_OS_DRIVERKIT
 void _os_crash_fmt(os_log_pack_t pack, size_t pack_size)
 {

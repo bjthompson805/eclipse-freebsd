@@ -146,6 +146,18 @@ _os_log_fault_impl(void *dso, os_log_t log, os_log_type_t type, const char *form
 	_os_log_impl(dso, log, type, format, buf, size);
 }
 
+/*
+ * _os_log_send_and_compose_impl: newer libsystem_trace exports it (Apple's
+ * Metal toolchain's libapplegpu*-nt.dylib, built for macOS 14, links it
+ * and failed to load without it).  Its arguments aren't in the SDK headers
+ * here, so none is read: nothing is sent or composed, and the result is
+ * NULL, the "no message" a caller gets when logging is off.
+ */
+char *
+_os_log_send_and_compose_impl(void) {
+	return NULL;
+}
+
 #pragma mark Legacy Functions
 
 os_log_t _os_log_create(void *dso __unused, const char *subsystem, const char *category) {
