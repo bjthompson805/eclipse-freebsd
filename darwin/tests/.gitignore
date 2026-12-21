@@ -110,6 +110,8 @@ rbprobe
 taskread
 sysmprobe
 cachedump
+espprobe
+mgprobe
 iokitXtraceMig.c
 *.core
 *.o
