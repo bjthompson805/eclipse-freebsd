@@ -1122,6 +1122,7 @@ darwin_csops_audittoken(struct thread *td, void *argp)
 #define	D_O_ACCMODE			0x3	/* Darwin's O_RDONLY/O_WRONLY/O_RDWR */
 #define	SANDBOX_BUILTIN_QUERY		22
 #define	SANDBOX_PATTERN_SET		31
+#define	SANDBOX_STATE_FLAG_ENABLE	65
 #define	SANDBOX_ROOTLESS_PROTECT_DIR	261
 #define	SANDBOX_ROOTLESS_CHECK_DIR	264
 #define	SANDBOX_PRIVACY_ENABLE		75
@@ -1768,6 +1769,24 @@ darwin_mac_syscall(struct thread *td, void *argp)
 	if (strcmp(policy, "Sandbox") == 0 && (call == SANDBOX_EXT_RELEASE ||
 	    call == SANDBOX_PATTERN_SET))
 		return (0);
+	/*
+	 * sandbox_enable_state_flag(name, token): arg is { pid, pidversion,
+	 * name }; true when this returns 0.  It moves the process's profile
+	 * to the rules for that state; no profile is enforced here, so there
+	 * is nothing to move.  BlastDoor's services (IDSBlastDoorService)
+	 * call it after launch and trap when it fails ("failed to enter post
+	 * launch sandbox state").
+	 */
+	if (strcmp(policy, "Sandbox") == 0 && call == SANDBOX_STATE_FLAG_ENABLE) {
+		uint64_t sf[3];
+		char name[64];
+
+		if ((error = copyin((void *)a[2], sf, sizeof(sf))) != 0)
+			return (error);
+		error = copyinstr((void *)(uintptr_t)sf[2], name, sizeof(name),
+		    NULL);
+		return (error == ENAMETOOLONG ? 0 : error);
+	}
 	if (strcmp(policy, "Sandbox") == 0 && call == SANDBOX_PASSTHROUGH_ACCESS)
 		return (darwin_sandbox_passthrough(td, (void *)a[2]));
 	if (strcmp(policy, "Sandbox") == 0 && (call ==
