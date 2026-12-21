@@ -12,6 +12,7 @@
 #include <sys/systm.h>
 #include <sys/capsicum.h>
 #include <sys/dirent.h>
+#include <sys/extattr.h>
 #include <sys/fcntl.h>
 #include <sys/file.h>
 #include <sys/filedesc.h>
@@ -281,10 +282,10 @@ darwin_change_fdguard_np(struct thread *td, void *argp)
 
 /*
  * guarded_open_dprotected_np(path, guard, guardflags, flags, dpclass,
- * dpflags, mode) (484): guarded_open_np's checks and open; there are no
- * data protection classes here (APFS's, keyed to the user's keybag), so
- * dpclass and dpflags are taken and ignored.  SQLite opens its databases
- * this way.
+ * dpflags, mode) (484): guarded_open_np's checks and open; nothing is
+ * protected here (APFS's classes are keyed to the user's keybag), so
+ * dpclass and dpflags are taken and ignored (only F_SETPROTECTIONCLASS
+ * keeps a class, darwin_protclass).  SQLite opens its databases this way.
  */
 int
 darwin_guarded_open_dprotected_np(struct thread *td, void *argp)
@@ -1342,6 +1343,68 @@ darwin_getpath(struct thread *td, int fd, void *ubuf)
 	return (error);
 }
 
+/*
+ * Data protection classes (F_GETPROTECTIONCLASS, F_SETPROTECTIONCLASS).
+ * A Mac with Apple silicon has content protection on its Data volume, so a
+ * class set on a file or directory is kept and read back; nothing is
+ * encrypted by it here (there is no keybag).  The class is a one-byte
+ * system-namespace attribute, which Darwin's listxattr does not show
+ * (user namespace only), written as the kernel: a jail's root may not
+ * write that namespace itself, so write access to the vnode is checked
+ * instead.  xnu's classes: 0 a directory without one (DIR_NONE), 1-6 A-F,
+ * 7 CX; a file takes 1-7.  Without one, a directory reads 0 and a file 4,
+ * D, "no protection" (my choice: what it is here).  installcoordinationd
+ * aborted at the ENOTSUP of a volume without protection.
+ */
+#define	D_PROTCLASS_ATTR	"darwin.protectionclass"
+#define	D_PROTCLASS_DIR_NONE	0
+#define	D_PROTCLASS_D		4
+#define	D_PROTCLASS_MAX		7
+
+static int
+darwin_protclass(struct thread *td, int fd, bool set, int class)
+{
+	struct file *fp;
+	struct vnode *vp;
+	char c;
+	int error, len;
+
+	error = getvnode(td, fd, &cap_fcntl_rights, &fp);
+	if (error != 0)
+		return (error);
+	vp = fp->f_vnode;
+	if (vp->v_type != VREG && vp->v_type != VDIR) {
+		error = EINVAL;
+		goto out;
+	}
+	if (set) {
+		if (class < (vp->v_type == VDIR ? D_PROTCLASS_DIR_NONE : 1) ||
+		    class > D_PROTCLASS_MAX) {
+			error = EINVAL;
+			goto out;
+		}
+		vn_lock(vp, LK_SHARED | LK_RETRY);
+		error = VOP_ACCESS(vp, VWRITE, td->td_ucred, td);
+		VOP_UNLOCK(vp);
+		if (error != 0)
+			goto out;
+		c = (char)class;
+		error = vn_extattr_set(vp, 0, EXTATTR_NAMESPACE_SYSTEM,
+		    D_PROTCLASS_ATTR, 1, &c, td);
+		goto out;
+	}
+	len = 1;
+	if (vn_extattr_get(vp, 0, EXTATTR_NAMESPACE_SYSTEM, D_PROTCLASS_ATTR,
+	    &len, &c, td) == 0 && len == 1)
+		td->td_retval[0] = (unsigned char)c;
+	else
+		td->td_retval[0] = vp->v_type == VDIR ? D_PROTCLASS_DIR_NONE :
+		    D_PROTCLASS_D;
+out:
+	fdrop(fp, td);
+	return (error);
+}
+
 /* fcntl(fd, cmd, arg), fcntl_nocancel */
 int
 darwin_fcntl(struct thread *td, void *argp)
@@ -1416,21 +1479,11 @@ darwin_fcntl(struct thread *td, void *argp)
 		td->td_retval[0] = 0;
 		return (0);
 	case D_F_GETPROTECTIONCLASS:
-	case D_F_SETPROTECTIONCLASS: {
-		/*
-		 * Data protection classes: xnu's answer on a volume without
-		 * content protection (no MNT_CPROTECT), as every volume is
-		 * here (see guarded_open_dprotected_np). containermanagerd
-		 * sets one on its directories, and stopped at EINVAL.
-		 */
-		struct file *fp;
-
-		error = getvnode(td, fd, &cap_fcntl_rights, &fp);
-		if (error != 0)
-			return (error);
-		fdrop(fp, td);
-		return (ENOTSUP);
-	}
+	case D_F_SETPROTECTIONCLASS:
+		/* (darwin_protclass; containermanagerd sets them on its
+		 * directories too) */
+		return (darwin_protclass(td, fd,
+		    cmd == D_F_SETPROTECTIONCLASS, (int)arg));
 	case D_F_ADDFILESIGS_RETURN: {
 		/*
 		 * The argument is a fsignatures_t whose first member,
