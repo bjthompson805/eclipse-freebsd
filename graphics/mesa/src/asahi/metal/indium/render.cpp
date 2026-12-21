@@ -520,13 +520,8 @@ void RenderCommandEncoder::setRenderPipelineState(const std::shared_ptr<Indium::
    _pipeline = std::dynamic_pointer_cast<RenderPipelineState>(state);
    if (state && !_pipeline)
       log("setRenderPipelineState: not a pipeline of this device");
-   /* the shaders' own samplers at the slots past the API's */
-   if (_pipeline) {
-      for (const auto &s : _pipeline->vertexInlineSamplers())
-         bindSampler(_vertex, s.second, s.first);
-      for (const auto &s : _pipeline->fragmentInlineSamplers())
-         bindSampler(_fragment, s.second, s.first);
-   }
+   /* the shaders' own samplers go into each draw's tables (draw), not the
+    * encoder's slots */
 }
 
 void RenderCommandEncoder::setFrontFacingWinding(Indium::Winding winding) { _winding = winding; }
@@ -873,8 +868,24 @@ static enum agx_metal_primitive primitiveOf(Indium::PrimitiveType type) {
    }
 }
 
-/* One draw: snapshot both stages' tables (with the pipeline's words) into
- * the pass's memory, then agx_metal_pass_draw. */
+/* A shader's constexpr samplers, written into one draw's copy of its
+ * stage's table only.  air_to_nir numbers them after the shader's API
+ * samplers, so from slot 0 in a shader that has none; written into the
+ * encoder's slots, they replaced the samplers the API had bound there for
+ * the pass's later draws (FaceTime's icon: RenderBox binds sampler 0 once,
+ * and a pipeline in between brought its own to slot 0). */
+static void inlineSamplersInto(void *table, const RenderPipelineState::InlineSamplers &samplers) {
+   for (const auto &s : samplers) {
+      auto ours = std::dynamic_pointer_cast<SamplerState>(s.second);
+      if (!ours || s.first >= agx_metal_table_max_samplers())
+         continue;
+      std::memcpy(static_cast<uint8_t *>(table) + agx_metal_table_sampler_offset(unsigned(s.first)),
+                  ours->record(), AGX_METAL_SAMPLER_RECORD_BYTES);
+   }
+}
+
+/* One draw: snapshot both stages' tables (with the pipeline's words and
+ * constexpr samplers) into the pass's memory, then agx_metal_pass_draw. */
 void RenderCommandEncoder::draw(struct agx_metal_draw &d, const char *method, uint64_t commands,
                                 uint32_t first, uint32_t count, uint64_t range) {
    if (_ended || !_pass || _failed) {
@@ -900,6 +911,8 @@ void RenderCommandEncoder::draw(struct agx_metal_draw &d, const char *method, ui
    }
    std::memcpy(vsCpu, _vertex.table.data(), tableSize);
    std::memcpy(fsCpu, _fragment.table.data(), tableSize);
+   inlineSamplersInto(vsCpu, _pipeline->vertexInlineSamplers());
+   inlineSamplersInto(fsCpu, _pipeline->fragmentInlineSamplers());
    agx_metal_render_pipeline_draw_words(pipeline, vsCpu, false);
    agx_metal_render_pipeline_draw_words(pipeline, fsCpu, true);
    d.texture_heap = _device->textureHeapVa();

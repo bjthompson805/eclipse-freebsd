@@ -533,10 +533,10 @@ void ComputeCommandEncoder::setComputePipelineState(std::shared_ptr<Indium::Comp
    _pipeline = std::dynamic_pointer_cast<ComputePipelineState>(state);
    if (state && !_pipeline)
       log("setComputePipelineState: not a pipeline of this device");
-   /* the kernel's own samplers at the slots past the API's */
-   if (_pipeline)
-      for (const auto &s : _pipeline->inlineSamplers())
-         setSamplerState(s.second, s.first);
+   /* the kernel's own samplers go into each dispatch's table (dispatch),
+    * not the encoder's slots: numbered from 0 in a kernel without API
+    * samplers, they replaced what the API had bound there (as render.cpp's
+    * inlineSamplersInto) */
 }
 
 void ComputeCommandEncoder::bindAddress(size_t index, uint64_t va, uint64_t length) {
@@ -740,6 +740,16 @@ void ComputeCommandEncoder::record(Indium::Size grid, Indium::Size threads, bool
    Dispatch d;
    d.pipeline = _pipeline;
    d.table.assign(_table.begin(), _table.begin() + _tableUsed);
+   /* the kernel's constexpr samplers, in this dispatch's table only */
+   for (const auto &s : _pipeline->inlineSamplers()) {
+      auto ours = std::dynamic_pointer_cast<SamplerState>(s.second);
+      if (!ours || s.first >= _samplers.size())
+         continue;
+      const size_t at = agx_metal_table_sampler_offset(unsigned(s.first));
+      if (d.table.size() < at + AGX_METAL_SAMPLER_RECORD_BYTES)
+         d.table.resize(at + AGX_METAL_SAMPLER_RECORD_BYTES, 0);
+      std::memcpy(d.table.data() + at, ours->record(), AGX_METAL_SAMPLER_RECORD_BYTES);
+   }
    /* the pipeline's constant data (agx_metal_kernel_constant_data_va) */
    const uint64_t constants = agx_metal_kernel_constant_data_va(&_pipeline->kernel());
    std::memcpy(d.table.data() + agx_metal_table_constant_data_offset(), &constants, 8);

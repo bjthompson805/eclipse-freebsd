@@ -879,7 +879,8 @@ namespace IndiumAgx {
        * an indirect command buffer's draws give it */
       void setInputPrimitiveTopology(Indium::PrimitiveTopologyClass c) { _topology = c; }
       Indium::PrimitiveTopologyClass inputPrimitiveTopology() const { return _topology; }
-      /* the stages' constexpr samplers, bound with the pipeline */
+      /* the stages' constexpr samplers, written into each draw's tables
+       * (render.cpp inlineSamplersInto), never the encoder's slots */
       using InlineSamplers = std::vector<std::pair<size_t, std::shared_ptr<Indium::SamplerState>>>;
       const InlineSamplers &vertexInlineSamplers() const { return _vsSamplers; }
       const InlineSamplers &fragmentInlineSamplers() const { return _fsSamplers; }

@@ -1570,6 +1570,99 @@ derivatives(id<MTLDevice> dev)
 }
 
 /*
+ * A constexpr sampler must not replace an API one: sampler 0 (nearest) bound
+ * once, then in the same pass a pipeline whose fragment function has only a
+ * constexpr sampler (linear; air_to_nir numbers it 0, after no API ones),
+ * then one that samples through sampler 0.  The last draw covers the 8x8
+ * target, sampling a 2x1 texture {0, 1}: nearest gives 0 on the left half
+ * and 1 on the right.  Indium bound a pipeline's constexpr samplers into the
+ * encoder's slots, so the last draw sampled linear (0.125..0.875 in columns
+ * 2-5): FaceTime's Dock icon, RenderBox binding its sampler once a pass.
+ */
+static void
+samplerSlots(id<MTLDevice> dev)
+{
+	enum { W = 8 };
+	NSString *src =
+	    @"#include <metal_stdlib>\n"
+	    "using namespace metal;\n"
+	    "struct V { float4 p [[position]]; float2 uv; };\n"
+	    "vertex V ss_vs(uint vid [[vertex_id]])\n"
+	    "{ float2 q = float2((vid << 1) & 2, vid & 2);\n"
+	    "  V o; o.p = float4(q * 2.0 - 1.0, 0, 1); o.uv = float2(q.x, 1.0 - q.y); return o; }\n"
+	    "fragment half4 ss_inline(V i [[stage_in]], texture2d<half> t [[texture(0)]])\n"
+	    "{ constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
+	    "  return t.sample(s, i.uv) + 5.0h; }\n"
+	    "fragment half4 ss_api(V i [[stage_in]], texture2d<half> t [[texture(0)]],\n"
+	    "    sampler s [[sampler(0)]])\n"
+	    "{ return t.sample(s, i.uv); }\n";
+	NSError *err = nil;
+	id<MTLLibrary> lib = [dev newLibraryWithSource: src options: nil error: &err];
+	expect(lib != nil, [NSString stringWithFormat: @"samplerSlots: newLibraryWithSource (%@)",
+	    err ? err.localizedDescription : @"no error"]);
+	if (!lib)
+		return;
+	MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+	d.vertexFunction = [lib newFunctionWithName: @"ss_vs"];
+	d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+	d.fragmentFunction = [lib newFunctionWithName: @"ss_inline"];
+	id<MTLRenderPipelineState> inl = [dev newRenderPipelineStateWithDescriptor: d error: &err];
+	d.fragmentFunction = [lib newFunctionWithName: @"ss_api"];
+	id<MTLRenderPipelineState> api = [dev newRenderPipelineStateWithDescriptor: d error: &err];
+	expect(inl != nil && api != nil, [NSString stringWithFormat: @"samplerSlots: pipelines (%@)",
+	    err ? err.localizedDescription : @"no error"]);
+	if (!inl || !api)
+		return;
+	MTLTextureDescriptor *td = [MTLTextureDescriptor
+	    texture2DDescriptorWithPixelFormat: MTLPixelFormatR16Float width: 2 height: 1
+	    mipmapped: NO];
+	td.usage = MTLTextureUsageShaderRead;
+	td.storageMode = MTLStorageModeShared;
+	id<MTLTexture> t = [dev newTextureWithDescriptor: td];
+	const __fp16 tv[2] = { 0, 1 };
+	[t replaceRegion: MTLRegionMake2D(0, 0, 2, 1) mipmapLevel: 0 withBytes: tv bytesPerRow: 4];
+	td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat: MTLPixelFormatRGBA16Float
+	    width: W height: W mipmapped: NO];
+	td.usage = MTLTextureUsageRenderTarget;
+	td.storageMode = MTLStorageModeShared;
+	id<MTLTexture> out = [dev newTextureWithDescriptor: td];
+	MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+	sd.minFilter = MTLSamplerMinMagFilterNearest;
+	sd.magFilter = MTLSamplerMinMagFilterNearest;
+	id<MTLSamplerState> nearest = [dev newSamplerStateWithDescriptor: sd];
+
+	id<MTLCommandQueue> queue = [dev newCommandQueue];
+	id<MTLCommandBuffer> cb = [queue commandBuffer];
+	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+	rp.colorAttachments[0].texture = out;
+	rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+	rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+	rp.colorAttachments[0].clearColor = MTLClearColorMake(9, 9, 9, 9);
+	id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor: rp];
+	[enc setFragmentTexture: t atIndex: 0];
+	[enc setFragmentSamplerState: nearest atIndex: 0];
+	[enc setRenderPipelineState: inl];
+	[enc drawPrimitives: MTLPrimitiveTypeTriangle vertexStart: 0 vertexCount: 3];
+	[enc setRenderPipelineState: api];
+	[enc drawPrimitives: MTLPrimitiveTypeTriangle vertexStart: 0 vertexCount: 3];
+	[enc endEncoding];
+	[cb commit];
+	[cb waitUntilCompleted];
+	static __fp16 got[W * W * 4];
+	[out getBytes: got bytesPerRow: W * 8 fromRegion: MTLRegionMake2D(0, 0, W, W) mipmapLevel: 0];
+	unsigned bad = 0;
+	for (unsigned i = 0; cb.status == MTLCommandBufferStatusCompleted && i < W * W; i++) {
+		const double want = i % W < W / 2 ? 0 : 1;
+		if ((double)got[i * 4] != want && bad++ < 4)
+			printf("  samplerSlots: pixel %u,%u = %.4f, expected %.0f\n", i % W, i / W,
+			    (double)got[i * 4], want);
+	}
+	expect(cb.status == MTLCommandBufferStatusCompleted && bad == 0,
+	    [NSString stringWithFormat: @"samplerSlots: API sampler 0 after a pipeline with a "
+	    "constexpr sampler: %u of %u pixels wrong", bad, W * W]);
+}
+
+/*
  * A command buffer of more passes than one kernel submission holds (64
  * commands, 64 KB: WindowServer's when an app comes to the front): 80
  * render passes, pass i clearing an 8x8 RGBA8 target to red i, a blit
@@ -2392,6 +2485,7 @@ main(int argc, char **argv)
 		textypes(dev);
 		blurChain(dev);
 		derivatives(dev);
+		samplerSlots(dev);
 		manyPasses(dev);
 		fetchColor1(dev);
 
