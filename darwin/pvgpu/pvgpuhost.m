@@ -364,6 +364,9 @@ static bool trace;			/* PVGPU_TRACE (set in main) */
 static char skip_draws[128];
 static volatile sig_atomic_t skip_reread;
 static NSMutableDictionary *pnames;	/* (guest, ref): "label fragment" */
+static NSMutableDictionary *pblends;	/* (guest, ref): its attachments' blend */
+static uint32_t rpref;			/* the pass's pipeline: its ref */
+static uint32_t rdsref;			/* its depth-stencil state's */
 static bool skipping(uint32_t, uint32_t);
 /*
  * And to see what a pipeline's draws read: for draws with a pipeline whose
@@ -390,6 +393,73 @@ static id<MTLTexture> rcolor0;		/* the pass's colour attachment 0 */
 static id<MTLTexture> rsnap;		/* to copy when the pass ends */
 static NSMutableString *rsnapnames;	/* its watched pipelines */
 static unsigned nsnaps;
+/*
+ * PVGPU_FIRST=N: only the first N draws of each render pass are made (to
+ * see what the draws of a pass leave, one by one).  Live: a second line
+ * "first N [REF | WxH [K]]" in /var/run/pvgpu-watch (read on SIGUSR1) sets
+ * N, and with REF only for passes whose colour attachment 0 is the guest's
+ * texture REF (the ref a watch snapshot names), with WxH only for those
+ * whose colour attachment 0 is that size (the guest's refs vary from run
+ * to run; sizes don't), and with K only the Kth of those since the file
+ * was read.
+ */
+static unsigned first_env, first_draws, rpass_draws;
+static uint32_t first_ref, rcolor0_ref, first_w, first_h;
+static unsigned first_k, first_seen;
+static unsigned skip_lo, skip_hi;	/* "skip A B": a limited pass's draws
+					 * A..B (from 1) left out, binds kept */
+static uint64_t now_ns(void);
+static bool rebind_last;		/* "rebind" (same line): see
+					 * draw_indexed */
+static char rebind_slots[8] = "vfts";
+static bool split_pass;			/* "split" (same line): the work
+					 * before a limited pass is committed
+					 * and waited for first */
+static bool rlimited;			/* "first N" limits this pass */
+static bool trace_pass;			/* and traces it (trace set for it) */
+static uint32_t rfb0;			/* fragment buffer 0: its ref, */
+static uint64_t rfb0_off;		/* its offset (a traced pass's draws) */
+static uint32_t rvb0;			/* vertex buffer 0, the same */
+static uint64_t rvb0_off;
+/*
+ * A limited, traced pass's last draw (indexed), replayed alone when the
+ * pass ends into a scratch target cleared to white, with the same
+ * objects: snapshotted as the next snap ("replay").  Its own pass, so
+ * what differs from the real draw is only the pass around it.
+ */
+static id<MTLRenderPipelineState> rr_ps;
+static id<MTLBuffer> rr_vb, rr_fb, rr_ib;
+static uint64_t rr_voff, rr_foff, rr_ioff, rr_count;
+static id<MTLTexture> rr_tex;
+static id<MTLSamplerState> rr_smp;
+static NSUInteger rr_type, rr_itype, rr_w, rr_h, rr_fmt;
+static NSUInteger rr_dfmt, rr_sfmt;	/* the pass's depth, stencil formats */
+static NSUInteger rdfmt, rsfmt;		/* (the pass's, as it begins) */
+static MTLViewport rviewport;		/* the pass's state as last set */
+static MTLScissorRect rscissor;
+static bool rhave_viewport, rhave_scissor;
+static uint32_t rsref[2];
+static id<MTLDepthStencilState> rr_ds;
+static MTLViewport rr_viewport;
+static MTLScissorRect rr_scissor;
+static bool rr_have_viewport, rr_have_scissor;
+static uint32_t rr_sref[2];
+static bool rr_skipped;			/* the first draw left out */
+static MTLRenderPassDescriptor *rr_rp;	/* the limited pass's own (variant 4) */
+
+/* whether "first N" limits the pass just begun (render_pass) */
+static bool
+first_limits(void)
+{
+
+	if (first_draws == 0)
+		return (false);
+	if (first_w == 0)
+		return (first_ref == 0 || rcolor0_ref == first_ref);
+	if (rcolor0.width != first_w || rcolor0.height != first_h)
+		return (false);
+	return (first_k == 0 || ++first_seen == first_k);
+}
 static NSMutableDictionary *pstrides;	/* PVGPU_TRACE: vertex buffer 1's */
 static NSMutableDictionary *cpipelines;	/* (guest, ref): compute pipeline */
 static unsigned npipes, npipefail;
@@ -699,6 +769,34 @@ state_object(uint32_t gid, const uint8_t *p, uint32_t len)
 	    rp.fragmentFunction != nil ? rp.fragmentFunction.name : @"(none)",
 	    (unsigned long)rp.colorAttachments[0].pixelFormat,
 	    (unsigned long)rp.colorAttachments[1].pixelFormat];
+	{
+		NSMutableString *bl = [NSMutableString string];
+
+		for (unsigned i = 0; i < 2; i++) {
+			MTLRenderPipelineColorAttachmentDescriptor *c =
+			    rp.colorAttachments[i];
+
+			[bl appendFormat:@" color%u blend %s rgb %lu %lu op %lu "
+			    "alpha %lu %lu op %lu mask %#lx;", i,
+			    c.blendingEnabled ? "on" : "off",
+			    (unsigned long)c.sourceRGBBlendFactor,
+			    (unsigned long)c.destinationRGBBlendFactor,
+			    (unsigned long)c.rgbBlendOperation,
+			    (unsigned long)c.sourceAlphaBlendFactor,
+			    (unsigned long)c.destinationAlphaBlendFactor,
+			    (unsigned long)c.alphaBlendOperation,
+			    (unsigned long)c.writeMask];
+		}
+		[bl appendFormat:@" a2c %d, samples %lu, depth fmt %lu, stencil "
+		    "fmt %lu, vertex %@",
+		    rp.alphaToCoverageEnabled, (unsigned long)rp.rasterSampleCount,
+		    (unsigned long)rp.depthAttachmentPixelFormat,
+		    (unsigned long)rp.stencilAttachmentPixelFormat,
+		    rp.vertexFunction.name];
+		if (pblends == nil)
+			pblends = [NSMutableDictionary dictionary];
+		pblends[@[@(gid), @(ref)]] = bl;
+	}
 	if (skipping(gid, ref))
 		printf("pvgpuhost: pipeline %#x: its draws are SKIPPED "
 		    "(PVGPU_SKIP)\n", ref);
@@ -731,10 +829,61 @@ skip_load(void)
 	printf("pvgpuhost: draws skipped now: %s\n",
 	    skip_draws[0] != '\0' ? skip_draws : "none");
 	watch_draws[0] = '\0';
+	first_draws = first_env;
+	first_ref = first_w = first_h = 0;
+	first_k = first_seen = 0;
+	skip_lo = skip_hi = 0;
+	split_pass = rebind_last = false;
+	nsnaps = 0;	/* snapshots numbered (and counted) from here */
 	if ((f = fopen("/var/run/pvgpu-watch", "r")) != NULL) {
+		char line[64] = "";
+		unsigned n, ref, w, h;
+		int k;
+
 		if (fgets(watch_draws, sizeof(watch_draws), f) == NULL)
 			watch_draws[0] = '\0';
 		watch_draws[strcspn(watch_draws, "\r\n")] = '\0';
+		/* "first N [REF | WxH]" (see PVGPU_FIRST) */
+		if (fgets(line, sizeof(line), f) != NULL &&
+		    (k = sscanf(line, "first %u %ux%u %u", &n, &w, &h,
+		    &first_k)) >= 3 && w != 0) {
+			first_draws = n;
+			first_w = w;
+			first_h = h;
+			if (k == 3)
+				first_k = 0;
+			printf("pvgpuhost: only the first %u draws of %s pass "
+			    "into a %ux%u texture\n", n, first_k != 0 ? "one" :
+			    "a", w, h);
+		} else if (line[0] != '\0' &&
+		    (k = sscanf(line, "first %u %x", &n, &ref)) >= 1) {
+			first_draws = n;
+			first_ref = k == 2 ? ref : 0;
+			printf("pvgpuhost: only the first %u draws of %s\n", n,
+			    first_ref != 0 ? "a pass into the watched texture" :
+			    "each pass");
+		}
+		if (first_draws != 0 && fgets(line, sizeof(line), f) != NULL) {
+			if (sscanf(line, "skip %u %u", &skip_lo,
+			    &skip_hi) == 2)
+				printf("pvgpuhost: draws %u-%u of a limited "
+				    "pass left out\n", skip_lo, skip_hi);
+			split_pass = strstr(line, "split") != NULL;
+			rebind_last = strstr(line, "rebind") != NULL;
+			/* "rebind=vfts": the slots unbound first (vertex,
+			 * fragment buffer 0, texture 0, sampler 0) */
+			strlcpy(rebind_slots, "vfts", sizeof(rebind_slots));
+			if (strstr(line, "rebind=") != NULL)
+				sscanf(strstr(line, "rebind=") + 7, "%7[a-z]",
+				    rebind_slots);
+			if (rebind_last)
+				printf("pvgpuhost: a limited pass's last draw "
+				    "gets the replay's state again (%s unbound "
+				    "first)\n", rebind_slots);
+			if (split_pass)
+				printf("pvgpuhost: a limited pass starts a "
+				    "command buffer of its own\n");
+		}
 		fclose(f);
 	}
 	printf("pvgpuhost: draws watched now: %s\n",
@@ -2139,6 +2288,14 @@ depth_stencil_object(uint32_t gid, const uint8_t *p, uint32_t len)
 		    *(const uint32_t *)p);
 		return;
 	}
+	if (sdescs == nil)
+		sdescs = [NSMutableDictionary dictionary];
+	/* (the watch's; keyed apart from the samplers by a "ds" third element) */
+	sdescs[@[@(gid), @(*(const uint32_t *)p), @"ds"]] = [NSString
+	    stringWithFormat:@"bits %#x front %#x/%#x/%#x back %#x/%#x/%#x", b,
+	    *(const uint32_t *)(p + 20), *(const uint32_t *)(p + 24),
+	    *(const uint32_t *)(p + 28), *(const uint32_t *)(p + 32),
+	    *(const uint32_t *)(p + 36), *(const uint32_t *)(p + 40)];
 	if (trace)
 		printf("pvgpuhost: depth-stencil state %#x: bits %#x, front "
 		    "%#x/%#x/%#x, back %#x/%#x/%#x\n", *(const uint32_t *)p, b,
@@ -2245,6 +2402,29 @@ compute_pipeline(uint32_t gid, const uint8_t *p, uint32_t len)
 	}
 }
 
+/*
+ * The watch's: the library of a function whose name has the watch's text,
+ * as the guest sent it, as /var/tmp/pvgpu-watch/NAME.metallib (for
+ * air2nir --ll; RenderBox and CoreAnimation make their shaders as they
+ * go), once a name.
+ */
+static void
+watch_library(NSString *name, NSData *code)
+{
+	const bool snap = strncmp(watch_draws, "snap:", 5) == 0;
+	char path[512];
+
+	if (watch_draws[0] == '\0' || name == nil ||
+	    ![name containsString:@(watch_draws + (snap ? 5 : 0))])
+		return;
+	snprintf(path, sizeof(path), "/var/tmp/pvgpu-watch/%s.metallib",
+	    name.UTF8String);
+	if (access(path, F_OK) == 0)
+		return;
+	mkdir("/var/tmp/pvgpu-watch", 0755);
+	[code writeToFile:@(path) atomically:NO];
+}
+
 /* 0x104: a function variant's metallib, loaded and its functions made */
 static void
 function_variant(uint32_t gid, const uint8_t *p, uint32_t len)
@@ -2276,8 +2456,10 @@ function_variant(uint32_t gid, const uint8_t *p, uint32_t len)
 	 */
 	NSArray *made = libcache[code];
 	if (made != nil) {
-		for (id<MTLFunction> f in made)
+		for (id<MTLFunction> f in made) {
 			functions[@[@(gid), @(ref)]] = f;
+			watch_library(f.name, code);
+		}
 		nlibcached++;
 		return;
 	}
@@ -2309,6 +2491,7 @@ function_variant(uint32_t gid, const uint8_t *p, uint32_t len)
 			    getenv("PVGPU_DUMP"), name.UTF8String);
 			[code writeToFile:@(path) atomically:NO];
 		}
+		watch_library(name, code);
 		if (f != nil) {
 			functions[@[@(gid), @(ref)]] = f;
 			[fns addObject:f];
@@ -2373,12 +2556,6 @@ static id<MTLRenderCommandEncoder> renc;
 static bool rpipeline;
 static uint32_t rvb1;			/* PVGPU_TRACE: vertex buffer 1, */
 static uint64_t rvb1_off, rstride;	/* its offset, the pipeline's stride */
-/*
- * PVGPU_FIRST=N: only the first N draws of each render pass are made (to
- * see what the draws of a pass leave, one by one).
- */
-static unsigned first_draws, rpass_draws;
-
 static void dump_guest_texture(PVTexture *, uint32_t);
 
 /* PVGPU's watch (above): what this draw reads, if not said yet */
@@ -2418,6 +2595,11 @@ watch_draw(void)
 		if (rfsamp[i] != 0 && sdescs[@[@(rgid), @(rfsamp[i])]] != nil)
 			[s appendFormat:@" samp%u %#x %@;", i, rfsamp[i],
 			    sdescs[@[@(rgid), @(rfsamp[i])]]];
+	if (pblends[@[@(rgid), @(rpref)]] != nil)
+		[s appendFormat:@" pipeline %#x:%@", rpref,
+		    pblends[@[@(rgid), @(rpref)]]];
+	[s appendFormat:@"; depth-stencil %#x %@", rdsref,
+	    sdescs[@[@(rgid), @(rdsref), @"ds"]] ?: @"(none)"];
 	if (watched == nil)
 		watched = [NSMutableSet set];
 	if ([watched containsObject:s])
@@ -2542,8 +2724,66 @@ watch_call(const char *kind, uint64_t type, uint64_t start, uint64_t count,
 	if (watch_draws[0] == '\0' || rpname == nil ||
 	    ![rpname containsString:@(watch_draws + (snap ? 5 : 0))])
 		return;
-	s = [NSString stringWithFormat:@"%@: %s type %llu start %llu count %llu "
-	    "instances %llu", rpname, kind, (unsigned long long)type,
+	/*
+	 * a traced pass: each draw's fragment buffer 0 (RenderBox's globals),
+	 * and its fragment texture 0 read back when the submission is done
+	 * (watch_readback: what the draw sampled, if nothing wrote it later)
+	 */
+	if (trace_pass) {
+		PVBuffer *pb = lookup(buffers, rgid, rfb0);
+		PVTexture *t = rftex[0] != 0 ? lookup(textures, rgid, rftex[0]) :
+		    nil;
+
+		if (t != nil) {
+			if (rwatch == nil)
+				rwatch = [NSMutableDictionary dictionary];
+			rwatch[@(rftex[0])] = t;
+		}
+
+		if (pb != nil && rfb0_off < pb.length) {
+			const uint32_t n = (uint32_t)MIN(pb.length - rfb0_off, 256);
+			const uint8_t *live = (const uint8_t *)pb.bytes + rfb0_off;
+			NSData *then = [NSData dataWithBytes:live length:n];
+			const unsigned draw = rpass_draws + 1;
+
+			hexdump("draw's fragment buffer 0 at its offset", rfb0,
+			    live, n);
+			/* the vertex function's buffer 0: the same globals? */
+			PVBuffer *vb = lookup(buffers, rgid, rvb0);
+			if (rvb0 != rfb0 || rvb0_off != rfb0_off) {
+				printf("pvgpuhost: watch: vertex buffer 0 is %#x + "
+				    "%#llx, fragment buffer 0 %#x + %#llx\n", rvb0,
+				    (unsigned long long)rvb0_off, rfb0,
+				    (unsigned long long)rfb0_off);
+				if (vb != nil && rvb0_off < vb.length)
+					hexdump("draw's vertex buffer 0", rvb0,
+					    (const uint8_t *)vb.bytes + rvb0_off,
+					    (uint32_t)MIN(vb.length - rvb0_off, 256));
+			} else
+				printf("pvgpuhost: watch: vertex buffer 0 the "
+				    "same\n");
+			/* the same bytes when the GPU is done: did the guest
+			 * write them again before the draw ran? */
+			[rcb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+				unsigned diff = 0;
+
+				for (uint32_t i = 0; i < n; i++)
+					diff += live[i] != ((const uint8_t *)
+					    then.bytes)[i];
+				printf("pvgpuhost: watch: draw #%u's fragment "
+				    "buffer 0 at completion: %u of %u bytes "
+				    "changed\n", draw, diff, n);
+				if (diff != 0)
+					hexdump("  now", 0, live, n);
+				fflush(stdout);
+			}];
+		}
+	}
+	/* in the pass "first N REF" limits: which draw of it (from 1) */
+	s = [NSString stringWithFormat:@"%@: %s%@ type %llu start %llu count %llu "
+	    "instances %llu", rpname, kind, rlimited ?
+	    [NSString stringWithFormat:@" #%u of a limited pass", rpass_draws] :
+	    @"", (unsigned long long)type,
 	    (unsigned long long)start, (unsigned long long)count,
 	    (unsigned long long)instances];
 	if (watched == nil)
@@ -2560,7 +2800,15 @@ draw_ok(void)
 {
 
 	watch_draw();
-	return (first_draws == 0 || rpass_draws++ < first_draws);
+	if (!rlimited) {
+		rpass_draws++;
+		return (true);
+	}
+	if (rpass_draws + 1 >= skip_lo && rpass_draws + 1 <= skip_hi) {
+		rpass_draws++;
+		return (false);
+	}
+	return (rpass_draws++ < first_draws);
 }
 static id<MTLComputeCommandEncoder> cenc;	/* or a compute encoder */
 static id<MTLComputePipelineState> cpipeline;
@@ -2703,10 +2951,22 @@ watch_snap(id<MTLCommandBuffer> cb)
 	    x.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB;
 	const bool half = x.pixelFormat == MTLPixelFormatRGBA16Float;
 	const uint64_t bpp = half ? 8 : 4, w = x.width, h = x.height;
-	const unsigned n = nsnaps++;
+	const unsigned n = nsnaps++, ndrawn = rpass_draws;
+	const bool limited = rlimited;
+	const uintptr_t cbid = (uintptr_t)(__bridge void *)cb;
 	id<MTLBuffer> b;
 	id<MTLBlitCommandEncoder> be;
+	uint32_t sref = 0;
 
+	/* the guest's ref of the attachment (to match the watch's tex refs) */
+	for (NSArray *k in textures) {
+		PVTexture *t = textures[k];
+
+		if (t.texture == x && [k[0] unsignedIntValue] == rgid) {
+			sref = [k[1] unsignedIntValue];
+			break;
+		}
+	}
 	rsnap = nil;
 	rsnapnames = nil;
 	if (!bgra && !half && x.pixelFormat != MTLPixelFormatRGBA8Unorm)
@@ -2766,12 +3026,133 @@ watch_snap(id<MTLCommandBuffer> cb)
 		}
 		fclose(f);
 		fclose(fa);
-		printf("pvgpuhost: watch: snap %04u %llux%llu fmt %lu, %llu of "
-		    "%llu not transparent: %s\n", n, w, h,
-		    (unsigned long)x.pixelFormat, opaque, w * h,
+		printf("pvgpuhost: watch: snap %04u tex %#x %llux%llu fmt %lu, "
+		    "%u draws%s, %llu of %llu not transparent (command buffer "
+		    "%#lx): %s\n", n, sref,
+		    w, h, (unsigned long)x.pixelFormat, ndrawn,
+		    limited ? " (limited)" : "", opaque, w * h,
+		    (unsigned long)cbid,
 		    names.UTF8String);
 		fflush(stdout);
 	}];
+}
+
+/*
+ * the replay (rr_*, above): its own pass, then snapshotted; variant 0 the
+ * draw alone, 1 with the pass's depth-stencil state and stencil
+ * reference, 2 also with its viewport and scissor
+ */
+static void watch_replay_one(unsigned);
+
+static void
+watch_replay(void)
+{
+	/* 3 (the first draw left out): onto the pass's own colour 0, loaded;
+	 * 4: in a pass with the real pass's own descriptor */
+	for (unsigned v = 0; v < (rr_skipped ? 5 : 3); v++)
+		watch_replay_one(v);
+	rr_rp = nil;
+	rr_ps = nil;
+	rr_vb = rr_fb = rr_ib = nil;
+	rr_tex = nil;
+	rr_smp = nil;
+	rr_ds = nil;
+	rr_w = 0;
+}
+
+static void
+watch_replay_one(unsigned variant)
+{
+	MTLTextureDescriptor *td = [MTLTextureDescriptor
+	    texture2DDescriptorWithPixelFormat:rr_fmt width:rr_w height:rr_h
+	    mipmapped:NO];
+	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor
+	    renderPassDescriptor];
+	id<MTLTexture> c0, c1;
+	id<MTLRenderCommandEncoder> e;
+
+	td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	td.storageMode = MTLStorageModePrivate;
+	c0 = [device newTextureWithDescriptor:td];
+	td.pixelFormat = MTLPixelFormatRG16Float;
+	c1 = [device newTextureWithDescriptor:td];
+	if (variant == 3 && rcolor0 != nil)
+		c0 = rcolor0;
+	rp.colorAttachments[0].texture = c0;
+	rp.colorAttachments[0].loadAction = variant == 3 ? MTLLoadActionLoad :
+	    MTLLoadActionClear;
+	rp.colorAttachments[0].clearColor = MTLClearColorMake(1, 1, 1, 1);
+	rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+	rp.colorAttachments[1].texture = c1;
+	rp.colorAttachments[1].loadAction = MTLLoadActionClear;
+	rp.colorAttachments[1].storeAction = MTLStoreActionDontCare;
+	/* depth, stencil as the pass had them (fresh, cleared; no test) */
+	if (rr_dfmt != MTLPixelFormatInvalid) {
+		td.pixelFormat = rr_dfmt;
+		td.usage = MTLTextureUsageRenderTarget;
+		rp.depthAttachment.texture = [device newTextureWithDescriptor:td];
+		rp.depthAttachment.loadAction = MTLLoadActionClear;
+		rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+	}
+	if (rr_sfmt != MTLPixelFormatInvalid) {
+		if (rr_sfmt != rr_dfmt) {
+			td.pixelFormat = rr_sfmt;
+			td.usage = MTLTextureUsageRenderTarget;
+			rp.stencilAttachment.texture =
+			    [device newTextureWithDescriptor:td];
+		} else
+			rp.stencilAttachment.texture = rp.depthAttachment.texture;
+		rp.stencilAttachment.loadAction = MTLLoadActionClear;
+		rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+	}
+	if (variant == 4) {
+		if (rr_rp == nil)
+			return;
+		rp = [rr_rp copy];
+		rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+		c0 = rp.colorAttachments[0].texture;
+		c1 = c0;	/* (only checked for nil below) */
+	}
+	printf("pvgpuhost: watch: replay: depth fmt %lu, stencil fmt %lu\n",
+	    (unsigned long)rr_dfmt, (unsigned long)rr_sfmt);
+	if (c0 != nil && c1 != nil &&
+	    (e = [rcb renderCommandEncoderWithDescriptor:rp]) != nil) {
+		[e setRenderPipelineState:rr_ps];
+		[e setVertexBuffer:rr_vb offset:rr_voff atIndex:0];
+		[e setFragmentBuffer:rr_fb offset:rr_foff atIndex:0];
+		[e setFragmentTexture:rr_tex atIndex:0];
+		[e setFragmentSamplerState:rr_smp atIndex:0];
+		if (variant >= 1) {
+			[e setDepthStencilState:rr_ds];
+			[e setStencilFrontReferenceValue:rr_sref[0]
+			    backReferenceValue:rr_sref[1]];
+		}
+		if (variant >= 2 && rr_have_viewport)
+			[e setViewport:rr_viewport];
+		if (variant >= 2 && rr_have_scissor)
+			[e setScissorRect:rr_scissor];
+		[e drawIndexedPrimitives:rr_type indexCount:rr_count
+		    indexType:rr_itype indexBuffer:rr_ib indexBufferOffset:rr_ioff];
+		[e endEncoding];
+		printf("pvgpuhost: watch: replay %u of the pass's last draw: "
+		    "texture %s, sampler %s, buffers %s, depth-stencil %s, "
+		    "viewport %s (%g %g %g %g %g %g), scissor %s (%lu %lu %lu "
+		    "%lu); the next snap\n", variant,
+		    rr_tex != nil ? "yes" : "NONE", rr_smp != nil ? "yes" : "NONE",
+		    rr_vb != nil && rr_fb != nil ? "yes" : "NONE",
+		    variant >= 1 && rr_ds != nil ? "yes" : "no",
+		    variant >= 2 && rr_have_viewport ? "yes" : "no",
+		    rr_viewport.originX, rr_viewport.originY, rr_viewport.width,
+		    rr_viewport.height, rr_viewport.znear, rr_viewport.zfar,
+		    variant >= 2 && rr_have_scissor ? "yes" : "no",
+		    (unsigned long)rr_scissor.x, (unsigned long)rr_scissor.y,
+		    (unsigned long)rr_scissor.width,
+		    (unsigned long)rr_scissor.height);
+		rsnap = c0;
+		rsnapnames = [NSMutableString stringWithFormat:@"replay %u",
+		    variant];
+		watch_snap(rcb);
+	}
 }
 
 static void
@@ -2782,10 +3163,15 @@ end_encoder(void)
 		[renc endEncoding];
 		if (rsnap != nil)
 			watch_snap(rcb);
+		if (rr_ps != nil && rr_w != 0)
+			watch_replay();
 	}
 	renc = nil;
 	rsnap = nil;
 	rcolor0 = nil;
+	rlimited = false;
+	if (trace_pass)
+		trace = trace_pass = false;
 	rpipeline = false;
 	if (cenc != nil)
 		[cenc endEncoding];
@@ -2949,9 +3335,60 @@ render_pass(const uint8_t *p, uint32_t len)
 				    c.texture.storageMode ==
 				    MTLStorageModeMemoryless ? " memoryless" : ""];
 		}
+		if (rp.depthAttachment.texture != nil)
+			[a appendFormat:@" depth fmt %lu load %lu store %lu;",
+			    (unsigned long)rp.depthAttachment.texture.pixelFormat,
+			    (unsigned long)rp.depthAttachment.loadAction,
+			    (unsigned long)rp.depthAttachment.storeAction];
+		if (rp.stencilAttachment.texture != nil)
+			[a appendFormat:@" stencil fmt %lu %lux%lu load %lu store "
+			    "%lu clear %u;",
+			    (unsigned long)rp.stencilAttachment.texture.pixelFormat,
+			    (unsigned long)rp.stencilAttachment.texture.width,
+			    (unsigned long)rp.stencilAttachment.texture.height,
+			    (unsigned long)rp.stencilAttachment.loadAction,
+			    (unsigned long)rp.stencilAttachment.storeAction,
+			    rp.stencilAttachment.clearStencil];
 		rpattach = a;
 	}
 	rcolor0 = rp.colorAttachments[0].texture;
+	rcolor0_ref = *(const uint32_t *)(p + 0x4c);
+	rdfmt = rp.depthAttachment.texture.pixelFormat;
+	rsfmt = rp.stencilAttachment.texture.pixelFormat;
+	rhave_viewport = rhave_scissor = false;
+	rsref[0] = rsref[1] = 0;
+	rlimited = rcolor0 != nil && first_limits();
+	/* a limited pass with K (one pass) is traced too */
+	if (rlimited && first_k != 0 && !trace) {
+		trace = true;
+		trace_pass = true;
+	}
+	if (rlimited) {
+		rr_rp = [rp copy];
+		printf("pvgpuhost: watch: limited pass: render target %lux%lu, "
+		    "raster samples %lu, tile %lux%lu, imageblock %lu, "
+		    "threadgroup memory %lu, visibility buffer %s, layers %lu\n",
+		    (unsigned long)rp.renderTargetWidth,
+		    (unsigned long)rp.renderTargetHeight,
+		    (unsigned long)rp.defaultRasterSampleCount,
+		    (unsigned long)rp.tileWidth, (unsigned long)rp.tileHeight,
+		    (unsigned long)rp.imageblockSampleLength,
+		    (unsigned long)rp.threadgroupMemoryLength,
+		    rp.visibilityResultBuffer != nil ? "yes" : "no",
+		    (unsigned long)rp.renderTargetArrayLength);
+	}
+	/* "split": the GPU has finished all before this pass when it starts */
+	if (rlimited && split_pass) {
+		const uint64_t t = now_ns();
+
+		[rcb commit];
+		[rcb waitUntilCompleted];
+		printf("pvgpuhost: watch: split: the work before the pass done "
+		    "in %.3f ms (%s)\n", (now_ns() - t) / 1e6,
+		    rcb.error != nil ? rcb.error.localizedDescription.UTF8String :
+		    "no error");
+		rcb = [queue commandBuffer];
+	}
 	renc = [rcb renderCommandEncoderWithDescriptor:rp];
 	if (renc == nil)
 		printf("pvgpuhost: render pass: no encoder\n");
@@ -3013,6 +3450,14 @@ bind_buffers(bool vertex, const uint8_t *p, uint32_t len)
 			rvb1 = *(const uint32_t *)e;
 			rvb1_off = off;
 		}
+		if (!vertex && first + i == 0) {
+			rfb0 = *(const uint32_t *)e;
+			rfb0_off = off;
+		}
+		if (vertex && first + i == 0) {
+			rvb0 = *(const uint32_t *)e;
+			rvb0_off = off;
+		}
 		if (vertex)
 			[renc setVertexBuffer:b offset:off atIndex:first + i];
 		else
@@ -3027,9 +3472,48 @@ bind_buffers(bool vertex, const uint8_t *p, uint32_t len)
 				hexdump(vertex ? "vertex buffer" :
 				    "fragment buffer", first + i,
 				    pb.bytes + off, (uint32_t)MIN(
-				    pb.length - off, 64));
+				    pb.length - off, vertex ? 64 : 256));
 		}
 	}
+}
+
+/*
+ * The replay's draw (rr_*): the last draw a limited pass makes, or
+ * (SKIPPED) the first it leaves out, with the state as now
+ */
+static void
+rr_capture(uint32_t type, uint32_t itype, uint32_t ref, uint64_t count,
+    uint64_t off, bool skipped)
+{
+	PVTexture *t = rftex[0] != 0 ? lookup(textures, rgid, rftex[0]) : nil;
+
+	rr_ps = lookup(pipelines, rgid, rpref);
+	rr_vb = ((PVBuffer *)lookup(buffers, rgid, rvb0)).buffer;
+	rr_fb = ((PVBuffer *)lookup(buffers, rgid, rfb0)).buffer;
+	rr_voff = rvb0_off;
+	rr_foff = rfb0_off;
+	rr_ib = use_buffer(ref);
+	rr_ioff = off;
+	rr_count = count;
+	rr_type = type;
+	rr_itype = itype;
+	rr_tex = t.texture;
+	rr_smp = rfsamp[0] != 0 ? lookup(samplers, rgid, rfsamp[0]) : nil;
+	rr_w = rcolor0.width;
+	rr_h = rcolor0.height;
+	rr_fmt = rcolor0.pixelFormat;
+	rr_dfmt = rdfmt;
+	rr_sfmt = rsfmt;
+	rr_ds = rdsref != 0 ? lookup(dsstates, rgid, rdsref) : nil;
+	rr_viewport = rviewport;
+	rr_scissor = rscissor;
+	rr_have_viewport = rhave_viewport;
+	rr_have_scissor = rhave_scissor;
+	rr_sref[0] = rsref[0];
+	rr_sref[1] = rsref[1];
+	rr_skipped = skipped;
+	printf("pvgpuhost: watch: replay will be of %s (pipeline %#x)\n",
+	    skipped ? "the first draw left out" : "the last draw", rpref);
 }
 
 static void
@@ -3072,6 +3556,58 @@ draw_indexed(uint32_t type, uint32_t itype, uint32_t ref, uint64_t count,
 					printf(" %g", v[i]);
 			}
 			printf("\n");
+		}
+	}
+	/* a traced pass: the indices, as the vertex functions get them */
+	if (trace_pass) {
+		PVBuffer *ib = lookup(buffers, rgid, ref);
+		const unsigned isz = itype == MTLIndexTypeUInt16 ? 2 : 4;
+
+		printf("pvgpuhost: watch: indices (%u bytes) at %#llx:", isz,
+		    (unsigned long long)off);
+		for (uint64_t i = 0; ib != nil && i < MIN(count, 16) &&
+		    off + isz * (i + 1) <= ib.length; i++) {
+			uint32_t ix = 0;
+
+			memcpy(&ix, (const uint8_t *)ib.bytes + off + isz * i, isz);
+			printf(" %u", ix);
+		}
+		printf("\n");
+		if (rlimited && rpass_draws == first_draws && instances == 1) {
+			rr_capture(type, itype, ref, count, off, false);
+			/* "rebind": what the replay sets, set again here */
+			if (rebind_last) {
+				/* nil first: Darling's encoder drops a bind of
+				 * what its slot already holds */
+				if (strchr(rebind_slots, 'v') != NULL)
+					[renc setVertexBuffer:nil offset:0
+					    atIndex:0];
+				if (strchr(rebind_slots, 'f') != NULL)
+					[renc setFragmentBuffer:nil offset:0
+					    atIndex:0];
+				if (strchr(rebind_slots, 't') != NULL)
+					[renc setFragmentTexture:nil atIndex:0];
+				if (strchr(rebind_slots, 's') != NULL)
+					[renc setFragmentSamplerState:nil
+					    atIndex:0];
+				[renc setRenderPipelineState:rr_ps];
+				[renc setVertexBuffer:rr_vb offset:rr_voff
+				    atIndex:0];
+				[renc setFragmentBuffer:rr_fb offset:rr_foff
+				    atIndex:0];
+				[renc setFragmentTexture:rr_tex atIndex:0];
+				[renc setFragmentSamplerState:rr_smp atIndex:0];
+				if (rr_ds != nil)
+					[renc setDepthStencilState:rr_ds];
+				[renc setStencilFrontReferenceValue:rr_sref[0]
+				    backReferenceValue:rr_sref[1]];
+				if (rr_have_viewport)
+					[renc setViewport:rr_viewport];
+				if (rr_have_scissor)
+					[renc setScissorRect:rr_scissor];
+				printf("pvgpuhost: watch: rebind: the replay's "
+				    "state set again before the last draw\n");
+			}
 		}
 	}
 	watch_call("indexed", type, off, count, instances);
@@ -3401,18 +3937,24 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 	}
 	switch (op) {
 	case PG_VIEWPORT:
-		if (len >= 48)
-			[renc setViewport:(MTLViewport){
+		if (len >= 48) {
+			rviewport = (MTLViewport){
 			    ((const double *)p)[0], ((const double *)p)[1],
 			    ((const double *)p)[2], ((const double *)p)[3],
-			    ((const double *)p)[4], ((const double *)p)[5] }];
+			    ((const double *)p)[4], ((const double *)p)[5] };
+			rhave_viewport = true;
+			[renc setViewport:rviewport];
+		}
 		break;
 	case PG_SCISSOR:
-		if (len >= 32)
-			[renc setScissorRect:(MTLScissorRect){
+		if (len >= 32) {
+			rscissor = (MTLScissorRect){
 			    ((const uint64_t *)p)[0], ((const uint64_t *)p)[1],
 			    ((const uint64_t *)p)[2],
-			    ((const uint64_t *)p)[3] }];
+			    ((const uint64_t *)p)[3] };
+			rhave_scissor = true;
+			[renc setScissorRect:rscissor];
+		}
 		break;
 	case PG_PIPELINE: {
 		id<MTLRenderPipelineState> ps = len >= 4 ?
@@ -3426,8 +3968,10 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 			    unsignedLongLongValue];
 		if (len >= 4 && skipping(rgid, *(const uint32_t *)p))
 			rpipeline = false;
-		if (len >= 4)
+		if (len >= 4) {
 			rpname = pnames[@[@(rgid), @(*(const uint32_t *)p)]];
+			rpref = *(const uint32_t *)p;
+		}
 		break;
 	}
 	case PG_VERT_BUFFERS:
@@ -3440,6 +3984,10 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 			break;
 		if (op == PG_VERT_BUFFER_OFFSET && *(const uint32_t *)p == 1)
 			rvb1_off = *(const uint64_t *)(p + 4);
+		if (op == PG_FRAG_BUFFER_OFFSET && *(const uint32_t *)p == 0)
+			rfb0_off = *(const uint64_t *)(p + 4);
+		if (op == PG_VERT_BUFFER_OFFSET && *(const uint32_t *)p == 0)
+			rvb0_off = *(const uint64_t *)(p + 4);
 		if (op == PG_VERT_BUFFER_OFFSET)
 			[renc setVertexBufferOffset:*(const uint64_t *)(p + 4)
 			    atIndex:*(const uint32_t *)p];
@@ -3534,6 +4082,13 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 			    *(const uint16_t *)(p + 8),
 			    *(const uint16_t *)(p + 10),
 			    *(const uint16_t *)(p + 12));
+		else if (rpipeline && rlimited && trace_pass &&
+		    rpass_draws == first_draws + 1 && len >= 14 &&
+		    *(const uint16_t *)(p + 12) == 1)
+			rr_capture(*(const uint16_t *)p,
+			    *(const uint16_t *)(p + 2), *(const uint32_t *)(p + 4),
+			    *(const uint16_t *)(p + 8),
+			    *(const uint16_t *)(p + 10), true);
 		break;
 	case PG_DRAW_IDX_INST_WIDE:
 		if (rpipeline && draw_ok() && len >= 32)
@@ -3549,14 +4104,18 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 
 		/* (an unknown one: Metal's default, no test and no writes) */
 		[renc setDepthStencilState:s];
+		rdsref = len >= 4 ? *(const uint32_t *)p : 0;
 		if (s == nil && len >= 4 && *(const uint32_t *)p != 0)
 			note_op(op, "an unknown depth-stencil state: the default");
 		break;
 	}
 	case PG_STENCIL_REF:
-		if (len >= 8)
+		if (len >= 8) {
+			rsref[0] = *(const uint32_t *)p;
+			rsref[1] = *(const uint32_t *)(p + 4);
 			[renc setStencilFrontReferenceValue:*(const uint32_t *)p
 			    backReferenceValue:*(const uint32_t *)(p + 4)];
+		}
 		break;
 	default:
 		if (op >= 0xc8) {		/* compute, blit, info */
@@ -4245,7 +4804,7 @@ main(int argc, char **argv)
 		}
 	}
 	signal(SIGUSR1, on_usr1);
-	first_draws = getenv("PVGPU_FIRST") != NULL ?
+	first_env = first_draws = getenv("PVGPU_FIRST") != NULL ?
 	    (unsigned)atoi(getenv("PVGPU_FIRST")) : 0;
 	cpipelines = [NSMutableDictionary dictionary];
 	libcache = [NSMutableDictionary dictionary];
