@@ -436,6 +436,8 @@ bool	darwin_is_diskimage_fd(struct thread *td, int fd);
 void	darwin_lifs_init(struct iokit_object *res);
 /* darwin_smc.c: AppleSMC with no keys (libSMC's key lists end) */
 void	darwin_smc_init(struct iokit_object *res);
+/* darwin_watchdog.c: IOWatchdog, never armed (watchdogd checks in) */
+void	darwin_watchdog_init(struct iokit_object *res);
 /* darwin_apfs.c: apfs.kext's registry objects for a container (no FS) */
 bool	darwin_apfs_is_container(const uint8_t *b);
 struct iokit_object *darwin_apfs_container(void *disk,
