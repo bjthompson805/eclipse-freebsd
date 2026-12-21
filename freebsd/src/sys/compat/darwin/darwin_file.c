@@ -1860,7 +1860,16 @@ darwin_csrctl(struct thread *td __unused, void *argp)
  * Mac's volume answers one it doesn't support -- what callers check for
  * (dyld's libignition takes ENOTTY from fsctl("/", APFSIOC_...) as "not
  * APFS" and goes on; ENOSYS stopped Apple's launchd).
+ *
+ * One is answered: 0xc0104a66, _IOWR('J', 0x66, 16), the graft records of
+ * a volume (cryptexd asks /System/Volumes/Preboot for their number, the
+ * 16 bytes zeroed, and logs "get graft info num records"; with ENOTTY it
+ * aborts, "Failed to copy grafted system cryptexes").  Nothing is grafted
+ * here (the system cryptexes are plain directories on Preboot), so the
+ * answer is the zeroed record: none.
  */
+#define	D_APFSIOC_GRAFT_INFO	0xc0104a66UL
+
 static int
 darwin_fsctl_vp(struct vnode *vp, u_long cmd, void *udata)
 {
@@ -1878,6 +1887,11 @@ darwin_fsctl_vp(struct vnode *vp, u_long cmd, void *udata)
 		free(buf, M_TEMP);
 		if (error != 0)
 			return (error);
+	}
+	if (cmd == D_APFSIOC_GRAFT_INFO) {
+		char none[IOCPARM_LEN(D_APFSIOC_GRAFT_INFO)] = { 0 };
+
+		return (copyout(none, udata, sizeof(none)));
 	}
 	return (ENOTTY);
 }
