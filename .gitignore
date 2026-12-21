@@ -13,6 +13,11 @@
 /research/agx_graph/target/
 /research/agx_graph/out/
 /tools/apfs-fuse/build/
+/tools/sep/.depend*
+/tools/sep/sepctl
+/tools/sep/sepctl.debug
+/tools/sep/sepctl.full
+/tools/sep/sepctl.pieo
 __pycache__/
 
 # Downloads made by scripts (Apple firmware, Metal toolchain, FreeBSD dists)

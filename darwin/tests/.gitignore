@@ -101,6 +101,13 @@ notifyprobe
 iconprobe
 imgwprobe
 symprobe
+iconwin
+isprobe
+memprobe
+mgdprobe
+remapprobe
+rbprobe
+taskread
 iokitXtraceMig.c
 *.core
 *.o
