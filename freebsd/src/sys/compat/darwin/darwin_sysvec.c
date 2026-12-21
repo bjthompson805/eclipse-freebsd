@@ -149,6 +149,18 @@ darwin_map_with_linking_np(struct thread *td __unused, void *args __unused)
 	return (ENOSYS);
 }
 
+/*
+ * kdebug_trace (180): an event for a trace nothing records here, which
+ * xnu takes and drops with tracing off: 0, without darwin_nosys's line
+ * (about 50 programs a session wrote one).
+ */
+static int
+darwin_kdebug_trace(struct thread *td __unused, void *args __unused)
+{
+
+	return (0);
+}
+
 static struct sysent darwin_nosys_sysent = {
 	.sy_narg = 0,
 	.sy_call = darwin_nosys,
@@ -1155,6 +1167,7 @@ darwin_sysvec_init(void)
 	darwin_sysent_set(500, darwin_getentropy, 2, "getentropy");
 	darwin_sysent_set(550, darwin_map_with_linking_np, 4,
 	    "map_with_linking_np");
+	darwin_sysent_set(180, darwin_kdebug_trace, 5, "kdebug_trace");
 	darwin_sysent_set(460, darwin_necp_match_policy, 3,
 	    "necp_match_policy");
 	darwin_sysent_set(501, darwin_necp_open, 1, "necp_open");
