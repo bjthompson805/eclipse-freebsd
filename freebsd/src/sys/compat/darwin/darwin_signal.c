@@ -410,7 +410,12 @@ darwin_trap_log_map(struct proc *p, uint64_t addr)
 	}
 }
 
-static void
+/*
+ * A fatal signal's log lines: pc, lr and the frame pointer chain's return
+ * addresses (none if the process handles or ignores sig).  For traps, and
+ * for abort()'s SIGABRT to its own thread (darwin_pthread_kill).
+ */
+void
 darwin_trap_log(struct thread *td, int sig, uint64_t addr)
 {
 	struct proc *p = td->td_proc;

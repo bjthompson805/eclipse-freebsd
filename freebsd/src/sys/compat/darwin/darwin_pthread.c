@@ -1611,6 +1611,9 @@ darwin_pthread_kill(struct thread *td, void *argp)
 		tdksignal(ttd, sig, &ksi);
 	}
 	PROC_UNLOCK(ttd->td_proc);
+	/* abort(): the frames, as for a fatal trap, unless it's handled */
+	if (error == 0 && sig == SIGABRT && ttd == td)
+		darwin_trap_log(td, sig, 0);
 	return (error);
 }
 

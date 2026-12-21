@@ -568,6 +568,7 @@ void	darwin_sendsig(void (*catcher)(int), struct ksiginfo *ksi,
 	    struct __sigset *mask);
 int	darwin_sigreturn(struct thread *, void *);
 int	darwin_trapsignal(struct thread *td, struct ksiginfo *ksi);
+void	darwin_trap_log(struct thread *td, int sig, uint64_t addr);
 /* mach_exception.c (mach.ko) */
 int	mach_exception_triage(int exception, int64_t code, int64_t subcode);
 
