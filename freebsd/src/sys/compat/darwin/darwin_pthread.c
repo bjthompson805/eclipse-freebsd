@@ -786,6 +786,13 @@ struct darwin_pthread_registration_data {
 	uint32_t	joinable_offset_bits;
 } __packed;
 
+/*
+ * _pthread_priority_make_from_thread_qos(THREAD_QOS_LEGACY (4), 0, 0)
+ * (libpthread priority_private.h): the QoS bit 1 << (8 + 4 - 1), and the
+ * relative priority 0 stored as (uint8_t)(0 - 1).
+ */
+#define	DARWIN_PTHREAD_PRIORITY_LEGACY	((1u << (8 + 4 - 1)) | 0xffu)
+
 #define	MAX_PTHREAD_SIZE		(64 * 1024)
 #define	PTHREAD_FEATURE_DISPATCHFUNC	0x01
 #define	PTHREAD_FEATURE_FINEPRIO	0x02
@@ -886,8 +893,15 @@ darwin_bsdthread_register(struct thread *td, void *argp)
 
 	if (a[3] != 0) {
 		data.version = sizeof(data);
-		/* No QoS policy on the main thread: unspecified (0). */
-		data.main_qos = 0;
+		/*
+		 * The main thread's QoS: xnu imposes LEGACY on a main thread
+		 * without one and reports it, so qos_class_main() is DEFAULT,
+		 * never UNSPECIFIED.  It was 0 here, and BoardServices'
+		 * +[BSServiceQuality _serviceWithClass:relativePriority:main:]
+		 * asserted "unknown qos=0": liveactivitiesd trapped about
+		 * once a minute.  (No QoS is scheduled here either way.)
+		 */
+		data.main_qos = DARWIN_PTHREAD_PRIORITY_LEGACY;
 		/* arm64: thread stacks go below the main thread's stack. */
 		data.stack_addr_hint = trunc_page(p->p_vmspace->vm_stacktop);
 		/* the kext's default (no pthread_mutex_default_policy boot-arg) */
