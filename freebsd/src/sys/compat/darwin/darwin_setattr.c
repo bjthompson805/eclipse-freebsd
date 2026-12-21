@@ -15,9 +15,14 @@
  * bits outside SF_SUPPORTED are dropped (xnu's vnode_setattr), and the
  * others (SF_RESTRICTED, SF_FIRMLINK) are EPERM, as SIP answers on macOS
  * (my choice); for a non-root caller any superuser bit is EPERM (xnu's
- * vnode_authattr); UF_DATAVAULT is EPERM (entitlement) and the user bits
- * FreeBSD has no meaning for are ENOTSUP (my choice: there is nowhere to
- * keep them). Setting the flags a file already has needs no permission
+ * vnode_authattr); the user bits FreeBSD has no meaning for are ENOTSUP
+ * (my choice: there is nowhere to keep them), except UF_DATAVAULT: kept
+ * as FreeBSD's UF_OFFLINE (ZFS stores it; nothing in the Apple root uses
+ * it) and shown as UF_DATAVAULT again.  On macOS the Sandbox kext lets a
+ * process with the matching rootless storage entitlement make its
+ * directory a data vault (dmd: rootless_convert_to_datavault, then an
+ * assertion on EPERM); nothing here enforces SIP storage classes, so any
+ * owner may, and a vault's contents aren't guarded. Setting the flags a file already has needs no permission
  * (xnu: no flag changes, no authorization).
  *
  * setattrlist: xnu's buffer layout and checks (bitmapcount, the settable
@@ -62,6 +67,8 @@
 /* SDK sys/stat.h */
 #define	D_UF_SETTABLE		0x0000ffff
 #define	D_UF_DATAVAULT		0x00000080
+/* Where UF_DATAVAULT is kept: a bit ZFS stores and the Apple root never uses */
+#define	D_DATAVAULT_KEPT	UF_OFFLINE
 #define	D_SF_SUPPORTED		0x009f0000
 #define	D_SF_SYNTHETIC		0xc0000000
 /* FreeBSD's sys/stat.h reserves these two for macOS (under #if 0) */
@@ -139,7 +146,8 @@ uint32_t
 darwin_flags_out(u_long flags)
 {
 
-	return ((uint32_t)(flags & D_FLAGS_SHARED));
+	return ((uint32_t)(flags & D_FLAGS_SHARED) |
+	    ((flags & D_DATAVAULT_KEPT) != 0 ? D_UF_DATAVAULT : 0));
 }
 
 /* Darwin's flags in FreeBSD's, keeping cur's FreeBSD-only bits. */
@@ -147,8 +155,13 @@ static int
 darwin_flags_in(struct thread *td, uint32_t dflags, u_long cur, u_long *flagsp)
 {
 	uint32_t extra;
+	u_long dv;
 
 	dflags &= ~D_SF_SYNTHETIC;
+	dv = (dflags & D_UF_DATAVAULT) != 0 ? D_DATAVAULT_KEPT : 0;
+	dflags &= ~D_UF_DATAVAULT;
+	cur &= ~D_DATAVAULT_KEPT;
+	cur |= dv;
 	extra = dflags & ~D_FLAGS_SHARED;
 	if ((extra & ~D_UF_SETTABLE) != 0) {
 		if (priv_check_cred(td->td_ucred, PRIV_VFS_SYSFLAGS) != 0 ||
@@ -157,7 +170,7 @@ darwin_flags_in(struct thread *td, uint32_t dflags, u_long cur, u_long *flagsp)
 		dflags &= ~(extra & ~D_UF_SETTABLE);	/* dropped, as xnu */
 	}
 	if ((extra & D_UF_SETTABLE) != 0)
-		return ((extra & D_UF_DATAVAULT) != 0 ? EPERM : EOPNOTSUPP);
+		return (EOPNOTSUPP);
 	*flagsp = (cur & ~(u_long)D_FLAGS_SHARED) | dflags;
 	return (0);
 }
