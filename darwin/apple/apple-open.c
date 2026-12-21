@@ -19,7 +19,8 @@
  *   oneapple_start), and waits for USER's login session in it; then it
  *   opens APP there (Apple's open -a).  When the session has stayed idle
  *   (the session's agent, pvgpuagent, says so with a file in ROOT) it
- *   stops the jail and pvgpuhost.
+ *   stops the jail and pvgpuhost.  pvgpuhost ends when its compositor
+ *   does; the jail is then stopped too.
  * - The command, anyone's, which connects to the compositor as any Wayland
  *   client does (WAYLAND_DISPLAY in XDG_RUNTIME_DIR) and hands that
  *   connection to the daemon with the application's name: no desktop
@@ -80,6 +81,7 @@
 
 static const char *user, *script, *root, *libexec;
 static pid_t host = -1;
+static bool hosting;	/* host started, and the session not stopped since */
 static time_t opened;
 static volatile sig_atomic_t stop;
 
@@ -210,6 +212,7 @@ host_start(int c, int wl)
 		fprintf(stderr, "apple-open: %s: %s\n", path, strerror(errno));
 		_exit(127);
 	}
+	hosting = true;
 	for (i = 0; i < HOST_SECS * 5 && !stop; i++) {
 		if (!host_up()) {
 			say(c, "error: pvgpuhost ended (%s)", HOST_LOG);
@@ -251,6 +254,7 @@ session_stop(const char *why)
 	if (jail_up())
 		(void)run(stop_argv);
 	host_stop();
+	hosting = false;
 	snprintf(path, sizeof(path), "%s%s", root, IDLE_FILE);
 	(void)unlink(path);
 	snprintf(path, sizeof(path), "%s%s", root, DESKTOP_FILE);
@@ -541,6 +545,15 @@ idle_check(void)
 	struct stat st;
 	time_t now = time(NULL);
 
+	/*
+	 * pvgpuhost ends when its compositor does (the desktop was quit):
+	 * the session can't be shown, and its GPU work and memory would
+	 * keep the compositor from starting again.
+	 */
+	if (hosting && !host_up()) {
+		session_stop("the display (pvgpuhost) ended");
+		return;
+	}
 	if (!jail_up()) {
 		/* (stopped by someone else, or by its guard) */
 		if (host_up() && now - opened > OPEN_GRACE)

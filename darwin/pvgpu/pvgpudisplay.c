@@ -50,6 +50,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -744,6 +745,13 @@ dispatcher(void *arg)
 	pthread_mutex_lock(&pvd_mtx);
 	broken = true;
 	pthread_mutex_unlock(&pvd_mtx);
+	/*
+	 * Without the compositor nothing can be shown, and the session would
+	 * hold GPU memory, and keep the GPU busy, that a compositor started
+	 * again needs (a restarted Hyprland froze, 2026-12-20).  So the host
+	 * ends as for SIGTERM; apple-open's daemon then stops the jail.
+	 */
+	kill(getpid(), SIGTERM);
 	return (NULL);
 }
 
