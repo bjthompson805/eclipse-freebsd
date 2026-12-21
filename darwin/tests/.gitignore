@@ -108,6 +108,7 @@ mgdprobe
 remapprobe
 rbprobe
 taskread
+sysmprobe
 iokitXtraceMig.c
 *.core
 *.o

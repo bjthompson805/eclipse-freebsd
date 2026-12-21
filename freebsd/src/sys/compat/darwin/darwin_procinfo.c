@@ -548,6 +548,9 @@ darwin_listpids(struct thread *td, uint32_t type, uint32_t typeinfo,
 		return (ENOMEM);
 	want = MIN(bufsize / sizeof(int), (uint32_t)nprocs + 20);
 	kbuf = malloc(want * sizeof(int), M_TEMP, M_WAITOK | M_ZERO);
+	/* process 1 from the Apple root is its launchd */
+	if (type == D_PROC_PPID_ONLY)
+		typeinfo = (uint32_t)darwin_apple_pid_in(td, (pid_t)typeinfo);
 
 	sx_slock(&proctree_lock);
 	sx_slock(&allproc_lock);
@@ -556,6 +559,12 @@ darwin_listpids(struct thread *td, uint32_t type, uint32_t typeinfo,
 			break;
 		PROC_LOCK(p);
 		if (p->p_state == PRS_NEW) {
+			PROC_UNLOCK(p);
+			continue;
+		}
+		/* only those the caller may see: a jail's own, for the
+		 * Apple root (not the host's) */
+		if (p_cansee(td, p) != 0) {
 			PROC_UNLOCK(p);
 			continue;
 		}
@@ -593,8 +602,15 @@ darwin_listpids(struct thread *td, uint32_t type, uint32_t typeinfo,
 			skip = 1;
 			break;
 		}
+		/*
+		 * The pid as proc_pidinfo reports it (pbi_pid): 1 for the
+		 * Apple root's launchd.  sysmond lists pids, asks each for
+		 * PROC_PIDT_BSDINFOWITHUNIQID and asserts that pbi_pid is the
+		 * pid it asked for; launchd's real pid came back as 1, and
+		 * sysmond trapped.
+		 */
 		if (!skip)
-			kbuf[n++] = p->p_pid;
+			kbuf[n++] = darwin_apple_pid(p);
 		PROC_UNLOCK(p);
 	}
 	sx_sunlock(&allproc_lock);
@@ -846,7 +862,13 @@ darwin_procinfo(struct thread *td, void *argp)
 	pid = darwin_apple_pid_in(td, pid);
 	switch (callnum) {
 	case D_CALL_LISTPIDS:
-		return (darwin_listpids(td, (uint32_t)pid, (uint32_t)flavor,
+		/*
+		 * The first argument is the list's type, not a pid: mapped as
+		 * one, PROC_ALL_PIDS (1) became launchd's pid, a type there is
+		 * none of, and every process list came back empty (sysmond
+		 * sorted none and trapped on its assertion).
+		 */
+		return (darwin_listpids(td, (uint32_t)a[1], (uint32_t)flavor,
 		    ubuf, bufsize));
 	case D_CALL_PIDINFO:
 		return (darwin_pidinfo(td, darwin_apple_pid_in(td, pid), flavor,
