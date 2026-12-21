@@ -77,6 +77,7 @@ int	darwin_lstat64(struct thread *, void *);
 int	darwin_fstat64(struct thread *, void *);
 int	darwin_fstatat64(struct thread *, void *);
 int	darwin_mmap(struct thread *, void *);
+int	darwin_mprotect(struct thread *, void *);
 int	darwin_madvise(struct thread *, void *);
 int	darwin_fcntl(struct thread *, void *);
 int	darwin_gettimeofday(struct thread *, void *);

@@ -986,7 +986,6 @@ static const struct {
 	{ 53,	SYS_sigaltstack, "sigaltstack" },
 	{ 58,	SYS_readlink,	"readlink" },
 	{ 73,	SYS_munmap,	"munmap" },
-	{ 74,	SYS_mprotect,	"mprotect" },
 	{ 90,	SYS_dup2,	"dup2" },
 	{ 153,	SYS_pread,	"pread" },
 	{ 199,	SYS_lseek,	"lseek" },
@@ -1146,6 +1145,7 @@ darwin_sysvec_init(void)
 	darwin_sysent_set(340, darwin_lstat64, 2, "lstat64");
 	darwin_sysent_set(470, darwin_fstatat64, 4, "fstatat64");
 	darwin_sysent_set(197, darwin_mmap, 6, "mmap");
+	darwin_sysent_set(74, darwin_mprotect, 3, "mprotect");
 	darwin_sysent_set(75, darwin_madvise, 3, "madvise");
 	darwin_sysent_set(92, darwin_fcntl, 3, "fcntl");
 	darwin_sysent_set(406, darwin_fcntl, 3, "fcntl_nocancel");

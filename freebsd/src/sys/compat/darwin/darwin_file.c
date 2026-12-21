@@ -937,6 +937,34 @@ darwin_mmap_hinted(struct thread *td, struct mmap_req *mr)
 	return (ENOMEM);
 }
 
+/*
+ * xnu's mmap and mprotect imply read access for write or execute access
+ * ("the hardware currently does not support writing without
+ * read-before-write, or execution-without-read"), and Darwin programs
+ * count on it: Biome maps its frame store segments' headers PROT_WRITE
+ * alone and reads them, which FreeBSD, honouring write-only, answered with
+ * SIGBUS (NotificationCenter, biomed and siriknowledged crashing once a
+ * new segment existed).
+ */
+static int
+darwin_imply_read(int prot)
+{
+
+	if (prot & (PROT_WRITE | PROT_EXEC))
+		prot |= PROT_READ;
+	return (prot);
+}
+
+/* mprotect(addr, len, prot) */
+int
+darwin_mprotect(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+
+	return (kern_mprotect(td, (uintptr_t)a[0], (size_t)a[1],
+	    darwin_imply_read((int)a[2]), 0));
+}
+
 /* mmap(addr, len, prot, flags, fd, pos) */
 int
 darwin_mmap(struct thread *td, void *argp)
@@ -958,7 +986,8 @@ darwin_mmap(struct thread *td, void *argp)
 	struct mmap_req mr = {
 		.mr_hint = (vm_offset_t)a[0],
 		.mr_len = (vm_size_t)a[1],
-		.mr_prot = (int)a[2] & (PROT_READ | PROT_WRITE | PROT_EXEC),
+		.mr_prot = darwin_imply_read((int)a[2] &
+		    (PROT_READ | PROT_WRITE | PROT_EXEC)),
 		.mr_flags = flags,
 		.mr_fd = fd,
 		.mr_pos = (off_t)a[5],
