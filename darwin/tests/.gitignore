@@ -109,6 +109,7 @@ remapprobe
 rbprobe
 taskread
 sysmprobe
+cachedump
 iokitXtraceMig.c
 *.core
 *.o
