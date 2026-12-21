@@ -728,6 +728,7 @@ static const struct {
 	 */
 	{ 6, 1 },		/* IsFramebufferReadSupported */
 	{ 8, 1 },		/* SupportsNativeHardwareFP16 */
+	{ 11, 1 },		/* SupportsMultiplaneTextures (see below) */
 	{ 12, 16 },		/* LinearTextureAlignment */
 	{ 13, 1 },		/* HeapBuffers */
 	{ 15, 1 },		/* HeapTextures */
@@ -746,6 +747,7 @@ static const struct {
 #define	PVGPU_FEAT_TEXDESC2	0x32	/* supportsTextureDescriptor2 */
 #define	PVGPU_FEAT_SWIZZLE	0x1e	/* supportsSwizzledTextures */
 #define	PVGPU_FEAT_HEAPS	0x9	/* metalHeaps */
+#define	PVGPU_FEAT_DUAL_PLANE	0x6	/* dualPlaneTextures */
 #define	PVGPU_FEAT_SHARED_HEAPS	0x25	/* supportsSharedStorageHeaps */
 #define	PVGPU_DEVINFO_SHADER_MAJOR 0xe4
 #define	PVGPU_DEVINFO_SHADER_MINOR 0xe8
@@ -2655,6 +2657,17 @@ darwin_pvgpu_accel_method(void *priv, struct iokit_call *c)
 		 */
 		out[PVGPU_DEVINFO_SIZE + PVGPU_FEAT_HEAPS] = 1;
 		out[PVGPU_DEVINFO_SIZE + PVGPU_FEAT_SHARED_HEAPS] = 1;
+		/*
+		 * dualPlaneTextures, with the device info's
+		 * SupportsMultiplaneTextures: -[AppleParavirtDevice
+		 * supportsNonPrivateDepthStencilTextures] (the only reader
+		 * of either) is yes only with both.  Without it a depth or
+		 * stencil texture of shared storage fails Metal's validation
+		 * and the process aborts: replayd's Portrait
+		 * (-[PTEffectRenderer createVfxTextures:], Depth32Float_
+		 * Stencil8, shared, at launch), every 10 s.
+		 */
+		out[PVGPU_DEVINFO_SIZE + PVGPU_FEAT_DUAL_PLANE] = 1;
 		c->struct_out_size = PVGPU_DEVINFO_SIZE + PVGPU_FEATURES_SIZE;
 		c->scalar_out_cnt = 0;
 		return (0);
