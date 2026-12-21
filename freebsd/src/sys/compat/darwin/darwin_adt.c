@@ -19,6 +19,12 @@
  * through OF_*, never from the ADT's own memory: mapping and reading that
  * range from darwin.ko froze the Mac.  With no /apple-adt (an older m1n1)
  * there are no such entries, as before.
+ *
+ * /chosen's chip-id (0x8142) is left out: with it, WindowServer's
+ * framebuffer became a 10-bit extended-range surface ('&BGA', 0x26424741)
+ * that pvgpuhost can't show, instead of BGRA, and the desktop stayed on
+ * pvgpuhost's start-up logo.  libimage4 doesn't need it (cryptexd runs
+ * without it; manifest-properties has CHIP).
  */
 
 #include <sys/param.h>
@@ -36,11 +42,12 @@ static MALLOC_DEFINE(M_DARWIN_ADT, "darwin_adt", "Darwin ADT copies");
 
 /*
  * An IODeviceTree entry named name, under parent, with node's properties
- * as data (as xnu's IODeviceTree entries have them) and its name.
+ * as data (as xnu's IODeviceTree entries have them), less skip, and its
+ * name.
  */
 static struct iokit_object *
 adt_entry(phandle_t node, const char *path, const char *name,
-    struct iokit_object *parent)
+    const char *skip, struct iokit_object *parent)
 {
 	struct iokit_object *e;
 	char prop[64], prev[64];
@@ -57,6 +64,8 @@ adt_entry(phandle_t node, const char *path, const char *name,
 	    sizeof(prop)) == 1) {
 		prop[sizeof(prop) - 1] = '\0';
 		strlcpy(prev, prop, sizeof(prev));
+		if (skip != NULL && strcmp(prop, skip) == 0)
+			continue;
 		if ((len = OF_getproplen(node, prop)) < 0 || len > 64 * 1024)
 			continue;
 		buf = malloc(MAX(len, 1), M_DARWIN_ADT, M_WAITOK);
@@ -80,13 +89,13 @@ darwin_adt_init(struct iokit_object *pe)
 	phandle_t node;
 
 	if ((node = OF_finddevice("/apple-adt/chosen")) != -1) {
-		chosen = adt_entry(node, "/chosen", "chosen", pe);
+		chosen = adt_entry(node, "/chosen", "chosen", "chip-id", pe);
 		if ((node = OF_finddevice(
 		    "/apple-adt/chosen/manifest-properties")) != -1)
 			adt_entry(node, "/chosen/manifest-properties",
-			    "manifest-properties", chosen);
+			    "manifest-properties", NULL, chosen);
 	} else
 		darwin_log("darwin: no /apple-adt in the FDT (m1n1)\n");
 	if ((node = OF_finddevice("/apple-adt/defaults")) != -1)
-		adt_entry(node, "/defaults", "defaults", pe);
+		adt_entry(node, "/defaults", "defaults", NULL, pe);
 }
