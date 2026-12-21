@@ -20,6 +20,9 @@
  *	      IOSurfaceRoot	IOSurfaceRoot (darwin_iosurface.c)
  *	      AppleSMCKeysEndpoint AppleSMC, no keys (darwin_smc.c)
  *	      IOWatchdog	never armed (darwin_watchdog.c)
+ *	    chosen		this boot's ADT /chosen (IODeviceTree; darwin_adt.c)
+ *	      manifest-properties
+ *	    defaults		the ADT's /defaults (IODeviceTree)
  *	    arm-io		AppleARMIO (both planes; darwin_pvgpu.c)
  *	      gpu		  the paravirtual GPU and its display
  *	    n1w			IOEthernetController, one per interface
@@ -619,6 +622,7 @@ darwin_iokit_init(void)
 	iokit_entry_attach(pe, root, IOKIT_PLANE_SERVICE);
 	iokit_entry_attach(pe, root, IOKIT_PLANE_DEVICETREE);
 	darwin_iokit_product(pe);
+	darwin_adt_init(pe);
 	darwin_iokit_nvram(pe);
 
 	/* xnu's setPlatform: under the platform expert device */
