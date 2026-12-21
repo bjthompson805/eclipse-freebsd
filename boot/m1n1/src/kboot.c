@@ -3182,6 +3182,105 @@ static int dt_setup_mtd_phram(void)
     return 0;
 }
 
+/*
+ * /apple-adt: copies of the ADT's /chosen, /chosen/manifest-properties and
+ * /defaults, property for property, for FreeBSD's Darwin layer (darwin.ko
+ * serves them as IODeviceTree entries; libimage4 reads this boot's chip and
+ * security state from them). The OS can't read the ADT itself: a kernel
+ * read of its range froze an M5. Placeholder properties (size's top bit),
+ * "name" (the node name says it) and /chosen's random-seed are left out.
+ * A failure drops /apple-adt and the boot goes on.
+ */
+#define ADT_SIZE_PLACEHOLDER 0x80000000u
+
+static const char *const adt_copy_paths[][2] = {
+    {"/chosen", "chosen"},
+    {"/chosen/manifest-properties", "chosen/manifest-properties"},
+    {"/defaults", "defaults"},
+};
+
+static bool adt_copy_prop(const struct adt_property *prop, char name[33])
+{
+    memcpy(name, prop->name, 32);
+    name[32] = '\0';
+    return !(prop->size & ADT_SIZE_PLACEHOLDER) && name[0] && strcmp(name, "name") &&
+           strcmp(name, "random-seed");
+}
+
+/* An upper bound on what dt_copy_adt adds to the FDT. */
+static size_t dt_copy_adt_size(void)
+{
+    size_t size = SZ_4K;
+    char name[33];
+
+    for (size_t i = 0; i < ARRAY_SIZE(adt_copy_paths); i++) {
+        int anode = adt_path_offset(adt, adt_copy_paths[i][0]);
+        if (anode < 0)
+            continue;
+        size += 64;
+        ADT_FOREACH_PROPERTY(adt, anode, prop)
+        {
+            if (adt_copy_prop(prop, name))
+                size += 12 + ALIGN_UP(prop->size, 4) + strlen(name) + 1;
+        }
+    }
+    return size;
+}
+
+static void dt_copy_adt(void)
+{
+    char name[33];
+    int base = fdt_add_subnode(dt, 0, "apple-adt");
+
+    if (base < 0) {
+        printf("FDT: couldn't add /apple-adt: %d\n", base);
+        return;
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(adt_copy_paths); i++) {
+        int anode = adt_path_offset(adt, adt_copy_paths[i][0]);
+        if (anode < 0) {
+            printf("FDT: no ADT %s to copy\n", adt_copy_paths[i][0]);
+            continue;
+        }
+        const char *rel = adt_copy_paths[i][1];
+        const char *slash = strchr(rel, '/');
+        int parent = base;
+        if (slash) {
+            char first[32];
+            size_t n = slash - rel;
+            if (n >= sizeof(first))
+                goto fail;
+            memcpy(first, rel, n);
+            first[n] = '\0';
+            parent = fdt_subnode_offset(dt, base, first);
+            if (parent < 0)
+                goto fail;
+            rel = slash + 1;
+        }
+        int node = fdt_add_subnode(dt, parent, rel);
+        if (node < 0)
+            goto fail;
+        int count = 0;
+        ADT_FOREACH_PROPERTY(adt, anode, prop)
+        {
+            if (!adt_copy_prop(prop, name))
+                continue;
+            /* this moves only the nodes after node; base comes before it */
+            if (fdt_setprop(dt, node, name, prop->value, prop->size))
+                goto fail;
+            count++;
+        }
+        printf("FDT: copied %d properties of ADT %s\n", count, adt_copy_paths[i][0]);
+    }
+    return;
+
+fail:
+    printf("FDT: couldn't copy the ADT nodes; no /apple-adt\n");
+    base = fdt_path_offset(dt, "/apple-adt");
+    if (base >= 0)
+        fdt_del_node(dt, base);
+}
+
 int kboot_prepare_dt(void *fdt)
 {
     if (dt) {
@@ -3196,6 +3295,7 @@ int kboot_prepare_dt(void *fdt)
     assert(dt_bufsize);
 
     dt_bufsize += 6 * SZ_16K; // Add 96K of buffer for modifications
+    dt_bufsize += dt_copy_adt_size();
     dt = memalign(DT_ALIGN, dt_bufsize);
 
     if (fdt_open_into(fdt, dt, dt_bufsize) < 0)
@@ -3251,6 +3351,7 @@ int kboot_prepare_dt(void *fdt)
 
     if (dt_set_chosen())
         return -1;
+    dt_copy_adt();
     if (dt_set_uboot_config())
         return -1;
     if (dt_set_serial_number())
