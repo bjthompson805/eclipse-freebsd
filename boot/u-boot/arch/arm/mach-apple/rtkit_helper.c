@@ -65,6 +65,11 @@ struct rtkit_helper_priv {
 	/* M5: the helper, and the next free SRAM below its OSLog buffer */
 	struct udevice *self;
 	phys_addr_t sram_next;
+	/*
+	 * M5: m1n1's boot menu started the firmware and published the live
+	 * session in the device tree we were given; we and the OS adopt it.
+	 */
+	bool adopted;
 };
 
 /*
@@ -186,7 +191,7 @@ static int shmem_setup(void *cookie, struct apple_rtkit_buffer *buf) {
 	fdt_addr_t sram;
 
 	/* The published inventory and reservations are immutable until reset. */
-	if (priv->handoff_published)
+	if (priv->handoff_published || priv->adopted)
 		return -EBUSY;
 
 	if (!buf->is_mapped) {
@@ -281,9 +286,58 @@ static int rtkit_helper_bind(struct udevice *dev)
 	return apple_rtkit_helper_allowed(dev_ofnode(dev)) ? 0 : -ENODEV;
 }
 
+/*
+ * m1n1's boot menu ran the keyboard and handed the MTP over running, with
+ * the session in our device tree exactly as rtkit_helper_fdt_publish()
+ * writes it for the OS: take it over without booting the firmware again
+ * (it cannot be restarted), and leave the published description, which
+ * the OS device tree inherits, as it is.
+ */
+static int rtkit_helper_adopt(struct udevice *dev)
+{
+	struct rtkit_helper_priv *priv = dev_get_priv(dev);
+	struct apple_rtkit_buffer bufs[4];
+	u32 cells[ARRAY_SIZE(bufs) * 5];
+	int len, n, i, ret;
+
+	if (!(readl(priv->asc + REG_CPU_CTRL) & REG_CPU_CTRL_RUN)) {
+		printf("%s: live handoff without a running MTP\n", dev->name);
+		return -ENODEV;
+	}
+	len = dev_read_size(dev, "apple,rtkit-buffers");
+	if (len <= 0 || len % (5 * sizeof(u32)) || len > sizeof(cells))
+		return -EINVAL;
+	n = len / (5 * sizeof(u32));
+	ret = dev_read_u32_array(dev, "apple,rtkit-buffers", cells, n * 5);
+	if (ret)
+		return ret;
+	for (i = 0; i < n; i++) {
+		bufs[i].buffer = NULL;
+		bufs[i].endpoint = cells[5 * i];
+		bufs[i].dva = (u64)cells[5 * i + 1] << 32 | cells[5 * i + 2];
+		bufs[i].size = cells[5 * i + 3];
+		bufs[i].is_mapped = cells[5 * i + 4];
+	}
+
+	priv->self = dev;
+	priv->rtk = apple_rtkit_init(&priv->chan, dev, shmem_setup, shmem_destroy);
+	if (!priv->rtk)
+		return -ENOMEM;
+	ret = apple_rtkit_adopt(priv->rtk, bufs, n);
+	if (ret) {
+		apple_rtkit_free(priv->rtk);
+		priv->rtk = NULL;
+		return ret;
+	}
+	priv->adopted = true;
+	debug("%s: adopted the running MTP session (%d buffers)\n", dev->name, n);
+	return 0;
+}
+
 static int rtkit_helper_probe(struct udevice *dev)
 {
 	struct rtkit_helper_priv *priv = dev_get_priv(dev);
+	const char *handoff;
 	u32 ctrl;
 	int ret;
 
@@ -294,6 +348,11 @@ static int rtkit_helper_probe(struct udevice *dev)
 	ret = mbox_get_by_index(dev, 0, &priv->chan);
 	if (ret < 0)
 		return ret;
+
+	handoff = dev_read_string(dev, "apple,rtkit-handoff");
+	if (rtkit_helper_inventory_handoff(dev) && handoff &&
+	    !strcmp(handoff, RTKIT_HELPER_HANDOFF))
+		return rtkit_helper_adopt(dev);
 
 	if (rtkit_helper_uses_dram(dev) || rtkit_helper_j713_handoff(dev) ||
 	    rtkit_helper_inventory_handoff(dev))
@@ -370,6 +429,13 @@ static void rtkit_helper_stop(struct udevice *dev)
 static int rtkit_helper_remove(struct udevice *dev)
 {
 	struct rtkit_helper_priv *priv = dev_get_priv(dev);
+
+	/* An adopted session goes on to the OS as m1n1 described it. */
+	if (priv->adopted) {
+		apple_rtkit_free(priv->rtk);
+		priv->rtk = NULL;
+		return 0;
+	}
 	/*
 	 * The OS was told to adopt this session: leave the coprocessor running
 	 * with its buffers and its DART in bypass.  Only the U-Boot side of the
@@ -697,6 +763,9 @@ int apple_rtkit_helper_fdt_fixup(void *blob)
 			continue;
 
 		priv = dev_get_priv(dev);
+		/* m1n1's description is already in the blob, unchanged. */
+		if (priv->adopted)
+			continue;
 		bool was_published = priv->handoff_published;
 		size_t capacity = fdt_totalsize(blob);
 		void *scratch = malloc(capacity);

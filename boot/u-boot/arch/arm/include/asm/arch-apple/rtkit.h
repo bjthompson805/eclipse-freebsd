@@ -32,6 +32,8 @@ struct apple_rtkit *apple_rtkit_init(struct mbox_chan *chan, void *cookie,
 void apple_rtkit_free(struct apple_rtkit *rtk);
 int apple_rtkit_get_buffers(struct apple_rtkit *rtk,
 			   struct apple_rtkit_buffer *buffers, size_t count);
+int apple_rtkit_adopt(struct apple_rtkit *rtk,
+		      const struct apple_rtkit_buffer *bufs, int n);
 int apple_rtkit_boot(struct apple_rtkit *rtk);
 /* M5 NVMe: the INIT boot that apple_rtkit_boot() already does. */
 int apple_rtkit_boot_state(struct apple_rtkit *rtk, int pwrstate);

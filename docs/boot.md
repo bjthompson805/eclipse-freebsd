@@ -5,7 +5,7 @@ iBoot ─► m1n1 ─► U-Boot ─► loader.efi ─► kernel (zroot's boot en
          │       │         │
          │       │         └ reads loader.conf, kernel and modules from ZFS
          │       └ finds the FreeBSD partition, starts loader.efi from a RAM disk
-         └ builds the device tree, primes the SSD controller, opens a USB proxy window
+         └ builds the device tree, primes the SSD controller, starts the keyboard, shows the boot menu
 ```
 
 All four stages up to the loader are one file, the *boot object*, which
@@ -44,9 +44,19 @@ short:
   plain m1n1. A longer combined image failed to start from a cold boot on
   the reference Mac, while the same-length one works; the cause was not
   pinned down.
-- **The early proxy window** (`EARLY_PROXY_TIMEOUT=5`): for five seconds at
-  power-on, m1n1 answers on USB. A connected host can take over then (to
-  chainload a test image or run the hypervisor); otherwise the boot goes on.
+- **The boot menu** (`M5_BOOT_MENU`, `src/bootmenu.c`): once the payload is
+  prepared, m1n1 shows a menu: boot FreeBSD, or start the USB proxy (for a
+  host to chainload a test image or run the hypervisor). Without a key
+  press FreeBSD boots after five seconds. It replaces the old five-second
+  proxy window at power-on.
+- **The internal keyboard** (`src/mtpkbd.c`), for the menu. Its MTP
+  firmware cannot be restarted once quiesced, so m1n1 starts it the way
+  U-Boot used to (DART in bypass, RTKit buffers in the MTP's SRAM), and
+  hands it on running: the device tree gets the session
+  (`apple,rtkit-handoff = "mtp-live-v1"`, the buffer list, the DART stream
+  in bypass) and the HID startup packets are replayed into the FIFO.
+  U-Boot adopts that session without booting the firmware again, and
+  FreeBSD's `apple_mtp` adopts it after U-Boot.
 - **The framebuffer console** stays on in release builds, so a failure is
   visible.
 - **Hypervisor fixes** for M5 (SMP guests, the watchdog, the PMGR hook), the

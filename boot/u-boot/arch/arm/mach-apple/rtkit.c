@@ -99,6 +99,43 @@ struct apple_rtkit *apple_rtkit_init(struct mbox_chan *chan, void *cookie,
 	return rtk;
 }
 
+/*
+ * Take over a session a previous stage (m1n1's boot menu) left running: its
+ * endpoints are started and its buffers are where it listed them, so there
+ * is no HELLO and no power change. A repeated buffer request gets the same
+ * buffer back (rtkit_handle_buf_req()).
+ */
+int apple_rtkit_adopt(struct apple_rtkit *rtk,
+		      const struct apple_rtkit_buffer *bufs, int n)
+{
+	struct apple_rtkit_buffer *buf;
+
+	for (int i = 0; i < n; i++) {
+		switch (bufs[i].endpoint) {
+		case APPLE_RTKIT_EP_CRASHLOG:
+			buf = &rtk->crashlog_buffer;
+			break;
+		case APPLE_RTKIT_EP_SYSLOG:
+			buf = &rtk->syslog_buffer;
+			break;
+		case APPLE_RTKIT_EP_IOREPORT:
+			buf = &rtk->ioreport_buffer;
+			break;
+		case APPLE_RTKIT_EP_OSLOG:
+			buf = &rtk->oslog_buffer;
+			break;
+		default:
+			return -EINVAL;
+		}
+		*buf = bufs[i];
+		/* Not ours: shmem_destroy() must leave it alone. */
+		buf->buffer = NULL;
+	}
+	rtk->iop_pwr = APPLE_RTKIT_PWR_STATE_ON;
+	rtk->ap_pwr = APPLE_RTKIT_PWR_STATE_ON;
+	return 0;
+}
+
 /* Snapshot protocol descriptors before the next stage starts receiving. */
 int apple_rtkit_get_buffers(struct apple_rtkit *rtk,
 			   struct apple_rtkit_buffer *buffers, size_t count)

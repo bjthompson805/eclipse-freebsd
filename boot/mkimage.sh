@@ -5,9 +5,10 @@
 #
 #   m1n1    packed build: the payload below rides in m1n1's own BSS, so the
 #           file is exactly as long as a plain m1n1 (a longer combined image
-#           failed to cold-boot; see docs/boot.md); a 5-second USB proxy
-#           window at power-on; ANS (the NVMe controller) primed and shut
-#           down cleanly for U-Boot
+#           failed to cold-boot; see docs/boot.md); the boot menu, which
+#           starts the internal keyboard (the MTP) and hands it on running
+#           (src/bootmenu.c, src/mtpkbd.c); ANS (the NVMe controller)
+#           primed and shut down cleanly for U-Boot
 #   DT      t8142-j815-noserial.dtb with U-Boot's boot command in /config,
 #           the MTP keyboard handed over running and a 150 s watchdog
 #   FAT16   a RAM disk holding only loader.efi, as EFI/BOOT/BOOTAA64.EFI
@@ -53,7 +54,7 @@ sh "$ROOT/boot/build-dtb.sh" > /dev/null
 # that a normal build shares.
 (cd "$M1N1" && gmake clean > /dev/null)
 sh "$ROOT/boot/build-m1n1.sh" \
-    "EXTRA_CFLAGS=-isystem $TOOLCHAIN_INCLUDE -DEARLY_PROXY_TIMEOUT=5 -DM5_NVME_BOOT_PRIME=1 -DM5_PACKED_BOOT_PAYLOAD=1"
+    "EXTRA_CFLAGS=-isystem $TOOLCHAIN_INCLUDE -DM5_BOOT_MENU=1 -DM5_NVME_BOOT_PRIME=1 -DM5_PACKED_BOOT_PAYLOAD=1"
 cp "$M1N1/build/m1n1.bin" "$B/m1n1-packed.bin"
 cp "$M1N1/build/m1n1-raw.elf" "$B/m1n1-packed-raw.elf"
 

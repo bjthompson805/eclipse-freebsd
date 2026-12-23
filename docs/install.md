@@ -195,9 +195,9 @@ FreeBSD should boot from the SSD and join Wi-Fi. Then install it from
 Recovery exactly as in step 3, with `eclipse-boot.bin` in place of
 `m1n1.bin`.
 
-Its m1n1 still opens a 5-second USB proxy window at every power-on, so the
-host can always take over with the cable connected. Without the cable, the
-Mac boots straight into FreeBSD.
+Its m1n1 shows a boot menu at every power-on: FreeBSD boots after five
+seconds, or a key press picks the USB proxy, so a host can still take over
+with the cable connected.
 
 ## 7. First boot
 

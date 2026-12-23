@@ -1,6 +1,8 @@
 #!/bin/sh
 # Reboot the Mac, catch the stub's proxy window and run a proxy script in it.
 # Usage: proxy-probe.sh SCRIPT [ARGS...]   (output also in logs/probe-*.txt)
+# A boot object with the boot menu (M5_BOOT_MENU) has no proxy window: pick
+# "Start the m1n1 proxy" at the Mac's menu after the reboot.
 set -u
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 . "$ROOT/tools/env.sh"

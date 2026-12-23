@@ -3441,6 +3441,24 @@ int kboot_prepare_dt(void *fdt)
     return 0;
 }
 
+int kboot_dt_edit(int (*fn)(void *dt))
+{
+    if (!dt || !dt_bufsize)
+        return -1;
+    if (fdt_open_into(dt, dt, dt_bufsize) < 0) {
+        printf("FDT: cannot reopen the prepared device tree\n");
+        return -1;
+    }
+
+    int ret = fn(dt);
+
+    if (fdt_pack(dt) < 0) {
+        printf("FDT: fdt_pack() failed\n");
+        return -1;
+    }
+    return ret;
+}
+
 int kboot_boot(void *kernel)
 {
     mcc_enable_cache();

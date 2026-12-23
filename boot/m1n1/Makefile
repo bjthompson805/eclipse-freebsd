@@ -143,6 +143,7 @@ OBJECTS := \
 	aic.o \
 	asc.o \
 	bootlogo_48.o bootlogo_128.o bootlogo_256.o \
+	bootmenu.o \
 	chainload.o \
 	chainload_asm.o \
 	chickens.o \
@@ -169,6 +170,7 @@ OBJECTS := \
 	main.o \
 	mitigations.o \
 	mcc.o \
+	mtpkbd.o \
 	memory.o memory_asm.o \
 	nvme.o \
 	payload.o \

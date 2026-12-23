@@ -7,6 +7,7 @@
 
 #include "adt.h"
 #include "aic.h"
+#include "bootmenu.h"
 #include "cpufreq.h"
 #include "display.h"
 #include "exception.h"
@@ -190,6 +191,10 @@ void m1n1_main(void)
     if (!next_stage.entry) {
         panic("Nothing to do!\n");
     }
+
+#ifdef M5_BOOT_MENU
+    bootmenu_run();
+#endif
 
     printf("Preparing to run next stage at %p...\n", next_stage.entry);
 

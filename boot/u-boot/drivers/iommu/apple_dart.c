@@ -248,6 +248,21 @@ static int apple_dart_probe(struct udevice *dev)
 	if (ret)
 		return -EINVAL;
 
+	/*
+	 * M5: m1n1's boot menu started the MTP and handed it over running,
+	 * with this DART in bypass (apple,bypass-handoff-streams, as this
+	 * driver's own live handoff publishes it). Leave it exactly as it is,
+	 * for us and for the OS.
+	 */
+	if (dev_read_bool(dev, "apple,bypass-handoff-streams")) {
+		if (!(readl(priv->base + DART_PARAMS2) &
+		      DART_PARAMS2_BYPASS_SUPPORT))
+			return -EINVAL;
+		priv->bypass = 1;
+		priv->retain_bypass = true;
+		return 0;
+	}
+
 	/* Disable translations. */
 	for (sid = 0; sid < priv->nsid; sid++)
 		writel(0, priv->base + DART_TCR(priv, sid));

@@ -25,6 +25,8 @@ int kboot_set_chosen(const char *name, const char *value);
 int kboot_set_uboot(const char *name, const char *value);
 int kboot_prepare_dt(void *fdt);
 int kboot_boot(void *kernel);
+/* Change the prepared device tree: @fn gets it opened with room to grow. */
+int kboot_dt_edit(int (*fn)(void *dt));
 
 // from rust/usb4.rs
 u64 rust_usb4_router_uuid(void);
