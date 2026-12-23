@@ -220,6 +220,7 @@ struct n1_softc {
 		uint8_t		bssid[6], chan, band;
 		int8_t		rssi;
 		uint16_t	rsn_caps;
+		int		open;		/* the target has no security */
 		int		connecting, connect_event, associated;
 		uint16_t	connect_status;
 		/* control device (/dev/n1wifi) */
@@ -1434,8 +1435,11 @@ n1_start_ipc(struct n1_softc *sc)
 	if ((error = n1_alpha_start(sc)) == 0 &&
 	    (error = n1w_start(sc)) == 0) {
 		error = n1w_scan(sc);
-		if (error == 0 && sc->w.ssid[0] != '\0' && sc->w.have_pmk &&
-		    (error = n1w_pick(sc)) == 0 && (error = n1w_join(sc)) == 0)
+		/* An open boot network needs no hw.apple_n1.pmk */
+		if (error == 0 && sc->w.ssid[0] != '\0' &&
+		    (error = n1w_pick(sc)) == 0 &&
+		    (sc->w.have_pmk || sc->w.open) &&
+		    (error = n1w_join(sc)) == 0)
 			error = n1w_attach_if(sc);
 		/* /dev/n1wifi: whatever the boot-time join did */
 		n1w_ctl_attach(sc);
@@ -2065,6 +2069,10 @@ n1w_post(struct n1_softc *sc, int ring, uint16_t slot)
 	cpu_dcache_wb_range(d, 16);
 }
 
+/* A BSS's security bits say it is open */
+#define	N1W_OPEN(sec)	(((sec) & (N1WIFI_SEC_PRIVACY | N1WIFI_SEC_RSN | \
+			    N1WIFI_SEC_WPA1)) == 0)
+
 /*
  * RSN element (48): version, group cipher, pairwise and AKM suite lists,
  * capabilities. The security bits are what aurora's wifi_connect checks
@@ -2156,9 +2164,12 @@ n1w_beacon(struct n1_softc *sc, const uint8_t *p, size_t size)
 		return;
 	if (le16dec(f + 34) & 0x10)
 		sec |= N1WIFI_SEC_PRIVACY;
-	/* What wifi_connect accepts: RSN offering PSK, CCMP */
+	/*
+	 * What wifi_connect accepts: RSN offering PSK, CCMP, or (aurora
+	 * 625fd0f15) an open network: no privacy bit, RSN or WPA element.
+	 */
 	if ((sec & (N1WIFI_SEC_PSK | N1WIFI_SEC_CCMP)) ==
-	    (N1WIFI_SEC_PSK | N1WIFI_SEC_CCMP))
+	    (N1WIFI_SEC_PSK | N1WIFI_SEC_CCMP) || N1W_OPEN(sec))
 		sec |= N1WIFI_SEC_JOINABLE;
 	rssi = MAX((int8_t)p[0x16], (int8_t)p[0x17]);
 	if (rssi >= 0 || rssi < -127)
@@ -2233,6 +2244,7 @@ n1w_pick(struct n1_softc *sc)
 		sc->w.band = best->band;
 		sc->w.rssi = best->rssi;
 		sc->w.rsn_caps = best->rsn_caps;
+		sc->w.open = N1W_OPEN(best->security);
 	}
 	/* The boot-time (tunable) join is tried whatever the parse says */
 	i = best == NULL ? ENOENT : sc->w.booted &&
@@ -2584,13 +2596,15 @@ n1w_scan(struct n1_softc *sc)
 }
 
 /*
- * Join a WPA2-PSK network (aurora wifi_connect, host_setup_commands and
- * connect_worker). The firmware runs the 4-way handshake from the PMK in
- * the request: a 130-byte block (1, BSSID, channel, band at 8, security 4 at
- * 0x47 and 0x48, PMK length 32 at 0x4a, PMK at 0x4c), then TLVs 304 {0},
- * 0xf913 (connection timeouts), 342 (1, 4, SSID length, SSID), 48 (our RSN
- * element: CCMP/CCMP/PSK with the AP's capabilities), 316 (PMF) and 376 (MLD
- * defaults). Event 0x80000000 completes the join.
+ * Join a WPA2-PSK or open network (aurora wifi_connect, host_setup_commands
+ * and connect_worker). The firmware runs the 4-way handshake from the PMK in
+ * the request: a 130-byte block (1, BSSID, channel, band at 8, auth 0 (open
+ * system) at 0x46, AKM 4 (PSK) at 0x47, cipher 4 (CCMP) at 0x48, PMK length
+ * 32 at 0x4a, PMK at 0x4c), then TLVs 304 {0}, 0xf913 (connection timeouts),
+ * 342 (1, 4, SSID length, SSID), 48 (our RSN element: CCMP/CCMP/PSK with the
+ * AP's capabilities), 316 (PMF) and 376 (MLD defaults). An open network
+ * leaves AKM, cipher and PMK zero and has no TLV 48 or 316 (aurora
+ * 625fd0f15). Event 0x80000000 completes the join.
  */
 static int
 n1w_join(struct n1_softc *sc)
@@ -2631,10 +2645,13 @@ n1w_join(struct n1_softc *sc)
 	memcpy(pay + 1, sc->w.bssid, 6);
 	pay[7] = sc->w.chan;
 	pay[8] = sc->w.band;
-	pay[0x47] = 4;
-	le16enc(pay + 0x48, 4);
-	le16enc(pay + 0x4a, 32);
-	memcpy(pay + 0x4c, sc->w.pmk, 32);
+	/* auth 0 (open system) at 0x46; AKM and cipher 0 for an open BSS */
+	if (!sc->w.open) {
+		pay[0x47] = 4;
+		le16enc(pay + 0x48, 4);
+		le16enc(pay + 0x4a, 32);
+		memcpy(pay + 0x4c, sc->w.pmk, 32);
+	}
 	for (i = 0; i < 5; i++)
 		le32enc(tmo + 4 * i, timeouts[i]);
 	ssid[0] = 1;
@@ -2644,8 +2661,11 @@ n1w_join(struct n1_softc *sc)
 	n1w_tlv(pay, &size, 304, &zero, 1);
 	n1w_tlv(pay, &size, 0xf913, tmo, sizeof(tmo));
 	n1w_tlv(pay, &size, 342, ssid, 3 + len);
-	n1w_tlv(pay, &size, 48, rsn, sizeof(rsn));
-	n1w_tlv(pay, &size, 316, &pmf, 1);
+	/* aurora sends neither the RSN element nor TLV 316 for an open BSS */
+	if (!sc->w.open) {
+		n1w_tlv(pay, &size, 48, rsn, sizeof(rsn));
+		n1w_tlv(pay, &size, 316, &pmf, 1);
+	}
 	n1w_tlv(pay, &size, 376, mld, sizeof(mld));
 	explicit_bzero(sc->w.pmk, sizeof(sc->w.pmk));
 	sc->w.have_pmk = 0;
@@ -2668,9 +2688,10 @@ n1w_join(struct n1_softc *sc)
 	sc->w.connecting = 0;
 	if (error == 0 && !sc->w.connect_event)
 		error = ETIMEDOUT;
-	device_printf(sc->dev, "wifi: join \"%s\" %6D chan %u: %d, event "
-	    "status %u, associated %d\n", sc->w.ssid, sc->w.bssid, ":",
-	    sc->w.chan, error, sc->w.connect_status, sc->w.associated);
+	device_printf(sc->dev, "wifi: join%s \"%s\" %6D chan %u: %d, event "
+	    "status %u, associated %d\n", sc->w.open ? " open" : "",
+	    sc->w.ssid, sc->w.bssid, ":", sc->w.chan, error,
+	    sc->w.connect_status, sc->w.associated);
 	if (error == 0 && sc->w.connect_status == 0)
 		device_printf(sc->dev, "wifi: roam scan off %d\n",
 		    n1w_cmd(sc, 0x20016, NULL, 0));

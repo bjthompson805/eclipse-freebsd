@@ -7,7 +7,9 @@
  *
  * The firmware does 802.11 and the WPA2 4-way handshake itself, from a PMK:
  * userland computes PMK = PBKDF2-HMAC-SHA1(passphrase, SSID, 4096, 32) and
- * passes it with N1WIFI_JOIN. The network interface is n1w0 (Ethernet).
+ * passes it with N1WIFI_JOIN. An open network (no privacy bit, RSN or WPA
+ * element) is joinable too; its PMK is ignored. The network interface is
+ * n1w0 (Ethernet).
  */
 
 #ifndef _ARM64_APPLE_APPLE_N1_WIFI_H_
