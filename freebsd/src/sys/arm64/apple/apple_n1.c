@@ -230,6 +230,12 @@ struct n1_softc {
 		struct task	scan_task, join_task, link_task;
 		int		scanning, joining, radio_off, booted;
 		int		disconnect_event;
+		/*
+		 * The last reply had bit 30: the command completes later
+		 * (aurora reply_command BIT(30)); for a disconnect, with
+		 * event 0x80000004, which clears disconnect_pending.
+		 */
+		int		reply_async, disconnect_pending;
 		uint8_t		want_bssid[6];
 		int		want_flags;
 		uint32_t	join_gen;
@@ -2308,6 +2314,8 @@ n1w_drain(struct n1_softc *sc)
 					    "disconnect event %#x status %u\n",
 					    cmd, status);
 					sc->w.disconnect_event = 1;
+					if (cmd == 0x80000004)
+						sc->w.disconnect_pending = 0;
 					if (sc->w.connected && sc->w.booted)
 						taskqueue_enqueue(sc->w.tq,
 						    &sc->w.link_task);
@@ -2319,6 +2327,8 @@ n1w_drain(struct n1_softc *sc)
 				sc->w.reply_seq = le16dec(p + 0x12);
 				sc->w.reply_status = status;
 				sc->w.reply_cmd = cmd;
+				sc->w.reply_async =
+				    (le32dec(p + 0x14) & (1u << 30)) != 0;
 			}
 			n1w_post(sc, ring, sc->w.rx_head[ring]);
 			sc->w.rx_head[ring] = (sc->w.rx_head[ring] + 1) %
@@ -3178,13 +3188,16 @@ n1w_set_link(struct n1_softc *sc, int up)
 /*
  * Disconnect (aurora wifi_disconnect): command 0x20001, 16 bytes: the reason
  * code, then TLV 328 of 4 bytes with the firmware's default disconnect
- * budget, 500. Status 326 means there was no connection.
+ * budget, 500. Status 326 means there was no connection. A reply with bit 30
+ * means the firmware is still leaving: it is done at event 0x80000004, and a
+ * join sent before that is refused (status 333). So, as aurora's
+ * wait_disconnect, wait for the event, up to 5 s.
  */
 static int
 n1w_disconnect(struct n1_softc *sc)
 {
 	uint8_t pay[16];
-	int error, was;
+	int error, was, i, async, waited = 0;
 
 	sx_assert(&sc->w.cmd_sx, SA_XLOCKED);
 	memset(pay, 0, sizeof(pay));
@@ -3192,13 +3205,35 @@ n1w_disconnect(struct n1_softc *sc)
 	le16enc(pay + 8, 328);
 	le16enc(pay + 10, 4);
 	le32enc(pay + 12, 500);
+	mtx_lock(&sc->w.mtx);
+	sc->w.disconnect_pending = 1;
+	mtx_unlock(&sc->w.mtx);
 	error = n1w_cmd(sc, 0x20001, pay, sizeof(pay));
+	async = sc->w.reply_async;
+	if (error == 0 && async) {
+		for (i = 0; i < 500; i++) {
+			mtx_lock(&sc->w.mtx);
+			n1w_drain(sc);
+			waited = sc->w.disconnect_pending;
+			mtx_unlock(&sc->w.mtx);
+			if (!waited || !n1w_up(sc))
+				break;
+			pause("n1wd", hz / 100 + 1);
+		}
+		if (waited)
+			device_printf(sc->dev, "wifi: disconnect completion "
+			    "%s\n", n1w_up(sc) ? "timed out" : "lost");
+	}
+	mtx_lock(&sc->w.mtx);
+	sc->w.disconnect_pending = 0;
+	mtx_unlock(&sc->w.mtx);
 	if (error == EIO && sc->w.reply_status == 326)
 		error = 0;
 	was = sc->w.connected;
 	n1w_set_link(sc, 0);
-	device_printf(sc->dev, "wifi: disconnect \"%s\": %d\n", sc->w.ssid,
-	    error);
+	/* The BSSID: during a join, ssid already names the new network */
+	device_printf(sc->dev, "wifi: disconnect %6D: %d%s\n", sc->w.bssid,
+	    ":", error, async ? ", completed by its event" : "");
 	if (was)
 		n1w_notify(sc, "LINK_DOWN", 0);
 	return (error);
