@@ -83,18 +83,23 @@ keyboard (MTP), so the boot menu and loader prompt can be typed at. Its
 configuration is `boot/u-boot-m5.config`, and it feeds the watchdog until
 FreeBSD's `apple_wdog` takes it over.
 
-Its boot command (`boot/boot-zroot.cmd`, stored in the DT's `/config`):
+Its boot command (`boot/boot-root.cmd`, stored in the DT's `/config`):
 
-1. `nvme scan` and check that partition 3 has a GPT entry;
-2. set `bootargs` to `rootdev=zfs:zroot:` (the pool, not a dataset);
+1. `nvme scan` and check that the install's partition has a GPT entry;
+2. set `bootargs` to `rootdev=zfs:<pool>:` (the pool, not a dataset);
 3. map the RAM disk m1n1 passed (`/chosen/linux,initrd-*`) as a block device
    with `blkmap`, load `EFI/BOOT/BOOTAA64.EFI` from it and `bootefi` it;
 4. if the SSD is not there, print a message and let the watchdog reset the
    Mac after eight seconds.
 
-The partition number 3 is the reference Mac's layout; a Mac whose FreeBSD
-partition has another index needs that number changed in
-`boot-zroot.cmd`.
+The partition and the pool come from the boot menu: m1n1 reads the SSD's
+GPT while it primes the NVMe controller (`src/bootdisk.c`), offers each
+`freebsd-zfs` partition with the pool name from its ZFS label, and writes
+the boot command for the one picked from the template
+(`/config/eclipse,bootcmd-template`, `@PART@` and `@ROOTDEV@` open). If m1n1
+cannot read the SSD, the built-in `/config/bootcmd` boots partition 3, pool
+`zroot`, the reference Mac's layout. Pool names must be unique across the
+installs: the loader and the kernel find pools by name.
 
 ## The FreeBSD loader
 

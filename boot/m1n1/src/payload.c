@@ -6,6 +6,7 @@
 #include "payload.h"
 #include "adt.h"
 #include "assert.h"
+#include "bootdisk.h"
 #include "chainload.h"
 #include "cpufreq.h"
 #include "display.h"
@@ -331,6 +332,10 @@ int payload_run(void)
                 printf("Failed to initialize ANS\n");
                 return -1;
             }
+#ifdef M5_BOOT_MENU
+            /* The installs the boot menu offers, while the SSD is up. */
+            bootdisk_scan();
+#endif
             nvme_shutdown();
         }
 #endif

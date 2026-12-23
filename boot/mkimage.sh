@@ -14,10 +14,14 @@
 #   FAT16   a RAM disk holding only loader.efi, as EFI/BOOT/BOOTAA64.EFI
 #   U-Boot  the normal build, which feeds the watchdog until apple_wdog
 #
-# U-Boot checks that nvme 0:3 has a GPT entry, then starts loader.efi with
-# rootdev=zfs:zroot:, so the loader, kernel and modules all come from the
-# pool's boot environment (its bootfs, as bectl activate sets it) and kernel
-# updates need no new boot object.
+# U-Boot checks that the chosen partition has a GPT entry, then starts
+# loader.efi with rootdev=zfs:<pool>:, so the loader, kernel and modules all
+# come from the pool's boot environment (its bootfs, as bectl activate sets
+# it) and kernel updates need no new boot object. boot-root.cmd is the
+# command with @PART@ and @ROOTDEV@ left open: m1n1's menu fills them in for
+# the install it finds and the user picks (/config/eclipse,bootcmd-template);
+# /config/bootcmd has partition 3 and zroot, the reference Mac's layout, for
+# when m1n1 cannot read the SSD.
 #
 # Usage: mkimage.sh [output]   (default $OBJ/boot/eclipse-boot.bin)
 # LOADER_EFI: the arm64 loader.efi (default: built here from $SRC/stand on
@@ -43,11 +47,11 @@ fi
 [ -f "$LOADER_EFI" ] || { echo "no arm64 loader.efi at $LOADER_EFI (set LOADER_EFI)" >&2; exit 1; }
 
 # U-Boot and the device trees. U-Boot is always (re)built, so a stale build
-# never goes into the image; boot-zroot.cmd needs its blkmap command.
+# never goes into the image; boot-root.cmd needs its blkmap command.
 sh "$ROOT/boot/build-uboot.sh" normal > "$B/u-boot.log" 2>&1 ||
     { tail -20 "$B/u-boot.log" >&2; exit 1; }
 grep -qx 'CONFIG_CMD_BLKMAP=y' "$OBJ/u-boot-normal/.config" ||
-    { echo "U-Boot lacks the blkmap command that boot-zroot.cmd needs" >&2; exit 1; }
+    { echo "U-Boot lacks the blkmap command that boot-root.cmd needs" >&2; exit 1; }
 sh "$ROOT/boot/build-dtb.sh" > /dev/null
 
 # m1n1, packed build. A clean rebuild, since the defines change objects
@@ -79,7 +83,10 @@ cp "$OBJ/dtb/t8142-j815-noserial.dtb" "$B/boot.dtb"
 fdtput=/usr/local/bin/fdtput
 $fdtput -c "$B/boot.dtb" /config 2>/dev/null || :
 $fdtput -t s "$B/boot.dtb" /config bootdelay 0
-$fdtput -t s "$B/boot.dtb" /config bootcmd "$(cat "$ROOT/boot/boot-zroot.cmd")"
+bootcmd=$(cat "$ROOT/boot/boot-root.cmd")
+$fdtput -t s "$B/boot.dtb" /config eclipse,bootcmd-template "$bootcmd"
+bootcmd=$(printf '%s' "$bootcmd" | sed 's/@PART@/3/; s/@ROOTDEV@/zfs:zroot:/')
+$fdtput -t s "$B/boot.dtb" /config bootcmd "$bootcmd"
 $fdtput -t s "$B/boot.dtb" /soc/mtp@394600000 status okay
 $fdtput "$B/boot.dtb" /soc/mtp@394600000 apple,rtkit-keep-running
 $fdtput -t u "$B/boot.dtb" /soc/watchdog@3882b0000 timeout-sec 150
