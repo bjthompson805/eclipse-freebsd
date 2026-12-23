@@ -27,12 +27,18 @@ SRCS=	clock_server.c compat_stubs.c host_priv_server.c iokit_kextd.c \
 	opt_compat_mach.h vnode_if.h
 
 # As COMPAT_MACH_C in conf/kern.pre.mk; the code isn't -Werror clean.
-CFLAGS+=	-DCOMPAT_MACH -DMACH_INTERNAL= -DAUDIT -I${SRCTOP}/sys/apple \
-		-include ${SRCTOP}/sys/compat/mach/compat_shim.h
+CFLAGS+=	-DCOMPAT_MACH -DMACH_INTERNAL= -DAUDIT -I${SRCTOP}/sys/apple
 WERROR=
 # The kernel-client stubs: send through mach_msg_rpc_from_kernel, not mach_msg.
 CFLAGS.exc_user.c=	-D_MIG_KERNEL_SPECIFIC_CODE_=1
 CFLAGS.mach_exc_user.c=	-D_MIG_KERNEL_SPECIFIC_CODE_=1
+# The shim goes into the module's own sources only. kmod.mk compiles
+# genoffset.c with CFLAGS too, and through the shim's headers it would
+# reach sys/kpilite.h before its GENOFFSET: in a kernel build (tied
+# modules) genoffset.o then needs the offset.inc it generates.
+.for _src in ${SRCS:M*.c}
+CFLAGS.${_src}+=	-include ${SRCTOP}/sys/compat/mach/compat_shim.h
+.endfor
 
 # What darwin.ko calls directly (compat/darwin/darwin.h).
 EXPORT_SYMS=	mach_darwin_thread_port mach_darwin_port_to_thread \
