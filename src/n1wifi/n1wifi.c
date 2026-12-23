@@ -32,7 +32,7 @@
 
 #include <openssl/evp.h>
 
-#include "n1wifi.h"
+#include <arm64/apple/apple_n1_wifi.h>	/* freebsd/src/sys, see Makefile */
 
 #define	DEV	"/dev/n1wifi"
 

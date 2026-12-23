@@ -2,8 +2,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Userland control interface of the Apple N1 Wi-Fi function (apple_n1),
- * /dev/n1wifi. A copy of this header is used by the n1wifi tool; the two
- * must stay identical (N1WIFI_VERSION is checked by the tool).
+ * /dev/n1wifi. The n1wifi tool (src/n1wifi) is built against this header
+ * (N1WIFI_VERSION is checked by the tool).
  *
  * The firmware does 802.11 and the WPA2 4-way handshake itself, from a PMK:
  * userland computes PMK = PBKDF2-HMAC-SHA1(passphrase, SSID, 4096, 32) and

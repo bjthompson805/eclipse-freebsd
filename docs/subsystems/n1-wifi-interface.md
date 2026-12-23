@@ -2,7 +2,7 @@
 
 Kernel side: `sys/arm64/apple/apple_n1.c` (built into the kernel) with the
 ABI header `sys/arm64/apple/apple_n1_wifi.h` in `freebsd/src`. Test tool:
-`src/n1wifi` (same header, copied as `n1wifi.h`). The firmware commands
+`src/n1wifi` (built against that same header). The firmware commands
 are ported from aurora-silicon's `drivers/net/wireless/apple/centauri/
 centauri_wifi.c` (pinned copy in `research/ref-aurora/aurora-n1`, with its commit in `SHA`).
 
