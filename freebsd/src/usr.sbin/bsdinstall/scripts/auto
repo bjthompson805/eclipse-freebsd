@@ -58,7 +58,7 @@ msg_auto_zfs_help="Choose which disk to setup using ZFS and standard partition l
 # whole disk: it installs into one partition the user picks (targetpart).
 msg_part_zfs="ZFS"
 msg_part_zfs_desc="Root-on-ZFS in one partition"
-msg_part_zfs_help="Choose a partition to erase and install into, with ZFS and the standard dataset layout; the other partitions are not touched"
+msg_part_zfs_help="Erase one partition and install there with ZFS; others are left alone"
 msg_exit="Exit"
 msg_freebsd_installer="$OSNAME Installer"
 msg_gpt_active_fix="Your hardware is known to have issues booting in CSM/Legacy/BIOS mode from GPT partitions that are not set active. Would you like the installer to apply this workaround for you?"

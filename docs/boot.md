@@ -101,6 +101,15 @@ cannot read the SSD, the built-in `/config/bootcmd` boots partition 3, pool
 `zroot`, the reference Mac's layout. Pool names must be unique across the
 installs: the loader and the kernel find pools by name.
 
+The installs are listed in partition order, except that those with GPT's
+`bootme` attribute come first; the first one is the default. To make the
+install on partition 4 the first and default:
+
+```sh
+gpart set -a bootme -i 4 nda0
+gpart unset -a bootme -i 3 nda0   # if another install has it
+```
+
 ## The FreeBSD loader
 
 The RAM disk is a 16 MB FAT16 image holding only `loader.efi`. The loader

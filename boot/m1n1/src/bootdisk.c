@@ -24,6 +24,9 @@ static const u8 guid_freebsd_zfs[16] = {0xba, 0x7c, 0x6e, 0x51, 0xcf, 0x6e, 0xd6
 static const u8 guid_freebsd_ufs[16] = {0xb6, 0x7c, 0x6e, 0x51, 0xcf, 0x6e, 0xd6, 0x11,
                                         0x8f, 0xf8, 0x00, 0x02, 0x2d, 0x09, 0x71, 0x2b};
 
+/* FreeBSD's GPT attribute for "boot this one" (sys/disk/gpt.h), set by gpart. */
+#define GPT_ATTR_BOOTME (1ULL << 59)
+
 static const u8 guid_basic_data[16] = {0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44,
                                        0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7};
 
@@ -169,6 +172,7 @@ int bootdisk_scan(void)
         memset(r, 0, sizeof(*r));
         r->part = i + 1;
         r->zfs = zfs;
+        r->bootme = !!(le64(e + 48) & GPT_ATTR_BOOTME);
         /* The UTF-16LE name, ASCII only. */
         for (int c = 0; c < 36 && c < (int)sizeof(r->label) - 1; c++) {
             u16 ch = e[56 + 2 * c] | e[57 + 2 * c] << 8;
@@ -181,8 +185,18 @@ int bootdisk_scan(void)
         if (zfs && nvme_read(NVME_NSID, le64(e + 32) + SZ_16K / BLOCK_SIZE, blk))
             zfs_pool_name(blk, BLOCK_SIZE, r->pool, sizeof(r->pool));
 
-        printf("bootdisk: partition %d (%s) is freebsd-%s%s%s\n", r->part, r->label,
-               zfs ? "zfs" : "ufs", r->pool[0] ? ", pool " : "", r->pool);
+        printf("bootdisk: partition %d (%s) is freebsd-%s%s%s%s\n", r->part, r->label,
+               zfs ? "zfs" : "ufs", r->pool[0] ? ", pool " : "", r->pool,
+               r->bootme ? ", bootme" : "");
+    }
+
+    /* bootme installs first (the menu's default is the first), else GPT order. */
+    for (int i = 1; i < nroots; i++) {
+        struct bootdisk_root r = roots[i];
+        int j = i;
+        for (; j > 0 && r.bootme && !roots[j - 1].bootme; j--)
+            roots[j] = roots[j - 1];
+        roots[j] = r;
     }
     ret = nroots;
 
