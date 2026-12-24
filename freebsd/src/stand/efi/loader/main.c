@@ -330,6 +330,22 @@ zfs_rootdev(const char *rootdev)
 static bool try_as_currdev(pdinfo_t *hd, pdinfo_t *pp);
 
 /*
+ * bi_load() parses $rootdev as a device name when it boots the kernel, and
+ * "gptid:" or "search:" is none: from here on it names the device found.
+ */
+static void
+part_rootdev_set(void)
+{
+	char *dev;
+
+	dev = getenv("currdev");
+	if (dev != NULL)
+		setenv("rootdev", dev, 1);
+	else
+		unsetenv("rootdev");
+}
+
+/*
  * Eclipse FreeBSD's boot command names the root partition without the
  * loader's disk numbers, which depend on the order U-Boot made its block
  * devices in:
@@ -377,16 +393,19 @@ part_rootdev(const char *rootdev)
 				if (!try_as_currdev(dp, pp))
 					printf("    partition %s has no loader\n",
 					    rootdev + 6);
+				part_rootdev_set();
 				return (true);
 			}
 			if (try_as_currdev(dp, pp)) {
 				printf("    first bootable partition: %s\n",
 				    getenv("currdev"));
+				part_rootdev_set();
 				return (true);
 			}
 		}
 	}
 	printf("    no partition %s\n", search ? "with a loader" : rootdev + 6);
+	unsetenv("rootdev");
 	return (true);
 }
 

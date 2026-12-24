@@ -62,7 +62,7 @@ eclipse_wifi()
 	exec 5>&1
 	ssid=$(bsddialog --backtitle "$OSNAME Installer" --title "Wi-Fi" \
 	    --cancel-label "Skip" --inputbox \
-"The Wi-Fi network to join at boot (WPA2 personal). Leave it empty, or Skip, to set it up later in /boot/loader.conf.d/wifi.conf.
+"The Wi-Fi network to join at boot (open, or WPA2 personal). Leave it empty, or Skip, to set it up later in /boot/loader.conf.d/wifi.conf.
 
 Network name (SSID):" 0 0 2>&1 1>&5) || ssid=
 	exec 5>&-
@@ -76,22 +76,25 @@ Network name (SSID):" 0 0 2>&1 1>&5) || ssid=
 	while :; do
 		exec 5>&1
 		pass=$(bsddialog --backtitle "$OSNAME Installer" --title "Wi-Fi" \
-		    --insecure --passwordbox "Passphrase for $ssid:" 0 0 2>&1 1>&5) ||
-		    { exec 5>&-; return 0; }
+		    --insecure --passwordbox \
+		    "Passphrase for $ssid (empty for an open network):" 0 0 \
+		    2>&1 1>&5) || { exec 5>&-; return 0; }
 		exec 5>&-
+		pmk=
+		[ -z "$pass" ] && break
 		pmk=$(printf '%s\n' "$pass" | eclipsefw pmk "$ssid" 2>/dev/null) && break
 		bsddialog --backtitle "$OSNAME Installer" --title "Wi-Fi" --msgbox \
-		    "A WPA2 passphrase has 8 to 63 characters." 0 0
+		    "A WPA2 passphrase has 8 to 63 characters (or none, for an open network)." 0 0
 	done
 	pass=
 	mkdir -p "${conf%/*}"
-	(umask 077 && cat > "$conf" <<EOF
-# Wi-Fi: the network apple_n1 joins at boot. The key is the WPA2 pairwise
-# master key (eclipsefw pmk SSID), not the passphrase.
-hw.apple_n1.ssid="$ssid"
-hw.apple_n1.pmk="$pmk"
-EOF
-	)
+	(umask 077 && {
+		echo "# Wi-Fi: the network apple_n1 joins at boot. The key is the WPA2"
+		echo "# pairwise master key (eclipsefw pmk SSID), not the passphrase;"
+		echo "# an open network has none."
+		echo "hw.apple_n1.ssid=\"$ssid\""
+		[ -n "$pmk" ] && echo "hw.apple_n1.pmk=\"$pmk\""
+	} > "$conf")
 	f_dprintf "eclipseconfig: Wi-Fi network %s" "$ssid"
 }
 
