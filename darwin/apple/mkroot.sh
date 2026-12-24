@@ -1,9 +1,10 @@
 #!/bin/sh
 # Build the Apple root (docs/darwin.md, "Darling and Apple") from the
-# tarballs fetch-macos.sh wrote on a Mac. As root:
+# tarballs tools/fetch-firmware-macos-metal.sh (--macos) wrote on a Mac. As
+# root:
 #   sh darwin/apple/mkroot.sh TRANSFER [DST]
-# TRANSFER is the transfer partition, the FAT32 partition
-# prepare-transfer.sh (fetch-macos.sh) wrote them to in macOS: its device,
+# TRANSFER is the transfer partition, the FAT32 partition it wrote them to
+# in macOS: its device,
 # FAT label or mount point (darwin/transfer.sh; it's mounted read-only for
 # the copy if it isn't); its macos-system directory (macos, cryptexes and
 # safari .tar.gz.part-*, sw_vers.txt) is taken too. darwin/install.sh runs
@@ -55,7 +56,7 @@ trap transfer_close EXIT
 if [ -d "$TRANSFER/macos-system" ]; then
 	SRC=$TRANSFER/macos-system
 else
-	SRC=$TRANSFER		# fetch-macos.sh's directory itself
+	SRC=$TRANSFER		# the macos-system directory itself
 fi
 [ "$(id -u)" = 0 ] || { echo "$0: run as root" >&2; exit 1; }
 [ ! -e "$DST" ] || { echo "$0: $DST exists" >&2; exit 1; }
@@ -122,7 +123,7 @@ while IFS='	' read -r abs rel || [ -n "$abs" ]; do
 	[ -d "$D/$rel" ] || continue
 	a=$P$abs
 	if [ -e "$a" ] || [ -L "$a" ]; then
-		# fetch-macos.sh leaves them out; an empty one is fine
+		# the macOS copy leaves them out; an empty one is fine
 		if [ -L "$a" ] || [ ! -d "$a" ] || [ -n "$(ls -A "$a")" ]; then
 			echo "$0: $abs is in the system tarball" >&2
 			exit 1

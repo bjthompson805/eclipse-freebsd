@@ -6,7 +6,7 @@
 # that partition and file name as eclipse.installer_part and
 # eclipse.installer_file. Here the same file is attached again, read-only,
 # for its second slice: the distribution sets bsdinstall installs.
-PATH=/sbin:/bin:/usr/sbin:/usr/bin
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin
 HOME=/root
 TERM=xterm
 export PATH HOME TERM
@@ -50,6 +50,9 @@ done
 mount -r "/dev/${md}s2" /dist || shell "The installer's sets (${md}s2) could not be mounted."
 
 export BSDINSTALL_DISTDIR=/dist/freebsd-dist
+# The transfer partition: fetch-firmware-macos-metal.sh's firmware/
+# (eclipseconfig).
+export ECLIPSE_TRANSFER=/media/installer
 # The M5 has no network the installer can use yet, and its firmware comes
 # from the transfer partition, not fwget.
 export NETCONFIG_DONE=yes BSDINSTALL_SKIP_FIRMWARE=yes

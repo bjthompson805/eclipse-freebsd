@@ -121,15 +121,11 @@ whichever compositor you use.
 
 ## How to install
 
-Installing needs the Mac, a second computer running FreeBSD, and a USB-C
-cable between them. The second computer builds everything and drives the
-Mac through m1n1's USB proxy until FreeBSD runs on the SSD.
-
-1. [docs/install.md](docs/install.md): partition the Mac, install m1n1,
-   build and install FreeBSD, then install the boot object.
-2. [docs/building.md](docs/building.md): what each build script makes, and
-   how to rebuild one part.
-3. [docs/darwin.md](docs/darwin.md): build and start the Darwin layer.
+Installing needs only the Mac: [docs/install.md](docs/install.md)
+(partitions and firmware in macOS, the boot object from Recovery, then the
+installer from the boot menu). Then
+[docs/building.md](docs/building.md) for rebuilding parts, and
+[docs/darwin.md](docs/darwin.md) for the Darwin layer.
 
 On the M5 itself, the kernel and its modules build in about six minutes,
 Darling in about twenty, and Mesa in a few.

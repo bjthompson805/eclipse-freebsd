@@ -1,0 +1,111 @@
+#!/bin/sh
+# eclipse-firmware: install this Mac's firmware into /boot/firmware/apple
+# (tools/firmware/README.md), from what fetch-firmware-macos-metal.sh copied in macOS
+# to the transfer partition's firmware/ directory, with eclipsefw:
+#
+#   j815-ftab.bin        Wi-Fi and Bluetooth (apple_n1)
+#   isp_*.dat            the camera's tuning (apple_isp)
+#   tpmtfw-j815.bin      the trackpad (apple_mtp), from macOS's personalized
+#                        copy; without one, from Apple's restore image (IPSW)
+#                        for this model, which needs the network
+#
+# The drivers read their firmware when they start: the new files take
+# effect at the next restart.
+#
+# Usage: eclipse-firmware [-n|-t] [-s SOURCE] [-d DEST]
+#   -n         no network: no download of the trackpad firmware
+#   -t         only download the trackpad firmware
+#   -s SOURCE  the firmware/ directory (default: found on the FAT partitions)
+#   -d DEST    where to install (default /boot/firmware/apple)
+#   ECLIPSEFW  the eclipsefw to run (default: the one in PATH)
+set -u
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
+efw=${ECLIPSEFW:-eclipsefw}
+src= dest=/boot/firmware/apple net=1 local=1 mnt= rc=0
+# The J815 (MacBook Air, M5): its restore image member and model id.
+board=J815 model=Mac17,4
+
+while getopts nts:d: o; do
+	case $o in
+	n) net= ;;
+	t) local= ;;
+	s) src=$OPTARG ;;
+	d) dest=$OPTARG ;;
+	*) echo "usage: eclipse-firmware [-n|-t] [-s SOURCE] [-d DEST]" >&2; exit 2 ;;
+	esac
+done
+
+cleanup() {
+	[ -n "$mnt" ] && { umount "$mnt" 2>/dev/null; rmdir "$mnt"; }
+	[ -n "${tmp:-}" ] && rm -rf "$tmp"
+}
+trap cleanup EXIT
+tmp=$(mktemp -d -t eclipsefw)
+
+# The transfer partition: the FAT partition with firmware/info.txt.
+if [ -n "$local" ] && [ -z "$src" ]; then
+	mnt=$(mktemp -d -t eclipsexfer)
+	for dev in $(gpart show -p 2>/dev/null | awk '$4 == "ms-basic-data" { print $3 }'); do
+		mount_msdosfs -o ro "/dev/$dev" "$mnt" 2>/dev/null || continue
+		if [ -f "$mnt/firmware/info.txt" ]; then
+			src=$mnt/firmware
+			echo "firmware sources: $dev ($(grep '^macos=' "$src/info.txt" | cut -d= -f2-))"
+			break
+		fi
+		umount "$mnt"
+	done
+	if [ -z "$src" ]; then
+		echo "No firmware/ on a FAT partition. In macOS, run" >&2
+		echo "fetch-firmware-macos-metal.sh --firmware from the transfer partition," >&2
+		echo "then run eclipse-firmware again." >&2
+		exit 1
+	fi
+fi
+[ -n "$src" ] && [ -f "$src/info.txt" ] &&
+    m=$(sed -n 's/^model=//p' "$src/info.txt") && [ -n "$m" ] && model=$m
+
+mkdir -p "$dest" || exit 1
+inst() {
+	install -m 444 "$tmp/$1" "$dest/$1" && echo "installed $dest/$1"
+}
+
+if [ -n "$local" ]; then
+	c=$src/Centauri
+	im4m=$c/ftab.im4m
+	[ -f "$im4m" ] || im4m=$(ls "$c"/*.im4m 2>/dev/null | head -1)
+	bwc3=$(ls "$src"/BWC3-* 2>/dev/null | head -1)
+	if [ -f "$c/ftab.bin" ] && [ -n "$im4m" ] && [ -n "$bwc3" ] &&
+	    "$efw" n1 "$c/ftab.bin" "$im4m" "$bwc3" "$tmp/j815-ftab.bin"; then
+		inst j815-ftab.bin
+	else
+		echo "Wi-Fi and Bluetooth: no firmware made (ftab.bin, its .im4m, BWC3-*)" >&2
+		rc=1
+	fi
+	if [ -f "$src/appleh16camerad" ] &&
+	    "$efw" setfile "$src/appleh16camerad" "$tmp"; then
+		for f in "$tmp"/isp_*.dat; do
+			inst "$(basename "$f")"
+		done
+	else
+		echo "camera: no tuning files made (appleh16camerad)" >&2
+		rc=1
+	fi
+	if [ -f "$src/multitouch.img4" ] &&
+	    "$efw" mtfw "$src/multitouch.img4" "$tmp/tpmtfw-j815.bin"; then
+		inst tpmtfw-j815.bin
+		net=
+	elif [ -z "$net" ]; then
+		echo "trackpad: no firmware from macOS; it is downloaded at the first boot online" >&2
+	fi
+fi
+
+if [ -n "$net" ]; then
+	if "$efw" ipsw "$model" "Firmware/${board}_Multitouch.im4p" "$tmp/mt.im4p" &&
+	    "$efw" mtfw "$tmp/mt.im4p" "$tmp/tpmtfw-j815.bin"; then
+		inst tpmtfw-j815.bin
+	else
+		echo "trackpad: no firmware (it needs the network)" >&2
+		rc=1
+	fi
+fi
+exit $rc

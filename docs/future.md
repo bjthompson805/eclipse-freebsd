@@ -106,10 +106,8 @@ Kernel and system-call work, as programs need it:
 
 ## The system
 
-- **The partition index** in U-Boot's boot command is the reference Mac's
-  (3). `boot/mkimage.sh` could take it from `TARGET_UUID`.
 - **One install from scratch** on a second Mac, following
-  [install.md](install.md), to prove the generalized scripts.
+  [install.md](install.md), to prove the installer.
 - **Mesa**: the reference Mac runs this tree's GBM, Gallium and Vulkan with
   the packaged EGL and GLX; `graphics/install-mesa.sh` installs the whole
   set from one build, which has not been run there.

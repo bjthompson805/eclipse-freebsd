@@ -6,7 +6,7 @@
 #
 # TRANSFER is the transfer partition, the FAT32 partition macOS and FreeBSD
 # both mount: its device, FAT label or mount point. It's the only
-# per-machine input: in macOS, prepare-transfer.sh copies that Mac's macOS
+# per-machine input: in macOS, fetch-firmware-macos-metal.sh copies that Mac's macOS
 # (for the Apple root) and Xcode's Metal compiler (optional) onto it. If it
 # isn't prepared yet, this puts that script on it, says what to run in
 # macOS, and stops; run this again afterwards.

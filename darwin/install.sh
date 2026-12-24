@@ -14,7 +14,7 @@
 #
 # Usage: sudo sh darwin/install.sh TRANSFER | -r [TRANSFER] | -g
 #   TRANSFER  the transfer partition, the FAT32 partition macOS's
-#             prepare-transfer.sh filled: its device, FAT label or mount
+#             fetch-firmware-macos-metal.sh filled: its device, FAT label or mount
 #             point (darwin/transfer.sh). It's the only thing that differs
 #             from one machine to the next. If it isn't prepared yet, the
 #             script for macOS is put on it, and how to run it is printed.

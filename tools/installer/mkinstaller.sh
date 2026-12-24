@@ -12,13 +12,15 @@
 #            base.txz for the release, checked against its MANIFEST; this
 #            repository's kernel.txz (the kernel, its modules, the DRM
 #            modules, the DT overlays) and eclipse.txz (the M5 loader
-#            settings, the n1w0 and darwin services). The installer attaches
-#            the file again from the transfer partition to read them.
+#            settings; the n1w0, darwin and eclipse_firmware services;
+#            eclipsefw and eclipse-firmware). The installer attaches the
+#            file again from the transfer partition to read them.
 #
 # The RAM root is the release's base minus its toolchain, headers, static
 # libraries and manuals, with bsdinstall's scripts from this tree (the
-# partition-only install: scripts/auto, targetpart, eclipseconfig) and
-# apfsinfo. Its /etc/rc is tools/installer/rc.
+# partition-only install: scripts/auto, targetpart, eclipseconfig),
+# apfsinfo, eclipsefw and eclipse-firmware (the firmware from the transfer
+# partition). Its /etc/rc is tools/installer/rc.
 #
 # Usage: mkinstaller.sh [output]   (default $OBJ/installer/eclipse-installer.img)
 # Needs: the kernel and modules (tools/build/kbuild.sh with MODULES=1), the
@@ -66,11 +68,15 @@ find "$OBJ/drm-kmod" -name '*.ko' -exec cp {} "$k/boot/modules/" \;
 kldxref "$k/boot/modules"
 cp "$OBJ"/dtb/overlays/*.dtbo "$k/boot/dtb/overlays/"
 
-step "eclipse.txz: the M5 settings and services"
+step "eclipse.txz: the M5 settings, services and firmware tools"
 e=$S/eclipse
-mkdir -p "$e/boot/loader.conf.d" "$e/usr/local/etc/rc.d"
+mkdir -p "$e/boot/loader.conf.d" "$e/boot/firmware/apple" "$e/usr/local/etc/rc.d" \
+    "$e/usr/local/sbin"
 cp "$ROOT/system/loader.conf" "$e/boot/loader.conf.d/eclipse.conf"
 install -m 555 "$ROOT"/system/rc.d/* "$e/usr/local/etc/rc.d/"
+cc -O2 -Wall -o "$e/usr/local/sbin/eclipsefw" "$ROOT/tools/installer/eclipsefw.c" \
+    -lfetch -lz -lcrypto
+install -m 555 "$ROOT/system/eclipse-firmware" "$e/usr/local/sbin/"
 
 step "the distribution slice"
 d=$S/dist/freebsd-dist
@@ -108,6 +114,9 @@ for f in auto targetpart eclipseconfig; do
 	install -m 555 "$BSDI/$f" "$m/usr/libexec/bsdinstall/$f"
 done
 cc -O2 -Wall -o "$m/usr/libexec/bsdinstall/apfsinfo" "$ROOT/tools/installer/apfsinfo.c"
+mkdir -p "$m/usr/local/sbin"
+install -m 555 "$e/usr/local/sbin/eclipsefw" "$e/usr/local/sbin/eclipse-firmware" \
+    "$m/usr/local/sbin/"
 install -m 555 "$ROOT/tools/installer/rc" "$m/etc/rc"
 : > "$m/etc/fstab"
 mtree -c -k type,mode,link,uid,gid -p "$m" |

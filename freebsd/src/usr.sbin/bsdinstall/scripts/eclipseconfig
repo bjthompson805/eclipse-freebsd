@@ -6,23 +6,106 @@
 #
 # Eclipse FreeBSD: the M5 settings of the installed system, in place of
 # bootconfig (the Mac boots through m1n1's boot object, which needs nothing
-# from the install). The loader settings come in eclipse.txz
-# (/boot/loader.conf.d/eclipse.conf); the rc.conf(5) lines here are the
-# ones of system/rc.conf.sample that need no packages. bsdinstall config
-# adds them to /etc/rc.conf.
+# from the install):
+#
+#   - the Mac's firmware, made by eclipse-firmware from what
+#     fetch-firmware-macos-metal.sh copied in macOS to the transfer partition
+#     ($ECLIPSE_TRANSFER/firmware); a trackpad firmware missing there is
+#     fetched at the first boot that has a network (rc.d/eclipse_firmware);
+#   - the Wi-Fi network apple_n1 joins (hw.apple_n1.ssid and .pmk, in
+#     /boot/loader.conf.d/wifi.conf, readable by root only);
+#   - the rc.conf(5) lines of system/rc.conf.sample that need no packages,
+#     which bsdinstall config adds to /etc/rc.conf.
+#
+# The other loader settings come in eclipse.txz
+# (/boot/loader.conf.d/eclipse.conf).
 #
 ############################################################ INCLUDES
 
 BSDCFG_SHARE="/usr/share/bsdconfig"
 . $BSDCFG_SHARE/common.subr || exit 1
 
+############################################################ FUNCTIONS
+
+eclipse_firmware()
+{
+	local src="${ECLIPSE_TRANSFER:-/media/installer}/firmware" log=/tmp/eclipse-firmware.log
+
+	if [ ! -f "$src/info.txt" ]; then
+		bsddialog --backtitle "$OSNAME Installer" --title "Firmware" --msgbox \
+"The transfer partition has no firmware/ directory, so Wi-Fi, Bluetooth, the camera and the trackpad will not work yet.
+
+To add them later: in macOS, run
+    sudo sh /Volumes/<transfer partition>/fetch-firmware-macos-metal.sh --firmware
+then in FreeBSD run eclipse-firmware as root and restart." 0 0
+		return 0
+	fi
+	bsddialog --backtitle "$OSNAME Installer" --title "Firmware" \
+	    --infobox "Making the firmware from the transfer partition..." 0 0
+	if eclipse-firmware -n -s "$src" -d "$BSDINSTALL_CHROOT/boot/firmware/apple" \
+	    > "$log" 2>&1; then
+		f_dprintf "eclipseconfig: firmware installed"
+	else
+		bsddialog --backtitle "$OSNAME Installer" --title "Firmware" \
+		    --msgbox "Some firmware could not be made:
+
+$(grep -v '^installed ' "$log")
+
+The install goes on without it; run eclipse-firmware later." 0 0
+	fi
+}
+
+eclipse_wifi()
+{
+	local ssid pass pmk conf="$BSDINSTALL_CHROOT/boot/loader.conf.d/wifi.conf"
+
+	exec 5>&1
+	ssid=$(bsddialog --backtitle "$OSNAME Installer" --title "Wi-Fi" \
+	    --cancel-label "Skip" --inputbox \
+"The Wi-Fi network to join at boot (WPA2 personal). Leave it empty, or Skip, to set it up later in /boot/loader.conf.d/wifi.conf.
+
+Network name (SSID):" 0 0 2>&1 1>&5) || ssid=
+	exec 5>&-
+	[ -n "$ssid" ] || return 0
+	case "$ssid" in
+	*\"*|*\\*)
+		bsddialog --backtitle "$OSNAME Installer" --title "Wi-Fi" --msgbox \
+		    "Network names with \" or \\ cannot be set here; skipped." 0 0
+		return 0 ;;
+	esac
+	while :; do
+		exec 5>&1
+		pass=$(bsddialog --backtitle "$OSNAME Installer" --title "Wi-Fi" \
+		    --insecure --passwordbox "Passphrase for $ssid:" 0 0 2>&1 1>&5) ||
+		    { exec 5>&-; return 0; }
+		exec 5>&-
+		pmk=$(printf '%s\n' "$pass" | eclipsefw pmk "$ssid" 2>/dev/null) && break
+		bsddialog --backtitle "$OSNAME Installer" --title "Wi-Fi" --msgbox \
+		    "A WPA2 passphrase has 8 to 63 characters." 0 0
+	done
+	pass=
+	mkdir -p "${conf%/*}"
+	(umask 077 && cat > "$conf" <<EOF
+# Wi-Fi: the network apple_n1 joins at boot. The key is the WPA2 pairwise
+# master key (eclipsefw pmk SSID), not the passphrase.
+hw.apple_n1.ssid="$ssid"
+hw.apple_n1.pmk="$pmk"
+EOF
+	)
+	f_dprintf "eclipseconfig: Wi-Fi network %s" "$ssid"
+}
+
 ############################################################ MAIN
+
+eclipse_firmware
+eclipse_wifi
 
 mkdir -p "$BSDINSTALL_TMPETC"
 cat > "$BSDINSTALL_TMPETC/rc.conf.eclipse" <<'EOF'
 # Eclipse FreeBSD (the M5 MacBook Air)
-# Wi-Fi: apple_n1 joins the network set in loader.conf (hw.apple_n1.ssid
-# and hw.apple_n1.pmk); n1w0 waits for the interface and starts DHCP.
+# Wi-Fi: apple_n1 joins the network set in /boot/loader.conf.d/wifi.conf
+# (hw.apple_n1.ssid and hw.apple_n1.pmk); n1w0 waits for the interface and
+# starts DHCP.
 ifconfig_n1w0="DHCP"
 n1w0_enable="YES"
 defaultroute_delay="0"

@@ -47,8 +47,10 @@ Mac. The tools are in `tools/hv` and `research/`.
   name the SoC (`apple,t8142-*`); each needs checking against the new SoC.
   `apple_n1.c` has a table of boards (J815 and J813 so far) with their
   firmware names and platform IDs.
-- **Firmware**: the per-board values in `tools/firmware/n1_image.py` (the
-  Wi-Fi patch bay), the trackpad firmware name, the camera sensor's setfile.
+- **Firmware**: the per-board values in `tools/installer/eclipsefw.c` (the
+  Wi-Fi patch bay, `n1_apb()` and `n1_bpb()`), the board and model in
+  `system/eclipse-firmware` (the trackpad firmware), the camera sensor's
+  setfile.
 - **GPU**: the firmware's structures change with each GPU generation and
   firmware version; `research/agx_graph` generates the tables from Aurora's
   encoders.

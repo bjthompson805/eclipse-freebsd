@@ -3,7 +3,8 @@
 #
 # The transfer partition is the only per-machine input of the install: its
 # Mac's macOS (macos-system/, the Apple root) and Metal compiler
-# (metal-toolchain/, optional), written in macOS by prepare-transfer.sh.
+# (metal-toolchain/, optional), written in macOS by
+# tools/fetch-firmware-macos-metal.sh.
 # The installers take it as a mounted directory, a device
 # (/dev/diskid/...p5, /dev/nda0p5) or its FAT volume label, and mount it
 # read-only when they need to.
@@ -13,7 +14,7 @@
 #   transfer_close       unmounts it if transfer_open mounted it
 #   transfer_prepared    true if TRANSFER holds a prepared macos-system/
 #   transfer_has_metal   true if it holds a Metal toolchain
-#   transfer_put_scripts copies the macOS-side scripts onto it (read-write,
+#   transfer_put_scripts copies the macOS-side script onto it (read-write,
 #                        briefly) and says what to run in macOS
 #
 # Needs root (or sudo) to read devices and mount. $DARWIN_DIR is the
@@ -78,7 +79,7 @@ transfer_has_metal() {
 	ls "$TRANSFER"/metal-toolchain/toolchain.tar.gz.part-* > /dev/null 2>&1
 }
 
-# The macOS-side scripts onto the transfer partition, so the Mac needs
+# The macOS-side script onto the transfer partition, so the Mac needs
 # nothing else.
 transfer_put_scripts() {
 	local dir=$TRANSFER rw=
@@ -88,9 +89,8 @@ transfer_put_scripts() {
 		    $_tr_su mount -t msdosfs "$_tr_dev" "$_tr_mnt" || return 1
 		rw=1
 	fi
-	$_tr_su cp "$DARWIN_DIR/prepare-transfer.sh" \
-	    "$DARWIN_DIR/apple/fetch-macos.sh" \
-	    "$DARWIN_DIR/metal/fetch-metal-toolchain.sh" "$dir/" || return 1
+	$_tr_su cp "$DARWIN_DIR/../tools/fetch-firmware-macos-metal.sh" "$dir/" ||
+	    return 1
 	if [ -n "$rw" ]; then
 		$_tr_su umount "$_tr_mnt" &&
 		    $_tr_su mount -t msdosfs -o ro "$_tr_dev" "$_tr_mnt"
@@ -99,7 +99,7 @@ transfer_put_scripts() {
 The transfer partition isn't prepared yet. Its preparation script is on it
 now: start macOS, and in Terminal run
 
-    sudo sh /Volumes/<its name>/prepare-transfer.sh
+    sudo sh /Volumes/<its name>/fetch-firmware-macos-metal.sh --macos --metal
 
 (it copies this Mac's macOS and, if Xcode has it, the Metal compiler; about
 15 GB), then come back to FreeBSD and run this again.

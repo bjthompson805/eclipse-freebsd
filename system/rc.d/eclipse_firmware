@@ -1,0 +1,40 @@
+#!/bin/sh
+# PROVIDE: eclipse_firmware
+# REQUIRE: n1w0
+# KEYWORD: nojail
+#
+# The installer makes the trackpad firmware from macOS's copy. If macOS's
+# was missing, fetch it from Apple's restore image once the Mac is online
+# (eclipse-firmware -t). In the background, so a slow or missing network
+# does not hold up the boot; the trackpad works from the next restart.
+
+. /etc/rc.subr
+
+name="eclipse_firmware"
+rcvar="eclipse_firmware_enable"
+start_cmd="eclipse_firmware_start"
+stop_cmd=":"
+
+eclipse_firmware_start()
+{
+	[ -f /boot/firmware/apple/tpmtfw-j815.bin ] && return 0
+	(
+		i=0
+		while [ $i -lt 120 ] && ! route -n get default > /dev/null 2>&1; do
+			sleep 2
+			i=$((i + 1))
+		done
+		if /usr/local/sbin/eclipse-firmware -t; then
+			logger -t eclipse_firmware "trackpad firmware installed: restart to use the trackpad"
+			wall <<-EOF
+			The trackpad firmware was installed; the trackpad works after a restart.
+			EOF
+		else
+			logger -t eclipse_firmware "trackpad firmware: fetch failed; run eclipse-firmware -t"
+		fi
+	) < /dev/null > /dev/null 2>&1 &
+}
+
+load_rc_config $name
+: ${eclipse_firmware_enable:="YES"}
+run_rc_command "$1"

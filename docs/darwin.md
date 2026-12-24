@@ -32,7 +32,7 @@ Three names:
 |---|---|---|
 | Root | `/compat/darling` | `/compat/apple` |
 | What it is | Built here from source (`darwin/build.sh`): Apple's open-source pieces (dyld, libSystem, CoreFoundation, launchd) and Darling's reimplementations of the closed frameworks (Foundation, AppKit, Metal over AGX) | Apple's own binaries: the real dyld and the arm64e dyld shared cache (WebKit, AppKit, SkyLight, Foundation), with Apple's command-line tools and daemons |
-| Comes from | This repository | The machine's own macOS, copied onto the transfer partition in macOS (`macos-system/`, by `prepare-transfer.sh`) |
+| Comes from | This repository | The machine's own macOS, copied onto the transfer partition in macOS (`macos-system/`, by `fetch-firmware-macos-metal.sh`) |
 | Ships | Yes | No: Apple's binaries can't be redistributed, so each machine makes its own |
 | ABI | arm64 | arm64e (pointer authentication) |
 | How programs reach it | `compat.darwin.darling_root`: absolute paths look there first, then in `/` (as the Linuxulator's `/compat/linux`) | The jail its launchd runs in (`sudo jexec apple /usr/bin/sw_vers`), or a chroot while that jail's firmlinks are mounted (`sudo chroot -u $USER /compat/apple /usr/bin/sw_vers`) |
@@ -68,8 +68,8 @@ took mapping the cache itself. Set `compat.darwin.shared_region_drop` after
 replacing the cache on disk.
 
 The Apple root is the Mac's installed macOS 27.2.1 (26B131) system. In
-macOS, `darwin/apple/fetch-macos.sh` (run by `prepare-transfer.sh`, see
-"Building and installing") writes it as tarballs to the transfer
+macOS, `tools/fetch-firmware-macos-metal.sh --macos` (see "Building and
+installing") writes it as tarballs to the transfer
 partition, the FAT32 partition both systems mount (`/System`, `/usr`
 without `/usr/local`, `/bin`, `/sbin`, the OS and App cryptexes with the
 dyld shared cache, WebKit and Safari, and `Safari.app`). In FreeBSD,
@@ -119,7 +119,7 @@ don't need it). A fresh install is two steps:
    again:
 
    ```sh
-   sudo sh /Volumes/WOWXFER/prepare-transfer.sh
+   sudo sh /Volumes/WOWXFER/fetch-firmware-macos-metal.sh --macos --metal
    ```
 
 `darwin/setup.sh` then builds everything natively on the Mac, against an
@@ -148,8 +148,8 @@ and so does every job it starts. `memberd` is disabled in launchd's
 overrides: it must run as root and would respawn forever.
 
 Apple's Metal compiler is not part of Darling:
-`darwin/metal/fetch-metal-toolchain.sh` (run by `prepare-transfer.sh`)
-copies it from Xcode in macOS, and `darwin/install.sh` unpacks it into
+`tools/fetch-firmware-macos-metal.sh --metal` copies it from Xcode in
+macOS, and `darwin/install.sh` unpacks it into
 `/compat/darling/Library/Developer/Toolchains/Metal.xctoolchain`, where
 Darling's Metal.framework runs it.
 
