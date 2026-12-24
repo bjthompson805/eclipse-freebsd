@@ -71,8 +71,10 @@ inst() {
 
 if [ -n "$local" ]; then
 	c=$src/Centauri
-	im4m=$c/ftab.im4m
-	[ -f "$im4m" ] || im4m=$(ls "$c"/*.im4m 2>/dev/null | head -1)
+	# The manifest for this board: Centauri/ holds one per Mac model
+	# (centauri.<board>ap.im4m, with .dev and .insecure variants).
+	im4m=$c/centauri.$(echo "$board" | tr A-Z a-z)ap.im4m
+	[ -f "$im4m" ] || im4m=
 	bwc3=$(ls "$src"/BWC3-* 2>/dev/null | head -1)
 	if [ -f "$c/ftab.bin" ] && [ -n "$im4m" ] && [ -n "$bwc3" ] &&
 	    "$efw" n1 "$c/ftab.bin" "$im4m" "$bwc3" "$tmp/j815-ftab.bin"; then

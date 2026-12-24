@@ -62,7 +62,8 @@ fi
 say() { printf '%s\n' "$*"; }
 title() { printf '\n%s%s%s\n' "$B" "$*" "$N"; }
 oops() { printf '\n%sStopped:%s %s\n' "$B" "$N" "$*" >&2; exit 1; }
-size() { du -sh "$@" 2>/dev/null | awk 'END { print $1 }'; }
+# The total size of the files or directories (du -c's last line), as 1.2G.
+size() { du -csh "$@" 2>/dev/null | awk 'END { print $1 }'; }
 # Commands that need the logged-in user's set-up (xcrun finds their Xcode).
 asuser() {
 	if [ -n "${SUDO_USER:-}" ]; then sudo -u "$SUDO_USER" "$@"; else "$@"; fi
@@ -206,10 +207,10 @@ fetch_macos() {
 
 	title "macOS -> macos-system/"
 	say "A copy of this macOS's system, from which FreeBSD's Darwin layer makes"
-	say "its macOS root (to run macOS apps). Copied: /System, /usr, /bin, /sbin,"
-	say "the OS and App cryptexes, and Safari.app. Not copied: your files and"
-	say "settings (/Users, /Library, /private, the Data volume), /usr/local and"
-	say "other apps. This takes 15 to 30 minutes."
+	say "its Apple root, /compat/apple (to run macOS apps). Copied: /System, /usr,"
+	say "/bin, /sbin, the OS and App cryptexes, and Safari.app. Not copied: your"
+	say "files and settings (/Users, /Library, /private, the Data volume),"
+	say "/usr/local and other apps. This takes 15 to 30 minutes."
 	mkdir -p "$D" || oops "could not create $D."
 	rm -f "$D"/macos.tar.gz.part-* "$D"/cryptexes.tar.gz.part-* \
 	    "$D"/safari.tar.gz.part-* "$D/tar-errors.txt"
