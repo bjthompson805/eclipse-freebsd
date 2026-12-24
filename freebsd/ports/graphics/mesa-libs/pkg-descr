@@ -1,0 +1,4 @@
+Eclipse FreeBSD's Mesa, for the M5 MacBook Air: the OpenGL libraries for
+GLX and EGL clients (the glvnd vendor libraries libEGL_mesa and
+libGLX_mesa, gbm, and libgallium with the asahi driver). It takes the
+place of FreeBSD's mesa-libs.

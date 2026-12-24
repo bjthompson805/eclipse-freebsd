@@ -4,13 +4,13 @@
 # that replaces the one in the FreeBSD ports tree ($PORTSDIR, default
 # /usr/ports), which supplies the framework and the dependencies.
 # Usage (on the Mac): sh freebsd/ports/build.sh [origin...]
-#   default: graphics/libdrm x11/libinput x11-toolkits/aquamarine x11-wm/hyprland
+#   default: graphics/libdrm x11/libinput x11-wm/hyprland
 set -eu
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 . "$ROOT/tools/env.sh"
 PORTSDIR=${PORTSDIR:-/usr/ports}
 export PORTSDIR
-[ $# -gt 0 ] || set -- graphics/libdrm x11/libinput x11-toolkits/aquamarine x11-wm/hyprland
+[ $# -gt 0 ] || set -- graphics/libdrm x11/libinput x11-wm/hyprland
 for o in "$@"; do
 	d=$PORTS_OVERLAY/$o
 	# Build dependencies come from packages, never from ports, and only the

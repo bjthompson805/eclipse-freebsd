@@ -34,13 +34,19 @@ repository's kernel, modules and M5 settings, makes the firmware from
 `firmware/` (`eclipse-firmware`), and asks for the Wi-Fi network. The
 Darwin layer's modules and service come installed but off.
 
+The install also knows this system's own package repository
+(`/usr/local/etc/pkg/repos/eclipse.conf`): the packages it patches for the
+M5, which are libdrm, libinput, Mesa (with the GPU's OpenGL and Vulkan
+drivers) and Hyprland. pkg prefers them to FreeBSD's packages of
+the same names and takes everything else from FreeBSD, so they come with
+whatever needs them and nothing is installed that was not asked for.
+`pkg upgrade` updates them along with the rest.
+
 ## Afterwards
 
-- A desktop: the patched libdrm and libinput
-  (`sh freebsd/ports/build.sh graphics/libdrm x11/libinput`), Mesa
-  (`graphics/build-mesa.sh`, `graphics/install-mesa.sh`) and a Wayland
-  compositor; Hyprland is the tested one (see the
-  [README](../README.md#the-desktop)).
+- A desktop: install a Wayland compositor with pkg; Hyprland is the tested
+  one (`pkg install hyprland`, see the [README](../README.md#the-desktop)).
+  The GPU drivers come with it.
 - Speaker protection: `make install-freebsd` in `audio/speakersafetyd`,
   then `sysrc speakersafetyd_enable=YES`.
 - The Darwin layer: [darwin.md](darwin.md).

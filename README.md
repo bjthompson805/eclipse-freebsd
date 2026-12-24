@@ -91,13 +91,16 @@ Which desktop runs on top is up to you. What the system asks of one:
 - **The M5's display needs two workarounds in the compositor**: the panel
   has no XRGB8888 scanout format (start it in ARGB8888), and importing a
   GPU buffer into the display driver (PRIME) can fail, so the compositor
-  copies the frame into a dumb buffer instead. `freebsd/ports` carries both
-  for Hyprland, in aquamarine and Hyprland.
+  copies the frame into a dumb buffer instead. `freebsd/ports` carries the
+  first for Hyprland; the second (an aquamarine patch, in git history) waits
+  for FreeBSD's 2027Q1 packages, which have the aquamarine it applies to.
 
 Hyprland is the compositor the reference Mac runs and the only one tested so
 far. Others should work once they handle the two points above; none has been
 tried yet. The libdrm and libinput patches in `freebsd/ports` are needed
-whichever compositor you use.
+whichever compositor you use. All of these, and Mesa, come from this
+system's package repository, which installs know: `pkg install hyprland`
+gets the patched builds.
 
 ## Repository layout
 
@@ -106,7 +109,7 @@ whichever compositor you use.
 | `boot/` | m1n1 and U-Boot sources, the J815 device tree, and the scripts that build the boot object macOS installs |
 | `freebsd/src/` | FreeBSD 15.1 source with the M5 drivers, Mach and the Darwin ABI |
 | `freebsd/drm-kmod/` | The display (`appledrm`) and GPU (`agxdrm`) drivers |
-| `freebsd/ports/` | The ports this system patches (libdrm, libinput, aquamarine, Hyprland) |
+| `freebsd/ports/` | The ports this system patches (libdrm, libinput, Mesa, Hyprland) |
 | `graphics/mesa/` | Mesa: Honeykrisp on FreeBSD, the asahi GL driver, Metal on AGX |
 | `darwin/darling/` | Darling, built for the native kernel |
 | `darwin/` | The Darwin layer's build, install and tests |

@@ -1,0 +1,122 @@
+# Makefile.common: what graphics/mesa-libs and graphics/mesa-dri share.
+#
+# Eclipse FreeBSD's Mesa (graphics/mesa in this repository: the asahi
+# Gallium driver and Honeykrisp, for the M5's GPU) in place of FreeBSD's.
+# Both ports build the same tree with the same configuration as
+# graphics/build-mesa.sh system, and each installs its half of it, split
+# as FreeBSD's own mesa-libs and mesa-dri are, so the packages that depend
+# on those get this Mesa.
+#
+# The source is not fetched: tools/pkg/build.sh packs graphics/mesa into
+# the distfile and writes Makefile.version (MESAVERSION, the distfile) and
+# distinfo next to this file in the overlay it gives poudriere.
+#
+# The build has two stages, as build-mesa.sh's host and system: the
+# compilers the asahi drivers' shaders are built with (mesa_clc,
+# vtn_bindgen2, asahi_clc) need LLVM, the drivers do not (-Dllvm=disabled).
+
+COMPONENT=	${PORTNAME:C/^mesa-//}
+MASTERDIR=	${.CURDIR:H:H}/graphics/mesa-dri
+.if exists(${MASTERDIR}/Makefile.version)
+.include "${MASTERDIR}/Makefile.version"
+.else
+IGNORE=		is built by tools/pkg/build.sh, which writes Makefile.version and distinfo
+MESAVERSION=	0
+.endif
+
+MASTER_SITES=	# none: tools/pkg/build.sh puts the distfile in DISTDIR
+DISTFILES=	${MESA_DISTNAME}${EXTRACT_SUFX}
+DIST_SUBDIR=	eclipse
+WRKSRC=		${WRKDIR}/${MESA_DISTNAME}
+
+MAINTAINER=	brandon.joseph.thompson@gmail.com
+
+LICENSE=	MIT
+LICENSE_FILE=	${WRKSRC}/docs/license.rst
+
+BUILD_DEPENDS+=	${PYTHON_PKGNAMEPREFIX}mako>0:textproc/py-mako@${PY_FLAVOR} \
+		${PYTHON_PKGNAMEPREFIX}packaging>0:devel/py-packaging@${PY_FLAVOR} \
+		${PYTHON_PKGNAMEPREFIX}ply>0:devel/py-ply@${PY_FLAVOR} \
+		${PYTHON_PKGNAMEPREFIX}pyyaml>0:devel/py-pyyaml@${PY_FLAVOR} \
+		glslangValidator:graphics/glslang \
+		libclc-llvm19>0:devel/libclc@llvm19 \
+		libglvnd>=0:graphics/libglvnd \
+		spirv-llvm-translator-llvm19>0:devel/spirv-llvm-translator@llvm19 \
+		wayland-protocols>=1.8:graphics/wayland-protocols
+LIB_DEPENDS+=	libdisplay-info.so:sysutils/libdisplay-info \
+		libdrm.so:graphics/libdrm \
+		libexpat.so:textproc/expat2 \
+		libSPIRV-Tools-shared.so:graphics/spirv-tools \
+		libwayland-client.so:graphics/wayland \
+		libzstd.so:archivers/zstd
+
+USES+=		bison compiler:c++11-lib llvm:19,build,noexport meson pkgconfig \
+		python:build shebangfix tar:xz xorg
+USE_XORG+=	x11 xcb xdamage xext xfixes xorgproto xrandr xshmfence xxf86vm
+USE_LDCONFIG=	yes
+
+LTO_UNSAFE=	Upstream recommends against LTO
+
+# The driver configuration of build-mesa.sh system. The ports framework
+# turns every "auto" feature on (--auto-features=enabled), so the ones that
+# build does not use are named here.
+MESON_ARGS+=	-Dvulkan-drivers=asahi \
+		-Dgallium-drivers=asahi \
+		-Dplatforms=wayland,x11 \
+		-Degl=enabled -Dgbm=enabled -Dglx=dri -Dglvnd=enabled \
+		-Dgles1=enabled -Dgles2=enabled \
+		-Dllvm=disabled -Dshared-llvm=disabled \
+		-Dmesa-clc=system -Dprecomp-compiler=system \
+		-Dvideo-codecs= -Dgallium-va=disabled \
+		-Db_ndebug=true -Dbuild-tests=false \
+		-Dandroid-libbacktrace=disabled -Dandroid-libperfetto=disabled \
+		-Dallow-kcmp=disabled -Dgallium-d3d12-graphics=disabled \
+		-Dgallium-d3d12-video=disabled -Dgallium-mediafoundation=disabled \
+		-Dintel-rt=disabled -Dlibunwind=disabled -Dlmsensors=disabled \
+		-Dmicrosoft-clc=disabled -Dpower8=disabled -Dvalgrind=disabled
+
+# Linux's _IOC_* decoders, which the asahi code uses.
+CFLAGS+=	-Wno-error=format -include ${WRKSRC}/build-compat/freebsd_ioc.h
+CXXFLAGS+=	-include ${WRKSRC}/build-compat/freebsd_ioc.h
+# Some symbols in Mesa's linker version scripts are not always defined.
+LDFLAGS+=	-L${LOCALBASE}/lib -Wl,--undefined-version
+
+MESA_HOSTDIR=	${WRKDIR}/host-build
+MESA_HOSTTOOLS=	src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2 \
+		src/asahi/clc/asahi_clc
+CONFIGURE_ENV+=	PATH=${MESA_HOSTDIR}/src/compiler/clc:${MESA_HOSTDIR}/src/compiler/spirv:${MESA_HOSTDIR}/src/asahi/clc:${PATH}
+
+.include <bsd.port.pre.mk>
+
+BINARY_ALIAS+=	python3=${PYTHON_VERSION}
+
+# Stage 1, as build-mesa.sh host: the shader compilers, with LLVM.
+pre-configure:
+	cd ${WRKSRC} && ${SETENV} ${CONFIGURE_ENV:NPATH=*} \
+	    PKG_CONFIG_PATH=${LOCALBASE}/llvm19/libdata/pkgconfig \
+	    PATH=${LOCALBASE}/llvm19/bin:${PATH} \
+	    meson setup ${MESA_HOSTDIR} --buildtype=release \
+	    -Dvulkan-drivers=asahi -Dgallium-drivers= -Dtools= -Dplatforms= \
+	    -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dllvm=enabled \
+	    -Dvalgrind=disabled -Dlibunwind=disabled -Dbuild-tests=false
+	${SETENV} ${MAKE_ENV} ninja -C ${MESA_HOSTDIR} ${_MAKE_JOBS} ${MESA_HOSTTOOLS}
+
+# Each port keeps its half (COMPONENT) of the installed tree and lists it.
+MESA_LIBS_FILES=	etc include lib/gbm lib/libEGL_mesa.so* lib/libGLX_mesa.so* \
+			lib/libgallium-*.so lib/libgbm.so* libdata share/glvnd
+MESA_DRI_FILES=		lib/dri lib/libvulkan_*.so share/drirc.d share/vulkan
+
+post-install:
+.if ${COMPONENT} == libs
+	${MKDIR} ${STAGEDIR}${PREFIX}/etc/libmap.d
+# The fallback FreeBSD's mesa-libs installs, for GLX without GLX_EXT_libglvnd.
+	${ECHO_CMD} "libGLX_indirect.so.0 libGLX_mesa.so.0" \
+	    > ${STAGEDIR}${PREFIX}/etc/libmap.d/mesa.conf
+	cd ${STAGEDIR}${PREFIX} && ${RM} -r ${MESA_DRI_FILES}
+.else
+	cd ${STAGEDIR}${PREFIX} && ${RM} -r ${MESA_LIBS_FILES}
+.endif
+	cd ${STAGEDIR}${PREFIX} && ${FIND} . ! -type d | ${SED} 's|^\./||' | \
+	    ${SORT} >> ${TMPPLIST}
+
+.include <bsd.port.post.mk>

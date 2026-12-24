@@ -1,0 +1,3 @@
+Eclipse FreeBSD's Mesa, for the M5 MacBook Air: the DRI drivers (asahi,
+OpenGL and OpenGL ES) and Honeykrisp (Vulkan) for the Apple GPU. It takes
+the place of FreeBSD's mesa-dri.

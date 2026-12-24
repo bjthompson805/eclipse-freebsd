@@ -32,10 +32,20 @@ headers base clang lacks.
 | `tools/build/drmkbuild.sh` | drm-kmod: the DRM core, `appledrm` (display), `agxdrm` (GPU) | `obj/drm-kmod/` |
 | `tools/build/world.sh` | FreeBSD's userland, installed unprivileged with a METALOG | `obj/world/` |
 | `tools/build/install-kernel.sh` | Installs the kernel, its modules and drm-kmod's (as root) | `/boot/kernel` or `/boot/$INSTKERNNAME` |
-| `freebsd/ports/build.sh` | The patched ports, as packages, installed and locked (on the Mac) | |
+| `freebsd/ports/build.sh` | The patched ports, as packages, installed and locked (on the Mac, for development) | |
+| `tools/pkg/build.sh` | The package repository installed systems use: the patched ports and Mesa (`freebsd/ports`, `graphics/mesa`), built by poudriere against FreeBSD's quarterly packages, signed with `~/.config/eclipse-freebsd/pkg.key` | `obj/pkg/repo/` |
+| `tools/pkg/publish.sh` | Uploads that repository to the `packages-15-aarch64` GitHub release (`system/pkg/eclipse.conf`) | |
 
 `KERNCONF` selects another kernel configuration. The kernel and modules take
 about six minutes on the M5.
+
+The package repository needs rebuilding (`tools/pkg/build.sh`, then
+`publish.sh`) after a change to one of those ports or to Mesa, and whenever
+FreeBSD's quarterly packages move a library ours link against, at the
+latest when a new quarterly branch starts (January, April, July, October):
+until then, `pkg upgrade` on installed systems may hold those packages back.
+Bump a port's `PORTREVISION` when its patches change; Mesa's version is the
+time of its last commit.
 
 The kernel's M5 drivers live in `freebsd/src/sys/arm64/apple/`, the Mach
 and Darwin code in `sys/compat/mach` and `sys/compat/darwin`. drm-kmod's
