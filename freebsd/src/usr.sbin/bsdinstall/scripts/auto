@@ -54,6 +54,11 @@ msg_auto_ufs_help="Choose which disk to setup using UFS and standard partition l
 msg_auto_zfs="Auto (ZFS)"
 msg_auto_zfs_desc="Guided Root-on-ZFS"
 msg_auto_zfs_help="Choose which disk to setup using ZFS and standard partition layout"
+# Eclipse FreeBSD: the Mac's SSD holds macOS, so the installer never takes a
+# whole disk: it installs into one partition the user picks (targetpart).
+msg_part_zfs="ZFS"
+msg_part_zfs_desc="Root-on-ZFS in one partition"
+msg_part_zfs_help="Choose a partition to erase and install into, with ZFS and the standard dataset layout; the other partitions are not touched"
 msg_exit="Exit"
 msg_freebsd_installer="$OSNAME Installer"
 msg_gpt_active_fix="Your hardware is known to have issues booting in CSM/Legacy/BIOS mode from GPT partitions that are not set active. Would you like the installer to apply this workaround for you?"
@@ -207,6 +212,10 @@ fi
 
 if [ ! -f $BSDINSTALL_DISTDIR/MANIFEST ]; then
 	PKGBASE=yes
+elif [ -f $BSDINSTALL_DISTDIR/eclipse.txz ]; then
+	# Eclipse FreeBSD: its sets are on the media; packages need a network
+	# the installer cannot join yet.
+	:
 else
 	bsddialog --backtitle "$OSNAME Installer" --title "Select Installation Type" \
 		--yes-label "Distribution Sets" --no-label "Packages (Tech Preview)" --yesno \
@@ -236,8 +245,11 @@ if [ "$PKGBASE" == yes ]; then
 	fi
 else
 	export DISTRIBUTIONS="${DISTRIBUTIONS:-base.txz kernel.txz}"
+	# Eclipse FreeBSD: its set (the M5 settings and services) is mandatory.
+	[ -f $BSDINSTALL_DISTDIR/eclipse.txz ] &&
+	    DISTRIBUTIONS="$DISTRIBUTIONS eclipse.txz"
 	if [ -f $BSDINSTALL_DISTDIR/MANIFEST ]; then
-		DISTMENU=`awk -F'\t' '!/^(kernel\.txz|base\.txz)/{print $1,$5,$6}' $BSDINSTALL_DISTDIR/MANIFEST`
+		DISTMENU=`awk -F'\t' '!/^(kernel\.txz|base\.txz|eclipse\.txz)/{print $1,$5,$6}' $BSDINSTALL_DISTDIR/MANIFEST`
 		DISTMENU="$(echo ${DISTMENU} | sed -E 's/\.txz//g')"
 
 		if [ -n "$DISTMENU" ]; then
@@ -366,33 +378,27 @@ if f_interactive; then
 	esac
 fi
 
+# Eclipse FreeBSD: no whole-disk modes (Auto UFS and ZFS, and the manual
+# editor, can erase macOS); install into one partition, or set it up by hand
+# in the shell.
 PMODES="
-	'$msg_auto_ufs' '$msg_auto_ufs_desc' '$msg_auto_ufs_help'
-	'$msg_manual' '$msg_manual_desc' '$msg_manual_help'
+	'$msg_part_zfs' '$msg_part_zfs_desc' '$msg_part_zfs_help'
 	'$msg_shell' '$msg_shell_desc' '$msg_shell_help'
 " # END-QUOTE
-
-CURARCH=$( uname -m )
-case $CURARCH in
-	amd64|arm64|i386|riscv)	# Booting ZFS Supported
-		PMODES="
-			'$msg_auto_zfs' '$msg_auto_zfs_desc' '$msg_auto_zfs_help'
-			$PMODES
-		" # END-QUOTE
-		;;
-	*)			# Booting ZFS Unsupported
-		;;
-esac
 
 exec 5>&1
 PARTMODE=`echo $PMODES | xargs -o bsddialog --backtitle "$OSNAME Installer" \
 	--title "Partitioning" \
 	--item-help \
-	--menu "How would you like to partition your disk?" \
+	--menu "How would you like to install?" \
 	0 0 0 2>&1 1>&5` || exit 1
 exec 5>&-
 
 case "$PARTMODE" in
+"$msg_part_zfs")	# ZFS in one partition
+	bsdinstall targetpart zfs || error "ZFS setup failed"
+	bsdinstall mount || error "Failed to mount filesystem"
+	;;
 "$msg_auto_zfs")	# ZFS
 	bsdinstall zfsboot || error "ZFS setup failed"
 	bsdinstall mount || error "Failed to mount filesystem"
@@ -403,7 +409,7 @@ case "$PARTMODE" in
 	;;
 "$msg_shell")		# Shell
 	clear
-	echo "Use this shell to set up partitions for the new system. When finished, mount the system at $BSDINSTALL_CHROOT and place an fstab file for the new system at $PATH_FSTAB. Then type 'exit'. You can also enter the partition editor at any time by entering 'bsdinstall partedit'."
+	echo "Use this shell to set up partitions for the new system. When finished, mount the system at $BSDINSTALL_CHROOT and place an fstab file for the new system at $PATH_FSTAB. Then type 'exit'. The SSD also holds macOS: change only the partition you install into."
 	sh 2>&1
 	bsdinstall mount_aux || error "Failed to mount auxiliary filesystems"
 	;;
@@ -439,7 +445,14 @@ else
 fi
 
 # Set up boot loader
-bsdinstall bootconfig || error "Failed to configure bootloader"
+if [ -f $BSDINSTALL_DISTDIR/eclipse.txz ]; then
+	# Eclipse FreeBSD: the Mac boots through the boot object m1n1's menu
+	# runs, not an ESP or EFI variables; bootconfig would write to Apple's
+	# partitions. eclipseconfig adds the M5 settings instead.
+	bsdinstall eclipseconfig || error "Failed to configure the M5 settings"
+else
+	bsdinstall bootconfig || error "Failed to configure bootloader"
+fi
 
 [ -f /usr/libexec/bsdinstall/local.pre-configure ] && f_dprintf "Running local.pre-configure" && sh /usr/libexec/bsdinstall/local.pre-configure "$BSDINSTALL_CHROOT"
 

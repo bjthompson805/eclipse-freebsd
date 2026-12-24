@@ -6,8 +6,13 @@
  * U-Boot) is prepared, so the internal keyboard comes up at the point of
  * the boot where U-Boot used to start it, after all of m1n1's own
  * hardware set-up. It offers the FreeBSD installs bootdisk.c found on the
- * SSD and the USB proxy. Without a key press the first install boots after
- * BOOTMENU_TIMEOUT seconds, so a keyboard that fails to start still boots.
+ * SSD, the installer and the USB proxy. Without a key press the first
+ * install (or, with none, the installer) starts after BOOTMENU_TIMEOUT
+ * seconds, so a keyboard that fails to start still boots.
+ *
+ * The installer's command is install.cmd (/config/eclipse,installcmd-
+ * template): U-Boot looks for eclipse-installer.img on the FAT partitions
+ * bootdisk.c found (@FATPARTS@), else asks where it is.
  *
  * Booting an install means U-Boot's boot command for it: mkimage.sh puts
  * boot-root.cmd in /config/eclipse,bootcmd-template with @PART@ (the GPT
@@ -35,6 +40,7 @@
 
 enum entry_kind {
     ENTRY_ROOT,
+    ENTRY_INSTALL,
     ENTRY_PROXY,
 };
 
@@ -43,9 +49,10 @@ struct entry {
     int root; /* bootdisk index; -1: the built-in boot command */
 };
 
-static struct entry entries[BOOTDISK_MAX + 2];
+static struct entry entries[BOOTDISK_MAX + 3];
 static int nentries;
 static int chosen_root = -2; /* -2: nothing to set */
+static bool chosen_install;
 
 static void add_entry(enum entry_kind kind, int root)
 {
@@ -89,6 +96,8 @@ static void build_menu(void)
         printf("    %d  Boot FreeBSD: pool %s (partition %d%s%s)\n", nentries, r->pool, r->part,
                r->label[0] ? ", " : "", r->label);
     }
+    add_entry(ENTRY_INSTALL, -1);
+    printf("    %d  Install Eclipse FreeBSD\n", nentries);
     add_entry(ENTRY_PROXY, -1);
     printf("    %d  Start the m1n1 proxy (USB)\n", nentries);
     printf("\n");
@@ -109,11 +118,14 @@ static void build_menu(void)
         printf("  No FreeBSD install found on the SSD.\n");
 }
 
-/* The default entry: the first install, if there is one. */
+/* The default entry: the first install, else the installer. */
 static int default_entry(void)
 {
     for (int i = 0; i < nentries; i++)
         if (entries[i].kind == ENTRY_ROOT)
+            return i;
+    for (int i = 0; i < nentries; i++)
+        if (entries[i].kind == ENTRY_INSTALL)
             return i;
     return -1;
 }
@@ -164,36 +176,35 @@ static int wait_choice(bool keyboard)
     }
 }
 
-/* /config/bootcmd for bootdisk root @i, from the template. */
-static int set_bootcmd(void *dt, int i)
+/*
+ * /config/bootcmd from the template in /config/@tmpl_prop, with each
+ * subs[i][0] ("@NAME@") replaced by subs[i][1].
+ */
+static int set_cmd(void *dt, const char *tmpl_prop, const char *const subs[][2], int nsubs)
 {
-    const struct bootdisk_root *r = bootdisk_get(i);
     int node = fdt_path_offset(dt, "/config");
     int len;
-    const char *tmpl = node < 0 ? NULL : fdt_getprop(dt, node, "eclipse,bootcmd-template", &len);
+    const char *tmpl = node < 0 ? NULL : fdt_getprop(dt, node, tmpl_prop, &len);
 
-    if (!r || !tmpl || len <= 0) {
-        printf("  No boot command template in the device tree.\n");
+    if (!tmpl || len <= 0) {
+        printf("  No %s in the device tree.\n", tmpl_prop);
         return -1;
     }
 
-    char part[16], rootdev[80];
-    snprintf(part, sizeof(part), "%d", r->part);
-    snprintf(rootdev, sizeof(rootdev), "zfs:%s:", r->pool);
-
-    size_t size = len + 64;
+    size_t size = len + 256;
     char *cmd = malloc(size), *o = cmd;
     if (!cmd)
         return -1;
     for (const char *p = tmpl; *p;) {
         const char *sub = NULL;
         size_t skip = 0;
-        if (!strncmp(p, "@PART@", 6)) {
-            sub = part;
-            skip = 6;
-        } else if (!strncmp(p, "@ROOTDEV@", 9)) {
-            sub = rootdev;
-            skip = 9;
+        for (int i = 0; i < nsubs; i++) {
+            size_t n = strlen(subs[i][0]);
+            if (!strncmp(p, subs[i][0], n)) {
+                sub = subs[i][1];
+                skip = n;
+                break;
+            }
         }
         size_t need = sub ? strlen(sub) : 1;
         if ((size_t)(o - cmd) + need + 1 > size) {
@@ -216,16 +227,47 @@ static int set_bootcmd(void *dt, int i)
     free(cmd);
     if (ret)
         printf("  Could not set U-Boot's boot command.\n");
-    else
-        printf("  Booting partition %d, rootdev=%s\n", r->part, rootdev);
     return ret ? -1 : 0;
+}
+
+/* /config/bootcmd for bootdisk root @i (boot-root.cmd). */
+static int set_bootcmd(void *dt, int i)
+{
+    const struct bootdisk_root *r = bootdisk_get(i);
+    char part[16], rootdev[80];
+
+    if (!r)
+        return -1;
+    snprintf(part, sizeof(part), "%d", r->part);
+    snprintf(rootdev, sizeof(rootdev), "zfs:%s:", r->pool);
+    const char *const subs[][2] = {{"@PART@", part}, {"@ROOTDEV@", rootdev}};
+    printf("  Booting partition %d, rootdev=%s\n", r->part, rootdev);
+    return set_cmd(dt, "eclipse,bootcmd-template", subs, 2);
+}
+
+/* /config/bootcmd for the installer (install.cmd): where U-Boot looks for it. */
+static int set_installcmd(void *dt)
+{
+    char parts[8 * BOOTDISK_MAX] = "";
+
+    for (int i = 0; i < bootdisk_fat_count(); i++)
+        snprintf(parts + strlen(parts), sizeof(parts) - strlen(parts), "%s%d",
+                 i ? " " : "", bootdisk_fat_part(i));
+    /* An empty list would be a syntax error; 0 (the whole disk) has no file. */
+    if (!parts[0])
+        strcpy(parts, "0");
+    const char *const subs[][2] = {{"@FATPARTS@", parts}};
+    printf("  Looking for the installer on partition(s) %s\n", parts);
+    return set_cmd(dt, "eclipse,installcmd-template", subs, 1);
 }
 
 static int prepare_dt(void *dt)
 {
     int ret = 0;
 
-    if (chosen_root >= 0 && set_bootcmd(dt, chosen_root) < 0)
+    if (chosen_install && set_installcmd(dt) < 0)
+        ret = -1;
+    else if (chosen_root >= 0 && set_bootcmd(dt, chosen_root) < 0)
         ret = -1;
     if (mtpkbd_started() && mtpkbd_handoff(dt) < 0) {
         printf("  The keyboard handoff failed; FreeBSD may have no keyboard.\n");
@@ -258,19 +300,20 @@ void bootmenu_run(void)
             /* Nothing bootable and no keyboard: the proxy is all there is. */
             choice = nentries - 1;
         }
-        if (entries[choice].kind == ENTRY_ROOT) {
-            chosen_root = entries[choice].root;
-            break;
+        if (entries[choice].kind == ENTRY_PROXY) {
+            printf("  Starting the proxy; connect a host over USB.\n");
+            usb_init();
+            usb_iodev_init();
+            uartproxy_run(NULL);
+            printf("  Proxy exited.\n");
+            choice = default_entry();
+            if (choice < 0)
+                continue;
         }
-
-        printf("  Starting the proxy; connect a host over USB.\n");
-        usb_init();
-        usb_iodev_init();
-        uartproxy_run(NULL);
-        printf("  Proxy exited.\n");
-        if (default_entry() < 0)
-            continue;
-        chosen_root = entries[default_entry()].root;
+        if (entries[choice].kind == ENTRY_ROOT)
+            chosen_root = entries[choice].root;
+        else
+            chosen_install = true;
         break;
     }
 

@@ -87,6 +87,8 @@ bootcmd=$(cat "$ROOT/boot/boot-root.cmd")
 $fdtput -t s "$B/boot.dtb" /config eclipse,bootcmd-template "$bootcmd"
 bootcmd=$(printf '%s' "$bootcmd" | sed 's/@PART@/3/; s/@ROOTDEV@/zfs:zroot:/')
 $fdtput -t s "$B/boot.dtb" /config bootcmd "$bootcmd"
+# The installer (install.cmd): @FATPARTS@ is the FAT partitions m1n1 found.
+$fdtput -t s "$B/boot.dtb" /config eclipse,installcmd-template "$(cat "$ROOT/boot/install.cmd")"
 $fdtput -t s "$B/boot.dtb" /soc/mtp@394600000 status okay
 $fdtput "$B/boot.dtb" /soc/mtp@394600000 apple,rtkit-keep-running
 $fdtput -t u "$B/boot.dtb" /soc/watchdog@3882b0000 timeout-sec 150

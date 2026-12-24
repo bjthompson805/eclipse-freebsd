@@ -1,0 +1,72 @@
+#!/bin/sh
+# /etc/rc of the installer's RAM root (tools/installer/mkinstaller.sh).
+#
+# The loader booted it from the image's FAT boot slice, which U-Boot read
+# into memory from the FAT partition m1n1's menu found it on; U-Boot passes
+# that partition and file name as eclipse.installer_part and
+# eclipse.installer_file. Here the same file is attached again, read-only,
+# for its second slice: the distribution sets bsdinstall installs.
+PATH=/sbin:/bin:/usr/sbin:/usr/bin
+HOME=/root
+TERM=xterm
+export PATH HOME TERM
+
+mount -u -o rw /
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /var/tmp
+mkdir -p /tmp/bsdinstall_etc /media/installer /dist
+
+shell()
+{
+	echo "$1"
+	echo "Type 'exit' to reboot."
+	sh
+	reboot
+	exit 0
+}
+
+part=$(kenv -q eclipse.installer_part)
+file=$(kenv -q eclipse.installer_file)
+[ -n "$part" ] && [ -n "$file" ] ||
+    shell "U-Boot did not say where the installer was read from."
+
+# The SSD (ANS) attaches after the kernel starts.
+i=0
+while [ ! -e /dev/nda0p"$part" ] && [ $i -lt 60 ]; do
+	sleep 1
+	i=$((i + 1))
+done
+mount_msdosfs -o ro /dev/nda0p"$part" /media/installer ||
+    shell "Partition $part (nda0p$part) could not be mounted."
+[ -f "/media/installer/$file" ] ||
+    shell "$file is not on partition $part."
+md=$(mdconfig -a -t vnode -o readonly -f "/media/installer/$file") ||
+    shell "$file could not be attached."
+i=0
+while [ ! -e "/dev/${md}s2" ] && [ $i -lt 10 ]; do
+	sleep 1
+	i=$((i + 1))
+done
+mount -r "/dev/${md}s2" /dist || shell "The installer's sets (${md}s2) could not be mounted."
+
+export BSDINSTALL_DISTDIR=/dist/freebsd-dist
+# The M5 has no network the installer can use yet, and its firmware comes
+# from the transfer partition, not fwget.
+export NETCONFIG_DONE=yes BSDINSTALL_SKIP_FIRMWARE=yes
+export OSNAME="Eclipse FreeBSD"
+
+while :; do
+	bsdinstall
+	exec 5>&1
+	next=$(bsddialog --backtitle "$OSNAME Installer" --title "Installer" \
+	    --menu "What next?" 0 0 0 \
+	    Reboot "Restart the Mac (pick the new install in the boot menu)" \
+	    Again "Run the installer again" \
+	    Shell "A shell in the installer" 2>&1 1>&5)
+	exec 5>&-
+	case "$next" in
+	Again) continue ;;
+	Shell) clear; echo "Type 'exit' to return to the menu."; sh ;;
+	*) reboot; exit 0 ;;
+	esac
+done

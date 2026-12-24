@@ -24,5 +24,8 @@ int bootdisk_scan(void);
 /* -1: not scanned or unreadable; else the count bootdisk_scan() found. */
 int bootdisk_count(void);
 const struct bootdisk_root *bootdisk_get(int i);
+/* The FAT ("Microsoft basic data") partitions, where an installer may be. */
+int bootdisk_fat_count(void);
+int bootdisk_fat_part(int i);
 
 #endif

@@ -24,8 +24,23 @@ static const u8 guid_freebsd_zfs[16] = {0xba, 0x7c, 0x6e, 0x51, 0xcf, 0x6e, 0xd6
 static const u8 guid_freebsd_ufs[16] = {0xb6, 0x7c, 0x6e, 0x51, 0xcf, 0x6e, 0xd6, 0x11,
                                         0x8f, 0xf8, 0x00, 0x02, 0x2d, 0x09, 0x71, 0x2b};
 
+static const u8 guid_basic_data[16] = {0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44,
+                                       0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7};
+
 static struct bootdisk_root roots[BOOTDISK_MAX];
 static int nroots = -1;
+static int fats[BOOTDISK_MAX];
+static int nfats;
+
+int bootdisk_fat_count(void)
+{
+    return nfats;
+}
+
+int bootdisk_fat_part(int i)
+{
+    return (i >= 0 && i < nfats) ? fats[i] : -1;
+}
 
 int bootdisk_count(void)
 {
@@ -138,10 +153,15 @@ int bootdisk_scan(void)
     }
 
     nroots = 0;
+    nfats = 0;
     for (u32 i = 0; i < nent && nroots < BOOTDISK_MAX; i++) {
         const u8 *e = ents + i * entsize;
         bool zfs = !memcmp(e, guid_freebsd_zfs, 16);
 
+        if (!memcmp(e, guid_basic_data, 16) && nfats < BOOTDISK_MAX) {
+            fats[nfats++] = i + 1;
+            printf("bootdisk: partition %d is FAT (an installer may be on it)\n", i + 1);
+        }
         if (!zfs && memcmp(e, guid_freebsd_ufs, 16))
             continue;
 

@@ -1,0 +1,37 @@
+#!/bin/sh
+#-
+# Copyright (c) 2026 The Eclipse FreeBSD Authors
+#
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# Eclipse FreeBSD: the M5 settings of the installed system, in place of
+# bootconfig (the Mac boots through m1n1's boot object, which needs nothing
+# from the install). The loader settings come in eclipse.txz
+# (/boot/loader.conf.d/eclipse.conf); the rc.conf(5) lines here are the
+# ones of system/rc.conf.sample that need no packages. bsdinstall config
+# adds them to /etc/rc.conf.
+#
+############################################################ INCLUDES
+
+BSDCFG_SHARE="/usr/share/bsdconfig"
+. $BSDCFG_SHARE/common.subr || exit 1
+
+############################################################ MAIN
+
+mkdir -p "$BSDINSTALL_TMPETC"
+cat > "$BSDINSTALL_TMPETC/rc.conf.eclipse" <<'EOF'
+# Eclipse FreeBSD (the M5 MacBook Air)
+# Wi-Fi: apple_n1 joins the network set in loader.conf (hw.apple_n1.ssid
+# and hw.apple_n1.pmk); n1w0 waits for the interface and starts DHCP.
+ifconfig_n1w0="DHCP"
+n1w0_enable="YES"
+defaultroute_delay="0"
+# Display, GPU, I2C, the headphone codec, the speaker amps, the always-on
+# processor and audio DMA, and the sound card.
+kld_list="appledrm agxdrm uinput apple_i2c cs42l84 tas2764 apple_aop apple_admac apple_macaudio"
+# The Darwin layer is installed but off until darwin/setup.sh has made its
+# roots from the transfer partition.
+darwin_enable="NO"
+EOF
+f_dprintf "eclipseconfig: wrote %s" "$BSDINSTALL_TMPETC/rc.conf.eclipse"
+exit 0

@@ -6,6 +6,7 @@ SCRIPTS=auto \
 	checksum \
 	config \
 	docsinstall \
+	eclipseconfig \
 	entropy \
 	fetchmissingdists \
 	finalconfig \
@@ -24,6 +25,7 @@ SCRIPTS=auto \
 	rootpass \
 	script \
 	services \
+	targetpart \
 	time \
 	umount \
 	wlanconfig \

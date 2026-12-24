@@ -1,0 +1,228 @@
+#!/bin/sh
+#-
+# Copyright (c) 2026 The Eclipse FreeBSD Authors
+#
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# Eclipse FreeBSD: install into one partition of the Mac's SSD, in place of
+# bsdinstall's whole-disk partitioning (zfsboot, autopart, partedit), which
+# would erase macOS.
+#
+#   bsdinstall targetpart zfs
+#
+# Offers only partitions that are safe to erase:
+#   - an APFS container all of whose volumes have no role (one made in Disk
+#     Utility for FreeBSD), never one with macOS's System, Data, Preboot,
+#     Recovery or other volumes (apfsinfo reads them);
+#   - a FAT partition other than the one the installer was read from;
+#   - an earlier FreeBSD install (freebsd-zfs or -ufs), with its pool named;
+# and none that is open. Apple's iBoot and Recovery partitions are never
+# offered. The chosen partition becomes freebsd-zfs with a new pool, the
+# dataset layout of zfsboot, mounted at $BSDINSTALL_CHROOT.
+#
+############################################################ INCLUDES
+
+BSDCFG_SHARE="/usr/share/bsdconfig"
+. $BSDCFG_SHARE/common.subr || exit 1
+
+############################################################ GLOBALS
+
+APFSINFO=/usr/libexec/bsdinstall/apfsinfo
+FS=${1:-zfs}
+TITLE="Install into a partition"
+
+# zfsboot's datasets (ZFSBOOT_DATASETS), under the pool.
+DATASETS="
+/ROOT			mountpoint=none
+/ROOT/default		mountpoint=/
+/home			mountpoint=/home
+/tmp			mountpoint=/tmp,exec=on,setuid=off
+/usr			mountpoint=/usr,canmount=off
+/usr/ports		setuid=off
+/usr/src
+/var			mountpoint=/var,canmount=off
+/var/audit		exec=off,setuid=off
+/var/crash		exec=off,setuid=off
+/var/log		exec=off,setuid=off
+/var/mail		atime=on
+/var/tmp		setuid=off
+"
+
+############################################################ FUNCTIONS
+
+msgbox()
+{
+	bsddialog --backtitle "$OSNAME Installer" --title "$TITLE" --msgbox "$1" 0 0
+}
+
+fail()
+{
+	msgbox "$1"
+	exit 1
+}
+
+# The internal SSD: the largest nda disk with a GPT.
+find_disk()
+{
+	local d best= bestsize=0 size
+	for d in $(sysctl -n kern.disks); do
+		case $d in nda*) ;; *) continue ;; esac
+		gpart show "$d" > /dev/null 2>&1 || continue
+		size=$(diskinfo "$d" | awk '{ print $3 }')
+		[ "${size:-0}" -gt "$bestsize" ] && best=$d bestsize=$size
+	done
+	echo "$best"
+}
+
+# Whether partition provider $1 is open (mounted, in a pool, ...).
+is_open()
+{
+	geom part list "$disk" | awk -v p="$1" '
+	    $2 == "Name:" { n = $3 }
+	    n == p && $1 == "Mode:" { exit ($2 == "r0w0e0") ? 1 : 0 }'
+}
+
+# One menu line per safe partition: "index|description".
+candidates()
+{
+	local idx type hsize label dev vols pool vol
+	gpart show -p "$disk" | awk 'NF >= 4 && $3 != "-" && $4 != "-" {
+	    print $3, $4, $5 }' | while read -r name type hsize; do
+		idx=${name##*p}
+		dev=/dev/$name
+		hsize=${hsize#(}
+		hsize=${hsize%)}
+		label=$(gpart show -l "$disk" | awk -v i="$idx" '$3 == i { print $4 }')
+		[ "$label" = "(null)" ] && label=
+		is_open "$name" && continue
+		case "$type" in
+		apple-apfs)
+			vols=$($APFSINFO "$dev" 2>/dev/null) || continue
+			echo "$vols" | awk '$1 != "0" { bad = 1 } END { exit bad }' ||
+			    continue
+			vol=$(echo "$vols" | cut -d' ' -f2- | paste -sd, - | sed 's/,/, /g')
+			echo "$idx|$hsize APFS container, volume: $vol"
+			;;
+		ms-basic-data)
+			[ "$idx" = "$installer_part" ] && continue
+			vol=$(fstyp -l "$dev" 2>/dev/null | cut -s -d' ' -f2-)
+			echo "$idx|$hsize FAT${vol:+ \"$vol\"}${label:+ ($label)}"
+			;;
+		freebsd-zfs)
+			pool=$(zdb -l "$dev" 2>/dev/null | awk -F"'" '/^ *name:/ { print $2; exit }')
+			echo "$idx|$hsize FreeBSD ZFS${pool:+, pool $pool}${label:+ ($label)}: replaces that install"
+			;;
+		freebsd-ufs)
+			echo "$idx|$hsize FreeBSD UFS${label:+ ($label)}: replaces that install"
+			;;
+		esac
+	done
+}
+
+# Pool names in use on any disk: imported, or importable.
+pools_in_use()
+{
+	{
+		zpool list -H -o name 2>/dev/null
+		zpool import 2>/dev/null | awk '$1 == "pool:" { print $2 }'
+	} | sort -u
+}
+
+run()
+{
+	f_dprintf "targetpart: %s" "$*"
+	"$@" > /tmp/targetpart.out 2>&1 ||
+	    fail "This failed:\n\n$*\n\n$(tail -8 /tmp/targetpart.out)"
+}
+
+############################################################ MAIN
+
+[ "$FS" = zfs ] || fail "Only ZFS can be installed into a partition so far."
+
+disk=$(find_disk)
+[ -n "$disk" ] || fail "The internal SSD was not found."
+installer_part=$(kenv -q eclipse.installer_part)
+kldstat -q -m zfs || kldload zfs || fail "ZFS could not be loaded."
+
+list=$(candidates)
+if [ -z "$list" ]; then
+	fail "There is no partition that can be erased safely.\n\nIn macOS, use Disk Utility to add a partition for FreeBSD (APFS or MS-DOS, any name), then start the installer again. The installer never erases macOS's own partitions."
+fi
+
+exec 5>&1
+choice=$(echo "$list" | awk -F'|' '{ printf "%s\n%s\n", $1, $2 }' |
+    tr '\n' '\0' | xargs -0 -o bsddialog --backtitle "$OSNAME Installer" \
+	--title "$TITLE" \
+	--menu "Partitions of $disk that can be erased for FreeBSD. The installer erases only the one you choose." \
+	0 0 0 2>&1 1>&5) || exit 1
+exec 5>&-
+idx=$choice
+dev=/dev/${disk}p$idx
+desc=$(echo "$list" | awk -F'|' -v i="$idx" '$1 == i { print $2 }')
+
+# A pool name no other partition uses: the loader and the kernel find
+# pools by name.
+inuse=$(pools_in_use)
+old=$(zdb -l "$dev" 2>/dev/null | awk -F"'" '/^ *name:/ { print $2; exit }')
+taken()
+{
+	echo "$inuse" | grep -qx "$1" && [ "$1" != "$old" ]
+}
+pool=zroot n=2
+while taken "$pool"; do
+	pool=zroot$n n=$((n + 1))
+done
+while :; do
+	exec 5>&1
+	pool=$(bsddialog --backtitle "$OSNAME Installer" --title "$TITLE" \
+	    --inputbox "Name of the new ZFS pool. Each install needs its own: in use now: $(echo $inuse | sed 's/ /, /g')" \
+	    0 0 "$pool" 2>&1 1>&5) || exit 1
+	exec 5>&-
+	case "$pool" in
+	[a-z]*) ;;
+	*) msgbox "A pool name starts with a letter."; continue ;;
+	esac
+	case "$pool" in
+	*[!a-zA-Z0-9_.-]*) msgbox "Use letters, digits, _ . and - only."; continue ;;
+	esac
+	taken "$pool" && { msgbox "Pool $pool is in use on another partition."; continue; }
+	break
+done
+
+bsddialog --backtitle "$OSNAME Installer" --title "$TITLE" --defaultno \
+    --yes-label "Erase" --no-label "Cancel" --yesno \
+    "Erase partition $idx of $disk?\n\n$desc\n\nEverything on it will be lost. It becomes the ZFS pool $pool. No other partition, macOS among them, is changed." \
+    0 0 || exit 1
+
+f_dprintf "targetpart: %s (%s) -> freebsd-zfs, pool %s" "$dev" "$desc" "$pool"
+run gpart modify -i "$idx" -t freebsd-zfs -l "${pool}0" "$disk"
+zpool labelclear -f "$dev" > /dev/null 2>&1
+run zpool create -f -o altroot="$BSDINSTALL_CHROOT" -o ashift=12 \
+    -O compression=lz4 -O atime=off -O mountpoint=none -m none "$pool" "$dev"
+# (a here-document, not a pipe: run's exit must end this script)
+while read -r ds opts; do
+	case "$ds" in "#"*|"") continue ;; esac
+	o=
+	for opt in $(echo "$opts" | tr ',' ' '); do o="$o -o $opt"; done
+	run zfs create $o "$pool$ds"
+done <<EOF
+$DATASETS
+EOF
+# A non-default boot environment must not mount the default one's datasets.
+run zfs set canmount=noauto "$pool/ROOT/default"
+run zpool set bootfs="$pool/ROOT/default" "$pool"
+run mkdir -p "$BSDINSTALL_CHROOT/boot/zfs"
+run zpool set cachefile="$BSDINSTALL_CHROOT/boot/zfs/zpool.cache" "$pool"
+
+# zfsboot's rc.conf(5) and loader.conf(5) lines; no fstab entries for ZFS.
+mkdir -p "$BSDINSTALL_TMPETC" "$BSDINSTALL_TMPBOOT"
+echo 'zfs_enable="YES"' >> "$BSDINSTALL_TMPETC/rc.conf.zfs"
+cat >> "$BSDINSTALL_TMPBOOT/loader.conf.zfs" <<EOF
+zfs_load="YES"
+kern.geom.label.disk_ident.enable="0"
+kern.geom.label.gptid.enable="0"
+EOF
+: > "$PATH_FSTAB"
+echo "$pool" > "$BSDINSTALL_TMPETC/eclipse-pool"
+echo "$idx" > "$BSDINSTALL_TMPETC/eclipse-part"
+exit 0
