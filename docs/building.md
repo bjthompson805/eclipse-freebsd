@@ -72,8 +72,6 @@ on a link; a second `ninja` run links it (`darwin/build.sh` retries once).
 - `audio/speakersafetyd`: `make install-freebsd` (Rust, from crates.io).
 - `src/n1wifi`: `make && sudo make install`; Wi-Fi status, scans and joins
   through `/dev/n1wifi`.
-- `tools/apfs-fuse`: CMake; reads Apple's APFS containers (used to get the
-  camera's tuning files from the Recovery volume).
 - `tests/gpu`: Vulkan and DRM tests from the GPU bring-up, and the Vulkan
   CTS runner.
 - `darwin/tests`: the Darwin layer's tests; see [darwin.md](darwin.md#tests).

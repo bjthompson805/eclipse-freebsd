@@ -32,7 +32,7 @@ Three names:
 |---|---|---|
 | Root | `/compat/darling` | `/compat/apple` |
 | What it is | Built here from source (`darwin/build.sh`): Apple's open-source pieces (dyld, libSystem, CoreFoundation, launchd) and Darling's reimplementations of the closed frameworks (Foundation, AppKit, Metal over AGX) | Apple's own binaries: the real dyld and the arm64e dyld shared cache (WebKit, AppKit, SkyLight, Foundation), with Apple's command-line tools and daemons |
-| Comes from | This repository | The machine's own macOS recovery image, on its Recovery partition (read with `tools/apfs-fuse`) |
+| Comes from | This repository | The machine's own macOS, copied onto the transfer partition in macOS (`macos-system/`, by `prepare-transfer.sh`) |
 | Ships | Yes | No: Apple's binaries can't be redistributed, so each machine makes its own |
 | ABI | arm64 | arm64e (pointer authentication) |
 | How programs reach it | `compat.darwin.darling_root`: absolute paths look there first, then in `/` (as the Linuxulator's `/compat/linux`) | The jail its launchd runs in (`sudo jexec apple /usr/bin/sw_vers`), or a chroot while that jail's firmlinks are mounted (`sudo chroot -u $USER /compat/apple /usr/bin/sw_vers`) |

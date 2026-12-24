@@ -18,7 +18,6 @@ stays in their own repositories and is not needed to build anything here.
 | `boot/dts` | aurora-silicon/linux, `t8142-j815.dts` after the C preprocessor | | GPL-2.0+ OR MIT (as Linux's Apple device trees) |
 | `audio/speakersafetyd` | bjthompson805/speakersafetyd, branch `freebsd`, `7b492f1` | aurora-silicon/speakersafetyd `main` | Its `LICENCE.MIT` and `LICENSE` (GPL-2.0) files |
 | `freebsd/ports` | bjthompson805/freebsd-ports, branch `m5`, `c6e059551` | FreeBSD ports `main` | BSD-2-Clause (the ports framework); the patches follow each port's software |
-| `tools/apfs-fuse` | sgan81/apfs-fuse `66b86bd`, with local FreeBSD device support | | GPL-2.0 (`LICENSE`) |
 
 ## What was left out of the imports
 

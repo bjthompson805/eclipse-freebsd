@@ -65,13 +65,12 @@ The reference file came from `UniversalMac_26.6.2_25G83_Restore.ipsw`.
 
 ## Camera: `isp_*.dat`
 
-The setfiles are embedded in `appleh16camerad`, which the main macOS keeps
-in a sealed volume but the Recovery container has in its base system image
-(`arm64eBaseSystem.dmg`). FreeBSD can read that container with the
-`apfs-fuse` in `tools/apfs-fuse` (FreeBSD device support added; the main
-macOS containers fail to open because their keys are not available), then
-mount the DMG and carve the files out of the binary. In macOS 27.2.1
-(26B131) they sit at:
+The setfiles are embedded in `appleh16camerad`, a program on macOS's sealed
+system volume: copy it in macOS (`find / -name appleh16camerad 2>/dev/null`
+finds it), then carve the files out of the binary. (The first set was
+carved from the copy in the Recovery container's `arm64eBaseSystem.dmg`,
+read from FreeBSD with apfs-fuse, which has since been removed.) In macOS
+27.2.1 (26B131) they sit at:
 
 | Setfile | Offset in `appleh16camerad` | Size |
 |---|---|---|

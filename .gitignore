@@ -12,7 +12,6 @@
 /boot/m1n1/build/
 /research/agx_graph/target/
 /research/agx_graph/out/
-/tools/apfs-fuse/build/
 /tools/sep/.depend*
 /tools/sep/sepctl
 /tools/sep/sepctl.debug
