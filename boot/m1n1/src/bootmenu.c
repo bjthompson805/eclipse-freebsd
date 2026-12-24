@@ -18,7 +18,8 @@
  * boot-root.cmd in /config/eclipse,bootcmd-template with @PART@ (the GPT
  * index) and @ROOTDEV@ (the loader's root) open, and this fills them in as
  * /config/bootcmd. If the SSD could not be read, /config/bootcmd keeps its
- * built-in default (the reference Mac's partition 3, pool zroot).
+ * built-in default: the loader boots the first partition with an install
+ * (rootdev=search:).
  */
 
 #include "bootmenu.h"
@@ -84,17 +85,21 @@ static void build_menu(void)
     nentries = 0;
     if (n < 0) {
         add_entry(ENTRY_ROOT, -1);
-        printf("    %d  Boot FreeBSD (pool zroot, partition 3: the SSD could not be read)\n",
+        printf("    %d  Boot the first FreeBSD install (the SSD could not be read here)\n",
                nentries);
     }
     for (int i = 0; i < n; i++) {
         const struct bootdisk_root *r = bootdisk_get(i);
 
-        if (!r->zfs || !r->pool[0])
+        if (r->zfs && !r->pool[0])
             continue;
         add_entry(ENTRY_ROOT, i);
-        printf("    %d  Boot FreeBSD: pool %s (partition %d%s%s)\n", nentries, r->pool, r->part,
-               r->label[0] ? ", " : "", r->label);
+        if (r->zfs)
+            printf("    %d  Boot FreeBSD: pool %s (partition %d%s%s)\n", nentries, r->pool,
+                   r->part, r->label[0] ? ", " : "", r->label);
+        else
+            printf("    %d  Boot FreeBSD: UFS (partition %d%s%s)\n", nentries, r->part,
+                   r->label[0] ? ", " : "", r->label);
     }
     add_entry(ENTRY_INSTALL, -1);
     printf("    %d  Install Eclipse FreeBSD\n", nentries);
@@ -107,8 +112,8 @@ static void build_menu(void)
         const struct bootdisk_root *r = bootdisk_get(i);
 
         if (!r->zfs)
-            printf("  Partition %d is UFS, which this boot menu cannot boot yet.\n", r->part);
-        else if (!r->pool[0])
+            continue;
+        if (!r->pool[0])
             printf("  Partition %d has no readable ZFS pool.\n", r->part);
         else if (pool_shared(i))
             printf("  Pool %s is on more than one partition; the loader may pick either.\n",
@@ -239,7 +244,15 @@ static int set_bootcmd(void *dt, int i)
     if (!r)
         return -1;
     snprintf(part, sizeof(part), "%d", r->part);
-    snprintf(rootdev, sizeof(rootdev), "zfs:%s:", r->pool);
+    /*
+     * ZFS: the pool, whose bootfs the loader boots. UFS: the partition by
+     * its GPT UUID, which boot-root.cmd has U-Boot read into $root_uuid
+     * (the loader's gptid_rootdev()).
+     */
+    if (r->zfs)
+        snprintf(rootdev, sizeof(rootdev), "zfs:%s:", r->pool);
+    else
+        snprintf(rootdev, sizeof(rootdev), "gptid:$root_uuid");
     const char *const subs[][2] = {{"@PART@", part}, {"@ROOTDEV@", rootdev}};
     printf("  Booting partition %d, rootdev=%s\n", r->part, rootdev);
     return set_cmd(dt, "eclipse,bootcmd-template", subs, 2);

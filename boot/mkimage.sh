@@ -15,13 +15,14 @@
 #   U-Boot  the normal build, which feeds the watchdog until apple_wdog
 #
 # U-Boot checks that the chosen partition has a GPT entry, then starts
-# loader.efi with rootdev=zfs:<pool>:, so the loader, kernel and modules all
-# come from the pool's boot environment (its bootfs, as bectl activate sets
-# it) and kernel updates need no new boot object. boot-root.cmd is the
-# command with @PART@ and @ROOTDEV@ left open: m1n1's menu fills them in for
-# the install it finds and the user picks (/config/eclipse,bootcmd-template);
-# /config/bootcmd has partition 3 and zroot, the reference Mac's layout, for
-# when m1n1 cannot read the SSD.
+# loader.efi with rootdev=zfs:<pool>: (or, for UFS, gptid:<partition UUID>),
+# so the loader, kernel and modules all come from the install (for ZFS the
+# pool's boot environment, its bootfs as bectl activate sets it) and kernel
+# updates need no new boot object. boot-root.cmd is the command with @PART@
+# and @ROOTDEV@ left open: m1n1's menu fills them in for the install it
+# finds and the user picks (/config/eclipse,bootcmd-template);
+# /config/bootcmd has rootdev=search: (the loader's first partition with an
+# install) for when m1n1 cannot read the SSD.
 #
 # Usage: mkimage.sh [output]   (default $OBJ/boot/eclipse-boot.bin)
 # LOADER_EFI: the arm64 loader.efi (default: built here from $SRC/stand on
@@ -92,7 +93,9 @@ for c in boot-root.cmd install.cmd; do
 done
 bootcmd=$(cat "$ROOT/boot/boot-root.cmd")
 $fdtput -t s "$B/boot.dtb" /config eclipse,bootcmd-template "$bootcmd"
-bootcmd=$(printf '%s' "$bootcmd" | sed 's/@PART@/3/; s/@ROOTDEV@/zfs:zroot:/')
+# Without m1n1's choice: partition 1 (any GPT entry passes U-Boot's check)
+# and rootdev=search:, the loader's first partition with a pool or a loader.
+bootcmd=$(printf '%s' "$bootcmd" | sed 's/@PART@/1/; s/@ROOTDEV@/search:/')
 $fdtput -t s "$B/boot.dtb" /config bootcmd "$bootcmd"
 # The installer (install.cmd): @FATPARTS@ is the FAT partitions m1n1 found.
 $fdtput -t s "$B/boot.dtb" /config eclipse,installcmd-template "$(cat "$ROOT/boot/install.cmd")"

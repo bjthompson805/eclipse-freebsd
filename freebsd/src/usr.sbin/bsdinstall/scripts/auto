@@ -59,6 +59,9 @@ msg_auto_zfs_help="Choose which disk to setup using ZFS and standard partition l
 msg_part_zfs="ZFS"
 msg_part_zfs_desc="Root-on-ZFS in one partition"
 msg_part_zfs_help="Erase one partition and install there with ZFS; others are left alone"
+msg_part_ufs="UFS"
+msg_part_ufs_desc="Root-on-UFS in one partition"
+msg_part_ufs_help="Erase one partition and install there with UFS; others are left alone"
 msg_exit="Exit"
 msg_freebsd_installer="$OSNAME Installer"
 msg_gpt_active_fix="Your hardware is known to have issues booting in CSM/Legacy/BIOS mode from GPT partitions that are not set active. Would you like the installer to apply this workaround for you?"
@@ -383,6 +386,7 @@ fi
 # in the shell.
 PMODES="
 	'$msg_part_zfs' '$msg_part_zfs_desc' '$msg_part_zfs_help'
+	'$msg_part_ufs' '$msg_part_ufs_desc' '$msg_part_ufs_help'
 	'$msg_shell' '$msg_shell_desc' '$msg_shell_help'
 " # END-QUOTE
 
@@ -397,6 +401,10 @@ exec 5>&-
 case "$PARTMODE" in
 "$msg_part_zfs")	# ZFS in one partition
 	bsdinstall targetpart zfs || error "ZFS setup failed"
+	bsdinstall mount || error "Failed to mount filesystem"
+	;;
+"$msg_part_ufs")	# UFS in one partition
+	bsdinstall targetpart ufs || error "UFS setup failed"
 	bsdinstall mount || error "Failed to mount filesystem"
 	;;
 "$msg_auto_zfs")	# ZFS

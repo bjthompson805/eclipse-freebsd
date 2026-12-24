@@ -86,7 +86,10 @@ FreeBSD's `apple_wdog` takes it over.
 Its boot command (`boot/boot-root.cmd`, stored in the DT's `/config`):
 
 1. `nvme scan` and check that the install's partition has a GPT entry;
-2. set `bootargs` to `rootdev=zfs:<pool>:` (the pool, not a dataset);
+2. set `bootargs` to `rootdev=zfs:<pool>:` (the pool, not a dataset), or
+   for a UFS install `rootdev=gptid:<partition UUID>` (from `part uuid`;
+   the loader's disk numbers depend on U-Boot's device order, so the
+   loader finds the partition by its UUID);
 3. map the RAM disk m1n1 passed (`/chosen/linux,initrd-*`) as a block device
    with `blkmap`, load `EFI/BOOT/BOOTAA64.EFI` from it and `bootefi` it;
 4. if the SSD is not there, print a message and let the watchdog reset the
@@ -94,12 +97,14 @@ Its boot command (`boot/boot-root.cmd`, stored in the DT's `/config`):
 
 The partition and the pool come from the boot menu: m1n1 reads the SSD's
 GPT while it primes the NVMe controller (`src/bootdisk.c`), offers each
-`freebsd-zfs` partition with the pool name from its ZFS label, and writes
-the boot command for the one picked from the template
+`freebsd-zfs` partition with the pool name from its ZFS label and each
+`freebsd-ufs` partition that holds a UFS2 file system, and writes the boot
+command for the one picked from the template
 (`/config/eclipse,bootcmd-template`, `@PART@` and `@ROOTDEV@` open). If m1n1
-cannot read the SSD, the built-in `/config/bootcmd` boots partition 3, pool
-`zroot`, the reference Mac's layout. Pool names must be unique across the
-installs: the loader and the kernel find pools by name.
+cannot read the SSD, the built-in `/config/bootcmd` passes
+`rootdev=search:`: the loader boots the first partition, in GPT order, with
+a pool or a loader. Pool names must be unique across the installs: the
+loader and the kernel find pools by name.
 
 The installs are listed in partition order, except that those with GPT's
 `bootme` attribute come first; the first one is the default. To make the
@@ -127,6 +132,11 @@ environment, and the menu lists the boot environments (option 8). For the
 same reason `loader.conf` sets no `vfs.root.mountfrom`: the loader mounts
 the boot environment it booted, and a fixed value would mount
 `zroot/ROOT/default` under another boot environment's kernel.
+
+It also takes two `rootdev` forms of its own (`part_rootdev()` in
+`efi/loader/main.c`): `gptid:<uuid>`, the GPT partition with that partition
+UUID on any disk (a UFS root; its `/etc/fstab` then names the root for the
+kernel), and `search:`, the first partition that holds a pool or a loader.
 
 ## The kernel
 

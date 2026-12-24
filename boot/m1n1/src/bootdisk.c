@@ -167,6 +167,12 @@ int bootdisk_scan(void)
         }
         if (!zfs && memcmp(e, guid_freebsd_ufs, 16))
             continue;
+        /* UFS2's superblock: 64 KiB in, its magic at offset 1372. */
+        if (!zfs && (!nvme_read(NVME_NSID, le64(e + 32) + 65536 / BLOCK_SIZE, blk) ||
+                     le32(blk + 1372) != 0x19540119)) {
+            printf("bootdisk: partition %d is freebsd-ufs without a UFS2 file system\n", i + 1);
+            continue;
+        }
 
         struct bootdisk_root *r = &roots[nroots++];
         memset(r, 0, sizeof(*r));

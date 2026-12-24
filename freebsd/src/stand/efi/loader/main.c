@@ -327,6 +327,69 @@ zfs_rootdev(const char *rootdev)
 }
 #endif
 
+static bool try_as_currdev(pdinfo_t *hd, pdinfo_t *pp);
+
+/*
+ * Eclipse FreeBSD's boot command names the root partition without the
+ * loader's disk numbers, which depend on the order U-Boot made its block
+ * devices in:
+ *   "gptid:<uuid>"  the GPT partition with that unique partition GUID, on
+ *                   any disk (U-Boot's part uuid): a UFS root, or a pool's
+ *                   partition (its bootfs boots);
+ *   "search:"       the first partition, on any disk, with a pool or a
+ *                   file system with a loader (the boot command m1n1 keeps
+ *                   when it could not read the SSD).
+ */
+static bool
+part_rootdev(const char *rootdev)
+{
+	pdinfo_list_t *disks;
+	pdinfo_t *dp, *pp;
+	EFI_DEVICE_PATH *node;
+	HARDDRIVE_DEVICE_PATH *hd;
+	uuid_t want;
+	uint32_t status;
+	bool search;
+
+	search = strcmp(rootdev, "search:") == 0;
+	if (!search && strncmp(rootdev, "gptid:", 6) != 0)
+		return (false);
+	if (!search) {
+		uuid_from_string(rootdev + 6, &want, &status);
+		if (status != uuid_s_ok) {
+			printf("    %s: not a partition UUID\n", rootdev);
+			return (true);
+		}
+	}
+	disks = efiblk_get_pdinfo_list(&efipart_hddev);
+	STAILQ_FOREACH(dp, disks, pd_link) {
+		STAILQ_FOREACH(pp, &dp->pd_part, pd_link) {
+			if (!search) {
+				node = efi_devpath_last_node(pp->pd_devpath);
+				if (node == NULL ||
+				    DevicePathType(node) != MEDIA_DEVICE_PATH ||
+				    DevicePathSubType(node) != MEDIA_HARDDRIVE_DP)
+					continue;
+				hd = (HARDDRIVE_DEVICE_PATH *)node;
+				if (hd->SignatureType != SIGNATURE_TYPE_GUID ||
+				    memcmp(hd->Signature, &want, sizeof(want)) != 0)
+					continue;
+				if (!try_as_currdev(dp, pp))
+					printf("    partition %s has no loader\n",
+					    rootdev + 6);
+				return (true);
+			}
+			if (try_as_currdev(dp, pp)) {
+				printf("    first bootable partition: %s\n",
+				    getenv("currdev"));
+				return (true);
+			}
+		}
+	}
+	printf("    no partition %s\n", search ? "with a loader" : rootdev + 6);
+	return (true);
+}
+
 #ifdef MD_IMAGE_SIZE
 extern struct devsw md_dev;
 
@@ -561,6 +624,8 @@ find_currdev(bool do_bootmgr, bool is_last,
 		if (zfs_rootdev(rootdev))
 			return (0);
 #endif
+		if (part_rootdev(rootdev))
+			return (0);
 		set_currdev(rootdev);
 		return (0);
 	}
