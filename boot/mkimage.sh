@@ -83,6 +83,13 @@ cp "$OBJ/dtb/t8142-j815-noserial.dtb" "$B/boot.dtb"
 fdtput=/usr/local/bin/fdtput
 $fdtput -c "$B/boot.dtb" /config 2>/dev/null || :
 $fdtput -t s "$B/boot.dtb" /config bootdelay 0
+# U-Boot's (old) hush starts a single-quoted string at any ', even inside
+# double quotes: one in a message made install.cmd a syntax error, and
+# U-Boot crashed and reset the Mac.
+for c in boot-root.cmd install.cmd; do
+	! grep -q "'" "$ROOT/boot/$c" ||
+	    { echo "boot/$c has a ' (U-Boot's hush reads it as a quote)" >&2; exit 1; }
+done
 bootcmd=$(cat "$ROOT/boot/boot-root.cmd")
 $fdtput -t s "$B/boot.dtb" /config eclipse,bootcmd-template "$bootcmd"
 bootcmd=$(printf '%s' "$bootcmd" | sed 's/@PART@/3/; s/@ROOTDEV@/zfs:zroot:/')
