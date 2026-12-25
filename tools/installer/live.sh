@@ -64,5 +64,63 @@ chmod 1777 /live/tmp
 # The transfer partition, read-only, where the live system expects it.
 mount -t nullfs -o ro /transfer /live/media/transfer ||
     fail "the transfer partition could not be mounted in the live system."
+mount -t devfs devfs /live/dev || fail "/dev could not be mounted."
 kenv eclipse.live_md="$md" > /dev/null
+
+# The Mac's firmware (Wi-Fi and Bluetooth, the trackpad, the camera), at the
+# first start: the image ships without it. When the boot slice has none and
+# the transfer partition has fetch-firmware-macos-metal.sh's firmware/, the
+# image's eclipse-firmware makes it into the boot slice's
+# /boot/firmware/apple, with loader settings that preload it at the next
+# starts; this is the only write to the image. This start the drivers have
+# already looked for it (they do as the kernel's root, this RAM root, is
+# mounted): it is copied to the RAM root's /boot/firmware/apple, where they
+# look, and they are told to load it (load_firmware), so it works now,
+# without a restart.
+fwlog=/live/var/log/eclipse-firmware.log
+add_firmware()
+{
+	local md2 f n=0 conf=/live/rw/bootslice/boot/loader.conf.d/firmware.conf
+
+	mount -u -o rw /transfer || return 1
+	md2=$(mdconfig -a -t vnode -f "/transfer/$file") || { mount -u -o ro /transfer; return 1; }
+	mkdir -p /live/rw/bootslice
+	if mount -t msdosfs "/dev/${md2}s1" /live/rw/bootslice; then
+		chroot /live /usr/local/sbin/eclipse-firmware -n -s /media/transfer/firmware \
+		    -d /rw/bootslice/boot/firmware/apple > "$fwlog" 2>&1
+		mkdir -p /live/rw/bootslice/boot/loader.conf.d
+		: > "$conf.new"
+		for f in /live/rw/bootslice/boot/firmware/apple/*; do
+			[ -f "$f" ] || continue
+			n=$((n + 1))
+			printf 'eclipse_fw%d_load="YES"\neclipse_fw%d_type="firmware"\neclipse_fw%d_name="/boot/firmware/apple/%s"\n' \
+			    $n $n $n "${f##*/}" >> "$conf.new"
+			cp "$f" /boot/firmware/apple/
+		done
+		if [ $n -gt 0 ]; then
+			mv "$conf.new" "$conf"
+		else
+			rm -f "$conf.new"
+		fi
+		umount /live/rw/bootslice
+	fi
+	mdconfig -d -u "${md2#md}"
+	mount -u -o ro /transfer
+	[ $n -gt 0 ]
+}
+if [ ! -f /bootfs/boot/loader.conf.d/firmware.conf ] && [ -f /transfer/firmware/info.txt ]; then
+	echo
+	printf "Setting up this Mac's firmware (first start only)... "
+	mount -t tmpfs tmpfs /boot/firmware/apple
+	if add_firmware; then
+		sysctl -q dev.apple_n1.0.load_firmware=1 dev.apple_mtp.0.load_firmware=1 > /dev/null 2>&1
+		echo "done."
+	else
+		echo "failed."
+		echo "The live system starts without it: no Wi-Fi, Bluetooth or trackpad."
+		echo "What went wrong is in /var/log/eclipse-firmware.log."
+		sleep 10
+	fi
+	echo
+fi
 exit 0

@@ -3,7 +3,8 @@
 # partition next to eclipse-boot.bin and start from m1n1's boot menu. It
 # works like a bootable USB stick: its root is read-only and compressed,
 # what the live system changes lives in memory, and nothing writes the image
-# except the firmware slice.
+# but live.sh, once, to add the Mac's firmware to the boot slice
+# (/boot/firmware/apple, preloaded by the loader).
 #
 # The image is an MBR disk:
 #   slice 1  FAT, the boot slice: the loader (EFI/BOOT/BOOTAA64.EFI, this
@@ -16,7 +17,6 @@
 #   slice 2  the live root: UFS compressed with mkuzip (zstd), read through
 #            geom_uzip. live.sh attaches the file again from the transfer
 #            partition, mounts this on /live, and init chroots into it.
-#   slice 3  FAT, empty: for the Mac's firmware.
 #
 # The live root is the release's base minus its toolchain, headers, static
 # libraries and manuals, with bsdinstall's scripts from this tree (the
@@ -46,7 +46,6 @@ RDL=$DL/freebsd-$REL
 URL=${FREEBSD_MIRROR:-https://download.freebsd.org/releases}/arm64/aarch64/$REL
 BSDI=$SRC/usr.sbin/bsdinstall/scripts
 BOOT_SLICE=384m	# boot/install.cmd reads 512 MiB: slice 1 must end before that
-FW_SLICE=64m	# the Mac's firmware: ~35 MB
 step() { echo "== $*"; }
 
 [ "$(uname -p)" = aarch64 ] || { echo "run this on FreeBSD/arm64 (it compiles apfsinfo)" >&2; exit 1; }
@@ -139,7 +138,8 @@ echo "live root: $(( $(stat -f %z "$S/live.ufs") >> 20 )) MB, compressed $(( $(s
 
 step "the RAM root"
 r=$S/ram
-mkdir -p "$r/bin" "$r/dev" "$r/transfer" "$r/live" "$r/bootfs"
+mkdir -p "$r/bin" "$r/dev" "$r/transfer" "$r/live" "$r/bootfs" \
+    "$r/boot/firmware/apple"	# where the drivers look at the first start (live.sh)
 tar -xf "$RDL/base.txz" -C "$r" ./rescue ./etc/login.conf ./etc/login.conf.db	# init's login class
 ln -s ../rescue/sh "$r/bin/sh"	# init's single-user shell
 install -m 555 "$ROOT/tools/installer/live.sh" "$r/live.sh"
@@ -156,16 +156,12 @@ cp -R "$k/boot/kernel" "$k/boot/modules" "$k/boot/dtb" "$b/boot/"
 cp "$ROOT/tools/installer/loader.conf" "$b/boot/loader.conf"
 gzip -9 -c "$S/mfsroot" > "$b/boot/mfsroot.gz"
 used=$(du -sm "$b" | awk '{ print $1 }')
-[ "$used" -lt 360 ] || { echo "the boot slice holds ${used} MB; it must fit $BOOT_SLICE" >&2; exit 1; }
+# Room is left for the Mac's firmware (~40 MB), which live.sh adds.
+[ "$used" -lt 300 ] || { echo "the boot slice holds ${used} MB; it must fit $BOOT_SLICE with the firmware" >&2; exit 1; }
 makefs -t msdos -o fat_type=32,sectors_per_cluster=8,volume_label=ECLIPSEINST \
     -s "$BOOT_SLICE" "$S/boot.fat" "$b" > /dev/null
 
-step "the firmware slice"
-mkdir -p "$S/fw"
-makefs -t msdos -o fat_type=16,volume_label=ECLIPSEFW -s "$FW_SLICE" "$S/fw.fat" "$S/fw" > /dev/null
-
 step "the image"
-mkimg -s mbr -f raw -p fat32lba:="$S/boot.fat" -p freebsd:="$S/live.uzip" \
-    -p fat16b:="$S/fw.fat" -o "$OUT"
+mkimg -s mbr -f raw -p fat32lba:="$S/boot.fat" -p freebsd:="$S/live.uzip" -o "$OUT"
 ls -l "$OUT"
 sha256 "$OUT"
