@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build Eclipse FreeBSD's package repository: the ports this system patches
-# (freebsd/ports: libdrm, libinput, Mesa, Hyprland), built by
+# (freebsd/ports: libdrm, libinput, Mesa, aquamarine, Hyprland), built by
 # poudriere in a clean FreeBSD 15.1 jail against the ports tree FreeBSD's
 # packages (quarterly or latest: BRANCH) come from, with every other
 # dependency taken from those packages. Installed systems get them from the
@@ -37,11 +37,11 @@ latest)	PBRANCH=main PTREE=main ;;
 esac
 KEY=${ECLIPSE_PKG_KEY:-$HOME/.config/eclipse-freebsd/pkg.key}
 ALL_ORIGINS="graphics/libdrm x11/libinput graphics/mesa-libs graphics/mesa-dri
-    x11-wm/hyprland"
+    x11-toolkits/aquamarine x11-wm/hyprland"
 # ORIGINS (default: all of them) builds only some, to test; the repository
 # is made only from a build of all.
 ORIGINS=${ORIGINS:-$ALL_ORIGINS}
-ECLIPSE_PKG_NAMES="libdrm libinput mesa-libs mesa-dri hyprland"
+ECLIPSE_PKG_NAMES="libdrm libinput mesa-libs mesa-dri aquamarine hyprland"
 step() { echo "== $*"; }
 
 [ "$(uname -p)" = aarch64 ] || { echo "run this on the Mac (FreeBSD/arm64)" >&2; exit 1; }
@@ -129,15 +129,16 @@ step "poudriere bulk (Mesa $mver)"
 # libraries (sonames) as FreeBSD's.
 # OURS_ONLY=1 skips the first pass, to retry ours after a failure.
 [ -n "${OURS_ONLY:-}" ] || pqdeps bulk -j "$JAIL" -p "$PTREE" -b "$BRANCH" "$@" $ORIGINS
-# Hyprland after the others: with -S poudriere does not know that FreeBSD's
-# packages it needs (aquamarine) depend on our Mesa, and would install them
-# before our Mesa is built.
-first=$(echo $ORIGINS | tr ' ' '\n' | grep -vx x11-wm/hyprland | paste -s -d ' ' -)
+# aquamarine and Hyprland after the others: with -S poudriere does not know
+# that FreeBSD's packages they need depend on our Mesa, and would install
+# them before our Mesa is built.
+last="x11-toolkits/aquamarine x11-wm/hyprland"
+first= later=
+for o in $ORIGINS; do
+	case " $last " in *" $o "*) later="$later $o" ;; *) first="$first $o" ;; esac
+done
 [ -z "$first" ] || pq bulk -j "$JAIL" -p "$PTREE" -O eclipse -b "$BRANCH" -S "$@" $first
-case " $(echo $ORIGINS) " in
-*" x11-wm/hyprland "*)
-	pq bulk -j "$JAIL" -p "$PTREE" -O eclipse -b "$BRANCH" -S "$@" x11-wm/hyprland ;;
-esac
+[ -z "$later" ] || pq bulk -j "$JAIL" -p "$PTREE" -O eclipse -b "$BRANCH" -S "$@" $later
 case " $* " in *" -n "*) exit 0 ;; esac
 [ "$ORIGINS" = "$ALL_ORIGINS" ] || exit 0
 
