@@ -18,7 +18,7 @@ url=$(sed -n 's/^ *url: "\(.*\)",$/\1/p' "$ROOT/system/pkg/eclipse.conf")
 cd "$R"
 if ! gh release view "$TAG" > /dev/null 2>&1; then
 	gh release create "$TAG" --latest=false --title "Packages for FreeBSD 15 (aarch64)" \
-	    --notes "The pkg repository of Eclipse FreeBSD's patched packages (libdrm, libinput, Mesa, Hyprland). Installed systems use it through /usr/local/etc/pkg/repos/eclipse.conf; there is nothing to download by hand."
+	    --notes "The pkg repository of Eclipse FreeBSD's patched packages (libdrm, libinput, Mesa, aquamarine, Hyprland). Installed systems use it through /usr/local/etc/pkg/repos/eclipse.conf; there is nothing to download by hand."
 fi
 # The packages first and the catalogue last, so the catalogue never names a
 # package that is not there yet.
