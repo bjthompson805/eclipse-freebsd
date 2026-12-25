@@ -29,7 +29,7 @@ BSDCFG_SHARE="/usr/share/bsdconfig"
 
 eclipse_firmware()
 {
-	local src="${ECLIPSE_TRANSFER:-/media/installer}/firmware" log=/tmp/eclipse-firmware.log
+	local src="${ECLIPSE_TRANSFER:-/media/transfer}/firmware" log=/tmp/eclipse-firmware.log
 
 	if [ ! -f "$src/info.txt" ]; then
 		bsddialog --backtitle "$OSNAME Installer" --title "Firmware" --msgbox \

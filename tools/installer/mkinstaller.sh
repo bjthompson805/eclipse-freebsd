@@ -1,27 +1,34 @@
 #!/bin/sh
-# Build eclipse-installer.img, the installer new users copy to the transfer
-# partition next to eclipse-boot.bin and start from m1n1's boot menu.
+# Build eclipse-installer.img, the live image new users copy to the transfer
+# partition next to eclipse-boot.bin and start from m1n1's boot menu. It
+# works like a bootable USB stick: its root is read-only and compressed,
+# what the live system changes lives in memory, and nothing writes the image
+# except the firmware slice.
 #
-# The image is a small MBR disk:
+# The image is an MBR disk:
 #   slice 1  FAT, the boot slice: the loader (EFI/BOOT/BOOTAA64.EFI, this
 #            tree's, as in the boot object), the kernel and its modules, and
-#            the installer's RAM root (boot/mfsroot.gz). U-Boot reads only
-#            this slice into memory (boot/install.cmd reads the first
-#            512 MiB of the file) and starts the loader from it.
-#   slice 2  UFS, the distribution sets (freebsd-dist/): FreeBSD's own
-#            base.txz for the release, checked against its MANIFEST; this
-#            repository's kernel.txz (the kernel, its modules, the DRM
-#            modules, the DT overlays) and eclipse.txz (the M5 loader
-#            settings; the n1w0, darwin and eclipse_firmware services;
-#            eclipsefw and eclipse-firmware; the pkg repository of this
-#            system's patched packages, system/pkg). The installer attaches the
-#            file again from the transfer partition to read them.
+#            a small RAM root (boot/mfsroot.gz: FreeBSD's /rescue and
+#            live.sh). U-Boot reads only this slice into memory
+#            (boot/install.cmd reads the first 512 MiB of the file) and
+#            starts the loader from it. The live system's /boot is this
+#            slice's.
+#   slice 2  the live root: UFS compressed with mkuzip (zstd), read through
+#            geom_uzip. live.sh attaches the file again from the transfer
+#            partition, mounts this on /live, and init chroots into it.
+#   slice 3  FAT, empty: for the Mac's firmware.
 #
-# The RAM root is the release's base minus its toolchain, headers, static
+# The live root is the release's base minus its toolchain, headers, static
 # libraries and manuals, with bsdinstall's scripts from this tree (the
 # partition-only install: scripts/auto, targetpart, eclipseconfig),
 # apfsinfo, eclipsefw and eclipse-firmware (the firmware from the transfer
-# partition). Its /etc/rc is tools/installer/rc.
+# partition), and the distribution sets bsdinstall installs
+# (/usr/freebsd-dist): FreeBSD's own base.txz for the release, checked
+# against its MANIFEST; this repository's kernel.txz (the kernel, its
+# modules, the DRM modules, the DT overlays) and eclipse.txz (the M5 loader
+# settings; the n1w0, darwin and eclipse_firmware services; eclipsefw and
+# eclipse-firmware; the pkg repository of this system's patched packages,
+# system/pkg). Its /etc/rc is tools/installer/rc, the text installer.
 #
 # Usage: mkinstaller.sh [output]   (default $OBJ/installer/eclipse-installer.img)
 # Needs: the kernel and modules (tools/build/kbuild.sh with MODULES=1), the
@@ -39,6 +46,7 @@ RDL=$DL/freebsd-$REL
 URL=${FREEBSD_MIRROR:-https://download.freebsd.org/releases}/arm64/aarch64/$REL
 BSDI=$SRC/usr.sbin/bsdinstall/scripts
 BOOT_SLICE=384m	# boot/install.cmd reads 512 MiB: slice 1 must end before that
+FW_SLICE=64m	# the Mac's firmware: ~35 MB
 step() { echo "== $*"; }
 
 [ "$(uname -p)" = aarch64 ] || { echo "run this on FreeBSD/arm64 (it compiles apfsinfo)" >&2; exit 1; }
@@ -81,8 +89,9 @@ cc -O2 -Wall -o "$e/usr/local/sbin/eclipsefw" "$ROOT/tools/installer/eclipsefw.c
     -lfetch -lz -lcrypto
 install -m 555 "$ROOT/system/eclipse-firmware" "$e/usr/local/sbin/"
 
-step "the distribution slice"
-d=$S/dist/freebsd-dist
+step "the distribution sets"
+m=$S/live
+d=$m/usr/freebsd-dist
 mkdir -p "$d"
 cp "$RDL/base.txz" "$d/"
 tar -cJf "$d/kernel.txz" --uid 0 --gid 0 -C "$k" boot
@@ -98,11 +107,8 @@ tar -cJf "$d/eclipse.txz" --uid 0 --gid 0 -C "$e" boot usr
 		    "$(tar -tf "$d/$s.txz" | wc -l | tr -d ' ')" "$s" "$desc"
 	done
 } > "$d/MANIFEST"
-makefs -t ffs -o version=2,label=ECLIPSEDIST -b 5% "$S/dist.ufs" "$S/dist" > /dev/null
 
-step "the installer's RAM root"
-m=$S/mfs
-mkdir -p "$m"
+step "the live root"
 tar -xf "$RDL/base.txz" -C "$m" \
     --exclude './boot' --exclude './usr/include' --exclude './usr/lib/clang' \
     --exclude './usr/lib/debug' --exclude './usr/share/man' --exclude './usr/share/doc' \
@@ -122,16 +128,31 @@ install -m 555 "$e/usr/local/sbin/eclipsefw" "$e/usr/local/sbin/eclipse-firmware
     "$m/usr/local/sbin/"
 install -m 555 "$ROOT/tools/installer/rc" "$m/etc/rc"
 : > "$m/etc/fstab"
+# Mount points for live.sh: /boot (the boot slice's), /rw (memory), the
+# transfer partition.
+mkdir -p "$m/boot" "$m/rw" "$m/media/transfer"
 mtree -c -k type,mode,link,uid,gid -p "$m" |
-    sed -E 's/uid=[0-9]+/uid=0/; s/gid=[0-9]+/gid=0/' > "$S/mfs.spec"
-makefs -t ffs -o version=2 -b 30% -F "$S/mfs.spec" "$S/mfsroot" "$m" > /dev/null
+    sed -E 's/uid=[0-9]+/uid=0/; s/gid=[0-9]+/gid=0/' > "$S/live.spec"
+makefs -t ffs -o version=2,label=ECLIPSELIVE -b 5% -F "$S/live.spec" "$S/live.ufs" "$m" > /dev/null
+mkuzip -A zstd -C 19 -d -j "$(sysctl -n hw.ncpu)" -s 131072 -o "$S/live.uzip" "$S/live.ufs" > /dev/null
+echo "live root: $(( $(stat -f %z "$S/live.ufs") >> 20 )) MB, compressed $(( $(stat -f %z "$S/live.uzip") >> 20 )) MB"
+
+step "the RAM root"
+r=$S/ram
+mkdir -p "$r/bin" "$r/dev" "$r/transfer" "$r/live" "$r/bootfs"
+tar -xf "$RDL/base.txz" -C "$r" ./rescue ./etc/login.conf ./etc/login.conf.db	# init's login class
+ln -s ../rescue/sh "$r/bin/sh"	# init's single-user shell
+install -m 555 "$ROOT/tools/installer/live.sh" "$r/live.sh"
+mtree -c -k type,mode,link,uid,gid -p "$r" |
+    sed -E 's/uid=[0-9]+/uid=0/; s/gid=[0-9]+/gid=0/' > "$S/ram.spec"
+makefs -t ffs -o version=2 -b 10% -F "$S/ram.spec" "$S/mfsroot" "$r" > /dev/null
 
 step "the boot slice"
 b=$S/boot
 mkdir -p "$b/EFI/BOOT"
 cp "$LOADER_EFI" "$b/EFI/BOOT/BOOTAA64.EFI"
 tar -xf "$RDL/base.txz" -C "$b" ./boot/lua ./boot/defaults ./boot/fonts
-cp -R "$k/boot/kernel" "$b/boot/"
+cp -R "$k/boot/kernel" "$k/boot/modules" "$k/boot/dtb" "$b/boot/"
 cp "$ROOT/tools/installer/loader.conf" "$b/boot/loader.conf"
 gzip -9 -c "$S/mfsroot" > "$b/boot/mfsroot.gz"
 used=$(du -sm "$b" | awk '{ print $1 }')
@@ -139,7 +160,12 @@ used=$(du -sm "$b" | awk '{ print $1 }')
 makefs -t msdos -o fat_type=32,sectors_per_cluster=8,volume_label=ECLIPSEINST \
     -s "$BOOT_SLICE" "$S/boot.fat" "$b" > /dev/null
 
+step "the firmware slice"
+mkdir -p "$S/fw"
+makefs -t msdos -o fat_type=16,volume_label=ECLIPSEFW -s "$FW_SLICE" "$S/fw.fat" "$S/fw" > /dev/null
+
 step "the image"
-mkimg -s mbr -f raw -p fat32lba:="$S/boot.fat" -p freebsd:="$S/dist.ufs" -o "$OUT"
+mkimg -s mbr -f raw -p fat32lba:="$S/boot.fat" -p freebsd:="$S/live.uzip" \
+    -p fat16b:="$S/fw.fat" -o "$OUT"
 ls -l "$OUT"
 sha256 "$OUT"

@@ -1,58 +1,22 @@
 #!/bin/sh
-# /etc/rc of the installer's RAM root (tools/installer/mkinstaller.sh).
+# /etc/rc of the live image's root (tools/installer/mkinstaller.sh): the
+# text installer, bsdinstall.
 #
-# The loader booted it from the image's FAT boot slice, which U-Boot read
-# into memory from the FAT partition m1n1's menu found it on; U-Boot passes
-# that partition and file name as eclipse.installer_part and
-# eclipse.installer_file. Here the same file is attached again, read-only,
-# for its second slice: the distribution sets bsdinstall installs.
+# live.sh, in the image's RAM root, mounted this read-only root from the
+# image on the transfer partition, made /etc, /var, /root and /tmp writable
+# in memory, and mounted the transfer partition (read-only) on
+# /media/transfer; init then chrooted here.
 PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin
 HOME=/root
 TERM=xterm
 export PATH HOME TERM
 
-mount -u -o rw /
-mount -t tmpfs tmpfs /tmp
-mount -t tmpfs tmpfs /var/tmp
-mkdir -p /tmp/bsdinstall_etc /media/installer /dist
+mkdir -p /tmp/bsdinstall_etc
 
-shell()
-{
-	echo "$1"
-	echo "Type 'exit' to reboot."
-	sh
-	reboot
-	exit 0
-}
-
-part=$(kenv -q eclipse.installer_part)
-file=$(kenv -q eclipse.installer_file)
-[ -n "$part" ] && [ -n "$file" ] ||
-    shell "U-Boot did not say where the installer was read from."
-
-# The SSD (ANS) attaches after the kernel starts.
-i=0
-while [ ! -e /dev/nda0p"$part" ] && [ $i -lt 60 ]; do
-	sleep 1
-	i=$((i + 1))
-done
-mount_msdosfs -o ro /dev/nda0p"$part" /media/installer ||
-    shell "Partition $part (nda0p$part) could not be mounted."
-[ -f "/media/installer/$file" ] ||
-    shell "$file is not on partition $part."
-md=$(mdconfig -a -t vnode -o readonly -f "/media/installer/$file") ||
-    shell "$file could not be attached."
-i=0
-while [ ! -e "/dev/${md}s2" ] && [ $i -lt 10 ]; do
-	sleep 1
-	i=$((i + 1))
-done
-mount -r "/dev/${md}s2" /dist || shell "The installer's sets (${md}s2) could not be mounted."
-
-export BSDINSTALL_DISTDIR=/dist/freebsd-dist
+export BSDINSTALL_DISTDIR=/usr/freebsd-dist
 # The transfer partition: fetch-firmware-macos-metal.sh's firmware/
 # (eclipseconfig).
-export ECLIPSE_TRANSFER=/media/installer
+export ECLIPSE_TRANSFER=/media/transfer
 # The M5 has no network the installer can use yet, and its firmware comes
 # from the transfer partition, not fwget.
 export NETCONFIG_DONE=yes BSDINSTALL_SKIP_FIRMWARE=yes
