@@ -206,6 +206,7 @@ struct apple_mtp_softc {
 	size_t			gpio_req_len;
 	struct task		gpio_task;	/* carries out gpio_req */
 	struct task		tp_task;	/* trackpad bring-up */
+	bool			tp_fw_missing;	/* tp_task found no firmware */
 	/* The latest keyboard output report (LEDs), sent by led_task. */
 	uint8_t			led_rep[8];
 	size_t			led_rep_len;
@@ -1053,6 +1054,7 @@ mtp_trackpad_task(void *arg, int pending)
 	    OF_getprop(mt, "firmware-name", name, sizeof(name)) <= 0)
 		return;
 	fw = firmware_get_flags(name, FIRMWARE_GET_NOWARN);
+	sc->tp_fw_missing = fw == NULL;
 	if (fw == NULL) {
 		device_printf(sc->dev, "no trackpad firmware /boot/firmware/%s\n",
 		    name);
@@ -1105,6 +1107,27 @@ mtp_mountroot(void *arg)
 	struct apple_mtp_softc *sc = arg;
 
 	taskqueue_enqueue(taskqueue_thread, &sc->tp_task);
+}
+
+/*
+ * dev.apple_mtp.N.load_firmware=1: bring the trackpad up again when its
+ * firmware was missing at boot and has been installed since (the live
+ * image adds it at its first start; eclipse-firmware on an installed
+ * system), so it works without a restart. Reads 1 while it is missing.
+ */
+static int
+mtp_load_firmware_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct apple_mtp_softc *sc = arg1;
+	int error, val;
+
+	val = sc->tp_fw_missing;
+	error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if (val != 0 && sc->tp_fw_missing)
+		taskqueue_enqueue(taskqueue_thread, &sc->tp_task);
+	return (0);
 }
 
 static int
@@ -1321,6 +1344,11 @@ apple_mtp_attach(device_t dev)
 		device_printf(dev, "no DockChannel IRQ (%d), polling input\n",
 		    error);
 	TASK_INIT(&sc->tp_task, 0, mtp_trackpad_task, sc);
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "load_firmware", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    mtp_load_firmware_sysctl, "I",
+	    "1: load the trackpad firmware installed since boot");
 	sc->mountroot_tag = EVENTHANDLER_REGISTER(mountroot, mtp_mountroot, sc,
 	    EVENTHANDLER_PRI_ANY);
 	bus_attach_children(dev);

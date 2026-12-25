@@ -9,8 +9,11 @@
 #                        copy; without one, from Apple's restore image (IPSW)
 #                        for this model, which needs the network
 #
-# The drivers read their firmware when they start: the new files take
-# effect at the next restart.
+# The drivers read their firmware when they start. Installed into
+# /boot/firmware/apple, the Wi-Fi/Bluetooth and trackpad drivers are told
+# to load what they were missing (their load_firmware sysctl), so it works
+# at once; on a kernel without that, and for the camera's files, at the
+# next restart.
 #
 # Usage: eclipse-firmware [-n|-t] [-s SOURCE] [-d DEST]
 #   -n         no network: no download of the trackpad firmware
@@ -109,5 +112,14 @@ if [ -n "$net" ]; then
 		echo "trackpad: no firmware (it needs the network)" >&2
 		rc=1
 	fi
+fi
+
+# The running system's drivers: load what they found missing at boot.
+if [ "$dest" = /boot/firmware/apple ]; then
+	for d in apple_n1 apple_mtp; do
+		[ "$(sysctl -n dev.$d.0.load_firmware 2>/dev/null)" = 1 ] &&
+		    sysctl -q dev.$d.0.load_firmware=1 > /dev/null &&
+		    echo "$d: loading its new firmware now"
+	done
 fi
 exit $rc

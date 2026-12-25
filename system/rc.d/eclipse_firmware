@@ -6,7 +6,8 @@
 # The installer makes the trackpad firmware from macOS's copy. If macOS's
 # was missing, fetch it from Apple's restore image once the Mac is online
 # (eclipse-firmware -t). In the background, so a slow or missing network
-# does not hold up the boot; the trackpad works from the next restart.
+# does not hold up the boot. eclipse-firmware has the trackpad load it at
+# once (on a kernel without apple_mtp's load_firmware, at the next restart).
 
 . /etc/rc.subr
 
@@ -25,10 +26,14 @@ eclipse_firmware_start()
 			i=$((i + 1))
 		done
 		if /usr/local/sbin/eclipse-firmware -t; then
-			logger -t eclipse_firmware "trackpad firmware installed: restart to use the trackpad"
-			wall <<-EOF
-			The trackpad firmware was installed; the trackpad works after a restart.
-			EOF
+			if sysctl -N dev.apple_mtp.0.load_firmware > /dev/null 2>&1; then
+				logger -t eclipse_firmware "trackpad firmware installed and loaded"
+			else
+				logger -t eclipse_firmware "trackpad firmware installed: restart to use the trackpad"
+				wall <<-EOF
+				The trackpad firmware was installed; the trackpad works after a restart.
+				EOF
+			fi
 		else
 			logger -t eclipse_firmware "trackpad firmware: fetch failed; run eclipse-firmware -t"
 		fi

@@ -162,6 +162,7 @@ struct n1_softc {
 	u_int			sid;
 	uint64_t		iova_next;
 	struct task		boot_task;
+	bool			fw_missing;	/* boot_task found no firmware */
 	eventhandler_tag	mountroot_tag;
 	void			*fw, *desc, *mbox;
 	uint64_t		fw_iova, desc_iova, mbox_iova, tkt_iova;
@@ -399,6 +400,7 @@ n1_rom_boot(struct n1_softc *sc)
 	}
 
 	fw = firmware_get_flags(sc->board->firmware, FIRMWARE_GET_NOWARN);
+	sc->fw_missing = fw == NULL;
 	if (fw == NULL) {
 		device_printf(sc->dev, "no firmware /boot/firmware/%s\n",
 		    sc->board->firmware);
@@ -4252,6 +4254,29 @@ n1_mountroot(void *arg)
 	taskqueue_enqueue(taskqueue_thread, &sc->boot_task);
 }
 
+/*
+ * dev.apple_n1.N.load_firmware=1: boot the N1 again when its firmware was
+ * missing at boot and has been installed since (the live image adds it at
+ * its first start; eclipse-firmware on an installed system), so Wi-Fi and
+ * Bluetooth work without a restart. Without the firmware the ROM boot
+ * stops before it touches the chip, so a second one starts from the same
+ * state. Reads 1 while it is missing.
+ */
+static int
+n1_load_firmware_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct n1_softc *sc = arg1;
+	int error, val;
+
+	val = sc->fw_missing;
+	error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if (val != 0 && sc->fw_missing)
+		taskqueue_enqueue(taskqueue_thread, &sc->boot_task);
+	return (0);
+}
+
 static int
 n1_probe(device_t dev)
 {
@@ -4301,6 +4326,11 @@ n1_attach(device_t dev)
 	    N1_RD4(sc, N1_STAGE), sc->sid);
 
 	TASK_INIT(&sc->boot_task, 0, n1_boot_task, sc);
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "load_firmware", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    n1_load_firmware_sysctl, "I",
+	    "1: load the Wi-Fi/Bluetooth firmware installed since boot");
 	sc->iova_next = N1_IOVA_BASE;
 	sc->mountroot_tag = EVENTHANDLER_REGISTER(mountroot, n1_mountroot, sc,
 	    EVENTHANDLER_PRI_ANY);
