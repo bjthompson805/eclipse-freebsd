@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Install Eclipse FreeBSD
+Comment=Install Eclipse FreeBSD into a partition of this Mac's SSD
+Exec=/usr/local/bin/eclipse-installer
+Icon=system-software-install
+Terminal=false
+Categories=System;
