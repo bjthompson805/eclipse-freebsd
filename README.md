@@ -125,7 +125,8 @@ gets the patched builds.
 ## How to install
 
 Installing needs only the Mac: [docs/install.md](docs/install.md)
-(partitions and firmware in macOS, the boot object from Recovery, then the
+(partitions, a [supported macOS](docs/install.md#supported-macos-versions)
+for the stub and firmware in macOS, the boot object from Recovery, then the
 installer from the boot menu). Then
 [docs/building.md](docs/building.md) for rebuilding parts, and
 [docs/darwin.md](docs/darwin.md) for the Darwin layer.

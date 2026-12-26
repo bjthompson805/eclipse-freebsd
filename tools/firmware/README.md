@@ -1,7 +1,9 @@
 # Firmware
 
 The M5's coprocessors need Apple firmware that cannot be redistributed, so
-it comes from the Mac's own macOS. Some of it is personalized (signed for,
+it comes from the Mac's own macOS stub, whose version is a supported one
+([docs/install.md](../../docs/install.md#supported-macos-versions)), not
+from the main macOS. Some of it is personalized (signed for,
 or calibrated to, the one Mac). The drivers load these files from
 `/boot/firmware/apple/`:
 
@@ -15,13 +17,14 @@ GPU, display, SSD, audio and the SMC need nothing here: iBoot loads their
 firmware before m1n1 runs.
 
 1. In macOS, `tools/fetch-firmware-macos-metal.sh` (`--firmware`) copies
-   the sources, read-only, to the transfer partition's `firmware/`.
+   the sources from the stub, read-only, to the transfer partition's
+   `firmware/`.
 2. In FreeBSD, `eclipse-firmware` (`system/`) converts them with
    `eclipsefw` (`tools/installer/eclipsefw.c`) into `/boot/firmware/apple/`.
-   The installer runs it; run it again as root after a macOS update, then
-   restart. Without a trackpad file from macOS it downloads the firmware
+   The installer runs it; run it again as root after copying firmware from
+   a stub with another supported version, then restart. Updates of the
+   main macOS don't change it. Without a trackpad file from macOS it downloads the firmware
    from Apple's restore image (`eclipsefw ipsw`), at the first boot online.
 
-The scripts here (`stub_fw_grab.sh`, `stub_kc_grab.sh`, `macos_grab*.sh`,
-`img4_payload.py`) collect material for driver work and the hypervisor
+The scripts here (`stub_fw_grab.sh`, `stub_kc_grab.sh`, `img4_payload.py`) collect material for driver work and the hypervisor
 (`tools/hv/hvmacos.sh`); installing needs none of them.

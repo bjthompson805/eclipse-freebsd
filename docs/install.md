@@ -5,13 +5,26 @@ installed and is the way back. Everything is in one download
 (`tools/installer/mkrelease.sh` makes it); its `README.txt` is the
 step-by-step guide:
 
-1. **Partitions**, in macOS's Disk Utility: an APFS partition for the macOS
-   stub, an APFS partition for FreeBSD and a FAT partition both systems
-   read, the *transfer partition*. Install macOS into the stub from
-   Recovery.
+1. **Partitions**, made in macOS's Disk Utility (Partitions, the live
+   system's partition manager, does not make APFS ones): an APFS partition
+   for the macOS stub, an APFS partition for FreeBSD and a FAT partition
+   both systems read, the *transfer partition*. Install a
+   [supported macOS](#supported-macos-versions) into the stub with Apple's
+   installer from the main macOS:
+
+   ```sh
+   softwareupdate --list-full-installers
+   softwareupdate --fetch-full-installer --full-installer-version 27.2.1
+   ```
+
+   then open the "Install macOS" app it adds and pick the stub. Recovery's
+   Reinstall macOS installs whichever version it offers instead, often one
+   that is not supported yet.
 2. **Firmware**: copy the download to the transfer partition and run
-   `sudo sh /Volumes/<it>/fetch-firmware-macos-metal.sh`. It only reads
-   macOS and only writes to that partition: this Mac's firmware
+   `sudo sh /Volumes/<it>/fetch-firmware-macos-metal.sh`. It copies from
+   the stub (mounted read-only), not from the macOS it runs in, and stops if
+   the stub's version is not on the [list](#supported-macos-versions). It
+   only reads macOS and only writes to that partition: this Mac's firmware
    (`firmware/`, [tools/firmware/README.md](../tools/firmware/README.md)),
    and for running macOS apps later, a copy of macOS's system and Xcode's
    Metal compiler (`--help` lists the options to copy one at a time).
@@ -60,6 +73,22 @@ drivers) and Hyprland. pkg prefers them to FreeBSD's packages of
 the same names and takes everything else from FreeBSD, so they come with
 whatever needs them and nothing is installed that was not asked for.
 `pkg upgrade` updates them along with the rest.
+
+## Supported macOS versions
+
+The stub's macOS version decides iBoot and the firmware it starts before
+m1n1 (display, GPU, SSD, always-on processor, SMC; see [boot.md](boot.md)).
+m1n1 and FreeBSD's drivers are written against particular versions of
+that firmware, so the stub must run one of these. Each is tested, and each
+is on `softwareupdate --list-full-installers` for this Mac:
+
+| Version | Build |
+|---|---|
+| 27.2.1 | 26B131 |
+
+The main macOS can be any version, and its updates leave the stub alone.
+The stub never runs macOS once its boot object is installed, so it does not
+update itself. `README.txt` carries the same list for each release.
 
 ## Afterwards
 

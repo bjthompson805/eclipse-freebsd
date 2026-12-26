@@ -98,8 +98,11 @@ through), the code says so.
 
 Both roots are made by scripts, from this repository and one per-machine
 input: the transfer partition, the FAT32 partition that macOS and FreeBSD
-both mount (on the reference Mac it's labeled `WOWXFER`). It carries what
-only that Mac has: its macOS, for the Apple root, and, if Xcode is
+both mount, labeled `TRANSFER` as [install.md](install.md) names it (the
+scripts take any label). It carries what only that Mac has: its stub's
+macOS, for the Apple root (a
+[supported version](install.md#supported-macos-versions), the one
+`darwin.ko` reports), and, if Xcode is
 installed there, Apple's Metal compiler, which the Darling root runs for
 `newLibraryWithSource:` (programs that ship compiled `.metallib` files
 don't need it). A fresh install is two steps:
@@ -109,17 +112,17 @@ don't need it). A fresh install is two steps:
    point) to the installer:
 
    ```sh
-   sh darwin/setup.sh WOWXFER
+   sh darwin/setup.sh TRANSFER
    ```
 
    The first time, it finds the partition unprepared, copies the macOS
    script onto it and stops, saying what to run in macOS.
-2. In macOS, run that script from the partition (about 15 GB copied; it
-   changes nothing on macOS), then boot FreeBSD and run `darwin/setup.sh`
-   again:
+2. In macOS, run that script from the partition (about 15 GB copied from
+   the stub, which it mounts read-only; it changes nothing on macOS), then
+   boot FreeBSD and run `darwin/setup.sh` again:
 
    ```sh
-   sudo sh /Volumes/WOWXFER/fetch-firmware-macos-metal.sh --macos --metal
+   sudo sh /Volumes/TRANSFER/fetch-firmware-macos-metal.sh --macos --metal
    ```
 
 `darwin/setup.sh` then builds everything natively on the Mac, against an

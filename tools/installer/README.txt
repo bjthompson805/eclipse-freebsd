@@ -16,9 +16,24 @@ This download:
 You need about 80 GB free on the SSD.
 
 
-1. Partitions (in macOS, Disk Utility)
+Supported macOS versions for MacOS Stub
+---------------------------------------
 
-   Select the internal disk's container and use Partition to add three:
+The macOS in MacOS Stub decides the firmware Apple's boot starts before
+FreeBSD (display, GPU, SSD and more), so it must be one of these. Each is
+one that softwareupdate offers for this Mac:
+
+  Version   Build
+  27.2.1    26B131
+
+Your main macOS can be any version; only the stub's version matters.
+
+
+1. Make three partitions (in macOS, with Disk Utility)
+
+   Use macOS's Disk Utility for these, not the Partitions app of the live
+   system: Partitions does not make APFS partitions. Select the internal
+   disk's container and use Partition to add three:
 
    - "MacOS Stub", APFS, 60 GB or so: a small macOS install that Apple's
      boot picks; its boot object becomes eclipse-boot.bin.
@@ -27,9 +42,21 @@ You need about 80 GB free on the SSD.
    - "TRANSFER", MS-DOS (FAT), 20 GB or more: macOS and FreeBSD both read
      it. The installer is started from here.
 
-   Then install macOS into "MacOS Stub" from Recovery (hold the power
-   button at start-up, Options, Reinstall macOS, pick MacOS Stub) and
-   finish its set-up.
+   Then install a supported macOS (see above) into "MacOS Stub" with
+   Apple's installer. Not from Recovery: Recovery installs whichever
+   version it offers, often one that is not supported yet. In Terminal
+   (in your main macOS):
+
+       softwareupdate --list-full-installers
+
+   checks that the version and build are offered, and
+
+       softwareupdate --fetch-full-installer --full-installer-version 27.2.1
+
+   puts its "Install macOS" app in Applications. Open it and pick
+   MacOS Stub as the disk. The Mac restarts into the stub to finish; set
+   up a user there (an administrator, needed in step 3) and don't install
+   updates in it, which would change its version.
 
 2. Copy the files (in macOS)
 
@@ -37,10 +64,13 @@ You need about 80 GB free on the SSD.
 
        sudo sh /Volumes/TRANSFER/fetch-firmware-macos-metal.sh
 
-   It shows what it will copy and waits for Return. It only reads macOS and
-   only writes to TRANSFER: no partitions, installs or settings are
-   changed. The firmware is all the installer needs (--firmware copies just
-   that, in under a minute); --help lists the options.
+   It copies from MacOS Stub, not from the macOS you run it in, and stops
+   if the stub's version is not a supported one. It mounts the stub's
+   volumes read-only to read them, shows what it will copy and waits for
+   Return. It only reads macOS and only writes to TRANSFER: no
+   partitions, installs or settings are changed. The firmware is all the
+   installer needs (--firmware copies just that, in under a minute); --help
+   lists the options, and --stub NAME names a stub with another name.
 
 3. Install the boot object (in Recovery)
 
@@ -73,7 +103,7 @@ You need about 80 GB free on the SSD.
 
 The same menu entry is the way to repair an install: the live system has a
 browser (Chromium, Super+B), a terminal (foot, Super+Q), and Partitions, a
-partition manager.
+partition manager (no APFS; make APFS partitions in Disk Utility).
 
 Getting back to macOS: hold the power button at start-up and pick macOS.
 
