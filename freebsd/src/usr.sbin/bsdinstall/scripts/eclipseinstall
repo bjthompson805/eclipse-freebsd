@@ -1,0 +1,438 @@
+#!/bin/sh
+#-
+# Copyright (c) 2026 The Eclipse FreeBSD Authors
+#
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# Eclipse FreeBSD: the install of the graphical installer, which asks
+# everything first and then runs this, as root:
+#
+#   bsdinstall eclipseinstall
+#
+# It is the text installer's install (auto) with the answers given instead
+# of asked, through the same steps: targetpart, eclipseconfig, time,
+# services and hardening with their answers, adduser in batch mode, mount,
+# the distribution sets, bsdinstall config, entropy and umount. The answers,
+# in the environment (each default is the text installer's):
+#
+#   ECLIPSE_FS              zfs or ufs
+#   TARGETPART_PART         the partition to erase (targetpart list)
+#   TARGETPART_POOL         ZFS: the pool name (default: targetpart's)
+#   ECLIPSE_HOSTNAME        the host name
+#   ECLIPSE_KEYMAP          the console's keymap, a file of
+#                           /usr/share/vt/keymaps (none: the built-in US one)
+#   ECLIPSE_TIMEZONE        a zone of /usr/share/zoneinfo, as America/Denver
+#   ECLIPSE_DATE            the clock, as date(1) takes it, in that zone
+#                           (none: as it is)
+#   ECLIPSE_SERVICES        the services checklist's names (sshd ntpd
+#                           ntpd_sync_on_start local_unbound powerd moused
+#                           dumpdev)
+#   ECLIPSE_HARDENING       the hardening checklist's names
+#   ECLIPSE_ROOT_PASSWORD_FILE  a file with root's password (none: no
+#                           password logins for root)
+#   ECLIPSE_USER            the user to add, with adduser (none: no user):
+#   ECLIPSE_USER_NAME         its full name
+#   ECLIPSE_USER_PASSWORD     yes (ECLIPSE_USER_PASSWORD_FILE's), none
+#                             (empty), random (said in an @note), or no
+#                             (no password logins)
+#   ECLIPSE_USER_PASSWORD_FILE  a file with its password
+#   ECLIPSE_USER_SHELL        sh, csh or tcsh, or bash, zsh or fish (added
+#                             to ECLIPSE_PACKAGES)
+#   ECLIPSE_USER_UID          its uid (none: the next free one)
+#   ECLIPSE_USER_GROUP        its login group (none: its own)
+#   ECLIPSE_USER_GROUPS       its other groups, comma- or space-separated
+#   ECLIPSE_USER_CLASS        its login class (none: default)
+#   ECLIPSE_USER_HOME         its home directory (none: /home/<user>)
+#   ECLIPSE_USER_HOMEPERM     its home directory's mode (none: pw's)
+#   ECLIPSE_USER_ZFS_HOME     ZFS: YES (default) for a dataset of its own
+#   ECLIPSE_USER_ENCRYPT      ZFS: YES to encrypt that dataset, its password
+#                             the passphrase (unlocked with zfs mount -l)
+#   ECLIPSE_USER_LOCK         YES to lock the account
+#   ECLIPSE_KEEP_MOUNTED    YES: leave the new system mounted on
+#                           $BSDINSTALL_CHROOT, for a shell in it; bsdinstall
+#                           umount after
+#   ECLIPSE_WIFI_SSID, ECLIPSE_WIFI_KEY_FILE  the network apple_n1 joins at
+#                           boot, and its key as eclipse-shell keeps it
+#                           (eclipseconfig)
+#   ECLIPSE_PACKAGES        packages to install into the new system from its
+#                           repositories (FreeBSD's and Eclipse's); needs the
+#                           live system's network
+#   ECLIPSE_APPS            the live system's own apps to copy into the new
+#                           system, with the packages they need:
+#                           eclipse-partitions (the partition manager, its
+#                           helper and apfsinfo; gtk4, libadwaita, polkit)
+#   ECLIPSE_SHELL_REPO      eclipse-shell's repository, for the user: cloned
+#                           into ~/eclipse-shell, with git and sudo (wheel may
+#                           use it: install.sh's root steps), and the alias
+#                           install-eclipse-shell for its install.sh, which
+#                           sets up the desktop for that user at its first
+#                           login; needs the network
+#
+# The password files are read once and must be readable by root only; the
+# caller removes them.
+#
+# Its progress, on stdout, for the installer to show:
+#
+#   @plan NAME TEXT         a step it will take, all of them first
+#   @step NAME TEXT         a step starts
+#   @progress DONE TOTAL    how far the step is
+#   @note TEXT              to show at the end (a random password)
+#   @done                   the install is finished
+#
+# Errors and notices go to stderr; on an error it unmounts the new system
+# and exits 1.
+#
+############################################################ INCLUDES
+
+BSDCFG_SHARE="/usr/share/bsdconfig"
+. $BSDCFG_SHARE/common.subr || exit 1
+
+############################################################ FUNCTIONS
+
+# The steps of this install, "NAME TEXT" a line, in order.
+steps()
+{
+	echo "check Checking the distribution sets"
+	echo "partition Erasing partition $TARGETPART_PART"
+	echo "extract-base Installing the base system"
+	echo "extract-kernel Installing the kernel"
+	echo "extract-eclipse Installing the Mac's settings"
+	echo "firmware Adding the Mac's firmware and Wi-Fi"
+	echo "settings Setting the computer's name, keyboard, clock, services and security"
+	[ -z "${ECLIPSE_PACKAGES:-}" ] || echo "packages Installing the packages"
+	[ -z "${ECLIPSE_APPS:-}" ] || echo "apps Adding the apps"
+	echo "accounts Setting up the accounts"
+	[ -z "${ECLIPSE_SHELL_REPO:-}" ] || echo "eclipse-shell Getting eclipse-shell"
+	echo "finish Finishing"
+}
+
+# Step NAME starts.
+step()
+{
+	local text
+	text=$(steps | awk -v n="$1" '$1 == n { sub(/^[^ ]+ /, ""); print }')
+	echo "@step $1 $text"
+	f_dprintf "eclipseinstall: %s" "$text"
+}
+
+error()
+{
+	echo "$1" >&2
+	f_dprintf "eclipseinstall: error: %s" "$1"
+	[ -f "$PATH_FSTAB" ] && bsdinstall umount > /dev/null 2>&1
+	exit 1
+}
+
+# Whether $1 is YES (any case).
+yes()
+{
+	case "$1" in [Yy][Ee][Ss]) return 0 ;; esac
+	return 1
+}
+
+# The password in file $1, for pw -h 0, checked: root's only.
+password_file()
+{
+	[ -f "$1" ] || error "The password file $1 is missing."
+	[ "$(stat -f '%u %Lp' "$1")" = "0 600" ] ||
+	    error "The password file $1 must be root's, mode 600."
+}
+
+# Adds ECLIPSE_USER as the text installer's adduser step does, with adduser
+# itself, in batch mode: its ZFS dataset (adduser makes it from outside the
+# chroot when BSDINSTALL_CHROOT is set), groups, class, shell and home. An
+# encrypted dataset, which batch mode cannot ask a passphrase for, is made
+# here first, as adduser makes one, with the password as its passphrase.
+add_user()
+{
+	local f=/tmp/eclipse-adduser zhome= home pw_type flags out
+	home=${ECLIPSE_USER_HOME:-/home/$ECLIPSE_USER}
+	flags="-Z"
+	[ "$FS" = zfs ] && yes "${ECLIPSE_USER_ZFS_HOME:-YES}" && ! yes "${ECLIPSE_USER_ENCRYPT:-NO}" && flags=
+	if yes "${ECLIPSE_USER_ENCRYPT:-NO}"; then
+		zhome="$(cat "$BSDINSTALL_TMPETC/eclipse-pool")$home"
+		zfs create -u -o encryption=on -o keylocation=prompt -o keyformat=passphrase \
+		    "$zhome" < "$ECLIPSE_USER_PASSWORD_FILE" >&2 || return 1
+		zfs set mountpoint=legacy "$zhome" || return 1
+		mkdir -p "$BSDINSTALL_CHROOT$home"
+		mount -t zfs "$zhome" "$BSDINSTALL_CHROOT$home" || return 1
+	fi
+	# A chosen password is set with pw after, so no colon of it can upset
+	# the batch line (name:uid:gid:class:change:expire:gecos:home:shell:password).
+	case "$ECLIPSE_USER_PASSWORD" in
+	yes) pw_type=no ;;
+	*) pw_type=$ECLIPSE_USER_PASSWORD ;;
+	esac
+	(umask 077 && printf '%s:%s:%s:%s:::%s:%s:%s:\n' "$ECLIPSE_USER" "${ECLIPSE_USER_UID:-}" \
+	    "${ECLIPSE_USER_GROUP:-}" "${ECLIPSE_USER_CLASS:-}" "${ECLIPSE_USER_NAME:-}" "$home" \
+	    "$ECLIPSE_USER_SHELL" > "$BSDINSTALL_CHROOT$f")
+	yes "${ECLIPSE_USER_LOCK:-NO}" && flags="$flags -E"
+	[ -z "${ECLIPSE_USER_HOMEPERM:-}" ] || flags="$flags -M $ECLIPSE_USER_HOMEPERM"
+	# shellcheck disable=SC2086
+	out=$(chroot "$BSDINSTALL_CHROOT" adduser -f "$f" -w "$pw_type" \
+	    -G "$(echo ${ECLIPSE_USER_GROUPS:-} | tr ' ' ',')" $flags 2>&1)
+	rc=$?
+	rm -f "$BSDINSTALL_CHROOT$f"
+	echo "$out" >&2
+	[ $rc -eq 0 ] && pw -R "$BSDINSTALL_CHROOT" usershow "$ECLIPSE_USER" > /dev/null || return 1
+	if [ "$ECLIPSE_USER_PASSWORD" = yes ]; then
+		pw -R "$BSDINSTALL_CHROOT" usermod "$ECLIPSE_USER" -h 0 < "$ECLIPSE_USER_PASSWORD_FILE" || return 1
+	fi
+	echo "$out" | sed -n "s/^.*Password for ($ECLIPSE_USER) is: /@note The password of $ECLIPSE_USER is: /p"
+	if [ -n "$zhome" ]; then
+		# As adduser does for the dataset it makes.
+		chroot "$BSDINSTALL_CHROOT" zfs allow "$ECLIPSE_USER" create,destroy,mount,snapshot "$zhome" || return 1
+		umount "$BSDINSTALL_CHROOT$home" && zfs inherit mountpoint "$zhome" || return 1
+		echo "@note $ECLIPSE_USER's home is encrypted: after each start, unlock it as root with zfs mount -l $zhome before logging in."
+	fi
+}
+
+# Sets $1 (the distribution set) out into the new system, saying how far.
+extract()
+{
+	local total
+	total=$(awk -F'\t' -v s="$1" '$1 == s { print $3 }' "$BSDINSTALL_DISTDIR/MANIFEST")
+	# tar -v names each file on stderr: a line a file, as MANIFEST counts.
+	# Its status comes last, through the pipe.
+	{
+		tar -xvf "$BSDINSTALL_DISTDIR/$1" -C "$BSDINSTALL_CHROOT" 2>&1
+		echo "@status $?"
+	} | awk -v t="${total:-0}" '
+		$1 == "@status" { rc = $2; next }
+		{ n++ }
+		n % 200 == 0 { print "@progress", n, t; fflush() }
+		!/^x / { print > "/dev/stderr" }
+		END { print "@progress", t, t; exit rc }'
+}
+
+############################################################ MAIN
+
+export ECLIPSE_NONINTERACTIVE=1
+FS=${ECLIPSE_FS:-zfs}
+case "$FS" in
+zfs|ufs) ;;
+*) error "ECLIPSE_FS is zfs or ufs, not $FS." ;;
+esac
+[ -n "${TARGETPART_PART:-}" ] || error "TARGETPART_PART names no partition."
+export TARGETPART_PART TARGETPART_POOL
+
+# Everything checked before anything is erased.
+case "${ECLIPSE_HOSTNAME:-}" in
+""|-*|*[!a-zA-Z0-9.-]*)
+	error "The host name has letters, digits, . and - only." ;;
+esac
+[ -n "${ECLIPSE_TIMEZONE:-}" ] && [ -f "/usr/share/zoneinfo/$ECLIPSE_TIMEZONE" ] ||
+    error "The time zone ${ECLIPSE_TIMEZONE:-} is not one of /usr/share/zoneinfo."
+[ -z "${ECLIPSE_ROOT_PASSWORD_FILE:-}" ] || password_file "$ECLIPSE_ROOT_PASSWORD_FILE"
+if [ -n "${ECLIPSE_USER:-}" ]; then
+	case "$ECLIPSE_USER" in
+	[a-z_]*) ;;
+	*) error "A user name starts with a lowercase letter or _." ;;
+	esac
+	case "$ECLIPSE_USER" in
+	*[!a-z0-9_-]*) error "A user name has lowercase letters, digits, _ and - only." ;;
+	esac
+	[ ${#ECLIPSE_USER} -le 32 ] || error "A user name has 32 characters at most."
+	case "${ECLIPSE_USER_NAME:-}" in
+	*:*) error "The full name cannot have a colon." ;;
+	esac
+	case "${ECLIPSE_USER_PASSWORD:=yes}" in
+	yes) password_file "${ECLIPSE_USER_PASSWORD_FILE:-}" ;;
+	none|random|no) ;;
+	*) error "ECLIPSE_USER_PASSWORD is yes, none, random or no." ;;
+	esac
+	# Base's shells, or a package's (installed before the user is added).
+	case "${ECLIPSE_USER_SHELL:=sh}" in
+	sh|csh|tcsh) ;;
+	bash|zsh|fish) ECLIPSE_PACKAGES="${ECLIPSE_PACKAGES:-} $ECLIPSE_USER_SHELL" ;;
+	*) error "The shell is sh, csh, tcsh, bash, zsh or fish, not $ECLIPSE_USER_SHELL." ;;
+	esac
+	case "${ECLIPSE_USER_UID:-}" in
+	*[!0-9]*) error "The uid is a number." ;;
+	esac
+	for v in "${ECLIPSE_USER_GROUP:-}" "${ECLIPSE_USER_CLASS:-}" "${ECLIPSE_USER_HOME:-}"; do
+		case "$v" in
+		*:*) error "Colons cannot be in a group, login class or home directory." ;;
+		esac
+	done
+	case "${ECLIPSE_USER_HOMEPERM:-}" in
+	*[!0-7]*) error "The home directory's mode is octal, as 755." ;;
+	esac
+	if yes "${ECLIPSE_USER_ENCRYPT:-NO}"; then
+		[ "$FS" = zfs ] && yes "${ECLIPSE_USER_ZFS_HOME:-YES}" ||
+		    error "Only a ZFS dataset of its own can be encrypted."
+		[ "$ECLIPSE_USER_PASSWORD" = yes ] ||
+		    error "An encrypted home's passphrase is its password: it needs one."
+		[ "$(head -1 "$ECLIPSE_USER_PASSWORD_FILE" | wc -c)" -gt 8 ] ||
+		    error "An encrypted home's passphrase (its password) has 8 characters at least."
+		case "${ECLIPSE_USER_HOME:-/home/$ECLIPSE_USER}" in
+		"/home/$ECLIPSE_USER") ;;
+		*) error "An encrypted home is /home/$ECLIPSE_USER, a dataset of the pool's home." ;;
+		esac
+	fi
+fi
+case "${ECLIPSE_KEYMAP:-}" in
+""|*.kbd) ;;
+*) error "The keymap is a file of /usr/share/vt/keymaps." ;;
+esac
+[ -z "${ECLIPSE_KEYMAP:-}" ] || [ -f "/usr/share/vt/keymaps/$ECLIPSE_KEYMAP" ] ||
+    error "There is no keymap $ECLIPSE_KEYMAP."
+for app in ${ECLIPSE_APPS:-}; do
+	case "$app" in
+	eclipse-partitions)
+		[ -x /usr/local/bin/eclipse-partitions ] && [ -x /usr/local/libexec/eclipse-partitions-helper ] ||
+		    error "This live system has no eclipse-partitions to copy."
+		ECLIPSE_PACKAGES="${ECLIPSE_PACKAGES:-} gtk4 libadwaita polkit"
+		;;
+	*) error "$app is not an app of this live system's." ;;
+	esac
+done
+if [ -n "${ECLIPSE_SHELL_REPO:-}" ]; then
+	[ -n "${ECLIPSE_USER:-}" ] ||
+	    error "eclipse-shell is set up for a user: ECLIPSE_USER names none."
+	# Its install.sh runs its root steps through sudo; git clones it.
+	ECLIPSE_PACKAGES="${ECLIPSE_PACKAGES:-} git sudo"
+fi
+# The sets an Eclipse FreeBSD install has, as auto installs them.
+DISTRIBUTIONS="base.txz kernel.txz eclipse.txz"
+for dist in $DISTRIBUTIONS; do
+	[ -f "$BSDINSTALL_DISTDIR/$dist" ] &&
+	    awk -F'\t' -v s="$dist" '$1 == s { found = 1 } END { exit !found }' "$BSDINSTALL_DISTDIR/MANIFEST" ||
+	    error "$dist is not in $BSDINSTALL_DISTDIR (or its MANIFEST)."
+done
+
+rm -rf "$BSDINSTALL_TMPETC" "$BSDINSTALL_TMPBOOT"
+mkdir -p "$BSDINSTALL_TMPETC" "$BSDINSTALL_TMPBOOT"
+
+steps | sed 's/^/@plan /'
+
+step check
+for dist in $DISTRIBUTIONS; do
+	want=$(awk -F'\t' -v s="$dist" '$1 == s { print $2 }' "$BSDINSTALL_DISTDIR/MANIFEST")
+	[ "$(sha256 -q "$BSDINSTALL_DISTDIR/$dist")" = "$want" ] ||
+	    error "$dist is damaged (its checksum does not match MANIFEST)."
+done
+
+step partition
+bsdinstall targetpart "$FS" || error "The partition could not be set up."
+bsdinstall mount || error "The new system could not be mounted."
+
+for dist in $DISTRIBUTIONS; do
+	case "$dist" in
+	base.txz) step extract-base ;;
+	kernel.txz) step extract-kernel ;;
+	eclipse.txz) step extract-eclipse ;;
+	esac
+	extract "$dist" || error "$dist could not be installed (tar's messages are above)."
+done
+
+step firmware
+bsdinstall eclipseconfig || error "The Mac's settings could not be added."
+
+step settings
+# As bsdinstall's hostname and keymap write them; time, services and
+# hardening with their answers.
+echo "hostname=\"$ECLIPSE_HOSTNAME\"" > "$BSDINSTALL_TMPETC/rc.conf.hostname"
+[ -z "${ECLIPSE_KEYMAP:-}" ] || echo "keymap=\"$ECLIPSE_KEYMAP\"" > "$BSDINSTALL_TMPETC/rc.conf.keymap"
+bsdinstall time > /dev/null || error "The time zone or the clock could not be set."
+bsdinstall services || error "The services could not be set."
+bsdinstall hardening || error "The security settings could not be set."
+
+if [ -n "${ECLIPSE_PACKAGES:-}" ]; then
+	step packages
+	# The new system's repositories (FreeBSD's and eclipse.txz's) and its
+	# own pkg, through the live system's network (its resolver, for the
+	# while; the new system's DHCP writes its own). /dev is mounted (mount).
+	cp /etc/resolv.conf "$BSDINSTALL_CHROOT/etc/resolv.conf" ||
+	    error "The live system has no network settings (/etc/resolv.conf)."
+	# shellcheck disable=SC2086
+	env ASSUME_ALWAYS_YES=yes pkg -c "$BSDINSTALL_CHROOT" install -y pkg $ECLIPSE_PACKAGES >&2
+	rc=$?
+	[ $rc -eq 0 ] || error "The packages could not be installed (pkg's messages are above)."
+fi
+
+if [ -n "${ECLIPSE_APPS:-}" ]; then
+	step apps
+	for app in $ECLIPSE_APPS; do
+		case "$app" in
+		eclipse-partitions)
+			# The live system's build, as it runs here; apfsinfo (this
+			# tree's tools/installer) tells it which APFS containers are
+			# macOS's.
+			c=$BSDINSTALL_CHROOT
+			install -m 755 /usr/local/bin/eclipse-partitions "$c/usr/local/bin/" &&
+			    install -o root -g wheel -m 755 /usr/local/libexec/eclipse-partitions-helper "$c/usr/local/libexec/" &&
+			    mkdir -p "$c/usr/local/share/applications" "$c/usr/libexec/bsdinstall" &&
+			    install -m 644 /usr/local/share/applications/io.github.bjthompson805.EclipsePartitions.desktop "$c/usr/local/share/applications/" &&
+			    install -m 555 /usr/libexec/bsdinstall/apfsinfo "$c/usr/libexec/bsdinstall/" ||
+			    error "eclipse-partitions could not be copied."
+			;;
+		esac
+	done
+fi
+
+step accounts
+if [ -n "${ECLIPSE_ROOT_PASSWORD_FILE:-}" ]; then
+	pw -R "$BSDINSTALL_CHROOT" usermod root -h 0 < "$ECLIPSE_ROOT_PASSWORD_FILE" ||
+	    error "Root's password could not be set."
+fi
+if [ -n "${ECLIPSE_USER:-}" ]; then
+	add_user || error "The user $ECLIPSE_USER could not be added (adduser's messages are above)."
+fi
+
+if [ -n "${ECLIPSE_SHELL_REPO:-}" ]; then
+	step eclipse-shell
+	# Root through sudo for wheel (the user is in it), with its password.
+	printf '%%wheel ALL=(ALL:ALL) ALL\n' > "$BSDINSTALL_CHROOT/usr/local/etc/sudoers.d/wheel"
+	chmod 440 "$BSDINSTALL_CHROOT/usr/local/etc/sudoers.d/wheel"
+	home=$(pw -R "$BSDINSTALL_CHROOT" usershow "$ECLIPSE_USER" | cut -d: -f9)
+	owner=$(pw -R "$BSDINSTALL_CHROOT" usershow "$ECLIPSE_USER" | cut -d: -f3,4)
+	chroot "$BSDINSTALL_CHROOT" su -m "$ECLIPSE_USER" -c \
+	    "env -i HOME='$home' PATH=/bin:/usr/bin:/usr/local/bin git clone -q '$ECLIPSE_SHELL_REPO' '$home/eclipse-shell'" >&2 ||
+	    error "eclipse-shell could not be cloned from $ECLIPSE_SHELL_REPO."
+	# The alias, and a reminder at each login until the desktop is set up,
+	# where the user's shell reads them.
+	h=$BSDINSTALL_CHROOT$home
+	hint='To set up the eclipse-shell desktop, run: install-eclipse-shell'
+	case "$ECLIPSE_USER_SHELL" in
+	sh|bash)
+		# sh reads ~/.shrc (ENV), a bash login ~/.profile.
+		shrc=$h/.shrc
+		[ "$ECLIPSE_USER_SHELL" = bash ] && shrc=$h/.profile
+		printf '\n# eclipse-shell: sets up its desktop for you (added by the installer)\nalias install-eclipse-shell='"'"'sh ~/eclipse-shell/install.sh'"'"'\n' >> "$shrc"
+		printf '\n# eclipse-shell, until it is set up (added by the installer)\n[ -x ~/.local/bin/eclipse-shell ] ||\n    echo "%s"\n' "$hint" >> "$h/.profile"
+		files="$shrc $h/.profile"
+		;;
+	csh|tcsh)
+		printf '\n# eclipse-shell: sets up its desktop for you (added by the installer)\nalias install-eclipse-shell '"'"'sh ~/eclipse-shell/install.sh'"'"'\n' >> "$h/.cshrc"
+		printf '\n# eclipse-shell, until it is set up (added by the installer)\nif (! -x ~/.local/bin/eclipse-shell) echo "%s"\n' "$hint" >> "$h/.login"
+		files="$h/.cshrc $h/.login"
+		;;
+	zsh)
+		printf '\n# eclipse-shell: sets up its desktop for you (added by the installer)\nalias install-eclipse-shell='"'"'sh ~/eclipse-shell/install.sh'"'"'\n[ -x ~/.local/bin/eclipse-shell ] || echo "%s"\n' "$hint" >> "$h/.zshrc"
+		files="$h/.zshrc"
+		;;
+	fish)
+		mkdir -p "$h/.config/fish/conf.d"
+		printf '# eclipse-shell: sets up its desktop for you (added by the installer)\nalias install-eclipse-shell '"'"'sh ~/eclipse-shell/install.sh'"'"'\nstatus is-login; and not test -x ~/.local/bin/eclipse-shell; and echo "%s"\n' "$hint" > "$h/.config/fish/conf.d/eclipse-shell-install.fish"
+		files="$h/.config $h/.config/fish $h/.config/fish/conf.d $h/.config/fish/conf.d/eclipse-shell-install.fish"
+		;;
+	esac
+	# shellcheck disable=SC2086
+	chown "$owner" $files
+fi
+rm -f "$BSDINSTALL_CHROOT/etc/resolv.conf"
+
+step finish
+# All the settings in place (rc.conf, sysctl.conf, loader.conf, ttys), as
+# auto does once everything was asked.
+bsdinstall config || error "The settings could not be saved."
+bsdinstall entropy
+if yes "${ECLIPSE_KEEP_MOUNTED:-NO}"; then
+	f_dprintf "eclipseinstall: left mounted on %s" "$BSDINSTALL_CHROOT"
+else
+	bsdinstall umount || error "The new system could not be unmounted."
+fi
+f_dprintf "eclipseinstall: done"
+echo "@done"
+exit 0

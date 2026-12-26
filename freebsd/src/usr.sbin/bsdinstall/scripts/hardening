@@ -34,6 +34,12 @@ echo -n > $BSDINSTALL_TMPETC/rc.conf.hardening
 echo -n > $BSDINSTALL_TMPETC/sysctl.conf.hardening
 echo -n > $BSDINSTALL_TMPBOOT/loader.conf.hardening
 
+# Eclipse FreeBSD: with ECLIPSE_NONINTERACTIVE, the checklist's answer is
+# ECLIPSE_HARDENING, its names (the graphical installer asked).
+if [ -n "${ECLIPSE_NONINTERACTIVE:-}" ]; then
+	FEATURES=${ECLIPSE_HARDENING:-}
+	retval=$BSDDIALOG_OK
+else
 exec 5>&1
 FEATURES=$( bsddialog --backtitle "$OSNAME Installer" \
     --title "System Hardening" --nocancel --separate-output \
@@ -52,6 +58,7 @@ FEATURES=$( bsddialog --backtitle "$OSNAME Installer" \
 2>&1 1>&5 )
 retval=$?
 exec 5>&-
+fi
 
 if [ $retval -ne $BSDDIALOG_OK ]; then
 	exit 1

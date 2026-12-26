@@ -20,6 +20,12 @@
 # The other loader settings come in eclipse.txz
 # (/boot/loader.conf.d/eclipse.conf).
 #
+# With ECLIPSE_NONINTERACTIVE set it asks nothing (the graphical installer
+# asked): the Wi-Fi network is ECLIPSE_WIFI_SSID (none: none set up), its
+# key in ECLIPSE_WIFI_KEY_FILE as eclipse-shell keeps the networks it joined
+# (/var/db/eclipse-shell/wifi/<SSID in hex>: the PMK in hex, or "open"), and
+# what it would have shown goes to stderr.
+#
 ############################################################ INCLUDES
 
 BSDCFG_SHARE="/usr/share/bsdconfig"
@@ -27,31 +33,40 @@ BSDCFG_SHARE="/usr/share/bsdconfig"
 
 ############################################################ FUNCTIONS
 
+# A message: a dialog, or stderr when nothing is asked. $1 is the title.
+notice()
+{
+	if [ -n "${ECLIPSE_NONINTERACTIVE:-}" ]; then
+		printf '%s: %s\n' "$1" "$2" >&2
+	else
+		bsddialog --backtitle "$OSNAME Installer" --title "$1" --msgbox "$2" 0 0
+	fi
+}
+
 eclipse_firmware()
 {
 	local src="${ECLIPSE_TRANSFER:-/media/transfer}/firmware" log=/tmp/eclipse-firmware.log
 
 	if [ ! -f "$src/info.txt" ]; then
-		bsddialog --backtitle "$OSNAME Installer" --title "Firmware" --msgbox \
+		notice Firmware \
 "The transfer partition has no firmware/ directory, so Wi-Fi, Bluetooth, the camera and the trackpad will not work yet.
 
 To add them later: in macOS, run
     sudo sh /Volumes/<transfer partition>/fetch-firmware-macos-metal.sh --firmware
-then in FreeBSD run eclipse-firmware as root and restart." 0 0
+then in FreeBSD run eclipse-firmware as root and restart."
 		return 0
 	fi
-	bsddialog --backtitle "$OSNAME Installer" --title "Firmware" \
+	[ -n "${ECLIPSE_NONINTERACTIVE:-}" ] || bsddialog --backtitle "$OSNAME Installer" --title "Firmware" \
 	    --infobox "Making the firmware from the transfer partition..." 0 0
 	if eclipse-firmware -n -s "$src" -d "$BSDINSTALL_CHROOT/boot/firmware/apple" \
 	    > "$log" 2>&1; then
 		f_dprintf "eclipseconfig: firmware installed"
 	else
-		bsddialog --backtitle "$OSNAME Installer" --title "Firmware" \
-		    --msgbox "Some firmware could not be made:
+		notice Firmware "Some firmware could not be made:
 
 $(grep -v '^installed ' "$log")
 
-The install goes on without it; run eclipse-firmware later." 0 0
+The install goes on without it; run eclipse-firmware later."
 	fi
 }
 
@@ -59,21 +74,43 @@ eclipse_wifi()
 {
 	local ssid pass pmk conf="$BSDINSTALL_CHROOT/boot/loader.conf.d/wifi.conf"
 
-	exec 5>&1
-	ssid=$(bsddialog --backtitle "$OSNAME Installer" --title "Wi-Fi" \
-	    --cancel-label "Skip" --inputbox \
+	if [ -n "${ECLIPSE_NONINTERACTIVE:-}" ]; then
+		ssid=${ECLIPSE_WIFI_SSID:-}
+		pmk=
+		if [ -n "$ssid" ]; then
+			[ -f "${ECLIPSE_WIFI_KEY_FILE:-}" ] || {
+				notice Wi-Fi "No key for $ssid (${ECLIPSE_WIFI_KEY_FILE:-none given}); skipped."
+				return 0
+			}
+			pmk=$(head -1 "$ECLIPSE_WIFI_KEY_FILE")
+			[ "$pmk" = open ] && pmk=
+		fi
+	else
+		exec 5>&1
+		ssid=$(bsddialog --backtitle "$OSNAME Installer" --title "Wi-Fi" \
+		    --cancel-label "Skip" --inputbox \
 "The Wi-Fi network to join at boot (open, or WPA2 personal). Leave it empty, or Skip, to set it up later in /boot/loader.conf.d/wifi.conf.
 
 Network name (SSID):" 0 0 2>&1 1>&5) || ssid=
-	exec 5>&-
+		exec 5>&-
+	fi
 	[ -n "$ssid" ] || return 0
 	case "$ssid" in
 	*\"*|*\\*)
-		bsddialog --backtitle "$OSNAME Installer" --title "Wi-Fi" --msgbox \
-		    "Network names with \" or \\ cannot be set here; skipped." 0 0
+		notice Wi-Fi "Network names with \" or \\ cannot be set here; skipped."
 		return 0 ;;
 	esac
-	while :; do
+	# A given key: none (an open network), or 64 hex digits.
+	if [ -n "$pmk" ]; then
+		case "$pmk" in
+		*[!0-9a-fA-F]*) pmk=bad ;;
+		esac
+		if [ ${#pmk} -ne 64 ]; then
+			notice Wi-Fi "The key for $ssid is not a pairwise master key (64 hex digits); skipped."
+			return 0
+		fi
+	fi
+	while [ -z "${ECLIPSE_NONINTERACTIVE:-}" ]; do
 		exec 5>&1
 		pass=$(bsddialog --backtitle "$OSNAME Installer" --title "Wi-Fi" \
 		    --insecure --passwordbox \

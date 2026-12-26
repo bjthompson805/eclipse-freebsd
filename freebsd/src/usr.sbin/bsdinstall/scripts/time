@@ -28,6 +28,17 @@
 BSDCFG_SHARE="/usr/share/bsdconfig"
 . $BSDCFG_SHARE/common.subr || exit 1
 
+# Eclipse FreeBSD: with ECLIPSE_NONINTERACTIVE, the zone is ECLIPSE_TIMEZONE
+# and the clock is set to ECLIPSE_DATE (date(1)'s [[[[cc]yy]mm]dd]HH]MM[.ss],
+# in that zone), if given: the graphical installer asked.
+if [ -n "${ECLIPSE_NONINTERACTIVE:-}" ]; then
+	chroot $BSDINSTALL_CHROOT tzsetup -s "$ECLIPSE_TIMEZONE" || exit 1
+	if [ -n "${ECLIPSE_DATE:-}" ]; then
+		TZ="${BSDINSTALL_CHROOT}/etc/localtime" date "$ECLIPSE_DATE" > /dev/null || exit 1
+	fi
+	exit 0
+fi
+
 # Select timezone
 chroot $BSDINSTALL_CHROOT tzsetup -s
 

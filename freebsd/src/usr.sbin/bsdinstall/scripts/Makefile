@@ -7,6 +7,7 @@ SCRIPTS=auto \
 	config \
 	docsinstall \
 	eclipseconfig \
+	eclipseinstall \
 	entropy \
 	fetchmissingdists \
 	finalconfig \
