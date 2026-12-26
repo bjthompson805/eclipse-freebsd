@@ -12,6 +12,7 @@
 /boot/m1n1/build/
 /research/agx_graph/target/
 /research/agx_graph/out/
+/src/eclipse-installer/target/
 /tools/sep/.depend*
 /tools/sep/sepctl
 /tools/sep/sepctl.debug
