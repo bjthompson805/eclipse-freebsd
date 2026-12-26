@@ -1051,6 +1051,26 @@ impl Ui {
         d.present(Some(&self.window));
     }
 
+    /// The window closed while asking: the answers go with it.
+    fn confirm_quit(self: &Rc<Self>) {
+        let d = adw::AlertDialog::new(
+            Some("Quit the installer?"),
+            Some("Your answers so far will be lost. Nothing has been changed on this Mac."),
+        );
+        d.add_responses(&[("cancel", "Keep Going"), ("quit", "Quit")]);
+        d.set_response_appearance("quit", adw::ResponseAppearance::Destructive);
+        d.set_default_response(Some("cancel"));
+        d.set_close_response("cancel");
+        let window = self.window.clone();
+        d.connect_response(None, move |_, r| {
+            if r == "quit" {
+                // Past close-request, which would ask again.
+                window.destroy();
+            }
+        });
+        d.present(Some(&self.window));
+    }
+
     fn start(self: &Rc<Self>, a: Answers) {
         self.log.set_text("");
         self.bar.set_fraction(0.0);
@@ -1214,11 +1234,16 @@ pub fn build(app: &adw::Application) {
         });
         let u = ui.clone();
         ui.back.connect_clicked(move |_| u.backward());
-        // Not while installing: the install would go on unseen.
+        // Not while installing: the install would go on unseen. While
+        // asking, only once the answers' loss is confirmed.
         let u = ui.clone();
         ui.window.connect_close_request(move |_| {
-            if u.current() == "install" {
+            let here = u.current();
+            if here == "install" {
                 u.toast("The install is under way; the window closes when it is done.");
+                glib::Propagation::Stop
+            } else if PAGES.contains(&here.as_str()) {
+                u.confirm_quit();
                 glib::Propagation::Stop
             } else {
                 glib::Propagation::Proceed
