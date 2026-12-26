@@ -6,9 +6,10 @@
  * U-Boot) is prepared, so the internal keyboard comes up at the point of
  * the boot where U-Boot used to start it, after all of m1n1's own
  * hardware set-up. It offers the FreeBSD installs bootdisk.c found on the
- * SSD, the installer and the USB proxy. Without a key press the first
- * install (or, with none, the installer) starts after BOOTMENU_TIMEOUT
- * seconds, so a keyboard that fails to start still boots.
+ * SSD, the installer (the live system, for installing and recovering; its
+ * image keeps the name eclipse-installer.img) and the USB proxy. Without a
+ * key press the first install (or, with none, the installer) starts after
+ * BOOTMENU_TIMEOUT seconds, so a keyboard that fails to start still boots.
  *
  * The installer's command is install.cmd (/config/eclipse,installcmd-
  * template): U-Boot looks for eclipse-installer.img on the FAT partitions
@@ -102,7 +103,7 @@ static void build_menu(void)
                    r->label[0] ? ", " : "", r->label);
     }
     add_entry(ENTRY_INSTALL, -1);
-    printf("    %d  Install Eclipse FreeBSD\n", nentries);
+    printf("    %d  Install or recover Eclipse FreeBSD\n", nentries);
     add_entry(ENTRY_PROXY, -1);
     printf("    %d  Start the m1n1 proxy (USB)\n", nentries);
     printf("\n");
