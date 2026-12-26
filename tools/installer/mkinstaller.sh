@@ -20,7 +20,9 @@
 #
 # The live root is the release's base minus its toolchain, headers, static
 # libraries and manuals, with bsdinstall's scripts from this tree (the
-# partition-only install: scripts/auto, targetpart, eclipseconfig),
+# partition-only install: scripts/auto, targetpart, eclipseconfig, and
+# eclipseinstall, the graphical installer's, with the time, services and
+# hardening steps it runs without their dialogs),
 # apfsinfo, eclipsefw and eclipse-firmware (the firmware from the transfer
 # partition), and the distribution sets bsdinstall installs
 # (/usr/freebsd-dist): FreeBSD's own base.txz for the release, checked
@@ -28,14 +30,19 @@
 # modules, the DRM modules, the DT overlays) and eclipse.txz (the M5 loader
 # settings; the n1w0, darwin and eclipse_firmware services; eclipsefw and
 # eclipse-firmware; the pkg repository of this system's patched packages,
-# system/pkg). Its /etc/rc is tools/installer/rc, the text installer.
+# system/pkg). The desktop (desktop.sh): Hyprland, eclipse-shell and the
+# apps of an Eclipse FreeBSD desktop, and the recovery user, who logs in by
+# itself into it (live/eclipse-live-session); the text installer
+# (eclipse-text-installer) when graphics do not work.
 #
-# Usage: mkinstaller.sh [output]   (default $OBJ/installer/eclipse-installer.img)
+# Usage: sudo sh mkinstaller.sh [output]
+#   (default $OBJ/installer/eclipse-installer.img, owned by the sudo user)
 # Needs: the kernel and modules (tools/build/kbuild.sh with MODULES=1), the
 # DRM modules (tools/build/drmkbuild.sh), the DT overlays
-# (boot/build-dtb.sh) and this tree's loader.efi (boot/mkimage.sh builds
-# it, or set LOADER_EFI). Runs on FreeBSD/arm64 (it compiles apfsinfo for
-# the RAM root).
+# (boot/build-dtb.sh), this tree's loader.efi (boot/mkimage.sh builds it,
+# or set LOADER_EFI), an eclipse-shell checkout (desktop.sh), and the
+# network (FreeBSD's packages, Eclipse's repository, eclipse-shell's
+# crates). Runs on FreeBSD/arm64 (it compiles for the image).
 set -eu
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 . "$ROOT/tools/env.sh"
@@ -49,12 +56,15 @@ BOOT_SLICE=384m	# boot/install.cmd reads 512 MiB: slice 1 must end before that
 step() { echo "== $*"; }
 
 [ "$(uname -p)" = aarch64 ] || { echo "run this on FreeBSD/arm64 (it compiles apfsinfo)" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || { echo "run this as root (sudo sh $0): it installs packages into the live root" >&2; exit 1; }
 LOADER_EFI=${LOADER_EFI:-$OBJ/boot/fat/EFI/BOOT/BOOTAA64.EFI}
 [ -f "$LOADER_EFI" ] || { echo "no loader.efi at $LOADER_EFI: run boot/mkimage.sh (or set LOADER_EFI)" >&2; exit 1; }
 [ -f "$KOBJ/kernel" ] || { echo "no kernel at $KOBJ: run tools/build/kbuild.sh" >&2; exit 1; }
 [ -n "$(find "$OBJ/drm-kmod" -name '*.ko' 2>/dev/null | head -1)" ] ||
     { echo "no DRM modules in $OBJ/drm-kmod: run tools/build/drmkbuild.sh" >&2; exit 1; }
 
+# base's tar sets the system immutable flag on some files (libc, passwd).
+[ ! -d "$I/stage" ] || chflags -R 0 "$I/stage"
 rm -rf "$I/stage"
 mkdir -p "$I/stage" "$RDL"
 S=$I/stage
@@ -108,30 +118,38 @@ tar -cJf "$d/eclipse.txz" --uid 0 --gid 0 -C "$e" boot usr
 } > "$d/MANIFEST"
 
 step "the live root"
-tar -xf "$RDL/base.txz" -C "$m" \
-    --exclude './boot' --exclude './usr/include' --exclude './usr/lib/clang' \
-    --exclude './usr/lib/debug' --exclude './usr/share/man' --exclude './usr/share/doc' \
-    --exclude './usr/share/examples' --exclude './usr/share/i18n' --exclude './usr/share/dict' \
-    --exclude './usr/share/games' --exclude './usr/lib/*.a' \
-    --exclude './usr/lib/libprivatellvm*' --exclude './usr/lib/libprivateclang*' \
-    --exclude './usr/lib/libprivatelldb*' --exclude './usr/bin/clang*' \
-    --exclude './usr/bin/lldb*' --exclude './usr/bin/llvm-*' --exclude './usr/bin/ld.lld' \
-    --exclude './usr/bin/nm' --exclude './usr/bin/objcopy' --exclude './usr/bin/objdump' \
-    --exclude './usr/bin/readelf' --exclude './usr/bin/size' --exclude './usr/bin/strip'
-for f in auto targetpart eclipseconfig; do
+# The whole base first: the desktop's build (eclipse-shell) needs its
+# compiler. What the image does not need goes after it.
+tar -xpf "$RDL/base.txz" -C "$m"
+# eclipse.txz's services, firmware tools and pkg repository, as an install
+# has them (not its loader settings: /boot is the boot slice's).
+tar -xpJf "$d/eclipse.txz" -C "$m" usr
+for f in auto targetpart eclipseconfig eclipseinstall time services hardening; do
 	install -m 555 "$BSDI/$f" "$m/usr/libexec/bsdinstall/$f"
 done
 cc -O2 -Wall -o "$m/usr/libexec/bsdinstall/apfsinfo" "$ROOT/tools/installer/apfsinfo.c"
-mkdir -p "$m/usr/local/sbin"
-install -m 555 "$e/usr/local/sbin/eclipsefw" "$e/usr/local/sbin/eclipse-firmware" \
-    "$m/usr/local/sbin/"
-install -m 555 "$ROOT/tools/installer/rc" "$m/etc/rc"
+install -m 555 "$ROOT/tools/installer/eclipse-text-installer" "$m/usr/local/sbin/"
 : > "$m/etc/fstab"
+
+sh "$ROOT/tools/installer/desktop.sh" "$m"
+
+step "what the live root does not need from base"
+# The toolchain and its libraries, the debug files, tests, manuals and docs.
+rm -rf "$m/boot" "$m/usr/include" "$m/usr/lib/clang" "$m/usr/lib/debug" "$m/usr/tests" \
+    "$m/usr/share/man" "$m/usr/share/doc" "$m/usr/share/examples" "$m/usr/share/dict" \
+    "$m"/usr/lib/libprivatellvm* "$m"/usr/lib/libprivateclang* \
+    "$m"/usr/lib/libprivatelldb* "$m"/usr/bin/clang* "$m"/usr/bin/lldb* "$m"/usr/bin/llvm-*
+for f in addr2line ar c++ c++filt cc cpp gcov ld ld.lld nm objcopy objdump ranlib readelf \
+    size strings strip; do
+	rm -f "$m/usr/bin/$f"
+done
+find "$m/usr/lib" -maxdepth 1 -name '*.a' -delete
+sh "$ROOT/tools/installer/check-elf.sh" "$m"
+
 # Mount points for live.sh: /boot (the boot slice's), /rw (memory), the
 # transfer partition.
 mkdir -p "$m/boot" "$m/rw" "$m/media/transfer"
-mtree -c -k type,mode,link,uid,gid -p "$m" |
-    sed -E 's/uid=[0-9]+/uid=0/; s/gid=[0-9]+/gid=0/' > "$S/live.spec"
+mtree -c -k type,mode,link,uid,gid -p "$m" > "$S/live.spec"
 makefs -t ffs -o version=2,label=ECLIPSELIVE -b 5% -F "$S/live.spec" "$S/live.ufs" "$m" > /dev/null
 mkuzip -A zstd -C 19 -d -j "$(sysctl -n hw.ncpu)" -s 131072 -o "$S/live.uzip" "$S/live.ufs" > /dev/null
 echo "live root: $(( $(stat -f %z "$S/live.ufs") >> 20 )) MB, compressed $(( $(stat -f %z "$S/live.uzip") >> 20 )) MB"
@@ -142,6 +160,8 @@ mkdir -p "$r/bin" "$r/dev" "$r/transfer" "$r/live" "$r/bootfs" \
     "$r/boot/firmware/apple"	# where the drivers look at the first start (live.sh)
 tar -xf "$RDL/base.txz" -C "$r" ./rescue ./etc/login.conf ./etc/login.conf.db	# init's login class
 ln -s ../rescue/sh "$r/bin/sh"	# init's single-user shell
+mkdir -p "$r/etc"
+: > "$r/etc/fstab"	# mount(8) reads it (live.sh's remounts of the transfer partition)
 install -m 555 "$ROOT/tools/installer/live.sh" "$r/live.sh"
 mtree -c -k type,mode,link,uid,gid -p "$r" |
     sed -E 's/uid=[0-9]+/uid=0/; s/gid=[0-9]+/gid=0/' > "$S/ram.spec"
@@ -154,6 +174,10 @@ cp "$LOADER_EFI" "$b/EFI/BOOT/BOOTAA64.EFI"
 tar -xf "$RDL/base.txz" -C "$b" ./boot/lua ./boot/defaults ./boot/fonts
 cp -R "$k/boot/kernel" "$k/boot/modules" "$k/boot/dtb" "$b/boot/"
 cp "$ROOT/tools/installer/loader.conf" "$b/boot/loader.conf"
+# The Mac's own settings (GPU, audio overlays, battery, backlight) as an
+# install has them; loader.conf has only what the live system adds.
+mkdir -p "$b/boot/loader.conf.d"
+cp "$ROOT/system/loader.conf" "$b/boot/loader.conf.d/eclipse.conf"
 gzip -9 -c "$S/mfsroot" > "$b/boot/mfsroot.gz"
 used=$(du -sm "$b" | awk '{ print $1 }')
 # Room is left for the Mac's firmware (~40 MB), which live.sh adds.
@@ -163,5 +187,6 @@ makefs -t msdos -o fat_type=32,sectors_per_cluster=8,volume_label=ECLIPSEINST \
 
 step "the image"
 mkimg -s mbr -f raw -p fat32lba:="$S/boot.fat" -p freebsd:="$S/live.uzip" -o "$OUT"
+[ -z "${SUDO_USER:-}" ] || chown "$SUDO_USER" "$OUT"
 ls -l "$OUT"
 sha256 "$OUT"

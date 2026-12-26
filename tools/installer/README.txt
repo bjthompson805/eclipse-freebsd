@@ -7,7 +7,8 @@ partitions are not changed, and stay the way back.
 This download:
 
   eclipse-boot.bin                the boot object: m1n1, its boot menu, U-Boot
-  eclipse-installer.img           the installer
+  eclipse-installer.img           the live system: the installer, and a
+                                  desktop for repairs
   fetch-firmware-macos-metal.sh   copies this Mac's firmware (and, for
                                   macOS apps later, its macOS and Xcode's
                                   Metal compiler) to the transfer partition
@@ -55,12 +56,24 @@ You need about 80 GB free on the SSD.
 4. Install FreeBSD
 
    Restart and pick MacOS Stub (hold the power button at start-up). The
-   boot menu appears; press the number of "Install Eclipse FreeBSD". The
-   installer offers only partitions that are safe to erase (the "FreeBSD"
-   one). It asks for a Wi-Fi network, then installs.
+   boot menu appears; press the number of "Install or recover Eclipse
+   FreeBSD". It starts the live system, a desktop that runs from TRANSFER
+   and changes nothing on the SSD. The first time, it adds this Mac's
+   firmware to itself (a few seconds).
+
+   The installer opens by itself. To add its optional apps (the
+   eclipse-shell desktop, the Partitions app), join Wi-Fi from the
+   panel's Wi-Fi menu first. It asks everything before it changes
+   anything, offers only partitions that are safe to erase (the "FreeBSD"
+   one), and asks again before it erases it. If graphics don't start, the
+   live system says so and offers the text installer instead.
 
    Restart. The boot menu now lists the new install and starts it by
    default after five seconds.
+
+The same menu entry is the way to repair an install: the live system has a
+browser (Chromium, Super+B), a terminal (foot, Super+Q), and Partitions, a
+partition manager.
 
 Getting back to macOS: hold the power button at start-up and pick macOS.
 

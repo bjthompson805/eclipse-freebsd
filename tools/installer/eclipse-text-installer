@@ -1,14 +1,15 @@
 #!/bin/sh
-# /etc/rc of the live image's root (tools/installer/mkinstaller.sh): the
-# text installer, bsdinstall.
+# eclipse-text-installer: the live image's text installer, bsdinstall
+# (tools/installer/mkinstaller.sh), as root. The live session
+# (eclipse-live-session) offers it when graphics do not work, or the desktop
+# was closed.
 #
-# live.sh, in the image's RAM root, mounted this read-only root from the
-# image on the transfer partition, made /etc, /var, /root and /tmp writable
-# in memory, and mounted the transfer partition (read-only) on
-# /media/transfer; init then chrooted here.
+# The live image's root is read-only, with /etc, /var, /root and /tmp
+# writable in memory, and the transfer partition (read-only) on
+# /media/transfer (live.sh).
 PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin
 HOME=/root
-TERM=xterm
+TERM=${TERM:-xterm}
 export PATH HOME TERM
 
 mkdir -p /tmp/bsdinstall_etc
@@ -29,11 +30,11 @@ while :; do
 	    --menu "What next?" 0 0 0 \
 	    Reboot "Restart the Mac (pick the new install in the boot menu)" \
 	    Again "Run the installer again" \
-	    Shell "A shell in the installer" 2>&1 1>&5)
+	    Back "Back to the live system" 2>&1 1>&5)
 	exec 5>&-
 	case "$next" in
 	Again) continue ;;
-	Shell) clear; echo "Type 'exit' to return to the menu."; sh ;;
-	*) reboot; exit 0 ;;
+	Back) exit 0 ;;
+	*) shutdown -r now; exit 0 ;;
 	esac
 done

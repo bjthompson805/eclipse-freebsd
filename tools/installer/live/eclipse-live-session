@@ -1,0 +1,99 @@
+#!/bin/sh
+# The live image's session (tools/installer/mkinstaller.sh): the recovery
+# user logs in on the first console by itself, and its ~/.profile runs this.
+# It starts the desktop (Hyprland with eclipse-shell). When graphics do not
+# work, it says so and offers the text installer (bsdinstall), which needs
+# no graphics; when the desktop is quit, it asks what next.
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
+# The shells it opens skip ~/.profile's start of it.
+ECLIPSE_LIVE_SESSION=1
+export PATH ECLIPSE_LIVE_SESSION
+
+OSNAME="Eclipse FreeBSD"
+log=/tmp/eclipse-live-session.log
+
+# menu TITLE TEXT TAG ITEM...: sets $choice
+menu()
+{
+	local title=$1 text=$2
+
+	shift 2
+	exec 5>&1
+	choice=$(bsddialog --backtitle "$OSNAME live system" --title "$title" \
+	    --menu "$text" 0 0 0 "$@" 2>&1 1>&5)
+	exec 5>&-
+}
+
+# The display (appledrm) and GPU (agxdrm) come up as rc loads them; give
+# them a moment, as a slow start is not a failure.
+i=0
+while [ ! -e /dev/dri/card0 ] && [ $i -lt 20 ]; do
+	sleep 1
+	i=$((i + 1))
+done
+
+graphics_failed()
+{
+	clear
+	cat <<EOF
+
+  The desktop could not be started: graphics are not working.
+
+  That is not normal on this Mac; something went wrong while the live
+  system started. $1
+
+  The text installer works without graphics. It installs the same system
+  as the graphical installer, but it cannot offer the optional packages
+  (the desktop, the browser and the other apps of this live system): you
+  can install those later with pkg, once the system has a network.
+
+EOF
+	# What Hyprland said last, for a report.
+	hl=$(ls -t "${XDG_RUNTIME_DIR:-/var/run/xdg/recovery}"/hypr/*/hyprland.log 2>/dev/null | head -1)
+	if [ -n "$hl" ]; then
+		echo "  The end of Hyprland's log ($hl):"
+		echo
+		tail -n 12 "$hl" | cut -c1-150 | sed 's/^/    /'
+		echo
+	fi
+	printf "  Press Enter to continue. "
+	read -r _
+}
+
+while :; do
+	why=
+	if [ ! -e /dev/dri/card0 ]; then
+		why="The display driver did not start (no /dev/dri/card0)."
+	else
+		start=$(date +%s)
+		dbus-run-session start-hyprland > "$log" 2>&1
+		rc=$?
+		# A compositor that stopped may leave the console's terminal
+		# settings changed (keys echoed over the menu).
+		stty sane 2>/dev/null
+		clear
+		# Quit after a while: the user closed the desktop. Gone at once:
+		# it never got a screen. Not by its exit status: start-hyprland
+		# returns 0 when Hyprland fails to start.
+		if [ $(( $(date +%s) - start )) -lt 15 ]; then
+			why="Hyprland stopped as it started, status $rc (its logs: $log and /var/run/xdg/recovery/hypr)."
+		fi
+	fi
+	if [ -n "$why" ]; then
+		graphics_failed "$why"
+		menu "Graphics are not working" "What next?" \
+		    Text "Run the text installer" Shell "A shell" \
+		    Retry "Try the desktop again" Reboot "Restart the Mac"
+	else
+		menu "The desktop was closed" "What next?" \
+		    Desktop "Back to the desktop" Text "Run the text installer" \
+		    Shell "A shell" Reboot "Restart the Mac" Poweroff "Turn the Mac off"
+	fi
+	case "$choice" in
+	Text) sudo /usr/local/sbin/eclipse-text-installer ;;
+	Shell) clear; echo "Type 'exit' to return to the menu."; /bin/sh -l ;;
+	Reboot) sudo shutdown -r now; exit 0 ;;
+	Poweroff) sudo shutdown -p now; exit 0 ;;
+	*) ;;	# Desktop, Retry, or Esc: the desktop again
+	esac
+done

@@ -22,17 +22,36 @@ step-by-step guide:
        --entry-point 2048 --lowest-virtual-address 0 -v "/Volumes/MacOS Stub"
    ```
 
-4. **Install**: start the stub and pick **Install Eclipse FreeBSD** in the
-   boot menu ([boot.md](boot.md)).
+4. **Install**: start the stub and pick **Install or recover Eclipse
+   FreeBSD** in the boot menu ([boot.md](boot.md)).
 
-The installer is FreeBSD's `bsdinstall` without its whole-disk modes
-(`tools/installer/mkinstaller.sh`). It installs into one partition, with
-ZFS or UFS, and offers only partitions that are safe to erase: an APFS
-container with no macOS volumes, a FAT partition other than its own, or an
-earlier FreeBSD install. It installs FreeBSD's own `base.txz` and this
-repository's kernel, modules and M5 settings, makes the firmware from
-`firmware/` (`eclipse-firmware`), and asks for the Wi-Fi network. The
-Darwin layer's modules and service come installed but off.
+That entry starts the live system (`tools/installer/mkinstaller.sh`): the
+same release, from `eclipse-installer.img` on the transfer partition,
+read-only, with what it changes kept in memory. At its first start it adds
+the Mac's firmware from `firmware/` to the image's boot slice. Its recovery
+user logs in by itself into Hyprland with eclipse-shell, set up by
+eclipse-shell's own `install.sh --image`, with Chromium, foot, Nautilus and
+[Partitions](https://github.com/bjthompson805/eclipse-partitions), a
+partition manager that never changes macOS's partitions.
+
+The graphical installer (`src/eclipse-installer`) opens with the desktop.
+It asks what FreeBSD's text installer asks, each preset to its default
+(partition and file system, accounts and adduser's options, keyboard, time
+zone, services, security hardening, Wi-Fi), then installs through
+bsdinstall's own steps with those answers (`bsdinstall eclipseinstall`).
+It installs into one partition, with ZFS or UFS, and offers only
+partitions that are safe to erase: an APFS container with no macOS
+volumes, a FAT partition other than its own, or an earlier FreeBSD install
+(`targetpart`). It installs FreeBSD's own `base.txz` and this repository's
+kernel, modules and M5 settings, and the firmware (`eclipse-firmware`).
+The Darwin layer's modules and service come installed but off. Nothing
+beyond FreeBSD is installed unless asked: its Apps page offers eclipse-shell
+(cloned into the user's home, set up at the first login with
+`install-eclipse-shell`) and Partitions.
+
+When graphics don't start, the live system says so and offers the text
+installer, `bsdinstall` without its whole-disk modes, which installs the
+same system without the optional apps.
 
 The install also knows this system's own package repository
 (`/usr/local/etc/pkg/repos/eclipse.conf`): the packages it patches for the

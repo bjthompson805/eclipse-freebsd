@@ -52,9 +52,10 @@ mount -r "/dev/${md}s2.uzip" /live || fail "the root (${md}s2.uzip) could not be
 mount -t msdosfs -o ro "/dev/${md}s1" /bootfs || fail "the boot slice (${md}s1) could not be mounted."
 mount -t nullfs -o ro /bootfs/boot /live/boot || fail "/boot could not be mounted."
 
-# What the live system writes: copies of /etc, /var and /root in memory.
+# What the live system writes: copies of /etc, /var, /root and /home (the
+# recovery user's settings, caches and downloads) in memory.
 mount -t tmpfs tmpfs /live/rw || fail "no memory file system for /rw."
-for d in etc var root; do
+for d in etc var root home; do
 	cp -Rp "/live/$d" "/live/rw/$d" && mount -t nullfs "/live/rw/$d" "/live/$d" ||
 	    fail "/$d could not be made writable."
 done
