@@ -5,7 +5,7 @@ installed and is the way back. Everything is in one download
 (`tools/installer/mkrelease.sh` makes it); its `README.txt` is the
 step-by-step guide:
 
-1. **Partitions**, made in macOS's Disk Utility (Partitions, the live
+1. **Partitions**, made in macOS's Disk Utility (Eclipse Partitions, the live
    system's partition manager, does not make APFS ones): an APFS partition
    for the macOS stub, an APFS partition for FreeBSD and a FAT partition
    both systems read, the *transfer partition*. Install a
@@ -44,7 +44,7 @@ read-only, with what it changes kept in memory. At its first start it adds
 the Mac's firmware from `firmware/` to the image's boot slice. Its recovery
 user logs in by itself into Hyprland with eclipse-shell, set up by
 eclipse-shell's own `install.sh --image`, with Chromium, foot, Nautilus and
-[Partitions](https://github.com/bjthompson805/eclipse-partitions), a
+[Eclipse Partitions](https://github.com/bjthompson805/eclipse-partitions), a
 partition manager that never changes macOS's partitions.
 
 The graphical installer (`src/eclipse-installer`) opens with the desktop.
@@ -60,7 +60,7 @@ kernel, modules and M5 settings, and the firmware (`eclipse-firmware`).
 The Darwin layer's modules and service come installed but off. Nothing
 beyond FreeBSD is installed unless asked: its Apps page offers eclipse-shell
 (cloned into the user's home, set up at the first login with
-`install-eclipse-shell`) and Partitions.
+`install-eclipse-shell`) and Eclipse Partitions.
 
 When graphics don't start, the live system says so and offers the text
 installer, `bsdinstall` without its whole-disk modes, which installs the

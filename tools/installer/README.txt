@@ -31,8 +31,8 @@ Your main macOS can be any version; only the stub's version matters.
 
 1. Make three partitions (in macOS, with Disk Utility)
 
-   Use macOS's Disk Utility for these, not the Partitions app of the live
-   system: Partitions does not make APFS partitions. Select the internal
+   Use macOS's Disk Utility for these, not the Eclipse Partitions app of
+   the live system: it does not make APFS partitions. Select the internal
    disk's container and use Partition to add three:
 
    - "MacOS Stub", APFS, 60 GB or so: a small macOS install that Apple's
@@ -92,7 +92,7 @@ Your main macOS can be any version; only the stub's version matters.
    firmware to itself (a few seconds).
 
    The installer opens by itself. To add its optional apps (the
-   eclipse-shell desktop, the Partitions app), join Wi-Fi from the
+   eclipse-shell desktop, the Eclipse Partitions app), join Wi-Fi from the
    panel's Wi-Fi menu first. It asks everything before it changes
    anything, offers only partitions that are safe to erase (the "FreeBSD"
    one), and asks again before it erases it. If graphics don't start, the
@@ -102,8 +102,8 @@ Your main macOS can be any version; only the stub's version matters.
    default after five seconds.
 
 The same menu entry is the way to repair an install: the live system has a
-browser (Chromium, Super+B), a terminal (foot, Super+Q), and Partitions, a
-partition manager (no APFS; make APFS partitions in Disk Utility).
+browser (Chromium, Super+B), a terminal (foot, Super+Q), and Eclipse
+Partitions, a partition manager (no APFS; make APFS partitions in Disk Utility).
 
 Getting back to macOS: hold the power button at start-up and pick macOS.
 

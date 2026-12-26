@@ -145,7 +145,8 @@ struct Ui {
     nets: RefCell<Vec<(Option<Network>, gtk::CheckButton)>>,
 
     shell: adw::SwitchRow,
-    shell_note: adw::ActionRow,
+    /// Below eclipse-shell's box, so it reads as about eclipse-shell only.
+    shell_note: gtk::Label,
     partitions: adw::SwitchRow,
 
     summary_list: gtk::ListBox,
@@ -326,9 +327,16 @@ impl Ui {
                 .title("eclipse-shell")
                 .subtitle("Eclipse FreeBSD's desktop. The installer gets it ready in your home folder (~/eclipse-shell); after your first login, run install-eclipse-shell to set it up.")
                 .build(),
-            shell_note: adw::ActionRow::new(),
+            shell_note: gtk::Label::builder()
+                .wrap(true)
+                .xalign(0.0)
+                .margin_top(8)
+                .margin_start(12)
+                .margin_end(12)
+                .css_classes(["dim-label", "caption"])
+                .build(),
             partitions: adw::SwitchRow::builder()
-                .title("Partitions")
+                .title("Eclipse Partitions")
                 .subtitle("This live system's partition manager (eclipse-partitions), with the packages it needs (GTK, libadwaita, polkit).")
                 .build(),
             summary_list: boxed_list(),
@@ -530,9 +538,12 @@ impl Ui {
         // The apps: each opt-in, none part of a FreeBSD install.
         let page = adw::PreferencesPage::new();
         let g = group("Apps", "Not part of a FreeBSD install: yours to add. Each needs a network.");
+        // Each app in its own box; eclipse-shell's note goes below its box
+        // (a group puts a widget that isn't a row after its list).
         g.add(&self.shell);
         g.add(&self.shell_note);
-        self.shell_note.add_css_class("dim-label");
+        page.add(&g);
+        let g = adw::PreferencesGroup::new();
         g.add(&self.partitions);
         page.add(&g);
         self.add_page("apps", &page);
@@ -758,7 +769,7 @@ impl Ui {
         if !ok {
             self.shell.set_active(false);
         }
-        self.shell_note.set_title(if !user {
+        self.shell_note.set_label(if !user {
             "eclipse-shell is set up for a user: add one on the accounts page to have it."
         } else if !online {
             "Getting eclipse-shell needs a network: join Wi-Fi from the panel, then come back to this page."
@@ -882,7 +893,7 @@ impl Ui {
             apps.push("eclipse-shell, ready to set up in ~/eclipse-shell");
         }
         if !a.apps.is_empty() {
-            apps.push("Partitions");
+            apps.push("Eclipse Partitions");
         }
         row("Apps", &if apps.is_empty() { "None".into() } else { apps.join("; ") });
     }
