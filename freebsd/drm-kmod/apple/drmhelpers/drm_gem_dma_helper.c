@@ -507,6 +507,34 @@ int drm_gem_dma_vmap(struct drm_gem_dma_object *dma_obj,
 }
 EXPORT_SYMBOL_GPL(drm_gem_dma_vmap);
 
+/*
+ * A scattered buffer (appledrm_iommu.c) has no single range for the VMA, so its
+ * pages go in as they are touched, as agxdrm's do: linux_cdev_pager_populate()
+ * calls this with the VM object unlocked, and the insert needs it locked.
+ */
+static vm_fault_t drm_gem_dma_scattered_fault(struct vm_fault *vmf)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct drm_gem_dma_object *dma_obj = to_drm_gem_dma_obj(vma->vm_private_data);
+	unsigned long off = vmf->address - vma->vm_start;
+	vm_fault_t ret;
+
+	if (off >= dma_obj->base.size)
+		return VM_FAULT_SIGBUS;
+	VM_OBJECT_WLOCK(vma->vm_obj);
+	ret = lkpi_vmf_insert_pfn_prot_locked(vma, vmf->address,
+					      vtophys((char *)dma_obj->vaddr + off) >> PAGE_SHIFT,
+					      vma->vm_page_prot);
+	VM_OBJECT_WUNLOCK(vma->vm_obj);
+	return ret;
+}
+
+static const struct vm_operations_struct drm_gem_dma_scattered_vm_ops = {
+	.fault = drm_gem_dma_scattered_fault,
+	.open = drm_gem_vm_open,
+	.close = drm_gem_vm_close,
+};
+
 /**
  * drm_gem_dma_mmap - memory-map an exported DMA GEM object
  * @dma_obj: DMA GEM object
@@ -539,6 +567,8 @@ int drm_gem_dma_mmap(struct drm_gem_dma_object *dma_obj, struct vm_area_struct *
 				     vma, vma->vm_end - vma->vm_start,
 				     virt_to_page(dma_obj->vaddr));
 	} else {
+		if (appledrm_dma_is_scattered(dma_obj->base.dev->dev, dma_obj->dma_addr))
+			vma->vm_ops = &drm_gem_dma_scattered_vm_ops;
 		ret = dma_mmap_wc(dma_obj->base.dev->dev, vma, dma_obj->vaddr,
 				  dma_obj->dma_addr,
 				  vma->vm_end - vma->vm_start);

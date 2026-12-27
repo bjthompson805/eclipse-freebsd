@@ -41,6 +41,10 @@ void appledrm_dma_sync(struct device *dev, dma_addr_t addr, size_t size, bool fo
 int appledrm_dma_mmap_attrs(struct device *dev, struct vm_area_struct *vma, void *cpu,
     dma_addr_t handle, size_t size, unsigned long attrs);
 int appledrm_dma_set_mask(struct device *dev, u64 mask);
+/* Whether an allocation is contiguous only for the device and the kernel, not in memory. */
+bool appledrm_dma_is_scattered(struct device *dev, dma_addr_t handle);
+/* Instead of dma_free_wc: leave it allocated and mapped, for the next dma_alloc_wc of its size. */
+void appledrm_dma_keep(struct device *dev, dma_addr_t handle);
 
 #undef dma_alloc_coherent
 #undef dma_free_coherent

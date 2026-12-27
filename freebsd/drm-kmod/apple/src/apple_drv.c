@@ -173,8 +173,9 @@ DEFINE_DRM_GEM_DMA_FOPS(apple_fops);
 /*
  * M5: unmapping a freed scanout buffer from dart-disp0 SID 0 crashes the DCP
  * (STT mismatch on a neighbouring live buffer, then axi_rd_err), e.g. when a
- * compositor exits. Keep a freed buffer's memory and DART mapping instead;
- * imported buffers are not ours and are released as usual.
+ * compositor exits. Keep a freed buffer's memory and DART mapping instead, for
+ * the next buffer of its size (without that, every compositor start took more
+ * memory until reboot); imported buffers are not ours and are released as usual.
  */
 static void apple_drm_gem_free_keep(struct drm_gem_object *obj)
 {
@@ -184,9 +185,11 @@ static void apple_drm_gem_free_keep(struct drm_gem_object *obj)
 		drm_gem_dma_free(dma_obj);
 		return;
 	}
-	if (dma_obj->vaddr)
+	if (dma_obj->vaddr) {
 		drm_dbg(obj->dev, "keeping freed buffer at %pad (%zu bytes)\n",
 			&dma_obj->dma_addr, obj->size);
+		appledrm_dma_keep(obj->dev->dev, dma_obj->dma_addr);
+	}
 	drm_gem_object_release(obj);
 	kfree(dma_obj);
 }

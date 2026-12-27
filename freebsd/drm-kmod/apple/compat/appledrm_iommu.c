@@ -423,7 +423,7 @@ out_set_count:
 }
 
 int
-iommu_map(struct iommu_domain *domain, unsigned long iova, phys_addr_t paddr, size_t size,
+iommu_map_nosync(struct iommu_domain *domain, unsigned long iova, phys_addr_t paddr, size_t size,
     int prot, gfp_t gfp)
 {
 	const struct iommu_domain_ops *ops = domain->ops;
@@ -451,12 +451,21 @@ iommu_map(struct iommu_domain *domain, unsigned long iova, phys_addr_t paddr, si
 		iova += mapped;
 		paddr += mapped;
 	}
-	if (ret) {
+	if (ret)
 		iommu_unmap(domain, orig_iova, orig_size - size);
-		return (ret);
-	}
-	if (ops->iotlb_sync_map != NULL)
-		ret = ops->iotlb_sync_map(domain, orig_iova, orig_size);
+	return (ret);
+}
+
+int
+iommu_map(struct iommu_domain *domain, unsigned long iova, phys_addr_t paddr, size_t size,
+    int prot, gfp_t gfp)
+{
+	const struct iommu_domain_ops *ops = domain->ops;
+	int ret;
+
+	ret = iommu_map_nosync(domain, iova, paddr, size, prot, gfp);
+	if (ret == 0 && ops->iotlb_sync_map != NULL)
+		ret = ops->iotlb_sync_map(domain, iova, size);
 	return (ret);
 }
 
@@ -892,6 +901,12 @@ struct dma_alloc {
 	dma_addr_t		iova;
 	size_t			size;		/* rounded to the IOVA granule */
 	bool			mmio;		/* dma_map_resource / map_single: no memory owned */
+	/*
+	 * A scattered buffer's kernel pages, contiguous only within a granule
+	 * (pa is the first one's); NULL: physically contiguous.
+	 */
+	struct page		**pages;
+	bool			kept;		/* free, but still mapped (appledrm_dma_keep) */
 };
 static LIST_HEAD(dma_allocs);
 static DEFINE_SPINLOCK(dma_lock);
@@ -1007,10 +1022,12 @@ dma_unmap_iova(struct device *dev, dma_addr_t iova, size_t size)
 }
 
 static void
-dma_track(struct device *dev, void *cpu, vm_paddr_t pa, dma_addr_t iova, size_t size, bool mmio)
+dma_track(struct device *dev, void *cpu, vm_paddr_t pa, dma_addr_t iova, size_t size, bool mmio,
+    struct page **pages)
 {
 	struct dma_alloc *a = kzalloc(sizeof(*a), GFP_KERNEL);
 
+	a->pages = pages;
 	a->dev = dev;
 	a->cpu = cpu;
 	a->pa = pa;
@@ -1039,21 +1056,182 @@ dma_find(struct device *dev, dma_addr_t iova, bool remove)
 	return (found);
 }
 
+/* 1: screen buffers are always scattered (to test that path); 0: only when they have to be. */
+static int scatter_buffers;
+module_param(scatter_buffers, int, 0644);
+MODULE_PARM_DESC(scatter_buffers, "Always build screen buffers from scattered pages (testing)");
+
+static void
+dma_free_scattered(void *cpu, struct page **pages, size_t size, size_t granule)
+{
+	size_t i, n = atop(size), step = atop(granule);
+
+	if (cpu != NULL) {
+		pmap_qremove((vm_offset_t)cpu, n);
+		kva_free((vm_offset_t)cpu, size);
+	}
+	for (i = 0; i < n && pages[i] != NULL; i += step)
+		__free_pages(pages[i], get_order(granule));
+	kvfree(pages);
+}
+
+/*
+ * A buffer of single granules, contiguous for the device (its DART) and in the
+ * kernel's address space, but not in memory. @size is a multiple of the granule.
+ */
+static void *
+dma_alloc_scattered(struct device *dev, size_t size, vm_memattr_t ma, dma_addr_t *handle)
+{
+	struct iommu_domain *d;
+	struct appledrm_dma_cookie *c = dev_dma_cookie(dev, &d);
+	size_t granule = dma_granule(dev), n = atop(size), step = atop(granule), i, j;
+	struct page **pages, *p;
+	vmem_addr_t token;
+	dma_addr_t iova;
+	void *cpu = NULL;
+	int ret = 0;
+
+	if (c == NULL)
+		return (NULL);		/* no IOVAs to make it contiguous with */
+	pages = kvcalloc(n, sizeof(*pages), GFP_KERNEL);
+	if (pages == NULL)
+		return (NULL);
+	for (i = 0; i < n; i += step) {
+		p = alloc_pages(GFP_KERNEL, get_order(granule));
+		if (p == NULL)
+			goto fail;
+		for (j = 0; j < step; j++) {
+			pages[i + j] = p + j;
+			pmap_page_set_memattr(p + j, ma);
+		}
+		/* Nothing of the last owner's may be written back over the buffer. */
+		if (ma != VM_MEMATTR_DEFAULT)
+			cpu_dcache_wbinv_range((void *)PHYS_TO_DMAP(VM_PAGE_TO_PHYS(p)), granule);
+	}
+	cpu = (void *)kva_alloc(size);
+	if (cpu == NULL)
+		goto fail;
+	pmap_qenter((vm_offset_t)cpu, pages, n);
+	memset(cpu, 0, size);
+	/* (nor may these zeroes, over what is drawn through a user's mapping) */
+	cpu_dcache_wbinv_range(cpu, size);
+
+	if (vmem_alloc(c->arena, size, M_NOWAIT | M_BESTFIT, &token) != 0) {
+		dev_err(dev, "out of IOVA space (0x%zx)\n", size);
+		goto fail;
+	}
+	iova = dma_iova_reflect(c, token, size);
+	for (i = 0; i < n; i += step) {
+		ret = iommu_map_nosync(d, iova + ptoa(i), VM_PAGE_TO_PHYS(pages[i]), granule,
+		    dma_prot(dev, false), GFP_KERNEL);
+		if (ret != 0)
+			break;
+	}
+	if (ret == 0 && d->ops->iotlb_sync_map != NULL)
+		ret = d->ops->iotlb_sync_map(d, iova, size);
+	if (ret != 0) {
+		dev_err(dev, "scattered DMA map failed: IOVA %#jx size %#zx: %d\n",
+		    (uintmax_t)iova, size, ret);
+		if (i != 0)
+			iommu_unmap(d, iova, MIN(ptoa(i), size));
+		vmem_free(c->arena, token, size);
+		goto fail;
+	}
+	dma_track(dev, cpu, VM_PAGE_TO_PHYS(pages[0]), iova, size, false, pages);
+	*handle = iova;
+	return (cpu);
+
+fail:
+	dma_free_scattered(cpu, pages, size, granule);
+	return (NULL);
+}
+
+bool
+appledrm_dma_is_scattered(struct device *dev, dma_addr_t handle)
+{
+	struct dma_alloc *a = dma_find(dev, handle, false);
+
+	return (a != NULL && a->pages != NULL);
+}
+
+void
+appledrm_dma_keep(struct device *dev, dma_addr_t handle)
+{
+	struct dma_alloc *a = dma_find(dev, handle, false);
+
+	if (a == NULL) {
+		dev_err(dev, "keeping unknown IOVA %#jx\n", (uintmax_t)handle);
+		return;
+	}
+	spin_lock(&dma_lock);
+	a->kept = true;
+	spin_unlock(&dma_lock);
+}
+
+/* A kept buffer of exactly @size, zeroed; NULL if there is none. */
+static void *
+dma_reuse_kept(struct device *dev, size_t size, dma_addr_t *handle)
+{
+	struct dma_alloc *a, *found = NULL;
+
+	spin_lock(&dma_lock);
+	list_for_each_entry(a, &dma_allocs, list)
+		if (a->kept && a->dev == dev && a->size == size &&
+		    (scatter_buffers == 0 || a->pages != NULL)) {
+			a->kept = false;
+			found = a;
+			break;
+		}
+	spin_unlock(&dma_lock);
+	if (found == NULL)
+		return (NULL);
+	memset(found->cpu, 0, size);
+	cpu_dcache_wbinv_range(found->cpu, size);
+	*handle = found->iova;
+	return (found->cpu);
+}
+
+/*
+ * Memory for the device is physically contiguous: the firmware's buffers must
+ * be (their users check). Screen buffers (DMA_ATTR_WRITE_COMBINE, the GEM
+ * helper's) needn't be, and are large: 21.5 MB for the built-in panel, which
+ * the kernel makes room for in a 32 MB run of memory. With memory fragmented
+ * that takes long or fails, while a starting compositor waits for it. So they
+ * are contiguous only if such a run is free right now, and scattered if not.
+ */
 void *
 appledrm_dma_alloc_attrs(struct device *dev, size_t size, dma_addr_t *handle, gfp_t gfp,
     unsigned long attrs)
 {
 	vm_memattr_t ma;
 	size_t asize;
-	void *cpu;
+	void *cpu = NULL;
 	vm_paddr_t pa;
 	dma_addr_t iova;
+	bool scatter = (attrs & DMA_ATTR_WRITE_COMBINE) != 0 && (gfp & M_NOWAIT) == 0;
 
 	/* Whole, aligned granules: a DART page may be larger than the kernel's. */
 	asize = roundup(size, dma_granule(dev));
 	ma = appledrm_dev_is_dma_coherent(dev) ? VM_MEMATTR_DEFAULT : VM_MEMATTR_WRITE_COMBINING;
-	cpu = kmem_alloc_contig(asize, M_ZERO | ((gfp & M_NOWAIT) ? M_NOWAIT : M_WAITOK), 0,
-	    ~(vm_paddr_t)0, dma_granule(dev), 0, ma);
+	if (scatter) {
+		cpu = dma_reuse_kept(dev, asize, handle);
+		if (cpu != NULL)
+			return (cpu);
+		if (scatter_buffers == 0)
+			cpu = kmem_alloc_contig(asize, M_ZERO | M_NOWAIT | M_NORECLAIM, 0,
+			    ~(vm_paddr_t)0, dma_granule(dev), 0, ma);
+		if (cpu == NULL) {
+			cpu = dma_alloc_scattered(dev, asize, ma, handle);
+			if (cpu != NULL) {
+				dev_info(dev, "screen buffer of %#zx bytes is scattered%s\n", asize,
+				    scatter_buffers ? " (scatter_buffers)" : ": no contiguous memory");
+				return (cpu);
+			}
+		}
+	}
+	if (cpu == NULL)
+		cpu = kmem_alloc_contig(asize, M_ZERO | ((gfp & M_NOWAIT) ? M_NOWAIT : M_WAITOK),
+		    0, ~(vm_paddr_t)0, dma_granule(dev), 0, ma);
 	if (cpu == NULL) {
 		dev_err(dev, "DMA backing allocation failed: size %#zx\n", asize);
 		return (NULL);
@@ -1064,7 +1242,7 @@ appledrm_dma_alloc_attrs(struct device *dev, size_t size, dma_addr_t *handle, gf
 		kmem_free(cpu, asize);
 		return (NULL);
 	}
-	dma_track(dev, cpu, pa, iova, asize, false);
+	dma_track(dev, cpu, pa, iova, asize, false, NULL);
 	*handle = iova;
 	return (cpu);
 }
@@ -1080,7 +1258,9 @@ appledrm_dma_free_attrs(struct device *dev, size_t size, void *cpu, dma_addr_t h
 		return;
 	}
 	dma_unmap_iova(dev, a->iova, a->size);
-	if (!a->mmio)
+	if (a->pages != NULL)
+		dma_free_scattered(a->cpu, a->pages, a->size, dma_granule(dev));
+	else if (!a->mmio)
 		kmem_free(a->cpu, a->size);
 	kfree(a);
 }
@@ -1094,6 +1274,9 @@ appledrm_dma_get_sgtable_attrs(struct device *dev, struct sg_table *sgt, void *c
 
 	if (a == NULL)
 		return (-ENXIO);
+	if (a->pages != NULL)		/* (joins the pages that are neighbors) */
+		return (sg_alloc_table_from_pages(sgt, a->pages + atop(handle - a->iova),
+		    atop(PAGE_ALIGN(size)), 0, PAGE_ALIGN(size), GFP_KERNEL));
 	ret = sg_alloc_table(sgt, 1, GFP_KERNEL);
 	if (ret)
 		return (ret);
@@ -1112,7 +1295,7 @@ appledrm_dma_map_resource(struct device *dev, phys_addr_t phys, size_t size,
 
 	if (iova == DMA_MAPPING_ERROR)
 		return (iova);
-	dma_track(dev, NULL, pa, iova, msize, true);
+	dma_track(dev, NULL, pa, iova, msize, true, NULL);
 	return (iova + (phys - pa));
 }
 
@@ -1145,7 +1328,7 @@ appledrm_dma_map_single(struct device *dev, void *ptr, size_t size, enum dma_dat
 	iova = dma_map_phys(dev, pa, &msize, false);
 	if (iova == DMA_MAPPING_ERROR)
 		return (iova);
-	dma_track(dev, NULL, pa, iova, msize, true);
+	dma_track(dev, NULL, pa, iova, msize, true, NULL);
 	return (iova + (phys - pa));
 }
 
@@ -1166,7 +1349,10 @@ appledrm_dma_sync(struct device *dev, dma_addr_t addr, size_t size, bool for_dev
 	a = dma_find(dev, addr, false);
 	if (a == NULL)
 		return;
-	va = (void *)PHYS_TO_DMAP(a->pa + (addr - a->iova));
+	if (a->pages != NULL)
+		va = (char *)a->cpu + (addr - a->iova);
+	else
+		va = (void *)PHYS_TO_DMAP(a->pa + (addr - a->iova));
 	if (for_device)
 		cpu_dcache_wb_range(va, size);
 	else
@@ -1185,6 +1371,9 @@ appledrm_dma_mmap_attrs(struct device *dev, struct vm_area_struct *vma, void *cp
 		return (-EINVAL);
 	if (!appledrm_dev_is_dma_coherent(dev) || (attrs & DMA_ATTR_WRITE_COMBINE))
 		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+	/* No one range to give: the caller's fault handler maps the pages. */
+	if (a->pages != NULL)
+		return (vma->vm_ops != NULL && vma->vm_ops->fault != NULL ? 0 : -EINVAL);
 
 	/* LinuxKPI creates the GEM pager after the mmap callback returns. */
 	return (io_remap_pfn_range(vma, vma->vm_start,
