@@ -91,9 +91,8 @@ Which desktop runs on top is up to you. What the system asks of one:
 - **The M5's display needs two workarounds in the compositor**: the panel
   has no XRGB8888 scanout format (start it in ARGB8888), and importing a
   GPU buffer into the display driver (PRIME) can fail, so the compositor
-  copies the frame into a dumb buffer instead. `freebsd/ports` carries the
-  first for Hyprland; the second (an aquamarine patch, in git history) waits
-  for FreeBSD's 2027Q1 packages, which have the aquamarine it applies to.
+  copies the frame into a dumb buffer instead. `freebsd/ports` carries both
+  for Hyprland, the second as an aquamarine patch.
 
 Hyprland is the compositor the reference Mac runs and the only one tested so
 far. Others should work once they handle the two points above; none has been
