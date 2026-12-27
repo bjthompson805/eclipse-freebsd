@@ -108,7 +108,4 @@ Kernel and system-call work, as programs need it:
 
 - **One install from scratch** on a second Mac, following
   [install.md](install.md), to prove the installer.
-- **Mesa**: the reference Mac runs this tree's GBM, Gallium and Vulkan with
-  the packaged EGL and GLX; `graphics/install-mesa.sh` installs the whole
-  set from one build, which has not been run there.
 - **Other M5 and M4 Macs**: see [porting.md](porting.md).

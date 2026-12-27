@@ -32,7 +32,6 @@ headers base clang lacks.
 | `tools/build/drmkbuild.sh` | drm-kmod: the DRM core, `appledrm` (display), `agxdrm` (GPU) | `obj/drm-kmod/` |
 | `tools/build/world.sh` | FreeBSD's userland, installed unprivileged with a METALOG | `obj/world/` |
 | `tools/build/install-kernel.sh` | Installs the kernel, its modules and drm-kmod's (as root) | `/boot/kernel` or `/boot/$INSTKERNNAME` |
-| `freebsd/ports/build.sh` | The patched ports, as packages, installed and locked (on the Mac, for development) | |
 | `tools/pkg/build.sh` | The package repository installed systems use: the patched ports and Mesa (`freebsd/ports`, `graphics/mesa`), built by poudriere against FreeBSD's quarterly packages, signed with `~/.config/eclipse-freebsd/pkg.key` | `obj/pkg/repo/` |
 | `tools/pkg/publish.sh` | Uploads that repository to the `packages-15-aarch64` GitHub release (`system/pkg/eclipse.conf`) | |
 
@@ -58,12 +57,10 @@ own `apple_agx` firmware interface).
 | Script | Builds |
 |---|---|
 | `graphics/build-mesa.sh host` | Honeykrisp and the build-time tools (`mesa_clc`, `asahi_clc`, `vtn_bindgen2`), plus `air2nir` and `air_agx` for Metal shader work, in `obj/mesa-host` |
-| `graphics/build-mesa.sh system` | The desktop Mesa: Vulkan and the asahi OpenGL driver, EGL, GBM, for Wayland and X11, staged in `obj/mesa-system-dest` |
-| `graphics/install-mesa.sh` | Installs that over the `mesa-libs` and `mesa-dri` packages and locks them (as root) |
 
-The reference Mac runs this tree's GBM, Gallium and Vulkan libraries with
-the packaged EGL and GLX; `install-mesa.sh` installs the whole set from one
-build instead.
+The desktop's Mesa (Vulkan and the asahi OpenGL driver, EGL, GBM, for
+Wayland and X11) is the `mesa-libs` and `mesa-dri` packages of the
+package repository, built from this tree by `tools/pkg/build.sh`.
 
 ## Darwin
 

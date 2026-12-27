@@ -2,8 +2,8 @@
 #
 # Eclipse FreeBSD's Mesa (graphics/mesa in this repository: the asahi
 # Gallium driver and Honeykrisp, for the M5's GPU) in place of FreeBSD's.
-# Both ports build the same tree with the same configuration as
-# graphics/build-mesa.sh system, and each installs its half of it, split
+# Both ports build the same tree with the same configuration, and each
+# installs its half of it, split
 # as FreeBSD's own mesa-libs and mesa-dri are, so the packages that depend
 # on those get this Mesa.
 #
@@ -57,9 +57,9 @@ USE_LDCONFIG=	yes
 
 LTO_UNSAFE=	Upstream recommends against LTO
 
-# The driver configuration of build-mesa.sh system. The ports framework
-# turns every "auto" feature on (--auto-features=enabled), so the ones that
-# build does not use are named here.
+# The driver configuration. The ports framework turns every "auto" feature
+# on (--auto-features=enabled), so the ones the desktop does not use are
+# named here.
 MESON_ARGS+=	-Dvulkan-drivers=asahi \
 		-Dgallium-drivers=asahi \
 		-Dplatforms=wayland,x11 \
