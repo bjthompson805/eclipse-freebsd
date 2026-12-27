@@ -169,6 +169,25 @@
 #define CPU_PART_M2_AVALANCHE_PRO 0x035
 #define CPU_PART_M2_BLIZZARD_MAX  0x038
 #define CPU_PART_M2_AVALANCHE_MAX 0x039
+#define CPU_PART_M3_SAWTOOTH      0x042
+#define CPU_PART_M3_EVEREST       0x043
+#define CPU_PART_M3_SAWTOOTH_PRO  0x044
+#define CPU_PART_M3_EVEREST_PRO   0x045
+#define CPU_PART_M3_SAWTOOTH_MAX  0x048
+#define CPU_PART_M3_EVEREST_MAX   0x049
+/* From the M4 on, named by core type: E(fficiency), M(iddle), P(erformance) */
+#define CPU_PART_M4_ECORE         0x052
+#define CPU_PART_M4_PCORE         0x053
+#define CPU_PART_M4_ECORE_PRO     0x054
+#define CPU_PART_M4_PCORE_PRO     0x055
+#define CPU_PART_M4_ECORE_MAX     0x058
+#define CPU_PART_M4_PCORE_MAX     0x059
+#define CPU_PART_M5_ECORE         0x062
+#define CPU_PART_M5_PCORE         0x063
+#define CPU_PART_M5_MCORE_PRO     0x064
+#define CPU_PART_M5_PCORE_PRO     0x065
+#define CPU_PART_M5_MCORE_MAX     0x068
+#define CPU_PART_M5_PCORE_MAX     0x069
 
 #define	CPU_IMPL(midr)	(((midr) >> 24) & 0xff)
 #define	CPU_PART(midr)	(((midr) >> 4) & 0xfff)
