@@ -96,7 +96,12 @@ rm -rf "$stage"
 DESTDIR=$stage ninja -C "$DARLING_BUILD" install > "$LOGS/darling-install.txt" 2>&1 ||
     { tail -30 "$LOGS/darling-install.txt"; exit 1; }
 mkdir -p "$DARLING_ROOT"
-(cd "$stage/usr/local/libexec/darling" && tar -cf - .) | (cd "$DARLING_ROOT" && tar -xpf -)
+# (not private/tmp: the darwin service mounts the host's /tmp there, and
+# extracting the directory would set /tmp's own owner and mode)
+(cd "$stage/usr/local/libexec/darling" && tar -cf - --exclude ./private/tmp .) |
+    (cd "$DARLING_ROOT" && tar -xpf -)
+[ -d "$DARLING_ROOT/private/tmp" ] ||
+    install -d -o root -g wheel -m 1777 "$DARLING_ROOT/private/tmp"
 if [ -d "$NATIVE_STAGE/usr/lib/native" ]; then
 	mkdir -p "$DARLING_ROOT/usr/lib/native"
 	(cd "$NATIVE_STAGE/usr/lib/native" && find . -name '*.dylib' | tar -cf - -T -) |

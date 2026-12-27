@@ -231,7 +231,7 @@ darwin_start()
 		warn "darwin_user is not set: Darling's launchd not started"
 	elif pid=$(darling_launchd_pid); then
 		echo "Darling launchd is running as pid $pid."
-	else
+	elif darling_tmp; then
 		darling_start
 	fi
 	# the Apple session starts when the user opens something of it
@@ -254,6 +254,36 @@ apple_session()
 
 	exec "$darwin_libexec/apple-open" -d -u "$darwin_apple_user" \
 	    -s "$darwin_script" -r "$darwin_apple_root" -l "$darwin_libexec"
+}
+
+# The host's /tmp as the Darling root's. Darwin programs look in the Darling
+# root first, so with a /tmp of its own there, a file one of them makes in
+# /tmp isn't where a FreeBSD program it runs looks for it, and a working
+# directory in /tmp can vanish for it. (Not a symlink to /tmp: that is looked
+# up in the Darling root too, and loops.) Before launchd starts, as the mount
+# hides the sockets it made; left mounted at stop, for programs still running.
+#
+# launchd's launchctl empties /tmp as it starts. One that doesn't know to
+# leave a mount alone deleted the host's /tmp (2026-12-27), so only with one
+# that does; fails (launchd must not start) if an old one would find it there.
+darling_tmp()
+{
+	local t="${darling_root}/private/tmp"
+
+	if ! grep -q "Not emptying %s: it is a mount point" \
+	    "${darling_root}/bin/launchctl" 2> /dev/null; then
+		warn "${darling_root}/bin/launchctl is too old to share /tmp with:" \
+		    "Darwin programs have their own"
+		mount -t nullfs | grep -q " on $t (nullfs" || return 0
+		umount "$t" && return 0
+		warn "$t is still mounted: Darling's launchd not started"
+		return 1
+	fi
+	mount -t nullfs | grep -q " on $t (nullfs" && return 0
+	[ -d "$t" ] || install -d -o root -g wheel -m 1777 "$t"
+	mount -t nullfs /tmp "$t" ||
+	    warn "/tmp is not mounted on $t: Darwin programs have their own"
+	return 0
 }
 
 darling_start()

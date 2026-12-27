@@ -2530,14 +2530,30 @@ system_specific_bootstrap(bool sflag)
 	// In Darling, these may be symlinks into the host's root filesystem (e.g. /private/tmp ->
 	// /Volumes/SystemRoot/tmp, so that sockets like PulseAudio's are shared with the host).
 	// Emptying them at container boot would delete the host user's files, including live
-	// sockets such as /tmp/.X11-unix/X0.
+	// sockets such as /tmp/.X11-unix/X0. The same goes for a file system mounted there (the
+	// host's /tmp, with nullfs): it isn't this root's to empty. If that can't be told, leave
+	// the directory alone too. The mount point's name tells, not st_dev alone: darwin.ko shows
+	// a nullfs mount in this root with the device of the file system it is of.
 	{
 		const char *boot_cleaned_dirs[] = { _PATH_VARRUN, _PATH_TMP };
 		for (size_t i = 0; i < sizeof(boot_cleaned_dirs) / sizeof(boot_cleaned_dirs[0]); i++) {
-			char resolved[PATH_MAX];
-			if (realpath(boot_cleaned_dirs[i], resolved) != NULL
-				&& (strncmp(resolved, "/Volumes/SystemRoot/", 20) == 0 || strcmp(resolved, "/Volumes/SystemRoot") == 0)) {
+			char resolved[PATH_MAX], parent[PATH_MAX + 3];
+			struct stat dir_sb, parent_sb;
+			struct statfs dir_sfs, parent_sfs;
+			if (realpath(boot_cleaned_dirs[i], resolved) == NULL) {
+				launchctl_log(LOG_NOTICE, "Not emptying %s: %s", boot_cleaned_dirs[i], strerror(errno));
+				continue;
+			}
+			if (strncmp(resolved, "/Volumes/SystemRoot/", 20) == 0 || strcmp(resolved, "/Volumes/SystemRoot") == 0) {
 				launchctl_log(LOG_NOTICE, "Not emptying %s: it is the host's %s", boot_cleaned_dirs[i], resolved + 19);
+				continue;
+			}
+			(void)snprintf(parent, sizeof(parent), "%s/..", resolved);
+			if (statfs(resolved, &dir_sfs) == -1 || statfs(parent, &parent_sfs) == -1
+				|| strcmp(dir_sfs.f_mntonname, parent_sfs.f_mntonname) != 0
+				|| stat(resolved, &dir_sb) == -1 || stat(parent, &parent_sb) == -1
+				|| dir_sb.st_dev != parent_sb.st_dev) {
+				launchctl_log(LOG_NOTICE, "Not emptying %s: it is a mount point", boot_cleaned_dirs[i]);
 				continue;
 			}
 			empty_dir(boot_cleaned_dirs[i], NULL);

@@ -624,13 +624,32 @@ darwin_firmlink_path(struct thread *td, const char *path)
 /*
  * A device (a mount's f_fsid.val[0]) as Darwin shows it: a firmlink's is
  * its volume's.  stat is frequent: kept, by device, as the root ids are.
+ *
+ * So is a nullfs mount's in the Darling root (the host's /tmp).  A directory
+ * of it is reached both ways: a process started there has the host's own
+ * vnode as its working directory, and its path is looked up in the Darling
+ * root, through the mount.  With two devices they were different files, and
+ * getcwd(3), which compares them, failed.
  */
 #define	DARWIN_DEVVIEW_N	64
 static struct {
 	uint32_t	dev, view;
+	bool		jailed;
 	bool		valid;
 } darwin_devviews[DARWIN_DEVVIEW_N];
 static u_int darwin_devview_next;
+
+/* mp is a nullfs mount in the Darling root. */
+static bool
+darwin_darling_nullfs(struct mount *mp)
+{
+	size_t len = strlen(darwin_darling_root);
+
+	return (mp->mnt_data != NULL &&
+	    strcmp(mp->mnt_stat.f_fstypename, "nullfs") == 0 &&
+	    strncmp(mp->mnt_stat.f_mntonname, darwin_darling_root, len) == 0 &&
+	    mp->mnt_stat.f_mntonname[len] == '/');
+}
 
 uint32_t
 darwin_dev_view(struct thread *td, uint32_t dev)
@@ -638,12 +657,12 @@ darwin_dev_view(struct thread *td, uint32_t dev)
 	struct mount *mp;
 	uint32_t view = dev;
 	u_int i;
+	bool injail = jailed(td->td_ucred);
 
-	if (!jailed(td->td_ucred))
-		return (dev);
 	mtx_lock(&darwin_rootid_mtx);
 	for (i = 0; i < DARWIN_DEVVIEW_N; i++)
-		if (darwin_devviews[i].valid && darwin_devviews[i].dev == dev) {
+		if (darwin_devviews[i].valid && darwin_devviews[i].dev == dev &&
+		    darwin_devviews[i].jailed == injail) {
 			view = darwin_devviews[i].view;
 			mtx_unlock(&darwin_rootid_mtx);
 			return (view);
@@ -652,8 +671,11 @@ darwin_dev_view(struct thread *td, uint32_t dev)
 	mtx_lock(&mountlist_mtx);
 	TAILQ_FOREACH(mp, &mountlist, mnt_list)
 		if ((uint32_t)mp->mnt_stat.f_fsid.val[0] == dev) {
-			view = (uint32_t)darwin_firmlink_volume(td, mp)->
-			    mnt_stat.f_fsid.val[0];
+			if (injail)
+				mp = darwin_firmlink_volume(td, mp);
+			else if (darwin_darling_nullfs(mp))
+				mp = MOUNTTONULLMOUNT(mp)->nullm_vfs;
+			view = (uint32_t)mp->mnt_stat.f_fsid.val[0];
 			break;
 		}
 	mtx_unlock(&mountlist_mtx);
@@ -662,6 +684,7 @@ darwin_dev_view(struct thread *td, uint32_t dev)
 	i = darwin_devview_next++ % DARWIN_DEVVIEW_N;
 	darwin_devviews[i].dev = dev;
 	darwin_devviews[i].view = view;
+	darwin_devviews[i].jailed = injail;
 	darwin_devviews[i].valid = true;
 	mtx_unlock(&darwin_rootid_mtx);
 	return (view);
