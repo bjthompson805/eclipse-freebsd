@@ -359,32 +359,39 @@ void KeychainDbCommon::insertHoldingLock()
 
 
 
+// The set holds plain pointers, and a common leaves it only in its destructor:
+// one that another thread is about to destroy can still be in it. Its last
+// reference is gone, so it must not be handed out again.
+bool KeychainDbCommon::findHoldingLock(const DbIdentifier &ident, Session &session, RefPointer<KeychainDbCommon> &common)
+{
+    for (CommonSet::const_iterator it = mCommonSet.begin(); it != mCommonSet.end(); ++it) {
+        KeychainDbCommon *candidate = *it;
+        if (&session == &candidate->session() && ident == candidate->identifier() && candidate->refIfAlive()) {
+            common = candidate;
+            candidate->unref();		// common has its own reference now
+            secinfo("kccommon", "found a common for %s at %p", ident.dbName(), common.get());
+            return true;
+        }
+    }
+    return false;
+}
+
 // find or make a DbCommon. Returns true if an existing one was found and used.
 bool KeychainDbCommon::find(const DbIdentifier &ident, Session &session, RefPointer<KeychainDbCommon> &common, uint32 requestedVersion, KeychainDbCommon* cloneFrom)
 {
     // Prepare to drop the mRWCommonLock.
     {
         StReadWriteLock _(mRWCommonLock, StReadWriteLock::Read);
-        for (CommonSet::const_iterator it = mCommonSet.begin(); it != mCommonSet.end(); ++it) {
-            if (&session == &(*it)->session() && ident == (*it)->identifier()) {
-                common = *it;
-                secinfo("kccommon", "found a common for %s at %p", ident.dbName(), common.get());
-                return true;
-            }
-        }
+        if (findHoldingLock(ident, session, common))
+            return true;
     }
 
     // not found. Grab the write lock, ensure that nobody has beaten us to adding,
     // and then create a DbCommon and add it to the map.
     {
         StReadWriteLock _(mRWCommonLock, StReadWriteLock::Write);
-        for (CommonSet::const_iterator it = mCommonSet.begin(); it != mCommonSet.end(); ++it) {
-            if (&session == &(*it)->session() && ident == (*it)->identifier()) {
-                common = *it;
-                secinfo("kccommon", "found a common for %s at %p", ident.dbName(), common.get());
-                return true;
-            }
-        }
+        if (findHoldingLock(ident, session, common))
+            return true;
 
         // not found
         if(cloneFrom) {
@@ -2044,13 +2051,15 @@ void KeychainDbCommon::lockDb()
     {
         StLock<Mutex> _(*this);
         if (!isLocked()) {
+            // Mark it locked along with dropping the secrets: notify() can
+            // throw, and an unlocked keychain without a master key crashes
+            // the next unlock.
+            mIsLocked = true;
             DatabaseCryptoCore::invalidate();
             notify(kNotificationEventLocked);
             secinfo("KCdb", "locking keychain %p %s", this, (char*)this->dbName());
             Server::active().clearTimer(this);
 
-            mIsLocked = true;		// mark locked
-            
             // this call may destroy us if we have no databases anymore
             session().removeReference(*this);
         }

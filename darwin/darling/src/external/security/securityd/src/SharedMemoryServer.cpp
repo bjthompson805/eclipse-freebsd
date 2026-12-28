@@ -57,7 +57,8 @@ static void unlinkfile(const char *path) {
 }
 
 SharedMemoryServer::SharedMemoryServer (const char* segmentName, SegmentOffsetType segmentSize, uid_t uid, gid_t gid) :
-    mSegmentName (segmentName), mSegmentSize (segmentSize), mUID(SharedMemoryCommon::fixUID(uid))
+    mSegmentName (segmentName), mSegmentSize (segmentSize), mUID(SharedMemoryCommon::fixUID(uid)),
+    mSegment (NULL), mDataArea (NULL), mDataPtr (NULL), mDataMax (NULL), mBackingFile (-1)
 {
     const mode_t perm1777 = S_ISVTX | S_IRWXU | S_IRWXG | S_IRWXO;
     const mode_t perm0755 = S_IRWXU | (S_IRGRP | S_IXGRP) | (S_IROTH | S_IXOTH);
@@ -146,6 +147,11 @@ const SegmentOffsetType
 
 void SharedMemoryServer::WriteMessage (SegmentOffsetType domain, SegmentOffsetType event, const void *message, SegmentOffsetType messageLength)
 {
+    // No segment, no readers: the constructor couldn't make the file. An
+    // unprivileged securityd can't make the one for the system's users.
+    if (mSegment == NULL)
+        return;
+
     // backing file MUST be right size, don't ftruncate() more then needed though to avoid reaching too deep into filesystem
     struct stat sb;
     if (::fstat(mBackingFile, &sb) == 0 && sb.st_size != (off_t)mSegmentSize) {

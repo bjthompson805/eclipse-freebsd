@@ -167,6 +167,7 @@ public:
 
 private:
     void insertHoldingLock();              // Does the guts of insert(); you must hold a write lock on mRWCommonLock when calling this
+    static bool findHoldingLock(const DbIdentifier &ident, Session &session, RefPointer<KeychainDbCommon> &common); // you must hold mRWCommonLock
 
     // global set of KeychainDbCommons for name unification
     typedef std::set<KeychainDbCommon *> CommonSet;

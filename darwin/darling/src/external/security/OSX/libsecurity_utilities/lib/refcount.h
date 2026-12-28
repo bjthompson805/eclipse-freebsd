@@ -83,6 +83,19 @@ protected:
         return OSAtomicDecrement32(&mRefCount);
     }
 
+    // For lists of plain pointers that an object leaves in its destructor:
+    // takes a reference unless the last one is gone, and with it the object.
+    bool refIfAlive() const
+    {
+        int32_t count;
+        do {
+            if ((count = mRefCount) <= 0)
+                return false;
+        } while (!OSAtomicCompareAndSwap32Barrier(count, count + 1, &mRefCount));
+        RCDEBUG(UP, mRefCount);
+        return true;
+    }
+
 private:
     volatile mutable int32_t mRefCount;
 };
