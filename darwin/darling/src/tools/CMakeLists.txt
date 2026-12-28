@@ -24,5 +24,7 @@ if (COMPONENT_gui)
 
 	add_darling_executable(open open.m)
 	target_link_libraries(open CoreServices Foundation AppKit)
-	install(TARGETS open DESTINATION libexec/darling/usr/bin)
+	add_darling_executable(osascript osascript.m)
+	target_link_libraries(osascript CoreFoundation Foundation AppKit)
+	install(TARGETS open osascript DESTINATION libexec/darling/usr/bin)
 endif()

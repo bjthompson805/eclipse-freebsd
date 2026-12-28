@@ -97,6 +97,19 @@ extern id<CGSSelectionEndpoint> _CGSNativeConnectionNewSelection(NSString *name)
 // pasteboard). Does nothing if a bridge is registered already.
 extern void _CGSHostClipboardStart(id<CGSSelectionEndpoint> clipboard);
 
+// A Wayland compositor shows the clipboard only to the client with the focus, and what a client copied goes when the
+// client does, so a program without a window can do neither by itself. One process per compositor (pbhost) has the
+// bridge for all of them, through ext_data_control_v1.
+//
+// Makes sure that process runs, and waits (3 s at most) until the general pasteboard shows the host clipboard. Does
+// nothing when the display isn't a Wayland compositor's. For a process without a connection of its own.
+extern void _CGSHostClipboardEnsureService(void);
+// The body of that process: serves until the compositor goes. Returns the exit status when there is nothing to do:
+// another process serves already, or the compositor has no ext_data_control_v1.
+extern int _CGSHostClipboardServe(void);
+// Whether this is that process.
+extern bool _CGSHostClipboardIsServing(void);
+
 // The type no host program uses, added to what the bridge publishes: it tells another Darling process which sees
 // the clipboard through the same window system that its contents already are the general pasteboard.
 extern NSString *const CGSHostClipboardOriginType;

@@ -178,6 +178,8 @@ typedef enum {
     // The clipboard (CGSWaylandClipboard), made from the data device manager and the seat; nil when the compositor
     // has no data device manager.
     struct wl_proxy *_dataDeviceManager;
+    // Bound only by the process that serves the clipboard to the others (see _CGSHostClipboardServe()).
+    struct wl_proxy *_dataControlManager;
     id _clipboard;
     // The drag and drop of the data device (CGSWaylandDrag), made with the clipboard, whose device it shares.
     id _drag;

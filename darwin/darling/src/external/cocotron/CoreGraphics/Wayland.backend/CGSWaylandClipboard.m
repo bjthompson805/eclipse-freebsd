@@ -46,7 +46,21 @@ static void destroyProxy(struct wl_proxy *proxy, uint32_t opcode) {
 }
 
 - (id) initWithConnection: (CGSConnectionWayland *) connection manager: (struct wl_proxy *) manager seat: (struct wl_proxy *) seat {
+    return [self initWithConnection: connection manager: manager seat: seat control: NO];
+}
+
+- (id) initWithConnection: (CGSConnectionWayland *) connection
+           controlManager: (struct wl_proxy *) manager
+                     seat: (struct wl_proxy *) seat {
+    return [self initWithConnection: connection manager: manager seat: seat control: YES];
+}
+
+- (id) initWithConnection: (CGSConnectionWayland *) connection
+                  manager: (struct wl_proxy *) manager
+                     seat: (struct wl_proxy *) seat
+                  control: (BOOL) control {
     if ((self = [super init])) {
+        _control = control;
         _connection = connection;
         _manager = manager;
         _offers = [NSMutableDictionary new];
@@ -54,8 +68,8 @@ static void destroyProxy(struct wl_proxy *proxy, uint32_t opcode) {
         _types = [NSMutableArray new];
         union wl_argument args[2] = {{.o = NULL}, {.o = (struct wl_object *) seat}};
         _device = [connection createObject: manager
-                                    opcode: WP_DATA_MANAGER_GET_DEVICE
-                                 interface: &wl_data_device_interface
+                                    opcode: control ? WP_DATA_CONTROL_MANAGER_GET_DEVICE : WP_DATA_MANAGER_GET_DEVICE
+                                 interface: control ? &ext_data_control_device_v1_interface : &wl_data_device_interface
                                  arguments: args
                                       kind: CGSWaylandObjectDataDevice
                                     object: self];
@@ -67,16 +81,26 @@ static void destroyProxy(struct wl_proxy *proxy, uint32_t opcode) {
     return self;
 }
 
-- (void) invalidate {
-    destroyProxy(_source, WP_DATA_SOURCE_DESTROY);
+- (void) destroySource {
+    destroyProxy(_source, _control ? WP_DATA_CONTROL_SOURCE_DESTROY : WP_DATA_SOURCE_DESTROY);
     _source = NULL;
+}
+
+- (void) destroyOffer: (struct wl_proxy *) offer {
+    destroyProxy(offer, _control ? WP_DATA_CONTROL_OFFER_DESTROY : WP_DATA_OFFER_DESTROY);
+}
+
+- (void) invalidate {
+    [self destroySource];
     for (NSValue *key in _offers)
-        destroyProxy([key pointerValue], WP_DATA_OFFER_DESTROY);
+        [self destroyOffer: [key pointerValue]];
     [_offers removeAllObjects];
     [_offerActions removeAllObjects];
     _selection = NULL;
     if (_device != NULL) {
-        if (WL.wl_proxy_get_version(_device) >= 2)
+        if (_control)
+            destroyProxy(_device, WP_DATA_CONTROL_DEVICE_DESTROY);
+        else if (WL.wl_proxy_get_version(_device) >= 2)
             destroyProxy(_device, WP_DATA_DEVICE_RELEASE);
         else
             WL.wl_proxy_destroy(_device);
@@ -174,7 +198,7 @@ static void destroyProxy(struct wl_proxy *proxy, uint32_t opcode) {
 // What the process publishes: for every type the source has, the data under each of the MIME types it is offered as.
 - (void) publishSelection {
     uint32_t serial = _changeSerial ? _changeSerial : [_connection clipboardSerial];
-    if (!_needsPublish || _device == NULL || !serial || !_owned)
+    if (!_needsPublish || _device == NULL || (!serial && !_control) || !_owned)
         return;
     NSMutableDictionary *snapshot = [NSMutableDictionary dictionary];
     _publishing = YES;
@@ -189,24 +213,30 @@ static void destroyProxy(struct wl_proxy *proxy, uint32_t opcode) {
     } @finally {
         _publishing = NO;
     }
+    // Another process has begun new contents and not added any yet, which the data device's client never sees (it
+    // publishes after the input is handled). Host programs are told when there is something to paste.
+    if (_control && [snapshot count] <= 1 && [snapshot objectForKey: CGSHostClipboardOriginType] != nil) {
+        _needsPublish = NO;
+        return;
+    }
     union wl_argument args[2] = {{.o = NULL}};
     struct wl_proxy *source = NULL;
     if ([snapshot count]) {
         source = [_connection createObject: _manager
-                                    opcode: WP_DATA_MANAGER_CREATE_SOURCE
-                                 interface: &wl_data_source_interface
+                                    opcode: _control ? WP_DATA_CONTROL_MANAGER_CREATE_SOURCE : WP_DATA_MANAGER_CREATE_SOURCE
+                                 interface: _control ? &ext_data_control_source_v1_interface : &wl_data_source_interface
                                  arguments: args
                                       kind: CGSWaylandObjectDataSource
                                     object: self];
         for (NSString *mime in snapshot) {
             args[0].s = [mime UTF8String];
-            WaylandMarshal(source, WP_DATA_SOURCE_OFFER, NULL, 0, args);
+            WaylandMarshal(source, _control ? WP_DATA_CONTROL_SOURCE_OFFER : WP_DATA_SOURCE_OFFER, NULL, 0, args);
         }
     }
     args[0].o = (struct wl_object *) source;
-    args[1].u = serial;
-    WaylandMarshal(_device, WP_DATA_DEVICE_SET_SELECTION, NULL, 0, args);
-    destroyProxy(_source, WP_DATA_SOURCE_DESTROY);
+    args[1].u = serial; // not an argument of ext_data_control_device_v1.set_selection
+    WaylandMarshal(_device, _control ? WP_DATA_CONTROL_DEVICE_SET_SELECTION : WP_DATA_DEVICE_SET_SELECTION, NULL, 0, args);
+    [self destroySource];
     _source = source;
     [_sourceData release];
     _sourceData = [snapshot copy];
@@ -231,7 +261,7 @@ static void destroyProxy(struct wl_proxy *proxy, uint32_t opcode) {
         return nil;
     }
     union wl_argument args[2] = {{.s = [mime UTF8String]}, {.h = fds[1]}};
-    WaylandMarshal(offer, WP_DATA_OFFER_RECEIVE, NULL, 0, args);
+    WaylandMarshal(offer, _control ? WP_DATA_CONTROL_OFFER_RECEIVE : WP_DATA_OFFER_RECEIVE, NULL, 0, args);
     close(fds[1]);
     [_connection flush];
     NSMutableData *data = [NSMutableData data];
@@ -294,13 +324,40 @@ static void destroyProxy(struct wl_proxy *proxy, uint32_t opcode) {
         return;
     [_offers removeObjectForKey: [NSValue valueWithPointer: offer]];
     [_offerActions removeObjectForKey: [NSValue valueWithPointer: offer]];
-    destroyProxy(offer, WP_DATA_OFFER_DESTROY);
+    [self destroyOffer: offer];
+}
+
+// The event of the wl_data_device family that an event of ext_data_control_v1 stands for, UINT32_MAX for none. An
+// offer has only the event that has the same opcode in both.
+static uint32_t dataEventForControlEvent(CGSWaylandObjectKind kind, uint32_t opcode) {
+    if (kind == CGSWaylandObjectDataDevice) {
+        if (opcode == WP_DATA_CONTROL_DEVICE_EV_OFFER)
+            return WP_DATA_DEVICE_EV_OFFER;
+        if (opcode == WP_DATA_CONTROL_DEVICE_EV_SELECTION)
+            return WP_DATA_DEVICE_EV_SELECTION;
+    } else if (kind == CGSWaylandObjectDataSource) {
+        if (opcode == WP_DATA_CONTROL_SOURCE_EV_SEND)
+            return WP_DATA_SOURCE_EV_SEND;
+        if (opcode == WP_DATA_CONTROL_SOURCE_EV_CANCELLED)
+            return WP_DATA_SOURCE_EV_CANCELLED;
+    } else if (kind == CGSWaylandObjectDataOffer && opcode == WP_DATA_CONTROL_OFFER_EV_OFFER) {
+        return WP_DATA_OFFER_EV_OFFER;
+    }
+    return UINT32_MAX;
 }
 
 - (void) handleEvent: (uint32_t) opcode
                 kind: (CGSWaylandObjectKind) kind
                proxy: (struct wl_proxy *) proxy
            arguments: (union wl_argument *) args {
+    if (_control) {
+        // The primary selection has no pasteboard: its offers are not kept.
+        if (kind == CGSWaylandObjectDataDevice && opcode == WP_DATA_CONTROL_DEVICE_EV_PRIMARY_SELECTION)
+            [self removeOffer: (struct wl_proxy *) args[0].o];
+        opcode = dataEventForControlEvent(kind, opcode);
+        if (opcode == UINT32_MAX)
+            return;
+    }
     if (kind == CGSWaylandObjectDataDevice) {
         if (opcode == WP_DATA_DEVICE_EV_OFFER) {
             struct wl_proxy *offer = (struct wl_proxy *) args[0].o;
@@ -378,8 +435,7 @@ static void destroyProxy(struct wl_proxy *proxy, uint32_t opcode) {
             }
             _CGSSelectionSendData(data, fd);
         } else if (opcode == WP_DATA_SOURCE_EV_CANCELLED && proxy == _source) {
-            destroyProxy(_source, WP_DATA_SOURCE_DESTROY);
-            _source = NULL;
+            [self destroySource];
             [_sourceData release];
             _sourceData = nil;
             _owned = NO;

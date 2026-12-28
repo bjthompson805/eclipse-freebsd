@@ -406,8 +406,13 @@ static const CGEventFlags kHotKeyModifierMask =
 
     // The clipboard: the general pasteboard shows the compositor's selection. This goes before the process makes its
     // first pasteboard, which is why the connection does it, not the framework with the windows.
-    if (_dataDeviceManager != NULL && _seat != NULL) {
-        _clipboard = [[CGSWaylandClipboard alloc] initWithConnection: self manager: _dataDeviceManager seat: _seat];
+    if (_CGSHostClipboardIsServing()) {
+        if (_dataControlManager != NULL && _seat != NULL)
+            _clipboard = [[CGSWaylandClipboard alloc] initWithConnection: self controlManager: _dataControlManager seat: _seat];
+        if (_clipboard != nil)
+            _CGSHostClipboardStart(_clipboard);
+    } else if (_dataDeviceManager != NULL && _seat != NULL) {
+        _clipboard =[[CGSWaylandClipboard alloc] initWithConnection: self manager: _dataDeviceManager seat: _seat];
         if (_clipboard != nil) {
             _CGSHostClipboardStart(_clipboard);
             _drag = [[CGSWaylandDrag alloc] initWithConnection: self clipboard: (CGSWaylandClipboard *) _clipboard];
@@ -449,6 +454,8 @@ static const CGEventFlags kHotKeyModifierMask =
                        WL_MARSHAL_FLAG_DESTROY, NULL);
     if (_dataDeviceManager != NULL)
         WL.wl_proxy_destroy(_dataDeviceManager);
+    if (_dataControlManager != NULL)
+        WL.wl_proxy_destroy(_dataControlManager);
     [_afterDispatch release];
 
     if (_activationRegistered)
@@ -982,6 +989,10 @@ static const CFTimeInterval kInputSerialGrace = 1.0;
         _dataDeviceManager = [self bindGlobal: name interface: &wl_data_device_manager_interface
                                       version: MIN(version, 3u)
                                          kind: CGSWaylandObjectNone object: nil];
+    } else if (strcmp(interface, "ext_data_control_manager_v1") == 0 && _dataControlManager == NULL &&
+               _CGSHostClipboardIsServing()) {
+        _dataControlManager = [self bindGlobal: name interface: &ext_data_control_manager_v1_interface
+                                       version: 1 kind: CGSWaylandObjectNone object: nil];
     } else if (strcmp(interface, "zwp_pointer_constraints_v1") == 0 && _pointerConstraints == NULL) {
         _pointerConstraintsName = name;
         _pointerConstraints = [self bindGlobal: name interface: &zwp_pointer_constraints_v1_interface

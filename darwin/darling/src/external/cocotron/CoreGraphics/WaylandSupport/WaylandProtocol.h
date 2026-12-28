@@ -62,6 +62,10 @@ extern const struct wl_interface wl_data_device_manager_interface;
 extern const struct wl_interface wl_data_device_interface;
 extern const struct wl_interface wl_data_source_interface;
 extern const struct wl_interface wl_data_offer_interface;
+extern const struct wl_interface ext_data_control_manager_v1_interface;
+extern const struct wl_interface ext_data_control_device_v1_interface;
+extern const struct wl_interface ext_data_control_source_v1_interface;
+extern const struct wl_interface ext_data_control_offer_v1_interface;
 extern const struct wl_interface xdg_wm_base_interface;
 extern const struct wl_interface xdg_surface_interface;
 extern const struct wl_interface xdg_toplevel_interface;
@@ -169,6 +173,20 @@ enum {
     WP_DATA_OFFER_EV_OFFER = 0,
     WP_DATA_OFFER_EV_SOURCE_ACTIONS = 1,
     WP_DATA_OFFER_EV_ACTION = 2,
+    WP_DATA_CONTROL_MANAGER_CREATE_SOURCE = 0,
+    WP_DATA_CONTROL_MANAGER_GET_DEVICE = 1,
+    WP_DATA_CONTROL_DEVICE_SET_SELECTION = 0,
+    WP_DATA_CONTROL_DEVICE_DESTROY = 1,
+    WP_DATA_CONTROL_DEVICE_EV_OFFER = 0,
+    WP_DATA_CONTROL_DEVICE_EV_SELECTION = 1,
+    WP_DATA_CONTROL_DEVICE_EV_PRIMARY_SELECTION = 3,
+    WP_DATA_CONTROL_SOURCE_OFFER = 0,
+    WP_DATA_CONTROL_SOURCE_DESTROY = 1,
+    WP_DATA_CONTROL_SOURCE_EV_SEND = 0,
+    WP_DATA_CONTROL_SOURCE_EV_CANCELLED = 1,
+    WP_DATA_CONTROL_OFFER_RECEIVE = 0,
+    WP_DATA_CONTROL_OFFER_DESTROY = 1,
+    WP_DATA_CONTROL_OFFER_EV_OFFER = 0,
     WP_DISPLAY_GET_REGISTRY = 1,
 
     WP_REGISTRY_BIND = 0,
