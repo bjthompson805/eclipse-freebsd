@@ -451,7 +451,15 @@ linux_getdents(struct thread *td, struct linux_getdents_args *args)
 	int buflen, error;
 	size_t retval;
 
-	buflen = min(roundup2(args->count, DEV_BSIZE), MAXBSIZE);
+	/*
+	 * Linux dirent records are no larger than native dirents.
+	 * For counts of at least DEV_BSIZE, keep the native batch
+	 * within the caller's buffer size.
+	 */
+	if (args->count >= DEV_BSIZE)
+		buflen = min(args->count, MAXBSIZE);
+	else
+		buflen = roundup2(args->count, DEV_BSIZE);
 	bufsav = buf = malloc(buflen, M_LINUX, M_WAITOK);
 
 	error = linux_getdirentries(td, args->fd, &buf, buflen,
@@ -529,7 +537,15 @@ linux_getdents64(struct thread *td, struct linux_getdents64_args *args)
 	int buflen, error;
 	size_t retval;
 
-	buflen = min(roundup2(args->count, DEV_BSIZE), MAXBSIZE);
+	/*
+	 * Linux dirent64 records are no larger than native dirents.
+	 * For counts of at least DEV_BSIZE, keep the native batch
+	 * within the caller's buffer size.
+	 */
+	if (args->count >= DEV_BSIZE)
+		buflen = min(args->count, MAXBSIZE);
+	else
+		buflen = roundup2(args->count, DEV_BSIZE);
 	bufsav = buf = malloc(buflen, M_LINUX, M_WAITOK);
 
 	error = linux_getdirentries(td, args->fd, &buf, buflen,
@@ -2034,23 +2050,17 @@ _Static_assert(LINUX_IN_ONESHOT == IN_ONESHOT,
 _Static_assert(LINUX_IN_EXCL_UNLINK == IN_EXCL_UNLINK,
     "IN_EXCL_UNLINK mismatch");
 
-static int
-linux_inotify_watch_flags(int l_flags)
-{
-	if ((l_flags & ~(LINUX_IN_ALL_EVENTS | LINUX_IN_ALL_FLAGS)) != 0) {
-		linux_msg(NULL, "inotify_add_watch unsupported flags 0x%x",
-		    l_flags);
-	}
-
-	return (l_flags);
-}
-
 int
 linux_inotify_add_watch(struct thread *td,
     struct linux_inotify_add_watch_args *args)
 {
+	if ((args->mask & ~(LINUX_IN_ALL_EVENTS | LINUX_IN_ALL_FLAGS)) != 0) {
+		linux_msg(NULL, "inotify_add_watch unsupported flags 0x%x",
+		    args->mask);
+		return (EINVAL);
+	}
 	return (kern_inotify_add_watch(args->fd, AT_FDCWD, args->pathname,
-	    linux_inotify_watch_flags(args->mask), td));
+	    args->mask, td));
 }
 
 int

@@ -214,8 +214,9 @@ vop_setattr {
 
 %% mmapped	vp	L L L
 
-vop_mmapped {
+vop_update_atime {
 	IN struct vnode *vp;
+	IN struct timespec *ts;
 };
 
 
@@ -291,7 +292,7 @@ vop_revoke {
 };
 
 
-%% fsync	vp	- - -
+%% fsync	vp	L L L
 %! fsync	pre	vop_fsync_debugpre
 %! fsync	post	vop_fsync_debugpost
 

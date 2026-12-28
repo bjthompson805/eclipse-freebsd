@@ -41,7 +41,7 @@ struct ifnet {
 	CK_STAILQ_ENTRY(ifnet) if_link; 	/* all struct ifnets are chained (CK_) */
 	LIST_ENTRY(ifnet) if_clones;	/* interfaces of a cloner */
 	CK_STAILQ_HEAD(, ifg_list) if_groups; /* linked list of groups per if (CK_) */
-					/* protected by if_addr_lock */
+					/* protected by ifnet_sxlock */
 	u_char	if_alloctype;		/* if_type at time of allocation */
 	uint8_t	if_numa_domain;		/* NUMA domain of device */
 	/* Driver and protocol specific information that remains stable. */
@@ -101,7 +101,7 @@ struct ifnet {
 	void	*if_hw_addr;		/* hardware link-level address */
 	const u_int8_t *if_broadcastaddr; /* linklevel broadcast bytestring */
 	struct	mtx if_afdata_lock;
-	void	*if_afdata[AF_MAX];
+	void	*if_afdata[AF_MAX - 1];	/* off by one for historical reasons */
 	int	if_afdata_initialized;
 
 	/* Additional features hung off the interface. */
@@ -184,12 +184,14 @@ struct ifnet {
 	struct debugnet_methods *if_debugnet_methods;
 	struct epoch_context	if_epoch_ctx;
 
+	if_vf_status_fn_t if_vf_status;	/* snapshot SR-IOV VF state */
+
 	/*
 	 * Spare fields to be added before branching a stable branch, so
 	 * that structure can be enhanced without changing the kernel
 	 * binary interface.
 	 */
-	int	if_ispare[4];		/* general use */
+	int if_ispare[4 - sizeof(if_vf_status_fn_t) / sizeof(int)];
 };
 
 #define	IF_AFDATA_LOCK_INIT(ifp)	\

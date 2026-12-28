@@ -804,14 +804,9 @@ static void
 uipc_detach(struct socket *so)
 {
 	struct unpcb *unp, *unp2;
-	struct mtx *vplock;
-	struct vnode *vp;
 
 	unp = sotounpcb(so);
 	KASSERT(unp != NULL, ("uipc_detach: unp == NULL"));
-
-	vp = NULL;
-	vplock = NULL;
 
 	if (!SOLISTENING(so))
 		unp_dispose(so);
@@ -824,23 +819,9 @@ uipc_detach(struct socket *so)
 	--unp_count;
 	UNP_LINK_WUNLOCK();
 
-	UNP_PCB_UNLOCK_ASSERT(unp);
- restart:
-	if ((vp = unp->unp_vnode) != NULL) {
-		vplock = mtx_pool_find(unp_vp_mtxpool, vp);
-		mtx_lock(vplock);
-	}
 	UNP_PCB_LOCK(unp);
-	if (unp->unp_vnode != vp && unp->unp_vnode != NULL) {
-		if (vplock)
-			mtx_unlock(vplock);
-		UNP_PCB_UNLOCK(unp);
-		goto restart;
-	}
-	if ((vp = unp->unp_vnode) != NULL) {
-		VOP_UNP_DETACH(vp);
-		unp->unp_vnode = NULL;
-	}
+	KASSERT(unp->unp_vnode == NULL,
+	    ("%s: unp %p has vnode", __func__, unp));
 	if ((unp2 = unp_pcb_lock_peer(unp)) != NULL)
 		unp_disconnect(unp, unp2);
 	else
@@ -867,10 +848,7 @@ uipc_detach(struct socket *so)
 	unp->unp_addr = NULL;
 	if (!unp_pcb_rele(unp))
 		UNP_PCB_UNLOCK(unp);
-	if (vp) {
-		mtx_unlock(vplock);
-		vrele(vp);
-	}
+
 	maybe_schedule_gc();
 
 	switch (so->so_type) {
@@ -1167,8 +1145,10 @@ uipc_sosend_stream_or_seqpacket(struct socket *so, struct sockaddr *addr,
 		    eor ? M_EOR : 0);
 		if (__predict_false(error))
 			goto out2;
-	} else
+	} else {
+		uio = NULL;
 		uipc_reset_kernel_mbuf(m, &mc);
+	}
 
 	error = SOCK_IO_SEND_LOCK(so, SBLOCKWAIT(flags));
 	if (error)
@@ -1247,8 +1227,8 @@ restart:
 		if (space == 0) {
 			/* There is space only to send control. */
 			MPASS(!STAILQ_EMPTY(&cmc.mc_q));
-			mcnext = mc;
-			mc = MCHAIN_INITIALIZER(&mc);
+			mc_init(&mcnext);
+			mc_concat(&mcnext, &mc);
 		} else if (space < mc.mc_len) {
 			/* Not enough space. */
 			if (__predict_false(mc_split(&mc, &mcnext, space,
@@ -2209,7 +2189,12 @@ uipc_peek_dgram(struct socket *so, struct mbuf *m, struct sockaddr **psa,
 	ssize_t len = 0;
 	int error;
 
+	/*
+	 * STAILQ_REMOVE_HEAD() left m_nextpkt pointing at the next datagram,
+	 * which may be freed before unp_scan_socket() follows the link.
+	 */
 	so->so_rcv.uxdg_peeked = m;
+	m->m_nextpkt = NULL;
 	so->so_rcv.uxdg_cc += m->m_pkthdr.len;
 	so->so_rcv.uxdg_ctl += m->m_pkthdr.ctllen;
 	so->so_rcv.uxdg_mbcnt += m->m_pkthdr.memlen;
@@ -2459,8 +2444,10 @@ uipc_sendfile_wait(struct socket *so, off_t need, int *space)
 			SOCK_RECVBUF_UNLOCK(so2);
 			return (EAGAIN);
 		}
-		if (!sockref)
+		if (!sockref) {
 			soref(so2);
+			sockref = true;
+		}
 		error = uipc_stream_sbwait(so2, so->so_snd.sb_timeo);
 		if (error == 0 &&
 		    __predict_false(sb->sb_state & SBS_CANTRCVMORE))
@@ -2677,6 +2664,7 @@ uipc_shutdown(struct socket *so, enum shutdown_how how)
 	struct unpcb *unp = sotounpcb(so);
 	int error;
 
+	UNP_PCB_LOCK(unp);
 	SOCK_LOCK(so);
 	if (SOLISTENING(so)) {
 		if (how != SHUT_WR) {
@@ -2684,6 +2672,7 @@ uipc_shutdown(struct socket *so, enum shutdown_how how)
 			solisten_wakeup(so);    /* unlocks so */
 		} else
 			SOCK_UNLOCK(so);
+		UNP_PCB_UNLOCK(unp);
 		return (ENOTCONN);
 	} else if ((so->so_state &
 	    (SS_ISCONNECTED | SS_ISCONNECTING | SS_ISDISCONNECTING)) == 0) {
@@ -2703,36 +2692,30 @@ uipc_shutdown(struct socket *so, enum shutdown_how how)
 		error = ENOTCONN;
 		if (so->so_type != SOCK_DGRAM) {
 			SOCK_UNLOCK(so);
+			UNP_PCB_UNLOCK(unp);
 			return (error);
 		}
 	} else
 		error = 0;
 	SOCK_UNLOCK(so);
 
-	switch (how) {
-	case SHUT_RD:
-		if (so->so_type == SOCK_DGRAM)
-			socantrcvmore(so);
-		else
-			uipc_cantrcvmore(so);
-		unp_dispose(so);
-		break;
-	case SHUT_RDWR:
-		if (so->so_type == SOCK_DGRAM)
-			socantrcvmore(so);
-		else
-			uipc_cantrcvmore(so);
-		unp_dispose(so);
-		/* FALLTHROUGH */
-	case SHUT_WR:
+	if (how == SHUT_WR || how == SHUT_RDWR) {
 		if (so->so_type == SOCK_DGRAM) {
 			socantsendmore(so);
 		} else {
-			UNP_PCB_LOCK(unp);
 			if (unp->unp_conn != NULL)
 				uipc_cantrcvmore(unp->unp_conn->unp_socket);
-			UNP_PCB_UNLOCK(unp);
 		}
+	}
+	if (how == SHUT_RD || how == SHUT_RDWR) {
+		if (so->so_type == SOCK_DGRAM)
+			socantrcvmore(so);
+		else
+			uipc_cantrcvmore(so);
+		UNP_PCB_UNLOCK(unp);
+		unp_dispose(so);
+	} else {
+		UNP_PCB_UNLOCK(unp);
 	}
 	wakeup(&so->so_timeo);
 
@@ -2953,8 +2936,9 @@ unp_connectat(int fd, struct socket *so, struct sockaddr *nam,
 		sa = malloc(sizeof(struct sockaddr_un), M_SONAME, M_WAITOK);
 	else
 		sa = NULL;
-	NDINIT_ATRIGHTS(&nd, LOOKUP, FOLLOW | LOCKSHARED | LOCKLEAF,
-	    UIO_SYSSPACE, buf, fd, cap_rights_init_one(&rights, CAP_CONNECTAT));
+	NDINIT_ATRIGHTS(&nd, LOOKUP, FOLLOW | LOCKSHARED | LOCKLEAF |
+	    (fd == AT_FDCWD ? 0 : EMPTYPATH), UIO_SYSSPACE, buf, fd,
+	    cap_rights_init_one(&rights, CAP_CONNECTAT));
 	error = namei(&nd);
 	if (error)
 		vp = NULL;
@@ -4307,18 +4291,21 @@ unp_dispose(struct socket *so)
 	struct mbuf *m;
 	int error __diagused;
 
-	MPASS(!SOLISTENING(so));
+	/*
+	 * Grab our special mbufs before calling sbrelease().
+	 */
+	error = SOCK_IO_RECV_LOCK(so, SBL_WAIT | SBL_NOINTR);
+	if (error != 0) {
+		KASSERT(SOLISTENING(so),
+		    ("%s: socket %p is not listening", __func__, so));
+		return;
+	}
 
 	unp = sotounpcb(so);
 	UNP_LINK_WLOCK();
 	unp->unp_gcflag |= UNPGC_IGNORE_RIGHTS;
 	UNP_LINK_WUNLOCK();
 
-	/*
-	 * Grab our special mbufs before calling sbrelease().
-	 */
-	error = SOCK_IO_RECV_LOCK(so, SBL_WAIT | SBL_NOINTR);
-	MPASS(!error);
 	SOCK_RECVBUF_LOCK(so);
 	switch (so->so_type) {
 	case SOCK_DGRAM:

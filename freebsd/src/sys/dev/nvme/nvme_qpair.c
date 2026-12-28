@@ -231,7 +231,7 @@ nvme_qpair_complete_tracker(struct nvme_tracker *tr,
 		nvme_qpair_print_completion(qpair, cpl);
 	}
 
-	qpair->act_tr[cpl->cid] = NULL;
+	qpair->act_tr[cpl->cid - qpair->cid_base] = NULL;
 
 	KASSERT(cpl->cid == req->cmd.cid, ("cpl cid does not match cmd cid\n"));
 
@@ -305,7 +305,7 @@ nvme_qpair_manual_complete_tracker(
 	memset(&cpl, 0, sizeof(cpl));
 
 	cpl.sqid = qpair->id;
-	cpl.cid = tr->cid;
+	cpl.cid = qpair->cid_base + tr->cid;
 	cpl.status = nvme_qpair_make_status(sct, sc, dnr);
 	nvme_qpair_complete_tracker(tr, &cpl, print_on_error);
 }
@@ -345,11 +345,13 @@ nvme_qpair_apple_submit(struct nvme_qpair *qpair, struct nvme_tracker *tr)
 	struct nvme_controller *ctrlr = qpair->ctrlr;
 	struct nvme_command *cmd = &tr->req->cmd;
 	struct nvme_apple_tcb *tcb;
-	struct nvme_command *sqe = &qpair->cmd[tr->cid];
+	/* The tag, unique across both queues; tr->cid counts from cid_base. */
+	uint16_t cid = cmd->cid;
+	struct nvme_command *sqe = &qpair->cmd[cid];
 
-	tcb = &ctrlr->apple_tcb[qpair->id != 0][tr->cid];
+	tcb = &ctrlr->apple_tcb[qpair->id != 0][cid];
 	memset(tcb, 0, sizeof(*tcb));
-	tcb->command_id = tr->cid;
+	tcb->command_id = cid;
 	tcb->length = htole16(le32toh(cmd->cdw12) & 0xffff);
 	if (cmd->prp1 == 0)
 		tcb->dma_flags = 0;
@@ -370,7 +372,7 @@ nvme_qpair_apple_submit(struct nvme_qpair *qpair, struct nvme_tracker *tr)
 	wmb();
 	mtx_lock_spin(&ctrlr->apple_lock);
 	bus_write_4(ctrlr->apple_nvmmu, qpair->id == 0 ?
-	    NVME_APPLE_LSQ_ASQ_DB : NVME_APPLE_LSQ_IOSQ_DB, tr->cid);
+	    NVME_APPLE_LSQ_ASQ_DB : NVME_APPLE_LSQ_IOSQ_DB, cid);
 	mtx_unlock_spin(&ctrlr->apple_lock);
 	qpair->num_cmds++;
 }
@@ -488,7 +490,7 @@ _nvme_qpair_process_completions(struct nvme_qpair *qpair)
 
 		if (cpl.cid >= qpair->cid_base &&
 		    cpl.cid < qpair->cid_base + qpair->num_trackers)
-			tr = qpair->act_tr[cpl.cid];
+			tr = qpair->act_tr[cpl.cid - qpair->cid_base];
 		else
 			tr = NULL;
 
@@ -604,6 +606,26 @@ nvme_qpair_construct(struct nvme_qpair *qpair,
 	qpair->num_trackers = num_trackers;
 	qpair->ctrlr = ctrlr;
 
+	/*
+	 * sqes[7:4]: max SQE size exponent; admin always 64 bytes per spec, and
+	 * so are the entries of ANS's linear queues.
+	 */
+	if (qpair->id != 0 && (ctrlr->quirks & QUIRK_APPLE_ANS) == 0) {
+		uint8_t sqes_max = (ctrlr->cdata.sqes >> 4) & 0xf;
+		qpair->sqe_shift = (sqes_max > 6) ? (sqes_max - 6) : 0;
+	} else {
+		qpair->sqe_shift = 0;
+	}
+	/*
+	 * ANS: tags index the NVMMU and must be unique across both queues; the
+	 * admin queue has the first ones.
+	 */
+	if ((ctrlr->quirks & (QUIRK_APPLE_SHARED_CID_SPACE | QUIRK_APPLE_ANS)) &&
+	    qpair->id != 0)
+		qpair->cid_base = ctrlr->adminq.num_trackers;
+	else
+		qpair->cid_base = 0;
+
 	mtx_init(&qpair->lock, "nvme qpair lock", NULL, MTX_DEF);
 	mtx_init(&qpair->recovery, "nvme qpair recovery", NULL, MTX_DEF);
 
@@ -635,7 +657,7 @@ nvme_qpair_construct(struct nvme_qpair *qpair,
 	 * Each component must be page aligned, and individual PRP lists
 	 * cannot cross a page boundary.
 	 */
-	cmdsz = qpair->num_entries * sizeof(struct nvme_command);
+	cmdsz = qpair->num_entries * sizeof(struct nvme_command) << qpair->sqe_shift;
 	cmdsz = roundup2(cmdsz, ctrlr->page_size);
 	cplsz = qpair->num_entries * sizeof(struct nvme_completion);
 	cplsz = roundup2(cplsz, ctrlr->page_size);
@@ -721,7 +743,7 @@ nvme_qpair_construct(struct nvme_qpair *qpair,
 		    DOMAINSET_PREF(qpair->domain), M_ZERO | M_WAITOK);
 		bus_dmamap_create(qpair->dma_tag_payload, 0,
 		    &tr->payload_dma_map);
-		tr->cid = qpair->cid_base + i;
+		tr->cid = i;
 		tr->qpair = qpair;
 		tr->prp = (uint64_t *)prp_list;
 		tr->prp_bus_addr = list_phys;
@@ -1069,7 +1091,8 @@ do_reset:
 				 * queue which will reset the card if it
 				 * times out.
 				 */
-				nvme_ctrlr_cmd_abort(ctrlr, tr->cid, qpair->id,
+				nvme_ctrlr_cmd_abort(ctrlr,
+				    qpair->cid_base + tr->cid, qpair->id,
 				    nvme_abort_complete, tr);
 			} else {
 				/*
@@ -1122,7 +1145,7 @@ nvme_qpair_submit_tracker(struct nvme_qpair *qpair, struct nvme_tracker *tr)
 	mtx_assert(&qpair->lock, MA_OWNED);
 
 	req = tr->req;
-	req->cmd.cid = tr->cid;
+	req->cmd.cid = qpair->cid_base + tr->cid;
 	qpair->act_tr[tr->cid] = tr;
 	ctrlr = qpair->ctrlr;
 
@@ -1148,7 +1171,7 @@ nvme_qpair_submit_tracker(struct nvme_qpair *qpair, struct nvme_tracker *tr)
 	}
 
 	/* Copy the command from the tracker to the submission queue. */
-	memcpy(&qpair->cmd[qpair->sq_tail], &req->cmd, sizeof(req->cmd));
+	memcpy(NVME_SQE(qpair, qpair->sq_tail), &req->cmd, sizeof(req->cmd));
 
 	if (++qpair->sq_tail == qpair->num_entries)
 		qpair->sq_tail = 0;
@@ -1322,7 +1345,7 @@ nvme_qpair_reset(struct nvme_qpair *qpair)
 	qpair->phase = 1;
 
 	memset(qpair->cmd, 0,
-	    qpair->num_entries * sizeof(struct nvme_command));
+	    qpair->num_entries * sizeof(struct nvme_command) << qpair->sqe_shift);
 	memset(qpair->cpl, 0,
 	    qpair->num_entries * sizeof(struct nvme_completion));
 	if (qpair->ctrlr->quirks & QUIRK_APPLE_ANS)

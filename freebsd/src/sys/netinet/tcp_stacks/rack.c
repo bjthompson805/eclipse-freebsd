@@ -6829,7 +6829,7 @@ static void
 rack_setup_offset_for_rsm(struct tcp_rack *rack, struct rack_sendmap *src_rsm, struct rack_sendmap *rsm)
 {
 	struct mbuf *m;
-	uint32_t soff;
+	uint32_t soff, start;
 
 	if (src_rsm->m &&
 	    ((src_rsm->orig_m_len != src_rsm->m->m_len) ||
@@ -6838,7 +6838,10 @@ rack_setup_offset_for_rsm(struct tcp_rack *rack, struct rack_sendmap *src_rsm, s
 		rack_adjust_orig_mlen(src_rsm);
 	}
 	m = src_rsm->m;
-	soff = src_rsm->soff + (src_rsm->r_end - src_rsm->r_start);
+	start = src_rsm->r_start;
+	if ((src_rsm->r_flags & RACK_HAS_SYN) != 0)
+		start++;
+	soff = src_rsm->soff + (src_rsm->r_end - start);
 	while (soff >= m->m_len) {
 		/* Move out past this mbuf */
 		soff -= m->m_len;
@@ -6860,6 +6863,14 @@ rack_setup_offset_for_rsm(struct tcp_rack *rack, struct rack_sendmap *src_rsm, s
 			rsm->orig_t_space = M_TRAILINGROOM(rsm->m);
 			return;
 		}
+	}
+	if ((src_rsm->r_flags & RACK_HAS_SYN) != 0 &&
+	    src_rsm->r_end == src_rsm->r_start + 1) {
+		/* src_rsm is a SYN segment without data */
+		src_rsm->m = NULL;
+		src_rsm->soff = 0;
+		src_rsm->orig_m_len = 0;
+		src_rsm->orig_t_space = 0;
 	}
 	rsm->m = m;
 	rsm->soff = soff;
@@ -11575,10 +11586,6 @@ rack_process_ack(struct mbuf *m, struct tcphdr *th, struct socket *so,
 	INP_WLOCK_ASSERT(tptoinpcb(tp));
 
 	rack = (struct tcp_rack *)tp->t_fb_ptr;
-	if (SEQ_GEQ(tp->snd_una, tp->iss + (65535 << tp->snd_scale))) {
-		/* Checking SEG.ACK against ISS is definitely redundant. */
-		tp->t_flags2 |= TF2_NO_ISS_CHECK;
-	}
 	if (!V_tcp_insecure_ack) {
 		tcp_seq seq_min;
 		bool ghost_ack_check;
@@ -11796,6 +11803,7 @@ rack_process_ack(struct mbuf *m, struct tcphdr *th, struct socket *so,
 		ourfinisacked = 1;
 	}
 	tp->snd_una = th->th_ack;
+	tcp_adapt_iss_check(tp);
 	/* wakeups? */
 	if (acked_amount && sbavail(&so->so_snd))
 		rack_adjust_sendmap_head(rack, &so->so_snd);
@@ -12569,6 +12577,7 @@ rack_fastack(struct mbuf *m, struct tcphdr *th, struct socket *so,
 		SOCK_SENDBUF_LOCK(so);
 		mfree = sbcut_locked(&so->so_snd, acked);
 		tp->snd_una = th->th_ack;
+		tcp_adapt_iss_check(tp);
 		/* Note we want to hold the sb lock through the sendmap adjust */
 		rack_adjust_sendmap_head(rack, &so->so_snd);
 		/* Wake up the socket if we have room to write more */
@@ -15853,6 +15862,7 @@ rack_do_compressed_ack_processing(struct tcpcb *tp, struct socket *so, struct mb
 			 * should be).
 			 */
 			tp->snd_una = high_seq;
+			tcp_adapt_iss_check(tp);
 		}
 		/* Did we make a RTO error? */
 		if ((tp->t_flags & TF_PREVVALID) &&
@@ -15887,6 +15897,7 @@ rack_do_compressed_ack_processing(struct tcpcb *tp, struct socket *so, struct mb
 			SOCK_SENDBUF_LOCK(so);
 			mfree = sbcut_locked(&so->so_snd, acked_amount);
 			tp->snd_una = high_seq;
+			tcp_adapt_iss_check(tp);
 			/* Note we want to hold the sb lock through the sendmap adjust */
 			rack_adjust_sendmap_head(rack, &so->so_snd);
 			/* Wake up the socket if we have room to write more */
@@ -16336,6 +16347,11 @@ rack_do_segment_nounlock(struct tcpcb *tp, struct mbuf *m, struct tcphdr *th,
 		 */
 		to.to_flags &= ~TOF_SACK;
 	}
+#if defined(IPSEC_SUPPORT) || defined(TCP_SIGNATURE)
+	if ((tp->t_flags & TF_SIGNATURE) == 0 &&
+	    (to.to_flags & TOF_SIGNATURE) != 0)
+		KMOD_TCPSTAT_INC(tcps_sig_err_sigopt);
+#endif
 	if ((tp->t_state >= TCPS_FIN_WAIT_1) &&
 	    (tp->t_flags & TF_GPUTINPROG)) {
 		/*

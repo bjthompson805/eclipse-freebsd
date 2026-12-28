@@ -18,7 +18,7 @@ Darwin layer that runs macOS programs — everything needed to build and
 install it, in one repository.
 
 ```
-power on → iBoot → m1n1 → U-Boot → FreeBSD loader → FreeBSD 15.1 (M5 kernel)
+power on → iBoot → m1n1 → U-Boot → FreeBSD loader → FreeBSD 15.2 (M5 kernel)
                                                      ├─ drivers for the M5's hardware
                                                      ├─ your desktop (Wayland, GPU-accelerated)
                                                      └─ mach.ko + darwin.ko → Darling userland → macOS programs
@@ -106,7 +106,7 @@ gets the patched builds.
 | Path | Contents |
 |---|---|
 | `boot/` | m1n1 and U-Boot sources, the J815 device tree, and the scripts that build the boot object macOS installs |
-| `freebsd/src/` | FreeBSD 15.1 source with the M5 drivers, Mach and the Darwin ABI |
+| `freebsd/src/` | FreeBSD 15.2 source with the M5 drivers, Mach and the Darwin ABI |
 | `freebsd/drm-kmod/` | The display (`appledrm`) and GPU (`agxdrm`) drivers |
 | `freebsd/ports/` | The ports this system patches (libdrm, libinput, Mesa, Hyprland) |
 | `graphics/mesa/` | Mesa: Borealis (Vulkan) on FreeBSD, the aurora GL driver, Metal on AGX |

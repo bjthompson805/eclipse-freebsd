@@ -12,194 +12,103 @@ Items affecting the ports and packages system can be found in
 /usr/ports/UPDATING.  Please read that file before updating system packages
 and/or ports.
 
-20261021:
-	15.1-RELEASE-p6	SA-26:73.caroot
-
-	TLS certificate store updates. [SA-26:73.caroot]
-
-20261014:
-	15.1-RELEASE-p5	EN-26:25.tzdata
-			EN-26:26.hastd
-			EN-26:27.tcp
-			SA-26:70.tcp
-			SA-26:71.sound
-			SA-26:72.bhyve
-
-	Timezone database information update. [EN-26:25.tzdata]
-
-	Multiple issues in hastd(8). [EN-26:26.hastd]
-
-	TCP timers may overflow and fire late or not at all. [EN-26:27.tcp]
-
-	Remotely triggerable buffer overflow in tcp_rack. [SA-26:70.tcp]
-
-	TOCTOU race between sound(4) buffer resizing and mmap. [SA-26:71.sound]
-
-	Multiple vulnerabilities in bhyve device models. [SA-26:72.bhyve]
-
-20260928:
-	15.1-RELEASE-p4	EN-26:23.syslogd
-			EN-26:24.tzdata
-			SA-26:64.sysvsem
-			SA-26:65.kqueue
-			SA-26:66.jail
-			SA-26:67.ktls
-			SA-26:68.openssl
-			SA-26:69.udp
-
-	Timezone database information update. [EN-26:24.tzdata]
-
-	Heap out-of-bounds access in semop(2). [SA-26:64.sysvsem]
-
-	Memory safety bugs in kqueue copy-on-fork implementation. [SA-26:65.kqueue]
-
-	Multiple jail filesystem root escapes. [SA-26:66.jail]
-
-	Remote DOS via receive-side kernel TLS. [SA-26:67.ktls]
-
-	OpenSSL CVE-2026-84782. [SA-268:68.openssl]
-
-	UDP sendto(2) bypasses jail network isolation. [SA-26:69.udp]
-
-20260825:
-	15.1-RELEASE-p3	EN-26:20.microcode
-			SA-26:56.hwpmc
-			SA-26:57.unix
-			SA-26:58.sound
-			SA-26:59.mac_do
-			SA-26:60.ppp
-			SA-26:61.openssl
-			SA-26:62.tty
-			SA-26:63.posixshm
-
-	Intel CPU microcode not applied during early loading for some CPUs. [EN-26:20.microcode]
-
-	hwpmc fails to detach PMCs during exec credential transitions. [SA-26:56.hwpmc]
-
-	Use-after-free in unix SOCK_STREAM message handling. [SA-26:57.unix]
-
-	Kernel use-after-free via the SNDCTL_DSP_SYNCSTART ioctl. [SA-26:58.sound]
-
-	Unauthorized credential switching. [SA-26:59.mac_do]
-
-	Multiple vulnerabilities in ppp. [SA-26:60.ppp]
-
-	Multiple vulnerabilities in OpenSSL. [SA-26:61.openssl]
-
-	Kernel use-after-free via tty ioctls. [SA-26:62.tty]
-
-	TOCTOU in POSIX shared memory large page configuration. [SA-26:63.posixshm]
-
-20260729:
-	15.1-RELEASE-p2	EN-26:18.tzdata
-			EN-26:19.tzdata
-			SA-26:50.kqueue
-			SA-26:51.ktimer
-			SA-26:52.if_wg
-			SA-26:53.ktrace
-			SA-26:54.sysvsem
-			SA-26:55.elf
-
-	Timezone database information update. [EN-26:18.tzdata]
-
-	Race conditions in zvol device management. [EN-26:19.zfs]
-
-	Use-after-free in kqueue copy-on-fork. [SA-26:50.kqueue]
-
-	Kernel stack disclosure via timer_settime(2). [SA-26:51.ktimer]
-
-	Missing MAC validation in wg(4) packet decryption. [SA-26:52.if_wg]
-
-	ktrace privilege incorrectly validated in jails. [SA-26:53.ktrace]
-
-	Heap out-of-bounds access in semctl(2). [SA-26:54.sysvsem]
-
-	Race condition in ELF core dump segment counting. [SA-26:55.elf]
-
-20260630:
-	15.1-RELEASE-p1	EN-26:16.arm64
-			EN-26:17.rpcsec_tls
-			SA-26:37.vm
-			SA-26:38.jail
-			SA-26:39.execve
-			SA-26:40.zfs
-			SA-26:41.libalias
-			SA-26:42.unlinkat
-			SA-26:43.tcp
-			SA-26:44.posixshm
-			SA-26:45.audit
-			SA-26:46.ktls
-			SA-26:49.iconv
-
-	32-bit setcontext(2) and swapcontext(2) fail on arm64. [EN-26:16.arm64]
-
-	Socket refcount underflow in the NFS server. [EN-26:17.rpcsec_tls]
-
-	Use-after-free in device pager page list. [SA-26:37.vm]
-
-	Jail reference count underflow. [SA-26:38.jail]
-
-	Local privilege escalation via execve(2) TOCTOU race. [SA-26:39.execve]
-
-	Multiple vulnerabilities in OpenZFS. [SA-26:40.zfs]
-
-	Buffer overflow in libalias RTSP handler. [SA-26:41.libalias]
-
-	unlinkat(2) ignores AT_RESOLVE_BENEATH flag. [SA-26:42.unlinkat]
-
-	Use-after-free in TCP RACK stack option handler. [SA-26:43.tcp]
-
-	Multiple vulnerabilities in POSIX largepage objects. [SA-26:44.posixshm]
-
-	Incorrect audit records for ptrace(2) syscall requests. [SA-26:45.audit]
-
-	Remote DOS via uninitialized memory access in KTLS receive. [SA-26:46.ktls]
-
-	Multiple vulnerabilities in iconv(3). [SA-26:49.iconv]
-
-20260616:
-	15.1-RELEASE.
-
-20260609:
-	15.1-RC3-p1	EN-26:15.openssl
-			SA-26:25.thr
-			SA-26:26.ktls
-			SA-26:27.sound
-			SA-26:28.capsicum
-			SA-26:29.ip6_multicast
-			SA-26:30.linux
-			SA-26:31.arm64
-			SA-26:32.elf
-			SA-26:33.unbound
-			SA-26:34.vt
-			SA-26:35.openssl
-			SA-26:36.ldns
-
-	Update OpenSSL to 3.0.20 and 3.5.6. [EN-26:15.openssl]
-
-	Missing permission check in thr_kill2(2). [SA-26:25.thr]
-
-	Arbitrary file overwrite via the KTLS receive path. [SA-26:26.ktls]
-
-	Multiple vulnerabilities in the sound(4) mmap path. [SA-26:27.sound]
-
-	sigqueue(2) missing capability mode restriction. [SA-26:28.capsicum]
-
-	Use-after-free bug in the IPV6_MSFILTER socket option handler. [SA-26:29.ip6_multicast]
-
-	Flaw in Linuxulator execution of setugid binaries. [SA-26:30.linux]
-
-	Arm CPU errata may bypass page table permission changes. [SA-26:31.arm64]
-
-	ASLR bypass for setuid executables via procctl(2). [SA-26:32.elf]
-
-	Multiple vulnerabilities in unbound. [SA-26:33.unbound]
-
-	Integer overflow in vt(4) CONS_HISTORY ioctl. [SA-26:34.vt]
-
-	Multiple vulnerabilities in OpenSSL. [SA-26:35.openssl]
-
-	Insufficient response validation in the ldns stub resolver. [SA-26:36.ldns]
+20261215:
+	15.2-RELEASE.
+
+20261202:
+	15.2-RC1-p1	SA-26:95.arm64
+			SA-26:97.pam_xdg
+			SA-26:98.bsnmp
+			SA-26:99.linux
+			SA-26:100.unix
+			SA-26:101.setrlimit
+			SA-26:102.socket
+			SA-26:103.ptrace
+			SA-26:104.proc
+
+	Potential kernel memory disclosure via stale largepage mappings. [SA-26:95.arm64]
+
+	pam_xdg(8) symlink race. [SA-26:97.pam_xdg]
+
+	Unauthenticated remote denial of service in bsnmpd(1). [SA-26:98.bsnmp]
+
+	Linuxulator thread cleanup can corrupt set-ID process memory. [SA-26:99.linux]
+
+	MSG_PEEK on unix(4) datagram sockets leaves a dangling pointer. [SA-26:100.unix]
+
+	Use-after-free in the setrlimit(2) system call implementation. [SA-26:101.setrlimit]
+
+	socket kernel memory corruption via race with listen(2). [SA-26:102.socket]
+
+	Kernel use-after-free via ptrace(2) remote requests. [SA-26:103.ptrace]
+
+	Kernel use-after-free via process generation counter wraparound. [SA-26:104.proc]
+
+20261031:
+	The Intel 82576 and I350 Virtual Function devices now use the igbv(4)
+	driver.  VF interfaces previously named igbN are now named igbvN.
+	Before booting the new kernel, update interface references in rc.conf,
+	firewall rules, and other network configuration, and change VF device
+	tunables from dev.igb.N to dev.igbv.N.  Systems with both PFs and VFs
+	should also check PF unit numbers after the driver split.
+
+	The drivers remain in if_em.ko; existing if_em_load and if_igb_load
+	settings still load them.  if_igbv_load is also supported.
+	The igb(4) PF driver now supports SR-IOV on these controllers; see
+	igb(4) for the PCI_IOV, MSI-X, and single-queue requirements.
+
+20261029:
+	struct if_rxd_info now carries a receive timestamp.  iflib drivers
+	must be rebuilt.  __FreeBSD_version has been bumped to 1501506.
+
+20260925:
+	less(1) has been updated to version 710, which removes the obsolete
+	lesskey(1) utility.  It is no longer built or installed, and the
+	manual page describing the lesskey file format has moved from
+	lesskey(1) to lesskey(5).
+
+	No separate compilation step is needed any more: less(1) has been
+	able to read plain-text lesskey files directly since version 590,
+	imported into FreeBSD in 2021.  Keep your key bindings in the
+	plain-text ~/.lesskey (or the file named by $LESSKEYIN) rather than
+	compiling them into the binary ~/.less; system-wide bindings belong
+	in /etc/syslesskey (or $LESSKEYIN_SYSTEM) rather than /etc/sysless.
+	If both forms are present, the plain-text one is used and the binary
+	one is ignored.
+
+	Existing binary lesskey files are still read, so nothing stops
+	working immediately, but they can no longer be generated or
+	regenerated.  Binary files produced by lesskey from less 240 or
+	older are no longer supported at all and must be rewritten in the
+	plain-text format.
+
+20260919:
+	The size of multiple embedded structs have changed and may lead to
+	problems (pci_error_handlers in pci_driver, dev_pm_info in struct device).
+	Bump __FreeBSD_version to 1501503 to allow these LinuxKPI changes to
+	be detcted.
+
+20260919:
+	bhyve(8) users who explicitly set the eui64 option for an NVMe
+	device may need to update their configuration.  Due to an incorrect
+	byte-order conversion, bhyve previously presented manually
+	configured EUI-64 values to the guest with their bytes reversed.
+	To preserve the identifier previously visible to the guest,
+	byte-reverse the value in the eui64 option.  Automatically
+	generated EUI-64 values, used when the option is omitted,
+	are unaffected.
+
+20260727:
+	The wait_for_pids() function in rc.subr, used by rc scripts
+	when stopping or restarting a service, has been modified to
+	use pwait(1)'s new -r option, which requires kernel support.
+	When upgrading across this change, you should install a new
+	kernel first, then reboot, then install a new world, run
+	etcupdate, and reboot again.  Otherwise, you may find that
+	rc.subr is unable to stop services because the running kernel
+	does not provide the support that the updated pwait(1) needs.
+	Alternatively, if you deem it safe, you may use fastboot(8) to
+	reboot without shutting down services first.
 
 20260512:
 	"bsdinstall script" will now do a pkgbase installation by default.  To
@@ -401,10 +310,12 @@ and/or ports.
 	require libmilter, you can now remove it.
 
 20250815:
-	The [gs]etgroups(2)syscalls have changed. To maintain backwards
-	compatibility with existing programs, you need COMPAT_FREEBSD14 in
-	your kernel config until all applications which use this are
-	rebuild/reinstalled.
+	The behavior of the getgroups(2), setgroups(2), and initgroups(3)
+	interfaces has changed, and their version numbers have been incremented.
+	To keep existing binaries and libraries working, ensure that
+	COMPAT_FREEBSD14 is included in your kernel configuration.
+	Alternatively, rebuild and reinstall applications that use these
+	interfaces.
 
 20250815:
 	jemalloc 5.3.0 has been committed to the tree.

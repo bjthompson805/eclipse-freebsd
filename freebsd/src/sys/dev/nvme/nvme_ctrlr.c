@@ -137,11 +137,9 @@ nvme_ctrlr_construct_admin_qpair(struct nvme_controller *ctrlr)
 	 * The admin queue's max xfer size is treated differently than the
 	 *  max I/O xfer size.  16KB is sufficient here - maybe even less?
 	 */
-	if (ctrlr->quirks & QUIRK_APPLE_ANS) {
-		qpair->cid_base = 0;
+	if (ctrlr->quirks & QUIRK_APPLE_ANS)
 		return (nvme_qpair_construct(qpair, NVME_APPLE_QUEUE_ENTRIES,
 		    NVME_APPLE_ADMIN_TRACKERS, ctrlr));
-	}
 	error = nvme_qpair_construct(qpair, num_entries, NVME_ADMIN_TRACKERS,
 	     ctrlr);
 	return (error);
@@ -176,6 +174,10 @@ nvme_ctrlr_construct_io_qpairs(struct nvme_controller *ctrlr)
 	num_entries = min(num_entries, mqes + 1);
 	num_entries = min(num_entries, max_entries);
 
+	/* SHARED_CID_SPACE: IO CIDs must fit within the shared CID table. */
+	if (ctrlr->quirks & QUIRK_APPLE_SHARED_CID_SPACE)
+		num_entries = min(num_entries, NVME_ADMIN_ENTRIES);
+
 	num_trackers = NVME_IO_TRACKERS;
 	TUNABLE_INT_FETCH("hw.nvme.io_trackers", &num_trackers);
 
@@ -187,6 +189,10 @@ nvme_ctrlr_construct_io_qpairs(struct nvme_controller *ctrlr)
 	 * outstanding, hence the "-1" here.
 	 */
 	num_trackers = min(num_trackers, (num_entries-1));
+
+	if (ctrlr->quirks & QUIRK_APPLE_SHARED_CID_SPACE)
+		num_trackers = min(num_trackers,
+		    NVME_ADMIN_ENTRIES - ctrlr->adminq.num_trackers);
 
 	/* The I/O queue gets the tags the admin queue doesn't use. */
 	if (ctrlr->quirks & QUIRK_APPLE_ANS) {
@@ -214,12 +220,6 @@ nvme_ctrlr_construct_io_qpairs(struct nvme_controller *ctrlr)
 		 *  hence the 'i+1' here.
 		 */
 		qpair->id = i + 1;
-		/*
-		 * ANS: tags index the NVMMU and must be unique across both
-		 * queues; the admin queue has the first ones.
-		 */
-		if (ctrlr->quirks & QUIRK_APPLE_ANS)
-			qpair->cid_base = NVME_APPLE_ADMIN_TRACKERS;
 		if (ctrlr->num_io_queues > 1) {
 			/* Find number of CPUs served by this queue. */
 			for (n = 1; QP(ctrlr, c + n) == i; n++)
@@ -825,8 +825,10 @@ nvme_ctrlr_configure_aer(struct nvme_controller *ctrlr)
 	uint32_t				i;
 
 	/* ANS: every admin tag is an NVMMU slot; don't park any in AERs. */
-	if (ctrlr->quirks & QUIRK_APPLE_ANS)
+	if (ctrlr->quirks & (QUIRK_APPLE_NO_ASYNC_EVENT | QUIRK_APPLE_ANS)) {
+		ctrlr->num_aers = 0;
 		return;
+	}
 
 	ctrlr->async_event_config = NVME_CRIT_WARN_ST_AVAILABLE_SPARE |
 	    NVME_CRIT_WARN_ST_DEVICE_RELIABILITY |
@@ -1311,6 +1313,16 @@ nvme_ctrlr_aer_task(void *arg, int pending)
 			nvme_ns_construct(ns, id, ctrlr);
 			nvme_notify_ns(ctrlr, id);
 			ns->flags &= ~NVME_NS_CHANGED;
+		}
+		if (nsl->ns[0] == 0 && ctrlr->quirks & QUIRK_EMPTY_NAMESPACE_CHANGED_LOG) {
+			for (int i = 0; i < min(ctrlr->cdata.nn, NVME_MAX_NAMESPACES); i++) {
+				struct nvme_namespace * ns = &ctrlr->ns[i];
+
+				ns->flags |= NVME_NS_CHANGED;
+				nvme_ns_construct(ns, i + 1, ctrlr);
+				nvme_notify_ns(ctrlr, i + 1);
+				ns->flags &= ~NVME_NS_CHANGED;
+			}
 		}
 	}
 

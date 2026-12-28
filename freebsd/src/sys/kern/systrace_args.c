@@ -3211,7 +3211,7 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 	case 564: {
 		struct getfhat_args *p = params;
 		iarg[a++] = p->fd; /* int */
-		uarg[a++] = (intptr_t)p->path; /* char * */
+		uarg[a++] = (intptr_t)p->path; /* const char * */
 		uarg[a++] = (intptr_t)p->fhp; /* struct fhandle * */
 		iarg[a++] = p->flags; /* int */
 		*n_args = 4;
@@ -3545,19 +3545,32 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 5;
 		break;
 	}
-	/* lkmnosys */
+	/* pdopenpid */
 	case 603: {
-		*n_args = 0;
+		struct pdopenpid_args *p = params;
+		iarg[a++] = p->pid; /* pid_t */
+		iarg[a++] = p->flags; /* int */
+		*n_args = 2;
 		break;
 	}
-	/* lkmnosys */
+	/* pddupfd */
 	case 604: {
-		*n_args = 0;
+		struct pddupfd_args *p = params;
+		iarg[a++] = p->pd; /* int */
+		iarg[a++] = p->fd; /* int */
+		iarg[a++] = p->flags; /* int */
+		*n_args = 3;
 		break;
 	}
-	/* lkmnosys */
+	/* pdptrace */
 	case 605: {
-		*n_args = 0;
+		struct pdptrace_args *p = params;
+		iarg[a++] = p->req; /* int */
+		iarg[a++] = p->pfd; /* int */
+		iarg[a++] = p->lwpid; /* int */
+		uarg[a++] = (intptr_t)p->addr; /* void * */
+		iarg[a++] = p->data; /* int */
+		*n_args = 5;
 		break;
 	}
 	/* lkmnosys */
@@ -3782,6 +3795,21 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 	}
 	/* lkmnosys */
 	case 650: {
+		*n_args = 0;
+		break;
+	}
+	/* lkmnosys */
+	case 651: {
+		*n_args = 0;
+		break;
+	}
+	/* lkmnosys */
+	case 652: {
+		*n_args = 0;
+		break;
+	}
+	/* lkmnosys */
+	case 653: {
 		*n_args = 0;
 		break;
 	}
@@ -9144,7 +9172,7 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			p = "int";
 			break;
 		case 1:
-			p = "userland char *";
+			p = "userland const char *";
 			break;
 		case 2:
 			p = "userland struct fhandle *";
@@ -9732,14 +9760,56 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
-	/* lkmnosys */
+	/* pdopenpid */
 	case 603:
+		switch (ndx) {
+		case 0:
+			p = "pid_t";
+			break;
+		case 1:
+			p = "int";
+			break;
+		default:
+			break;
+		};
 		break;
-	/* lkmnosys */
+	/* pddupfd */
 	case 604:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "int";
+			break;
+		case 2:
+			p = "int";
+			break;
+		default:
+			break;
+		};
 		break;
-	/* lkmnosys */
+	/* pdptrace */
 	case 605:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "int";
+			break;
+		case 2:
+			p = "int";
+			break;
+		case 3:
+			p = "userland void *";
+			break;
+		case 4:
+			p = "int";
+			break;
+		default:
+			break;
+		};
 		break;
 	/* lkmnosys */
 	case 606:
@@ -9875,6 +9945,15 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* lkmnosys */
 	case 650:
+		break;
+	/* lkmnosys */
+	case 651:
+		break;
+	/* lkmnosys */
+	case 652:
+		break;
+	/* lkmnosys */
+	case 653:
 		break;
 	default:
 		break;
@@ -11899,12 +11978,21 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
-	/* lkmnosys */
+	/* pdopenpid */
 	case 603:
-	/* lkmnosys */
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* pddupfd */
 	case 604:
-	/* lkmnosys */
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* pdptrace */
 	case 605:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* lkmnosys */
 	case 606:
 	/* lkmnosys */
@@ -11995,6 +12083,12 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 	case 649:
 	/* lkmnosys */
 	case 650:
+	/* lkmnosys */
+	case 651:
+	/* lkmnosys */
+	case 652:
+	/* lkmnosys */
+	case 653:
 	default:
 		break;
 	};

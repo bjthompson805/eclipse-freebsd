@@ -619,6 +619,90 @@ ATF_TC_BODY(peek, tc)
 }
 
 /*
+ * Read an integer net.local.<leaf> sysctl.
+ */
+static int
+netlocal(const char *leaf)
+{
+	char name[64];
+	size_t len;
+	int v;
+
+	snprintf(name, sizeof(name), "net.local.%s", leaf);
+	len = sizeof(v);
+	ATF_REQUIRE_MSG(sysctlbyname(name, &v, &len, NULL, 0) == 0,
+	    "sysctl %s failed: %s", name, strerror(errno));
+	return (v);
+}
+
+/*
+ * Make the garbage collector run, and wait until a pass that started after
+ * this call has completed.  net.local.taskcount counts the passes started.
+ */
+static void
+wait_for_gc(void)
+{
+	int fd, i, start;
+
+	start = netlocal("taskcount");
+	for (i = 0; i < 2000; i++) {
+		/* Closing a socket kicks the collector. */
+		fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+		ATF_REQUIRE(fd >= 0);
+		ATF_REQUIRE(close(fd) == 0);
+		if (netlocal("taskcount") >= start + 2)
+			return;
+		usleep(2000);
+	}
+	atf_tc_fail("unix garbage collector did not run");
+}
+
+/*
+ * A socket that is reachable only from its own receive buffer is garbage.
+ * Collecting it must not take down a socket that is queued behind a peeked
+ * message in that buffer and is still reachable from elsewhere.
+ */
+ATF_TC_WITHOUT_HEAD(peek_gc);
+ATF_TC_BODY(peek_gc, tc)
+{
+	char buf[16];
+	ssize_t n;
+	int fd[2], live[2], vic[2], recycled, vicfd;
+
+	domainsocketpair(fd);
+	domainsocketpair(vic);
+	domainsocketpair(live);
+
+	/* Queue data on the victim, so that its loss is observable. */
+	ATF_REQUIRE(write(vic[1], "alive", 5) == 5);
+
+	/* Send fd[1] to itself, then the victim; peek; close the sender. */
+	sendfd(fd[0], fd[1]);
+	sendfd(fd[0], vic[0]);
+	ATF_REQUIRE(recv(fd[1], buf, sizeof(buf), MSG_PEEK) != -1);
+	close(fd[0]);
+
+	/* Keep the victim reachable through another socket. */
+	sendfd(live[1], vic[0]);
+	close(vic[0]);
+
+	/* Now fd[1] is reachable only from its own receive buffer. */
+	recycled = netlocal("recycled");
+	close(fd[1]);
+	wait_for_gc();
+	ATF_REQUIRE_MSG(netlocal("recycled") > recycled,
+	    "garbage collector reclaimed nothing");
+
+	recvfd(live[0], &vicfd, 0);
+	n = recv(vicfd, buf, sizeof(buf), MSG_DONTWAIT);
+	ATF_REQUIRE_MSG(n == 5 && memcmp(buf, "alive", 5) == 0,
+	    "reachable socket was garbage collected: recv returned %zd", n);
+	close(vicfd);
+	close(vic[1]);
+	closesocketpair(live);
+}
+
+/*
  * Send two files.  Then receive them.  Make sure they are returned in the
  * right order, and both get there.
  */
@@ -1149,6 +1233,92 @@ ATF_TC_BODY(empty_rights_message, tc)
 }
 
 /*
+ * Exercise a corner case where the receiving socket buffer has exactly enough
+ * space for a single fd cmsg.
+ */
+ATF_TC_WITHOUT_HEAD(nonblocking_passfd_ctl_space);
+ATF_TC_BODY(nonblocking_passfd_ctl_space, tc)
+{
+	static char chunk[65536];
+	size_t chunksz, room;
+	ssize_t n;
+	int delivered, fd[2], putfd;
+
+	devnull(&putfd);
+	chunksz = getsendspace();
+	ATF_REQUIRE(chunksz <= sizeof(chunk));
+
+	/*
+	 * How much space does a single internalized fd take?
+	 */
+	domainsocketpair(fd);
+	ATF_REQUIRE_MSG(sendfd_payload(fd[0], putfd, chunk, 0) == 0,
+	    "sendmsg: %s", strerror(errno));
+	ATF_REQUIRE_MSG(fcntl(fd[0], F_SETFL, O_NONBLOCK) != -1,
+	    "fcntl: %s", strerror(errno));
+	for (room = 0; (n = send(fd[0], chunk, chunksz, 0)) > 0; )
+		room += (size_t)n;
+	ATF_REQUIRE(errno == EAGAIN || errno == ENOBUFS);
+	closesocketpair(fd);
+
+	/*
+	 * Fill the socket buffer, leaving exactly enough room for a single fd
+	 * cmsg.
+	 */
+	domainsocketpair(fd);
+	for (size_t sofar = 0; sofar < room; sofar += (size_t)n) {
+		size_t req;
+
+		req = room - sofar;
+		if (req > chunksz)
+			req = chunksz;
+		n = send(fd[0], chunk, (size_t)req, 0);
+		ATF_REQUIRE_MSG(n > 0, "fill send: %s", strerror(errno));
+	}
+	ATF_REQUIRE_MSG(fcntl(fd[0], F_SETFL, O_NONBLOCK) != -1,
+	    "fcntl: %s", strerror(errno));
+	ATF_REQUIRE_MSG(sendfd_payload(fd[0], putfd, chunk, 0) == 0,
+	    "zero-length sendmsg with SCM_RIGHTS failed: %s", strerror(errno));
+
+	/* Drain receiver and verify the fd was delivered. */
+	delivered = 0;
+	{
+		static char buf[1 << 20];
+		char cmsgbuf[CMSG_SPACE(sizeof(int) * 8)];
+		struct iovec iov;
+		struct msghdr msghdr;
+
+		memset(&msghdr, 0, sizeof(msghdr));
+		iov.iov_base = buf;
+		iov.iov_len = sizeof(buf);
+		msghdr.msg_iov = &iov;
+		msghdr.msg_iovlen = 1;
+		msghdr.msg_control = cmsgbuf;
+		msghdr.msg_controllen = sizeof(cmsgbuf);
+		while ((n = recvmsg(fd[1], &msghdr, MSG_DONTWAIT)) >= 0) {
+			for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msghdr);
+			    cm != NULL; cm = CMSG_NXTHDR(&msghdr, cm)) {
+				if (cm->cmsg_level == SOL_SOCKET &&
+				    cm->cmsg_type == SCM_RIGHTS) {
+					int rxfd;
+
+					memcpy(&rxfd, CMSG_DATA(cm),
+					    sizeof(rxfd));
+					ATF_CHECK(close(rxfd) == 0);
+					delivered++;
+				}
+			}
+			msghdr.msg_controllen = sizeof(cmsgbuf);
+		}
+	}
+	ATF_CHECK_MSG(delivered == 1, "expected 1 fd delivered, got %d",
+	    delivered);
+
+	closesocketpair(fd);
+	ATF_CHECK(close(putfd) == 0);
+}
+
+/*
  * Check that sending control creates records in a stream socket, making it
  * behave like a seqpacket socket.  If we stack several control+data writes
  * on a stream socket, we won't be able to read them all at once, even if we
@@ -1378,6 +1548,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, send_a_lot);
 	ATF_TP_ADD_TC(tp, send_overflow);
 	ATF_TP_ADD_TC(tp, peek);
+	ATF_TP_ADD_TC(tp, peek_gc);
 	ATF_TP_ADD_TC(tp, two_files);
 	ATF_TP_ADD_TC(tp, bundle);
 	ATF_TP_ADD_TC(tp, bundle_cancel);
@@ -1387,6 +1558,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, copyout_rights_error);
 	ATF_TP_ADD_TC(tp, externalize_error_partial_read);
 	ATF_TP_ADD_TC(tp, empty_rights_message);
+	ATF_TP_ADD_TC(tp, nonblocking_passfd_ctl_space);
 	ATF_TP_ADD_TC(tp, control_creates_records);
 	ATF_TP_ADD_TC(tp, cross_jail_dirfd);
 	ATF_TP_ADD_TC(tp, resolve_beneath_preserved);

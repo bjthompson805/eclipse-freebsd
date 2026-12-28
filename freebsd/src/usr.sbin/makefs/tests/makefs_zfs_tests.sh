@@ -108,6 +108,64 @@ autoexpand_cleanup()
 }
 
 #
+# Test setting the autotrim pool property.
+#
+atf_test_case autotrim cleanup
+autotrim_body()
+{
+	local src val
+
+	create_test_inputs
+
+	atf_check -s exit:1 -e match:"invalid value .foo. for autotrim" \
+	    $MAKEFS -s 1g -o rootpath=/ -o poolname=$ZFS_POOL_NAME \
+	    -o autotrim=foo $TEST_IMAGE $TEST_INPUTS_DIR
+
+	for val in on off; do
+		atf_check $MAKEFS -s 1g -o rootpath=/ \
+		    -o poolname=$ZFS_POOL_NAME \
+		    -o autotrim=$val \
+		    $TEST_IMAGE $TEST_INPUTS_DIR
+
+		import_image
+
+		check_image_contents
+
+		# OpenZFS reports a pool property whose value equals the
+		# default as coming from the default, even if it was set.
+		if [ $val = off ]; then
+			src=default
+		else
+			src=local
+		fi
+		atf_check -o inline:$val\\n \
+		    zpool get -H -o value autotrim $ZFS_POOL_NAME
+		atf_check -o inline:$src\\n \
+		    zpool get -H -o source autotrim $ZFS_POOL_NAME
+
+		atf_check zpool destroy ${ZFS_POOL_NAME}
+		atf_check rm -f ${TEST_ZFS_POOL_NAME}
+		atf_check mdconfig -d -u $(cat ${TEST_MD_DEVICE_FILE})
+		atf_check rm -f ${TEST_MD_DEVICE_FILE}
+	done
+
+	# Without the option the property keeps its default value.
+	atf_check $MAKEFS -s 1g -o rootpath=/ -o poolname=$ZFS_POOL_NAME \
+	    $TEST_IMAGE $TEST_INPUTS_DIR
+
+	import_image
+
+	atf_check -o inline:off\\n \
+	    zpool get -H -o value autotrim $ZFS_POOL_NAME
+	atf_check -o inline:default\\n \
+	    zpool get -H -o source autotrim $ZFS_POOL_NAME
+}
+autotrim_cleanup()
+{
+	common_cleanup
+}
+
+#
 # Test with some default layout defined by the common code.
 #
 atf_test_case basic cleanup
@@ -215,6 +273,59 @@ compression_body()
 	done
 }
 compression_cleanup()
+{
+	common_cleanup
+}
+
+#
+# Make sure that the link count and the size of the directories which are the
+# roots of datasets count "." and the directories which are the mountpoints
+# of other datasets.  fts(3) trusts the link count of the directories of ZFS
+# and skips the subdirectories that it does not account for.
+#
+atf_test_case dataset_link_counts cleanup
+dataset_link_counts_body()
+{
+	local dir entries subdirs
+
+	create_test_dirs
+	cd $TEST_INPUTS_DIR
+
+	mkdir -p dir1/sub1 dir1/sub2 dir1/dir2/sub3 dir1/dir2/dir3 dir4
+	echo a > dir1/a
+	echo b > dir1/dir2/b
+	echo c > dir1/sub1/c
+	echo d > dir1/sub2/d
+	echo e > dir1/dir2/sub3/e
+
+	cd -
+
+	atf_check $MAKEFS -s 1g -o rootpath=/ -o poolname=$ZFS_POOL_NAME \
+	    -o fs=${ZFS_POOL_NAME}/dir1 -o fs=${ZFS_POOL_NAME}/dir1/dir2 \
+	    -o fs=${ZFS_POOL_NAME}/dir1/dir2/dir3 -o fs=${ZFS_POOL_NAME}/dir4 \
+	    -o fs=${ZFS_POOL_NAME}/dir5 \
+	    $TEST_IMAGE $TEST_INPUTS_DIR
+
+	import_image
+
+	# find(1) relies on the link counts to decide which entries may be
+	# directories, so it must see the whole tree.
+	(cd $TEST_INPUTS_DIR && find dir1 dir4 | sort) > ./expected
+	atf_check -o file:./expected -x \
+	    "cd $TEST_MOUNT_DIR && find dir1 dir4 | sort"
+
+	# The link count is the number of directories in the directory plus
+	# "." and "..", and the size is the number of entries plus the same.
+	for dir in . dir1 dir1/sub1 dir1/dir2 dir1/dir2/dir3 dir4 dir5; do
+		subdirs=$(ls -d $TEST_MOUNT_DIR/$dir/*/ 2>/dev/null | wc -l)
+		entries=$(ls -A $TEST_MOUNT_DIR/$dir | wc -l)
+		atf_check -o inline:$((subdirs + 2))\\n \
+		    stat -f %l $TEST_MOUNT_DIR/$dir
+		atf_check -o inline:$((entries + 2))\\n \
+		    stat -f %z $TEST_MOUNT_DIR/$dir
+	done
+}
+dataset_link_counts_cleanup()
 {
 	common_cleanup
 }
@@ -647,9 +758,47 @@ multi_dataset_4_body()
 	    zfs list -H -o mountpoint ${ZFS_POOL_NAME}/dir1
 
 	# dir1/a should be part of the root dataset, not dir1.
-	atf_check -s not-exit:0 -e not-empty stat ${TEST_MOUNT_DIR}dir1/a
+	atf_check -s not-exit:0 -e not-empty stat ${TEST_MOUNT_DIR}/dir1/a
 }
 multi_dataset_4_cleanup()
+{
+	common_cleanup
+}
+
+#
+# Create a legacy dataset.
+#
+atf_test_case multi_dataset_5 cleanup
+multi_dataset_5_body()
+{
+	create_test_dirs
+	cd $TEST_INPUTS_DIR
+
+	mkdir dir1
+	echo a > dir1/a
+
+	cd -
+
+	atf_check $MAKEFS -s 1g -o rootpath=/ -o poolname=$ZFS_POOL_NAME \
+	    -o fs=${ZFS_POOL_NAME}/dir1\;canmount=noauto\;mountpoint=legacy \
+	    $TEST_IMAGE $TEST_INPUTS_DIR
+
+	import_image
+
+	atf_check -o inline:legacy\\n \
+	    zfs list -H -o mountpoint ${ZFS_POOL_NAME}/dir1
+
+	check_image_contents
+
+	atf_check zfs set mountpoint=/dir1 ${ZFS_POOL_NAME}/dir1
+	atf_check zfs mount ${ZFS_POOL_NAME}/dir1
+	atf_check -o inline:${TEST_MOUNT_DIR}/dir1\\n \
+	    zfs list -H -o mountpoint ${ZFS_POOL_NAME}/dir1
+
+	# dir1/a should be part of the root dataset, not dir1.
+	atf_check -s not-exit:0 -e not-empty stat ${TEST_MOUNT_DIR}/dir1/a
+}
+multi_dataset_5_cleanup()
 {
 	common_cleanup
 }
@@ -909,6 +1058,50 @@ used_space_props_cleanup()
 	common_cleanup
 }
 
+#
+# Test setting the path of the vdev.
+#
+# The pool is associated to /dev/md0 by default, i.e., when no path is specified.
+# When the path vdevprops(7) is specified, verify it gets set.
+#
+atf_test_case path_vdev_props cleanup
+path_vdev_props_body()
+{
+	local md zdb_path
+	local vdev_path="/dev/gpt/testdisk"
+
+	create_test_inputs
+
+	atf_check $MAKEFS -s 1g -o rootpath=/ \
+	    -o poolname=$ZFS_POOL_NAME \
+	    -o path=${vdev_path} \
+	    $TEST_IMAGE $TEST_INPUTS_DIR
+
+	# Check the raw path property before import_image.
+	atf_check -o save:$TEST_MD_DEVICE_FILE mdconfig -a -f $TEST_IMAGE
+	zdb_path=$(zdb -C -e -p /dev/$(cat $TEST_MD_DEVICE_FILE) \
+	    $ZFS_POOL_NAME 2>/dev/null | awk -F"'" '/path:/ {print $2; exit}')
+	atf_check -o inline:"${vdev_path}\n" echo "$zdb_path"
+
+	# Cleanup before import_image.
+	if [ -f "$TEST_MD_DEVICE_FILE" ]; then
+		md=$(cat $TEST_MD_DEVICE_FILE)
+		if [ -c /dev/"$md" ]; then
+			mdconfig -o force -d -u "$md"
+		fi
+	fi
+
+	# Once imported, the path will be /dev/$(cat $TEST_MD_DEVICE_FILE),
+	# as /dev/gpt/testdisk does not really exist.
+	import_image
+
+	check_image_contents
+}
+path_vdev_props_cleanup()
+{
+	common_cleanup
+}
+
 # Verify that file permissions are set properly.  Make sure that non-executable
 # files can't be executed.
 atf_test_case perms cleanup
@@ -1028,8 +1221,10 @@ T_flag_mtree_cleanup()
 atf_init_test_cases()
 {
 	atf_add_test_case autoexpand
+	atf_add_test_case autotrim
 	atf_add_test_case basic
 	atf_add_test_case compression
+	atf_add_test_case dataset_link_counts
 	atf_add_test_case dataset_removal
 	atf_add_test_case devfs
 	atf_add_test_case empty_dir
@@ -1043,6 +1238,7 @@ atf_init_test_cases()
 	atf_add_test_case multi_dataset_2
 	atf_add_test_case multi_dataset_3
 	atf_add_test_case multi_dataset_4
+	atf_add_test_case multi_dataset_5
 	atf_add_test_case multi_staging_1
 	atf_add_test_case multi_staging_2
 	atf_add_test_case reproducible
@@ -1050,6 +1246,7 @@ atf_init_test_cases()
 	atf_add_test_case soft_links
 	atf_add_test_case root_props
 	atf_add_test_case used_space_props
+	atf_add_test_case path_vdev_props
 	atf_add_test_case perms
 	atf_add_test_case T_flag_dir
 	atf_add_test_case T_flag_F_flag

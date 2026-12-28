@@ -370,7 +370,7 @@ class MockFS {
 		uint32_t kernel_minor_version, uint32_t max_write, bool async,
 		bool no_clusterr, unsigned time_gran, bool nointr,
 		bool noatime, const char *fsname, const char *subtype,
-		bool no_auto_init);
+		bool no_auto_init, unsigned daemon_timeout);
 
 	virtual ~MockFS();
 
@@ -382,6 +382,9 @@ class MockFS {
 
 	/* Process FUSE requests endlessly */
 	void loop();
+
+	/* Begin processing requests from the kernel */
+	void start_service();
 
 	/*
 	 * Send an asynchronous notification to invalidate a directory entry.

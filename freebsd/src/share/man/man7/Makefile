@@ -16,6 +16,7 @@ MAN=	arch.7 \
 	firewall.7 \
 	groups.7 \
 	growfs.7 \
+	growfs_postboot.7 \
 	hier.7 \
 	hostname.7 \
 	intro.7 \
@@ -65,6 +66,7 @@ TESTS=		tests.7
 TESTSPACKAGE=	tests
 
 ATF=		atf.7
+ATF=		atf-test-case.7
 ATFPACKAGE=	atf
 
 ATFPATH=	${SRCTOP}/contrib/atf

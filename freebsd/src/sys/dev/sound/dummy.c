@@ -45,8 +45,8 @@
 #include <mixer_if.h>
 #include <mpufoi_if.h>
 
-#define DUMMY_NPCHAN	1
-#define DUMMY_NRCHAN	1
+#define DUMMY_NPCHAN	2
+#define DUMMY_NRCHAN	2
 #define DUMMY_NCHAN	(DUMMY_NPCHAN + DUMMY_NRCHAN)
 
 struct dummy_chan {
@@ -98,9 +98,6 @@ dummy_chan_io(void *arg)
 	struct dummy_chan *ch;
 	int i = 0;
 
-	if (sc->mpu_intr)
-		(sc->mpu_intr)(sc->mpu);
-
 	if (sc->stopped)
 		return;
 
@@ -112,11 +109,10 @@ dummy_chan_io(void *arg)
 		ch = &sc->chans[i];
 		if (!ch->run)
 			continue;
-		if (ch->dir == PCMDIR_PLAY) {
-			ch->ptr += ch->buf->blksz;
-			ch->ptr %= ch->buf->bufsize;
-		} else
+		if (ch->dir == PCMDIR_REC)
 			sndbuf_fillsilence(ch->buf);
+		ch->ptr += ch->buf->blksz;
+		ch->ptr %= ch->buf->bufsize;
 		mtx_unlock(&sc->lock);
 		chn_intr(ch->chan);
 		mtx_lock(&sc->lock);
@@ -325,6 +321,15 @@ dummy_mpu_uninit(struct mpu401 *arg, void *cookie)
 	return (0);
 }
 
+static void
+dummy_mpu_intr(void *arg)
+{
+	struct dummy_softc *sc = arg;
+
+	if (sc->mpu_intr != NULL)
+		(sc->mpu_intr)(sc->mpu);
+}
+
 static kobj_method_t dummy_mpu_methods[] = {
 	KOBJMETHOD(mpufoi_read,		dummy_mpu_read),
 	KOBJMETHOD(mpufoi_write,	dummy_mpu_write),
@@ -377,6 +382,7 @@ dummy_attach(device_t dev)
 
 	pcm_setflags(dev, pcm_getflags(dev) | SD_F_MPSAFE);
 	pcm_init(dev, sc);
+	mixer_init(dev, &dummy_mixer_class, sc);
 	for (i = 0; i < DUMMY_NPCHAN; i++)
 		pcm_addchan(dev, PCMDIR_PLAY, &dummy_chan_class, sc);
 	for (i = 0; i < DUMMY_NRCHAN; i++)
@@ -386,7 +392,6 @@ dummy_attach(device_t dev)
 	    device_get_nameunit(device_get_parent(dev)));
 	if (pcm_register(dev, status))
 		return (ENXIO);
-	mixer_init(dev, &dummy_mixer_class, sc);
 
 	/*
 	 * Create an alias so that tests do not need to guess which one is the
@@ -394,7 +399,7 @@ dummy_attach(device_t dev)
 	 */
 	make_dev_alias(sc->info.dsp_dev, "dsp.dummy");
 
-	sc->mpu = mpu401_init(&dummy_mpu_class, sc, dummy_chan_io,
+	sc->mpu = mpu401_init(&dummy_mpu_class, sc, dummy_mpu_intr,
 	    &sc->mpu_intr);
 	if (sc->mpu == NULL)
 		return (ENXIO);

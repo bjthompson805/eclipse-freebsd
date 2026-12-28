@@ -137,8 +137,7 @@ x86_emulate_cpuid(struct vcpu *vcpu, uint64_t *rax, uint64_t *rbx,
 				 * unsupported or unsafe AMD extended features
 				 * (8000_0008 EBX).
 				 */
-				regs[1] &= (AMDFEID_CLZERO | AMDFEID_IRPERF |
-				    AMDFEID_XSAVEERPTR);
+				regs[1] &= AMDFEID_CLZERO | AMDFEID_XSAVEERPTR;
 
 				vm_get_topology(vm, &sockets, &cores, &threads,
 				    &maxcpus);
@@ -300,6 +299,17 @@ x86_emulate_cpuid(struct vcpu *vcpu, uint64_t *rax, uint64_t *rbx,
 			regs[3] = 0;
 			break;
 
+		case CPUID_8000_0022:
+			/*
+			 * AMD uses this leaf to advertise performance
+			 * counters and PerfMonV2. vmm implements neither.
+			 */
+			regs[0] = 0;
+			regs[1] = 0;
+			regs[2] = 0;
+			regs[3] = 0;
+			break;
+
 		case CPUID_0000_0001:
 			do_cpuid(1, regs);
 
@@ -446,10 +456,19 @@ x86_emulate_cpuid(struct vcpu *vcpu, uint64_t *rax, uint64_t *rbx,
 				    CPUID_STDEXT_AVX512ER |
 				    CPUID_STDEXT_AVX512CD | CPUID_STDEXT_SHA |
 				    CPUID_STDEXT_AVX512BW |
-				    CPUID_STDEXT_AVX512VL;
+				    CPUID_STDEXT_AVX512VL |
+				    CPUID_STDEXT_AVX512IFMA;
 				regs[2] &= CPUID_STDEXT2_VAES |
-				    CPUID_STDEXT2_VPCLMULQDQ;
-				regs[3] &= CPUID_STDEXT3_MD_CLEAR;
+				    CPUID_STDEXT2_VPCLMULQDQ |
+				    CPUID_STDEXT2_AVX512VBMI |
+				    CPUID_STDEXT2_AVX512VBMI2 |
+				    CPUID_STDEXT2_AVX512VNNI |
+				    CPUID_STDEXT2_AVX512BITALG |
+				    CPUID_STDEXT2_AVX512VPOPCNTDQ;
+				regs[3] &= CPUID_STDEXT3_MD_CLEAR |
+				    CPUID_STDEXT3_AVX5124VNNIW |
+				    CPUID_STDEXT3_AVX5124FMAPS |
+				    CPUID_STDEXT3_AVX512VP2INTERSECT;
 
 				/* Advertise RDPID if it is enabled. */
 				error = vm_get_capability(vcpu, VM_CAP_RDPID,
@@ -484,8 +503,11 @@ x86_emulate_cpuid(struct vcpu *vcpu, uint64_t *rax, uint64_t *rbx,
 			break;
 
 		case CPUID_0000_000B:
+		case CPUID_0000_001F:
 			/*
-			 * Intel processor topology enumeration
+			 * Intel processor topology enumeration.  Leaf 1Fh
+			 * is the V2 form of leaf 0Bh and uses the same
+			 * encoding for the SMT and core levels.
 			 */
 			if (vmm_is_intel()) {
 				vm_get_topology(vm, &sockets, &cores, &threads,

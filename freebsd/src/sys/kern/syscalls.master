@@ -264,7 +264,7 @@
 25	AUE_GETEUID	STD|CAPENABLED {
 		uid_t geteuid(void);
 	}
-26	AUE_PTRACE	STD {
+26	AUE_PTRACE	STD|CAPENABLED {
 		int ptrace(
 		    int req,
 		    pid_t pid,
@@ -1430,7 +1430,7 @@
 		    _Out_ _Contains_timet_ struct ffclock_estimate *cest
 		);
 	}
-244	AUE_NULL	STD {
+244	AUE_NULL	STD|CAPENABLED {
 		int clock_nanosleep(
 		    clockid_t clock_id,
 		    int flags,
@@ -3158,7 +3158,7 @@
 564	AUE_NULL	STD {
 		int getfhat(
 		    int fd,
-		    _In_z_ char *path,
+		    _In_z_ const char *path,
 		    _Out_ struct fhandle *fhp,
 		    int flags
 		);
@@ -3422,15 +3422,35 @@
 		    int flags
 		);
 	}
+603	AUE_PDOPENPID	STD|CAPENABLED {
+		int pdopenpid(
+		    pid_t pid,
+		    int flags
+		);
+	}
+604	AUE_NULL	STD {
+		int pddupfd(
+			int pd,
+			int fd,
+			int flags
+		);
+	}
+605	AUE_PDPTRACE	STD|CAPENABLED {
+		int pdptrace(
+			int req,
+			int pfd,
+			int lwpid,
+			_Inout_opt_ _Contains_long_ptr_ void *addr,
+			int data
+		);
+	}
 ; NextBSD: widened loadable-syscall band for mach.ko. The stock 10
 ; lkmnosys slots (210-219) are exhausted by the Mach trap set; these
 ; give mach.ko room to register each Mach trap as its own syscall and
 ; retire the single-slot multiplexor. Tail-appended (ABI-additive).
-; Band starts at 603 to clear FreeBSD 15.1 base syscalls 599-602
-; (kexec_load/pdrfork/pdwait/renameat2).
-603	AUE_NULL	NODEF|NOTSTATIC	lkmnosys lkmnosys nosys_args int
-604	AUE_NULL	NODEF|NOTSTATIC	lkmnosys lkmnosys nosys_args int
-605	AUE_NULL	NODEF|NOTSTATIC	lkmnosys lkmnosys nosys_args int
+; The band moves up when FreeBSD adds syscalls (15.2 ends at 605): mach.ko
+; takes free slots when it loads and publishes them as mach.syscall.*, so
+; nothing depends on the numbers.
 606	AUE_NULL	NODEF|NOTSTATIC	lkmnosys lkmnosys nosys_args int
 607	AUE_NULL	NODEF|NOTSTATIC	lkmnosys lkmnosys nosys_args int
 608	AUE_NULL	NODEF|NOTSTATIC	lkmnosys lkmnosys nosys_args int
@@ -3476,5 +3496,8 @@
 648	AUE_NULL	NODEF|NOTSTATIC	lkmnosys lkmnosys nosys_args int
 649	AUE_NULL	NODEF|NOTSTATIC	lkmnosys lkmnosys nosys_args int
 650	AUE_NULL	NODEF|NOTSTATIC	lkmnosys lkmnosys nosys_args int
+651	AUE_NULL	NODEF|NOTSTATIC	lkmnosys lkmnosys nosys_args int
+652	AUE_NULL	NODEF|NOTSTATIC	lkmnosys lkmnosys nosys_args int
+653	AUE_NULL	NODEF|NOTSTATIC	lkmnosys lkmnosys nosys_args int
 
 ; vim: syntax=off

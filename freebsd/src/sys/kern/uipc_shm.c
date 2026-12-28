@@ -663,12 +663,8 @@ shm_stat(struct file *fp, struct stat *sb, struct ucred *active_cred)
 	sb->st_dev = shm_dev_ino;
 	sb->st_ino = shmfd->shm_ino;
 	sb->st_nlink = shmfd->shm_object->ref_count;
-	if (shm_largepage(shmfd)) {
-		sb->st_blocks = shmfd->shm_object->size /
-		    (pagesizes[shmfd->shm_lp_psind] >> PAGE_SHIFT);
-	} else {
-		sb->st_blocks = shmfd->shm_pages;
-	}
+	sb->st_blocks = ptoa(shm_largepage(shmfd) ? shmfd->shm_object->size :
+	    shmfd->shm_pages) / DEV_BSIZE;
 
 	return (0);
 }
@@ -727,12 +723,7 @@ static int
 shm_partial_page_invalidate(vm_object_t object, vm_pindex_t idx, int base,
     int end)
 {
-	int error;
-
-	error = vm_page_grab_zero_partial(object, idx, base, end);
-	if (error == EIO)
-		VM_OBJECT_WUNLOCK(object);
-	return (error);
+	return (vm_page_grab_zero_partial(object, idx, base, end));
 }
 
 static int
@@ -746,7 +737,7 @@ shm_dotruncate_locked(struct shmfd *shmfd, off_t length, void *rl_cookie)
 	KASSERT(length >= 0, ("shm_dotruncate: length < 0"));
 	object = shmfd->shm_object;
 	VM_OBJECT_ASSERT_WLOCKED(object);
-	rangelock_cookie_assert(rl_cookie, RA_WLOCKED);
+	rangelock_cookie_assert(rl_cookie, RCA_WLOCKED);
 	if (length == shmfd->shm_size)
 		return (0);
 	nobjsize = OFF_TO_IDX(length + PAGE_MASK);
@@ -811,7 +802,7 @@ shm_dotruncate_largepage(struct shmfd *shmfd, off_t length, void *rl_cookie)
 	KASSERT(length >= 0, ("shm_dotruncate_largepage: length < 0"));
 	object = shmfd->shm_object;
 	VM_OBJECT_ASSERT_WLOCKED(object);
-	rangelock_cookie_assert(rl_cookie, RA_WLOCKED);
+	rangelock_cookie_assert(rl_cookie, RCA_WLOCKED);
 
 	oldobjsz = object->size;
 	newobjsz = OFF_TO_IDX(length);
@@ -1588,7 +1579,7 @@ shm_mmap_large(struct shmfd *shmfd, vm_map_t map, vm_offset_t *addr,
 	int docow, error, rv, try;
 	bool curmap;
 
-	rangelock_cookie_assert(rl_cookie, RA_LOCKED);
+	rangelock_cookie_assert(rl_cookie, RCA_LOCKED);
 
 	if (shmfd->shm_lp_psind == 0)
 		return (EINVAL);
@@ -2097,7 +2088,7 @@ shm_deallocate(struct shmfd *shmfd, off_t *offset, off_t *length, int flags)
 	}
 
 out:
-	VM_OBJECT_WUNLOCK(shmfd->shm_object);
+	VM_OBJECT_WUNLOCK(object);
 	*offset = off;
 	*length = len;
 	return (error);

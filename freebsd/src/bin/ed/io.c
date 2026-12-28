@@ -1,5 +1,7 @@
 /* io.c: This file contains the i/o routines for the ed line editor */
 /*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
  * Copyright (c) 1993 Andrew Moore, Talke Studio.
  * All rights reserved.
  *
@@ -295,7 +297,7 @@ put_tty_line(const char *s, int l, long n, int gflag)
 {
 	int col = 0;
 	int lc = 0;
-	char *cp;
+	const char *cp;
 
 	if (gflag & GNP) {
 		printf("%ld\t", n);

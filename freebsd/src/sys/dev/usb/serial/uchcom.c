@@ -404,6 +404,7 @@ uchcom_detach(device_t dev)
 	DPRINTFN(11, "\n");
 
 	ucom_detach(&sc->sc_super_ucom, &sc->sc_ucom);
+	usbd_transfer_unsetup(&sc->sc_intr_xfer, 1);
 	usbd_transfer_unsetup(sc->sc_xfer, UCHCOM_N_TRANSFER);
 
 	device_claim_softc(dev);
@@ -626,6 +627,9 @@ uchcom_calc_baudrate(struct uchcom_softc *sc, uint32_t rate, uint8_t *divisor,
 		clk = 11719;
 		*divisor = 0;
 	}
+
+	if (rate == 0)
+		rate = 1;
 
 	*factor = 256 - clk / rate;
 

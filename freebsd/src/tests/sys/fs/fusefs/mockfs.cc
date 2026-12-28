@@ -294,7 +294,7 @@ void MockFS::debug_request(const mockfs_buf_in &in, ssize_t buflen)
 				in.body.read.offset,
 				in.body.read.size);
 			if (verbosity > 1)
-				printf(" flags=%#x", in.body.read.flags);
+				printf(" fh=%#" PRIx64 " flags=%#x", in.body.read.fh, in.body.read.flags);
 			break;
 		case FUSE_READDIR:
 			printf(" fh=%#" PRIx64 " offset=%" PRIu64 " size=%u",
@@ -420,7 +420,8 @@ MockFS::MockFS(int max_read, int max_readahead, bool allow_other,
 	bool push_symlinks_in, bool ro, enum poll_method pm, uint32_t flags,
 	uint32_t kernel_minor_version, uint32_t max_write, bool async,
 	bool noclusterr, unsigned time_gran, bool nointr, bool noatime,
-	const char *fsname, const char *subtype, bool no_auto_init)
+	const char *fsname, const char *subtype, bool no_auto_init,
+	unsigned daemon_timeout)
 	: m_daemon_id(NULL),
 	  m_kernel_minor_version(kernel_minor_version),
 	  m_kq(pm == KQ ? kqueue() : -1),
@@ -513,6 +514,12 @@ MockFS::MockFS(int max_read, int max_readahead, bool allow_other,
 		build_iovec(&iov, &iovlen, "intr",
 			__DECONST(void*, &trueval), sizeof(bool));
 	}
+	if (daemon_timeout > 0) {
+		char val[12];
+
+		snprintf(val, sizeof(val), "%u", daemon_timeout);
+		build_iovec(&iov, &iovlen, "timeout=", &val, -1);
+	}
 	if (*fsname) {
 		build_iovec(&iov, &iovlen, "fsname=",
 			__DECONST(void*, fsname), -1);
@@ -539,9 +546,8 @@ MockFS::MockFS(int max_read, int max_readahead, bool allow_other,
 	if (0 != sigaction(SIGUSR1, &sa, NULL))
 		throw(std::system_error(errno, std::system_category(),
 			"Couldn't handle SIGUSR1"));
-	if (pthread_create(&m_daemon_id, NULL, service, (void*)this))
-		throw(std::system_error(errno, std::system_category(),
-			"Couldn't Couldn't start fuse thread"));
+	if (!no_auto_init)
+		start_service();
 }
 
 MockFS::~MockFS() {
@@ -995,6 +1001,12 @@ void MockFS::read_request(mockfs_buf_in &in, ssize_t &res) {
 	 * the size of the header.
 	 */
 	ASSERT_TRUE(res == static_cast<ssize_t>(in.header.len) || m_quit);
+}
+
+void MockFS::start_service() {
+	if (pthread_create(&m_daemon_id, NULL, service, (void*)this))
+		throw(std::system_error(errno, std::system_category(),
+			"Couldn't start fuse thread"));
 }
 
 void MockFS::write_response(const mockfs_buf_out &out) {

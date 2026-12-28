@@ -8,7 +8,7 @@ stays in their own repositories and is not needed to build anything here.
 
 | Directory | Imported from | Based on | License |
 |---|---|---|---|
-| `freebsd/src` | bjthompson805/freebsd-src, branch `darwin`, `328430c0d` | FreeBSD `releng/15.1` at `95719d8a89` | FreeBSD's (BSD-2-Clause and others; `COPYRIGHT`). `sys/compat/mach` is NextBSD's Mach (OSF/CMU Mach licenses, per file); the M5 drivers and `sys/compat/darwin` are BSD-2-Clause |
+| `freebsd/src` | bjthompson805/freebsd-src, branch `darwin`, `328430c0d`; updated here since | FreeBSD `release/15.2.0` (`188a898239`) | FreeBSD's (BSD-2-Clause and others; `COPYRIGHT`). `sys/compat/mach` is NextBSD's Mach (OSF/CMU Mach licenses, per file); the M5 drivers and `sys/compat/darwin` are BSD-2-Clause |
 | `freebsd/drm-kmod` | bjthompson805/drm-kmod, branch `m5`, `e2ff909c82` | FreeBSD drm-kmod `6.12-lts` | Per file: MIT and GPL-2.0 (Linux DRM); `apple/` (from Linux's DCP driver) GPL-2.0-only OR MIT; `agx/` BSD-2-Clause |
 | `graphics/mesa` | bjthompson805/mesa-aurora, branch `m5-metal`, `8c0df65a536`; updated here since | aurora-silicon/mesa at `aurora-27.0.0-beta3` (`ede6b1ff5d1`) | MIT and others (`docs/license.rst`) |
 | `darwin/darling` | bjthompson805/darling, branch `m5-freebsd`, `5b92586a` | darlinghq/darling `master` | GPL-3.0 (`LICENSE`); the Apple sources under `src/external` keep their own licenses (APSL-2.0 and others) |

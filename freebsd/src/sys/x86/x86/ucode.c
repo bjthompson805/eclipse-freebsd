@@ -80,7 +80,7 @@ static const void *ucode_data;
 static struct ucode_ops *ucode_loader;
 
 /* Variables used for reporting success or failure. */
-enum {
+static enum {
 	NO_ERROR,
 	NO_MATCH,
 	VERIFICATION_FAILED,
@@ -385,7 +385,7 @@ map_ucode(const void *match, uintptr_t free, size_t len)
 
 	for (va = free; va < free + len; va += PAGE_SIZE)
 		pmap_kenter(va, (vm_paddr_t)va);
-	memcpy_early(free, match, len);
+	memcpy_early((void *)free, match, len);
 	return ((const void *)free);
 #else
 	(void)len;

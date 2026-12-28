@@ -40,9 +40,7 @@ ATF_TC_BODY(mmap_offset_overflow, tc)
 	buf = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, off);
 	ATF_REQUIRE_MSG(buf == MAP_FAILED, FMT_ERR("mmap"));
 
-	munmap(buf, len);
-
-	close(fd);
+	ATF_REQUIRE(close(fd) == 0);
 }
 
 /*
@@ -100,6 +98,31 @@ ATF_TC_BODY(mmap_buffer_lifetime, tc)
 	memset(buf, 0xa5, len);
 
 	ATF_REQUIRE(munmap(buf, len) == 0);
+}
+
+ATF_TC(mmap_reject_prot_exec);
+ATF_TC_HEAD(mmap_reject_prot_exec, tc)
+{
+	atf_tc_set_md_var(tc, "descr", "mmap PROT_EXEC rejection test");
+	atf_tc_set_md_var(tc, "require.kmods", "snd_dummy");
+}
+
+ATF_TC_BODY(mmap_reject_prot_exec, tc)
+{
+	uint8_t *buf;
+	size_t len;
+	int fd;
+
+	fd = open("/dev/dsp.dummy", O_RDWR);
+	ATF_REQUIRE_MSG(fd >= 0, FMT_ERR("open"));
+
+	len = 8;
+
+	buf = mmap(NULL, len, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_SHARED,
+	    fd, 0);
+	ATF_REQUIRE_MSG(buf == MAP_FAILED, FMT_ERR("mmap"));
+
+	ATF_REQUIRE(close(fd) == 0);
 }
 
 /*
@@ -163,6 +186,7 @@ ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, mmap_offset_overflow);
 	ATF_TP_ADD_TC(tp, mmap_buffer_lifetime);
+	ATF_TP_ADD_TC(tp, mmap_reject_prot_exec);
 	ATF_TP_ADD_TC(tp, mmap_resize_fails);
 
 	return (atf_no_error());

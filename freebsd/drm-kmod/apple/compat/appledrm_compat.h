@@ -86,9 +86,7 @@ static inline unsigned long int_sqrt(unsigned long x)
 #endif
 
 /* runtime PM: devices stay powered (FreeBSD pm is not wired); report active. */
-#ifndef pm_runtime_resume_and_get
-static inline int pm_runtime_resume_and_get(struct device *dev) { return 0; }
-#endif
+#include <linux/pm_runtime.h>
 static inline void pm_runtime_set_suspended(struct device *dev) { }
 static inline void pm_runtime_barrier(struct device *dev) { }
 

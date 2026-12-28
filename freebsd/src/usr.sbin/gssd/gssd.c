@@ -28,6 +28,7 @@
  */
 
 #include <sys/param.h>
+#include <sys/conf.h>
 #include <sys/stat.h>
 #include <sys/linker.h>
 #include <sys/module.h>
@@ -167,6 +168,11 @@ main(int argc, char **argv)
 
 	gssd_load_mech();
 
+	if ((xprt = svc_nl_create("kgss")) == NULL)
+		errx(1, "Can't create transport for local gssd socket");
+	if (!svc_reg(xprt, GSSD, GSSDVERS, gssd_1, NULL))
+		errx(1, "Can't register service for local gssd socket");
+
 	if (!debug_level) {
 		if (daemon(0, 0) != 0)
 			err(1, "Can't daemonize");
@@ -176,23 +182,6 @@ main(int argc, char **argv)
 	}
 	signal(SIGTERM, gssd_terminate);
 	signal(SIGPIPE, gssd_terminate);
-
-	if ((xprt = svc_nl_create("kgss")) == NULL) {
-		if (debug_level == 0) {
-			syslog(LOG_ERR,
-			    "Can't create transport for local gssd socket");
-			exit(1);
-		}
-		err(1, "Can't create transport for local gssd socket");
-	}
-	if (!svc_reg(xprt, GSSD, GSSDVERS, gssd_1, NULL)) {
-		if (debug_level == 0) {
-			syslog(LOG_ERR,
-			    "Can't register service for local gssd socket");
-			exit(1);
-		}
-		err(1, "Can't register service for local gssd socket");
-	}
 
 	LIST_INIT(&gss_resources);
 	gss_next_id = 1;
@@ -951,7 +940,8 @@ gssd_accept_sec_context_lucid_v1_1_svc(accept_sec_context_lucid_v1_args *argp,
 					result->gidlist.gidlist_val[i] =
 					    groups[i];
 			} else {
-				result->gid = 65534;
+				result->uid = UID_NOBODY;
+				result->gid = GID_NOBODY;
 				result->gidlist.gidlist_len = 0;
 				result->gidlist.gidlist_val = NULL;
 				gssd_verbose_out("gssd_pname_to_uid: mapped"
@@ -1184,7 +1174,7 @@ gssd_pname_to_uid_1_svc(pname_to_uid_args *argp, pname_to_uid_res *result, struc
 				    " to uid=%d, gid=%d\n", (int)result->uid,
 				    (int)result->gid);
 			} else {
-				result->gid = 65534;
+				result->gid = GID_NOBODY;
 				result->gidlist.gidlist_len = 0;
 				result->gidlist.gidlist_val = NULL;
 				gssd_verbose_out("gssd_pname_to_uid: mapped"

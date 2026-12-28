@@ -71,6 +71,11 @@ if [ -x "${BSDINSTALL_CHROOT}/etc/rc.d/moused" ]; then
 	    moused \"PS/2 mouse pointer on console\" ${moused_enable:-off}"
 fi
 
+if [ -x "${BSDINSTALL_CHROOT}/etc/rc.d/virtual_oss" ]; then
+	DAEMON_OPTIONS="$DAEMON_OPTIONS \
+	    virtual_oss \"Sound server\" ${virtual_oss_enable:-off}"
+fi
+
 # Eclipse FreeBSD: with ECLIPSE_NONINTERACTIVE, the checklist's answer is
 # ECLIPSE_SERVICES, its names (the graphical installer asked).
 if [ -n "${ECLIPSE_NONINTERACTIVE:-}" ]; then
