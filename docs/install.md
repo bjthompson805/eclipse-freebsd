@@ -74,6 +74,21 @@ the same names and takes everything else from FreeBSD, so they come with
 whatever needs them and nothing is installed that was not asked for.
 `pkg upgrade` updates them along with the rest.
 
+## Updating
+
+`sudo eclipse-update` brings the whole system up to date: the kernel and M5
+settings from this system's package repository, FreeBSD's base system from
+FreeBSD's own packages, and the installed ports. Nothing is compiled. Run it
+once after installing (the first run makes the base system pkg's, and merges
+your changes in `/etc`) and for each new FreeBSD release; in between,
+`sudo pkg upgrade` is enough. Restart afterwards.
+
+A system installed before `eclipse-update` existed gets it, with the new
+kernel, from `sudo pkg install eclipse-system`.
+
+Do not use `freebsd-update` or `pkgbasify` on this system: both can install
+FreeBSD's own kernel, which cannot start this Mac.
+
 ## Supported macOS versions
 
 The stub's macOS version decides iBoot and the firmware it starts before
@@ -98,7 +113,7 @@ update itself. `README.txt` carries the same list for each release.
 - Speaker protection: `make install-freebsd` in `audio/speakersafetyd`,
   then `sysrc speakersafetyd_enable=YES`.
 - The Darwin layer: [darwin.md](darwin.md).
-- Kernel updates: `tools/build/kbuild.sh`, `drmkbuild.sh`, then
+- A kernel of your own: `tools/build/kbuild.sh`, `drmkbuild.sh`, then
   `sudo sh tools/build/install-kernel.sh`. The boot object never changes for
   a kernel update. See [building.md](building.md).
 

@@ -32,7 +32,8 @@ headers base clang lacks.
 | `tools/build/drmkbuild.sh` | drm-kmod: the DRM core, `appledrm` (display), `agxdrm` (GPU) | `obj/drm-kmod/` |
 | `tools/build/world.sh` | FreeBSD's userland, installed unprivileged with a METALOG | `obj/world/` |
 | `tools/build/install-kernel.sh` | Installs the kernel, its modules and drm-kmod's (as root) | `/boot/kernel` or `/boot/$INSTKERNNAME` |
-| `tools/pkg/build.sh` | The package repository installed systems use: the patched ports and Mesa (`freebsd/ports`, `graphics/mesa`), built by poudriere against FreeBSD's quarterly packages, signed with `~/.config/eclipse-freebsd/pkg.key` | `obj/pkg/repo/` |
+| `tools/pkg/base.sh` | The base system's packages: `eclipse-kernel`, `eclipse-system`, and FreeBSD's `FreeBSD-powerd` and `FreeBSD-bluetooth` with this tree's `powerd` and `hccontrol` | `obj/pkg/base/` |
+| `tools/pkg/build.sh` | The package repository installed systems use: the base system's packages, and the patched ports and Mesa (`freebsd/ports`, `graphics/mesa`), built by poudriere against FreeBSD's quarterly packages, signed with `~/.config/eclipse-freebsd/pkg.key` | `obj/pkg/repo/` |
 | `tools/pkg/publish.sh` | Uploads that repository to the `packages-15-aarch64` GitHub release (`system/pkg/eclipse.conf`) | |
 
 `KERNCONF` selects another kernel configuration. The kernel and modules take
@@ -45,6 +46,42 @@ latest when a new quarterly branch starts (January, April, July, October):
 until then, `pkg upgrade` on installed systems may hold those packages back.
 Bump a port's `PORTREVISION` when its patches change; Mesa's version is the
 time of its last commit.
+
+### Updating FreeBSD
+
+Installed systems take FreeBSD's userland from FreeBSD's own base packages,
+and the kernel from ours, so a FreeBSD release or security update needs a
+merge into `freebsd/src` and new base packages, not a world build.
+
+`OLD` is the release the tree is based on (it is in
+[sources-and-licenses.md](sources-and-licenses.md)), `NEW` the one to merge.
+Start with everything committed.
+
+```sh
+OLD=15.1.0-p6 NEW=15.2.0
+git fetch --depth 1 --no-tags https://github.com/freebsd/freebsd-src.git \
+    +refs/tags/release/$OLD:refs/freebsd/old +refs/tags/release/$NEW:refs/freebsd/new
+git -c merge.renameLimit=30000 merge-tree --write-tree --name-only \
+    --merge-base='refs/freebsd/old^{tree}' \
+    HEAD:freebsd/src 'refs/freebsd/new^{tree}' > obj/freebsd-merge.txt
+cat obj/freebsd-merge.txt	# the merged tree, then the files with conflicts
+git rm -rq freebsd/src
+git read-tree -u --prefix=freebsd/src/ $(head -1 obj/freebsd-merge.txt)
+```
+
+Resolve the conflicts. The system call tables are generated: resolve only
+`sys/kern/syscalls.master`, moving the `lkmnosys` band above FreeBSD's new
+calls, then `make -C freebsd/src/sys/kern sysent`. Also read what FreeBSD
+changed in the files we change (`sys/dev/nvme` above all): a merge without
+conflicts can still be wrong. In 15.2 both sides had added a `cid_base` to
+the NVMe queues, and the merged code added it twice.
+
+Then build (`kbuild.sh` with `MODULES=1`, `drmkbuild.sh`,
+`boot/build-dtb.sh`), boot the kernel once with `nextboot`, run
+`tools/pkg/base.sh`, `build.sh` and `publish.sh`. `eclipse-update` moves
+installed systems to a new release only when its `eclipse-kernel` is in the
+repository. For a security update of `powerd` or Bluetooth, run `base.sh`
+again: it starts from FreeBSD's newest package.
 
 ### Updating the patched packages
 

@@ -28,18 +28,19 @@
 # (/usr/freebsd-dist): FreeBSD's own base.txz for the release, checked
 # against its MANIFEST; this repository's kernel.txz (the kernel, its
 # modules, the DRM modules, the DT overlays) and eclipse.txz (the M5 loader
-# settings; the n1w0, darwin and eclipse_firmware services; eclipsefw and
-# eclipse-firmware; the pkg repository of this system's patched packages,
-# system/pkg). The desktop (desktop.sh): Hyprland, eclipse-shell and the
+# settings; the n1w0, darwin and eclipse_firmware services; eclipsefw,
+# eclipse-firmware and eclipse-update; the pkg repository of this system's
+# packages, system/pkg; this tree's powerd and hccontrol), both made from the
+# packages of tools/pkg/base.sh. The desktop (desktop.sh): Hyprland,
+# eclipse-shell and the
 # apps of an Eclipse FreeBSD desktop, and the recovery user, who logs in by
 # itself into it (live/eclipse-live-session); the text installer
 # (eclipse-text-installer) when graphics do not work.
 #
 # Usage: sudo sh mkinstaller.sh [output]
 #   (default $OBJ/installer/eclipse-installer.img, owned by the sudo user)
-# Needs: the kernel and modules (tools/build/kbuild.sh with MODULES=1), the
-# DRM modules (tools/build/drmkbuild.sh), the DT overlays
-# (boot/build-dtb.sh), this tree's loader.efi (boot/mkimage.sh builds it,
+# Needs: the base packages (tools/pkg/base.sh, which says what it needs
+# itself), this tree's loader.efi (boot/mkimage.sh builds it,
 # or set LOADER_EFI), an eclipse-shell checkout (desktop.sh), and the
 # network (FreeBSD's packages, Eclipse's repository, eclipse-shell's
 # crates). Runs on FreeBSD/arm64 (it compiles for the image).
@@ -48,7 +49,7 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 . "$ROOT/tools/env.sh"
 I=$OBJ/installer
 OUT=${1:-$I/eclipse-installer.img}
-REL=${FREEBSD_RELEASE:-15.1-RELEASE}
+REL=${FREEBSD_RELEASE:-15.2-RELEASE}
 RDL=$DL/freebsd-$REL
 URL=${FREEBSD_MIRROR:-https://download.freebsd.org/releases}/arm64/aarch64/$REL
 BSDI=$SRC/usr.sbin/bsdinstall/scripts
@@ -59,9 +60,11 @@ step() { echo "== $*"; }
 [ "$(id -u)" = 0 ] || { echo "run this as root (sudo sh $0): it installs packages into the live root" >&2; exit 1; }
 LOADER_EFI=${LOADER_EFI:-$OBJ/boot/fat/EFI/BOOT/BOOTAA64.EFI}
 [ -f "$LOADER_EFI" ] || { echo "no loader.efi at $LOADER_EFI: run boot/mkimage.sh (or set LOADER_EFI)" >&2; exit 1; }
-[ -f "$KOBJ/kernel" ] || { echo "no kernel at $KOBJ: run tools/build/kbuild.sh" >&2; exit 1; }
-[ -n "$(find "$OBJ/drm-kmod" -name '*.ko' 2>/dev/null | head -1)" ] ||
-    { echo "no DRM modules in $OBJ/drm-kmod: run tools/build/drmkbuild.sh" >&2; exit 1; }
+PKGS=$OBJ/pkg/base
+for p in eclipse-kernel eclipse-system FreeBSD-powerd FreeBSD-bluetooth; do
+	[ "$(ls "$PKGS/$p"-"${REL%-RELEASE}"[._]*.pkg 2>/dev/null | wc -l)" -eq 1 ] ||
+	    { echo "no $p package for $REL in $PKGS: run tools/pkg/base.sh" >&2; exit 1; }
+done
 
 # base's tar sets the system immutable flag on some files (libc, passwd).
 [ ! -d "$I/stage" ] || chflags -R 0 "$I/stage"
@@ -76,27 +79,25 @@ done
 want=$(awk '$1 == "base.txz" { print $2 }' "$RDL/MANIFEST")
 [ "$(sha256 -q "$RDL/base.txz")" = "$want" ] || { echo "base.txz: checksum mismatch" >&2; exit 1; }
 
-step "kernel.txz: the kernel, its modules, DRM, DT overlays"
+# Both sets are the contents of the packages installed systems update with, so
+# that a new install and an updated one have the same files.
+step "kernel.txz: eclipse-kernel (the kernel, its modules, DRM, DT overlays)"
 k=$S/kernel
-mkdir -p "$k/boot/kernel" "$k/boot/modules" "$k/boot/dtb/overlays"
-cp "$KOBJ/kernel" "$k/boot/kernel/kernel"
-find "$KOBJ/modules" -name '*.ko' -exec cp {} "$k/boot/kernel/" \;
-kldxref "$k/boot/kernel"
-find "$OBJ/drm-kmod" -name '*.ko' -exec cp {} "$k/boot/modules/" \;
-kldxref "$k/boot/modules"
-cp "$OBJ"/dtb/overlays/*.dtbo "$k/boot/dtb/overlays/"
+mkdir -p "$k"
+tar -xpf "$PKGS"/eclipse-kernel-*.pkg -C "$k" --exclude '+*'
 
-step "eclipse.txz: the M5 settings, services and firmware tools"
+step "eclipse.txz: eclipse-system, and this tree's programs of FreeBSD's base"
 e=$S/eclipse
-mkdir -p "$e/boot/loader.conf.d" "$e/boot/firmware/apple" "$e/usr/local/etc/rc.d" \
-    "$e/usr/local/sbin" "$e/usr/local/etc/pkg/repos" "$e/usr/local/etc/pkg/keys"
-cp "$ROOT/system/loader.conf" "$e/boot/loader.conf.d/eclipse.conf"
-cp "$ROOT/system/pkg/eclipse.conf" "$e/usr/local/etc/pkg/repos/"
-cp "$ROOT/system/pkg/eclipse.pub" "$e/usr/local/etc/pkg/keys/"
-install -m 555 "$ROOT"/system/rc.d/* "$e/usr/local/etc/rc.d/"
-cc -O2 -Wall -o "$e/usr/local/sbin/eclipsefw" "$ROOT/tools/installer/eclipsefw.c" \
-    -lfetch -lz -lcrypto
-install -m 555 "$ROOT/system/eclipse-firmware" "$e/usr/local/sbin/"
+mkdir -p "$e/boot/firmware/apple"
+tar -xpf "$PKGS"/eclipse-system-*.pkg -C "$e" --exclude '+*'
+# bsdinstall extracts this set after base.txz, whose powerd and hccontrol
+# these replace.
+tar -xpf "$PKGS"/FreeBSD-powerd-*.pkg -C "$e" /usr/sbin/powerd
+tar -xpf "$PKGS"/FreeBSD-bluetooth-*.pkg -C "$e" /usr/sbin/hccontrol
+for f in boot/loader.conf.d/eclipse.conf usr/local/etc/pkg/repos/eclipse.conf \
+    usr/local/sbin/eclipse-update usr/sbin/powerd usr/sbin/hccontrol; do
+	[ -f "$e/$f" ] || { echo "$f is missing from the packages in $PKGS" >&2; exit 1; }
+done
 
 step "the distribution sets"
 m=$S/live
@@ -172,7 +173,7 @@ b=$S/boot
 mkdir -p "$b/EFI/BOOT"
 cp "$LOADER_EFI" "$b/EFI/BOOT/BOOTAA64.EFI"
 tar -xf "$RDL/base.txz" -C "$b" ./boot/lua ./boot/defaults ./boot/fonts
-cp -R "$k/boot/kernel" "$k/boot/modules" "$k/boot/dtb" "$b/boot/"
+cp -R "$k/boot/kernel" "$k/boot/dtb" "$b/boot/"
 cp "$ROOT/tools/installer/loader.conf" "$b/boot/loader.conf"
 # The Mac's own settings (GPU, audio overlays, battery, backlight) as an
 # install has them; loader.conf has only what the live system adds.

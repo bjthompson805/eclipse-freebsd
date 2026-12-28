@@ -1,0 +1,132 @@
+#!/bin/sh
+# eclipse-update: bring the whole system up to date: Eclipse FreeBSD's
+# kernel and settings (the eclipse pkg repository), FreeBSD's base system
+# (FreeBSD-base, FreeBSD's own packages), and the installed ports.
+#
+# "pkg upgrade" does the same between two FreeBSD releases. This command is
+# for what it does not do:
+#
+#   - The first time, it makes the base system pkg's: a system installed
+#     from FreeBSD's base.txz has no packages for it. Changed files in /etc
+#     are merged. (FreeBSD's pkgbasify is not for this Mac: it also
+#     installs FreeBSD's kernel, which cannot start it.)
+#   - It moves to the next FreeBSD release (15.1 to 15.2), once Eclipse
+#     FreeBSD's kernel is out for it, and not before.
+#
+# The kernel is always first: a kernel runs an older base system, but not
+# the other way around. The old kernel stays in /boot/kernel.old, and with
+# ZFS the old system stays as a boot environment; the loader's menu starts
+# either one.
+#
+# Usage: eclipse-update [-n] [-y]
+#   -n  only show what it would do
+#   -y  do not ask
+#   ECLIPSE_ROOT  the system to update (default /), for tests
+set -u
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
+root=${ECLIPSE_ROOT:-}
+dry= yes=
+while getopts ny o; do
+	case $o in
+	n) dry=1 ;;
+	y) yes=1 ;;
+	*) echo "usage: eclipse-update [-n] [-y]" >&2; exit 2 ;;
+	esac
+done
+step() { echo "== $*"; }
+die() { echo "eclipse-update: $*" >&2; exit 1; }
+
+[ -n "$root" ] || [ "$(id -u)" = 0 ] || die "run this as root (sudo eclipse-update)"
+# The FreeBSD release pkg takes FreeBSD-base from; empty: the installed one.
+minor=
+pkg() {
+	command env ASSUME_ALWAYS_YES=yes pkg ${root:+-r "$root"} \
+	    ${minor:+-o VERSION_MINOR=$minor -o OSVERSION=$major$(printf %02d "$minor")000} "$@"
+}
+
+have=$("${root}/bin/freebsd-version" -u 2>/dev/null) || die "no FreeBSD base system in ${root:-/}"
+major=${have%%.*}
+have_minor=${have#*.}
+have_minor=${have_minor%%-*}
+
+step "looking for updates"
+pkg update -q -r eclipse || die "the eclipse repository could not be read"
+kernel=$(pkg rquery -U -r eclipse %v eclipse-kernel)
+[ -n "$kernel" ] || die "the eclipse repository has no kernel"
+# eclipse-kernel's version is FreeBSD's and the time it was made.
+want_minor=${kernel#*.}
+want_minor=${want_minor%%.*}
+[ "${kernel%%.*}" = "$major" ] ||
+    die "FreeBSD ${kernel%%.*} is out for this Mac; this command does not go from FreeBSD $major to it"
+[ "$want_minor" -ge "$have_minor" ] ||
+    die "this system (FreeBSD $have) is newer than Eclipse FreeBSD's kernel ($kernel)"
+convert=
+pkg which -q "$root/usr/bin/uname" > /dev/null 2>&1 || convert=1
+
+echo "Installed: FreeBSD $have"
+echo "Available: FreeBSD $major.$want_minor, kernel $kernel"
+[ -z "$convert" ] || echo "The base system will be made pkg's (once)."
+[ -z "$dry" ] || exit 0
+avail=$(df -k "${root:-/}" | awk 'END { print $4 }')
+[ "$avail" -ge 5242880 ] || die "at least 5 GB must be free ($((avail / 1024)) MB are)"
+if [ -z "$yes" ]; then
+	printf 'Update now? [y/N] '
+	read -r answer
+	case $answer in [yY]*) ;; *) exit 1 ;; esac
+fi
+
+if [ -z "$root" ] && bectl check 2>/dev/null; then
+	be=before-$major.$want_minor-$(date +%Y%m%d-%H%M%S)
+	step "keeping the system as it is as the boot environment $be"
+	bectl create -r "$be" || die "the boot environment could not be made; nothing was changed"
+fi
+
+step "the kernel and Eclipse FreeBSD's settings"
+pkg install -r eclipse eclipse-kernel eclipse-system ||
+    die "the kernel was not updated; the base system was not touched"
+[ -f "$root/boot/kernel/kernel" ] || die "there is no kernel in /boot/kernel: do not restart; run this again"
+
+conf=$root/usr/local/etc/pkg/repos/FreeBSD-base.conf
+[ -f "$conf" ] || echo 'FreeBSD-base: { enabled: yes }' > "$conf"
+
+if [ -n "$convert" ]; then
+	# As pkgbasify: the packages of the release that is installed are
+	# registered without touching a file, then installed over it. pkg then
+	# knows FreeBSD's version of each file in /etc and merges the changes.
+	step "making FreeBSD $have pkg's"
+	sets=FreeBSD-set-base
+	[ ! -e "$root/usr/lib32/libc.so.7" ] || sets="$sets FreeBSD-set-lib32"
+	[ "$(pkg config BACKUP_LIBRARIES)" = yes ] ||
+	    echo 'BACKUP_LIBRARIES=yes' >> "$root/usr/local/etc/pkg.conf"
+	pkg update -q -r FreeBSD-base || die "FreeBSD's base packages could not be read"
+	# shellcheck disable=SC2086
+	pkg install --fetch-only -r FreeBSD-base $sets ||
+	    die "FreeBSD's base packages could not be fetched; run this again"
+	# shellcheck disable=SC2086
+	pkg install --register-only --no-repo-update -r FreeBSD-base $sets ||
+	    die "the base system could not be registered; run this again"
+	# shellcheck disable=SC2046
+	pkg install -f --no-repo-update -r FreeBSD-base $(pkg query %n | grep '^FreeBSD-') ||
+	    die "the base system was only partly installed: do not restart; run this again"
+fi
+
+[ "$want_minor" = "$have_minor" ] || minor=$want_minor
+step "FreeBSD $major.$want_minor"
+pkg update -q || die "the repositories could not be read; run this again"
+# This Mac's versions of FreeBSD's packages, then everything else.
+ours=$(pkg rquery -U -r eclipse %n | grep '^FreeBSD-')
+# shellcheck disable=SC2086
+[ -z "$ours" ] || pkg install --no-repo-update -r eclipse $ours ||
+    die "Eclipse FreeBSD's base packages could not be installed; run this again"
+pkg upgrade --no-repo-update || die "the update did not finish; run this again"
+
+# pkg merges these two as text; their databases are made from them.
+pwd_mkdb -d "$root/etc" -p "$root/etc/master.passwd" || die "pwd_mkdb failed: check /etc/master.passwd before you restart"
+cap_mkdb "$root/etc/login.conf"
+
+# FreeBSD's kernel must never be the one that starts.
+[ "$(pkg which -q "$root/boot/kernel/kernel")" = "eclipse-kernel-$kernel" ] ||
+    die "/boot/kernel is not Eclipse FreeBSD's kernel: do not restart; run this again"
+new=$(find "$root/etc" "$root/boot/loader.conf.d" -name '*.pkgnew' 2>/dev/null)
+[ -z "$new" ] || printf 'These could not be merged with your changes; compare them with yours:\n%s\n' "$new"
+echo "Done: FreeBSD $("${root}/bin/freebsd-version" -u), kernel $kernel. Restart to use it."

@@ -9,8 +9,10 @@
 # Usage (on the Mac, as a user with sudo): sh tools/pkg/build.sh [bulk options]
 #   bulk options go to poudriere bulk: -n shows what it would build and
 #   fetch and stops there, -v explains its fetch decisions.
-# Writes the signed repository to $OBJ/pkg/repo. The packages are built from
-# the tracked files of the working tree (uncommitted changes included).
+# Writes the signed repository to $OBJ/pkg/repo, with the base system's
+# packages (the kernel...), which tools/pkg/base.sh makes first. The packages
+# are built from the tracked files of the working tree (uncommitted changes
+# included).
 #
 # The signing key is $ECLIPSE_PKG_KEY (default
 # ~/.config/eclipse-freebsd/pkg.key); its public half is
@@ -42,7 +44,12 @@ ALL_ORIGINS="graphics/libdrm x11/libinput graphics/mesa-libs graphics/mesa-dri
 # is made only from a build of all.
 ORIGINS=${ORIGINS:-$ALL_ORIGINS}
 ECLIPSE_PKG_NAMES="libdrm libinput mesa-libs mesa-dri aquamarine hyprland"
+BASE_PKG_NAMES="eclipse-kernel eclipse-system FreeBSD-powerd FreeBSD-bluetooth"
 step() { echo "== $*"; }
+for n in $BASE_PKG_NAMES; do
+	[ "$(ls "$P/base/$n"-[0-9]*.pkg 2>/dev/null | wc -l)" -eq 1 ] ||
+	    { echo "no $n package in $P/base: run tools/pkg/base.sh first" >&2; exit 1; }
+done
 
 [ "$(uname -p)" = aarch64 ] || { echo "run this on the Mac (FreeBSD/arm64)" >&2; exit 1; }
 [ -f "$KEY" ] || { echo "no signing key at $KEY (see the top of $0)" >&2; exit 1; }
@@ -156,8 +163,12 @@ done
 for n in $ECLIPSE_PKG_NAMES; do
 	[ -f "$R/$n.pkg" ] || { echo "no $n package in $ALL" >&2; exit 1; }
 done
+# The base system's packages, one of each (tools/pkg/base.sh).
+for n in $BASE_PKG_NAMES; do
+	cp "$P/base/$n"-[0-9]*.pkg "$R/$n.pkg"
+done
 pkg repo "$R" "$KEY"
-for n in $ECLIPSE_PKG_NAMES; do
+for n in $ECLIPSE_PKG_NAMES $BASE_PKG_NAMES; do
 	pkg query -F "$R/$n.pkg" '%n-%v'
 done
 ls -l "$R"
