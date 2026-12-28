@@ -533,13 +533,144 @@ vImage_Error vImageScale_ARGB8888(
     return kvImageNoError;
 }
 
-vImage_Error vImageUnpremultiplyData_ARGB8888(
-    const vImage_Buffer *src,
-    const vImage_Buffer *dest,
-    vImage_Flags flags
-) {
-    // Not implemented. Report that instead of claiming the pixels were converted.
-    return kvImageUnsupportedConversion;
+// Checks the buffers of an operation on 32-bit pixels that needs no scratch memory. With sameSize the source has to
+// cover the destination. Returns 1 when there is nothing to do: an empty destination, or a query for the scratch size.
+static vImage_Error check_8888_buffers(const vImage_Buffer *src, const vImage_Buffer *dest, vImage_Flags flags, int sameSize)
+{
+    if (!src || !dest)
+        return kvImageNullPointerArgument;
+    if (flags & ~KVIMAGE_ALL_VALID_FLAGS)
+        return kvImageUnknownFlagsBit;
+    if (sameSize && (src->width < dest->width || src->height < dest->height))
+        return kvImageRoiLargerThanInputBuffer;
+    if (dest->width == 0 || dest->height == 0 || (flags & kvImageGetTempBufferSize))
+        return 1;
+    if (src->width > SIZE_MAX / 4 || dest->width > SIZE_MAX / 4 ||
+        src->rowBytes < (size_t)src->width * 4 || dest->rowBytes < (size_t)dest->width * 4)
+        return kvImageInvalidRowBytes;
+    if (!dest->data || (!src->data && src->width != 0 && src->height != 0))
+        return kvImageNullPointerArgument;
+    return kvImageNoError;
+}
+
+static inline const uint8_t *row_8888(const vImage_Buffer *buffer, vImagePixelCount y) {
+    return (const uint8_t *)buffer->data + y * buffer->rowBytes;
+}
+
+// color * 255 / alpha to the nearest integer, at most 255. A transparent pixel has no color to recover and gets 0.
+static vImage_Error unpremultiply_8888(const vImage_Buffer *src, const vImage_Buffer *dest, int alphaIndex, vImage_Flags flags) {
+    vImage_Error error = check_8888_buffers(src, dest, flags, 1);
+    if (error != kvImageNoError)
+        return error == 1 ? kvImageNoError : error;
+
+    for (vImagePixelCount y = 0; y < dest->height; y++) {
+        const uint8_t *s = row_8888(src, y);
+        uint8_t *d = (uint8_t *)row_8888(dest, y);
+        for (vImagePixelCount x = 0; x < dest->width; x++, s += 4, d += 4) {
+            unsigned alpha = s[alphaIndex];
+            for (int c = 0; c < 4; c++) {
+                if (c == alphaIndex) {
+                    if (!(flags & kvImageLeaveAlphaUnchanged))
+                        d[c] = alpha;
+                } else if (alpha == 0) {
+                    d[c] = 0;
+                } else {
+                    unsigned color = s[c] < alpha ? s[c] : alpha;
+                    d[c] = (color * 255 + alpha / 2) / alpha;
+                }
+            }
+        }
+    }
+    return kvImageNoError;
+}
+
+vImage_Error vImageUnpremultiplyData_ARGB8888(const vImage_Buffer *src, const vImage_Buffer *dest, vImage_Flags flags) {
+    return unpremultiply_8888(src, dest, 0, flags);
+}
+
+vImage_Error vImageUnpremultiplyData_RGBA8888(const vImage_Buffer *src, const vImage_Buffer *dest, vImage_Flags flags) {
+    return unpremultiply_8888(src, dest, 3, flags);
+}
+
+// Both pixels of a mirrored pair are read before either is written, so the source may be the destination.
+static inline void mirror_pixels(const uint8_t *s0, const uint8_t *s1, uint8_t *d0, uint8_t *d1) {
+    uint32_t p0, p1;
+    memcpy(&p0, s0, 4);
+    memcpy(&p1, s1, 4);
+    memcpy(d0, &p1, 4);
+    memcpy(d1, &p0, 4);
+}
+
+vImage_Error vImageHorizontalReflect_ARGB8888(const vImage_Buffer *src, const vImage_Buffer *dest, vImage_Flags flags) {
+    vImage_Error error = check_8888_buffers(src, dest, flags, 1);
+    if (error != kvImageNoError)
+        return error == 1 ? kvImageNoError : error;
+
+    for (vImagePixelCount y = 0; y < dest->height; y++) {
+        const uint8_t *s = row_8888(src, y);
+        uint8_t *d = (uint8_t *)row_8888(dest, y);
+        for (vImagePixelCount x = 0; x < (dest->width + 1) / 2; x++) {
+            vImagePixelCount mirrored = dest->width - 1 - x;
+            mirror_pixels(s + x * 4, s + mirrored * 4, d + x * 4, d + mirrored * 4);
+        }
+    }
+    return kvImageNoError;
+}
+
+vImage_Error vImageVerticalReflect_ARGB8888(const vImage_Buffer *src, const vImage_Buffer *dest, vImage_Flags flags) {
+    vImage_Error error = check_8888_buffers(src, dest, flags, 1);
+    if (error != kvImageNoError)
+        return error == 1 ? kvImageNoError : error;
+
+    for (vImagePixelCount y = 0; y < (dest->height + 1) / 2; y++) {
+        vImagePixelCount mirrored = dest->height - 1 - y;
+        const uint8_t *s0 = row_8888(src, y), *s1 = row_8888(src, mirrored);
+        uint8_t *d0 = (uint8_t *)row_8888(dest, y), *d1 = (uint8_t *)row_8888(dest, mirrored);
+        for (vImagePixelCount x = 0; x < dest->width; x++)
+            mirror_pixels(s0 + x * 4, s1 + x * 4, d0 + x * 4, d1 + x * 4);
+    }
+    return kvImageNoError;
+}
+
+vImage_Error vImageRotate90_ARGB8888(const vImage_Buffer *src, const vImage_Buffer *dest, uint8_t rotationConstant,
+                                     const Pixel_8888 backColor, vImage_Flags flags) {
+    vImage_Error error = check_8888_buffers(src, dest, flags, 0);
+    if (error != kvImageNoError)
+        return error == 1 ? kvImageNoError : error;
+    if (rotationConstant > kRotate90DegreesClockwise)
+        return kvImageInvalidParameter;
+    if (src->width > INT_MAX || src->height > INT_MAX || dest->width > INT_MAX || dest->height > INT_MAX)
+        return kvImageInvalidParameter;
+
+    int64_t width = src->width, height = src->height;
+    int swapped = rotationConstant & 1;
+    // The centre of the source lands on the centre of the destination. Where the sizes differ by an odd number the
+    // two centres are half a pixel apart, and the image is placed half a pixel towards the end.
+    int64_t extraX = (int64_t)dest->width - (swapped ? height : width);
+    int64_t extraY = (int64_t)dest->height - (swapped ? width : height);
+    int64_t left = extraX >= 0 ? (extraX + 1) / 2 : extraX / 2;
+    int64_t top = extraY >= 0 ? (extraY + 1) / 2 : extraY / 2;
+
+    if ((extraX > 0 || extraY > 0) && !backColor)
+        return kvImageNullPointerArgument;
+
+    for (int64_t y = 0; y < (int64_t)dest->height; y++) {
+        uint8_t *d = (uint8_t *)row_8888(dest, y);
+        for (int64_t x = 0; x < (int64_t)dest->width; x++, d += 4) {
+            int64_t rx = x - left, ry = y - top, sx, sy;
+            switch (rotationConstant) {
+                case kRotate0DegreesClockwise: sx = rx; sy = ry; break;
+                case kRotate90DegreesClockwise: sx = ry; sy = height - 1 - rx; break;
+                case kRotate180DegreesClockwise: sx = width - 1 - rx; sy = height - 1 - ry; break;
+                default: sx = width - 1 - ry; sy = rx; break;
+            }
+            if (sx >= 0 && sx < width && sy >= 0 && sy < height)
+                memcpy(d, row_8888(src, sy) + sx * 4, 4);
+            else
+                memcpy(d, backColor, 4);
+        }
+    }
+    return kvImageNoError;
 }
 
 /* The sum of the `size` samples centred on sample `center` of a line of `count` samples, given its
