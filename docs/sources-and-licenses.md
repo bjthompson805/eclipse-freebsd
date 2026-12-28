@@ -10,7 +10,7 @@ stays in their own repositories and is not needed to build anything here.
 |---|---|---|---|
 | `freebsd/src` | bjthompson805/freebsd-src, branch `darwin`, `328430c0d` | FreeBSD `releng/15.1` at `95719d8a89` | FreeBSD's (BSD-2-Clause and others; `COPYRIGHT`). `sys/compat/mach` is NextBSD's Mach (OSF/CMU Mach licenses, per file); the M5 drivers and `sys/compat/darwin` are BSD-2-Clause |
 | `freebsd/drm-kmod` | bjthompson805/drm-kmod, branch `m5`, `e2ff909c82` | FreeBSD drm-kmod `6.12-lts` | Per file: MIT and GPL-2.0 (Linux DRM); `apple/` (from Linux's DCP driver) GPL-2.0-only OR MIT; `agx/` BSD-2-Clause |
-| `graphics/mesa` | bjthompson805/mesa-aurora, branch `m5-metal`, `9777204dde5` | aurora-silicon/mesa at `aurora-27.0.0-beta3` (`ede6b1ff5d1`) | MIT and others (`docs/license.rst`) |
+| `graphics/mesa` | bjthompson805/mesa-aurora, branch `m5-metal`, `358a2d47697` | aurora-silicon/mesa at `aurora-27.0.0-beta3` (`ede6b1ff5d1`) | MIT and others (`docs/license.rst`) |
 | `darwin/darling` | bjthompson805/darling, branch `m5-freebsd`, `5b92586a` | darlinghq/darling `master` | GPL-3.0 (`LICENSE`); the Apple sources under `src/external` keep their own licenses (APSL-2.0 and others) |
 | `boot/m1n1` | bjthompson805/m1n1, branch `m5`, `def06615` | AsahiLinux/m1n1 `main` | GPL-2.0 from m1n1 2.0, MIT for earlier code (`LICENSE`, `LICENSE.MIT`) |
 | `boot/m1n1/artwork` | AsahiLinux/artwork `80d14f8b` | | its own (`artwork/README.md`) |

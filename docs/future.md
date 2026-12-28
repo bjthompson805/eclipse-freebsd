@@ -56,8 +56,8 @@ Driver gaps:
 
 ## Darwin layer
 
-For World of Warcraft, next after the intro cinematic: get to the login
-screen and see what it needs. Known gaps on the way:
+World of Warcraft shows its login screen; next, log in and see what the
+character list and the world need. Known gaps on the way:
 
 - Metal: function constants (compiled as 0, and not reflected),
   `supportsDepth24Stencil8PixelFormat`, compute pipeline reflection, and an

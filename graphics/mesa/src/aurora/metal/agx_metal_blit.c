@@ -86,8 +86,11 @@ agx_metal_blit_copy_buffer(struct agx_metal_blit *b, uint64_t dst, uint64_t src,
    for (uint64_t done = 0; done < size;) {
       const uint64_t n = MIN2((size - done) / unit, MAX_THREADS);
       if (wide) {
-         const struct libagx_copy_uint4_args args = {.dest = dst + done, .src = src + done};
-         if (!launch(b, LIBAGX_COPY_UINT4, (uint32_t)n, 1, &args, sizeof(args), why))
+         /* a thread copies four units */
+         const struct libagx_copy_uint4_args args = {
+            .dest = dst + done, .src = src + done, .count_uint4 = (uint32_t)n};
+         if (!launch(b, LIBAGX_COPY_UINT4, DIV_ROUND_UP((uint32_t)n, 4), 1, &args, sizeof(args),
+                     why))
             return false;
       } else {
          const struct libagx_copy_uchar_args args = {.dest = dst + done, .src = src + done};
@@ -192,6 +195,7 @@ agx_metal_blit_copy_image(struct agx_metal_blit *b, enum pipe_format format,
       .src = s.address,
       .width_el = width / bw,
       .height_el = height / bh,
+      .slice_count = 1, /* so no slice strides */
       .dest_x_el = dst_x / bw,
       .dest_y_el = dst_y / bh,
       .src_x_el = src_x / bw,

@@ -217,6 +217,7 @@ FreeBSD's constants and layouts. `mtltest` needs the compiled
 World of Warcraft's macOS client (WoW: Forever, universal x86_64 and arm64)
 was the program that drove the work, and it now starts, compiles its
 roughly 600 pipelines (cached on disk after the first start), opens its
-window and plays its intro cinematic with sound and subtitles. What it
+window, plays its intro cinematic with sound and subtitles, and shows its
+login screen (2026-12-27; logging in is not tested yet). What it
 still needs is in [future.md](future.md#darwin-layer); the notes on it
 are in [reference/wow](../reference/wow/README.md).
