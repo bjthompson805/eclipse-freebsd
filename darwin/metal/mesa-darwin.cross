@@ -1,4 +1,4 @@
-# Mesa (m5-metal) as Mach-O arm64 for Darwin processes on FreeBSD (darwin.ko).
+# Mesa as Mach-O arm64 for Darwin processes on FreeBSD (darwin.ko).
 # A template: mesa-darwin.sh and mesa-darwin-gl.sh fill in @STAGE@ (the
 # Mach-O host libraries' stage), @SDK@ (Darling's SDK), @MESA@
 # (graphics/mesa), @LIBCXX@ (Darling's libc++ headers) and @DARLING_ROOT@,

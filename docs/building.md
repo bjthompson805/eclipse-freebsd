@@ -67,49 +67,48 @@ build. A patch that no longer applies stops the build and has to be
 rewritten for the new version.
 
 **Mesa.** `graphics/mesa` is a whole source tree, not a patch: it is updated
-by a merge in a clone of mesa-aurora, whose `m5-metal` branch has the full
-history. Merge Aurora's stable release tags, not its branches, betas or
+by a three-way merge of that directory, in this repository; no other clone
+is needed. Merge Aurora's stable release tags, not its branches, betas or
 nightlies. (The current base, 27.0.0 Beta 3, is an exception: the tree was
 already past the last stable release.)
 
-`IMPORT` is the commit here that last imported Mesa, `TAG` the Aurora release
-to merge, and `aurora` a remote of the clone for
-`https://github.com/aurora-silicon/mesa.git`.
+`OLD` is the Aurora release the tree is based on (it is in
+[sources-and-licenses.md](sources-and-licenses.md)), `NEW` the one to merge.
+Start with everything committed.
 
 ```sh
-E=$PWD MESA=~/code/mesa-aurora TAG=aurora-VERSION
-IMPORT=$(git log -1 --format=%h --grep='^graphics/mesa: import')
+OLD=aurora-27.0.0-beta3 NEW=aurora-VERSION
 
-# 1. Bring the changes made here since the import to m5-metal.
-git -C $MESA switch m5-metal
-git format-patch --stdout --relative=graphics/mesa $IMPORT..HEAD -- graphics/mesa |
-    git -C $MESA am -3
-# The two trees must now be the same:
-git rev-parse HEAD:graphics/mesa
-git -C $MESA rev-parse 'm5-metal^{tree}'
+# 1. Fetch the two releases, without their history.
+git fetch --depth 1 --no-tags https://github.com/aurora-silicon/mesa.git \
+    +refs/tags/$OLD:refs/mesa/old +refs/tags/$NEW:refs/mesa/new
 
-# 2. Merge the new Mesa, and resolve the conflicts there.
-git -C $MESA fetch aurora tag $TAG
-git -C $MESA -c merge.renameLimit=30000 merge -X find-renames=25% $TAG
+# 2. Merge what changed between them into graphics/mesa. The first line of
+#    the output is the merged tree, the next ones the files with conflicts.
+git -c merge.renameLimit=30000 merge-tree --write-tree --name-only \
+    -X find-renames=25% --merge-base='refs/mesa/old^{tree}' \
+    HEAD:graphics/mesa 'refs/mesa/new^{tree}' > obj/mesa-merge.txt
+cat obj/mesa-merge.txt
 
-# 3. Import the result. The clean removes what builds left in the tree
-#    (Python caches, Meson's downloads), which add -f would take too.
+# 3. Put the merged tree in place. The clean removes what builds left there
+#    (Python caches, Meson's downloads).
 git rm -rq graphics/mesa
 git clean -fdXq graphics/mesa
-git -C $MESA archive --prefix=graphics/mesa/ m5-metal | tar -xf - -C $E
-git add -f graphics/mesa
-# These two must be the same:
-git write-tree --prefix=graphics/mesa/
-git -C $MESA rev-parse 'm5-metal^{tree}'
+git read-tree -u --prefix=graphics/mesa/ $(head -1 obj/mesa-merge.txt)
 ```
 
-Commit the import with a subject that starts with `graphics/mesa: import`
-(`IMPORT` above looks for it), and put the new base commits in
-[sources-and-licenses.md](sources-and-licenses.md). Everything Eclipse
-changes in Mesa is then one command in the clone:
+Resolve the conflicts (`<<<<<<<` markers in the files listed), `git add -f`
+them, build, test, commit, and put the new release in
+sources-and-licenses.md. The compiler does not find everything: a new
+argument of a `libagx` kernel, or a new field of a structure that
+`src/aurora/metal` fills, is 0 there without a warning, so compare those
+between the two releases.
+
+Everything Eclipse changes in Mesa is one command (`refs/mesa/old` is the
+release the tree is based on, fetched as above):
 
 ```sh
-git -C $MESA diff $TAG m5-metal
+git diff refs/mesa/old HEAD:graphics/mesa
 ```
 
 ### Kernel sources

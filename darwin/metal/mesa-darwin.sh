@@ -1,6 +1,6 @@
 #!/bin/sh
 # Configure (when the build dir is missing) and build Mesa's Metal-on-AGX
-# tools (mesa-aurora m5-metal, -Dasahi-metal=true) as Mach-O arm64 for
+# tools (graphics/mesa, -Dasahi-metal=true) as Mach-O arm64 for
 # Darwin processes on FreeBSD, reusing the native build's host tools
 # (mesa_clc, vtn_bindgen2, asahi_clc) so the cross build needs no LLVM.
 # Needs: the native build $MESA_HOST (graphics/build-mesa.sh host), its

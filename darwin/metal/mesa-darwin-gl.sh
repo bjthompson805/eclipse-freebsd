@@ -1,5 +1,5 @@
 #!/bin/sh
-# Mesa's OpenGL stack (mesa-aurora m5-metal) as Mach-O arm64 for Darwin
+# Mesa's OpenGL stack (graphics/mesa) as Mach-O arm64 for Darwin
 # processes on FreeBSD: EGL (Wayland, X11, surfaceless), libGL (GLX dri, for
 # the desktop GL entry points Darling's OpenGL.framework re-exports),
 # GLESv2 and libgallium with the aurora driver, built for a Darwin host with
