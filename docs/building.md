@@ -46,6 +46,56 @@ until then, `pkg upgrade` on installed systems may hold those packages back.
 Bump a port's `PORTREVISION` when its patches change; Mesa's version is the
 time of its last commit.
 
+### Updating the patched packages
+
+**libdrm, libinput, aquamarine, Hyprland.** Each port in `freebsd/ports` is
+FreeBSD's own plus one file, `files/patch-m5`, and a higher `PORTREVISION`.
+To take a new version, replace the port with FreeBSD's and put the patch
+back (`PT` is a ports tree of the right branch; `tools/pkg/build.sh` keeps
+its own under `/usr/local/poudriere/ports`):
+
+```sh
+PT=/usr/local/poudriere/ports/main P=x11/libinput
+rm -r freebsd/ports/$P
+cp -R $PT/$P freebsd/ports/$P
+git checkout -- freebsd/ports/$P/files/patch-m5
+git add freebsd/ports/$P	# the build takes tracked files only
+```
+
+Then set `PORTREVISION` one higher than FreeBSD's (1 if it has none) and
+build. A patch that no longer applies stops the build and has to be
+rewritten for the new version.
+
+**Mesa.** `graphics/mesa` is a whole source tree, not a patch: it is updated
+by a merge in a clone of mesa-aurora, whose `m5-metal` branch has the full
+history. `IMPORT` is the commit here that last imported Mesa.
+
+```sh
+E=$PWD MESA=~/code/mesa-aurora IMPORT=486da50bb8
+
+# 1. Bring the changes made here since the import to m5-metal.
+git -C $MESA switch m5-metal
+git format-patch --stdout --relative=graphics/mesa $IMPORT..HEAD -- graphics/mesa |
+    git -C $MESA am -3
+# The two trees must now be the same:
+git rev-parse HEAD:graphics/mesa
+git -C $MESA rev-parse 'm5-metal^{tree}'
+
+# 2. Merge the new Mesa, and resolve the conflicts there.
+git -C $MESA fetch origin
+git -C $MESA merge origin/aurora-wip
+
+# 3. Import the result.
+git rm -rq graphics/mesa
+git -C $MESA archive --prefix=graphics/mesa/ m5-metal | tar -xf - -C $E
+git add -f graphics/mesa
+```
+
+Commit the import on its own, then put its hash in `IMPORT` above and the
+new base commits in [sources-and-licenses.md](sources-and-licenses.md).
+
+### Kernel sources
+
 The kernel's M5 drivers live in `freebsd/src/sys/arm64/apple/`, the Mach
 and Darwin code in `sys/compat/mach` and `sys/compat/darwin`. drm-kmod's
 Apple drivers are in `freebsd/drm-kmod/apple` (display: a port of the DCP
