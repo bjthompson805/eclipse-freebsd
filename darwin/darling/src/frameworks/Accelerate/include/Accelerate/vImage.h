@@ -226,7 +226,32 @@ vImage_Error vImagePermuteChannels_ARGB8888(const vImage_Buffer *src, const vIma
 
 vImage_Error vImageScale_ARGB8888(const vImage_Buffer *src, const vImage_Buffer *dest, void *tempBuffer, vImage_Flags flags);
 
+// The color channels divided by alpha; src and dest may be the same buffer.
 vImage_Error vImageUnpremultiplyData_ARGB8888(const vImage_Buffer *src, const vImage_Buffer *dest, vImage_Flags flags);
+vImage_Error vImageUnpremultiplyData_RGBA8888(const vImage_Buffer *src, const vImage_Buffer *dest, vImage_Flags flags);
+
+// Geometry of 32-bit pixels, whatever the order of their channels.
+
+// Left and right, or top and bottom, exchanged.
+vImage_Error vImageHorizontalReflect_ARGB8888(const vImage_Buffer *src, const vImage_Buffer *dest, vImage_Flags flags);
+vImage_Error vImageVerticalReflect_ARGB8888(const vImage_Buffer *src, const vImage_Buffer *dest, vImage_Flags flags);
+
+// The rotation constants of the vImageRotate90 functions count quarter turns counterclockwise.
+enum {
+    kRotate0DegreesClockwise = 0,
+    kRotate270DegreesClockwise = 1,
+    kRotate180DegreesClockwise = 2,
+    kRotate90DegreesClockwise = 3,
+
+    kRotate0DegreesCounterClockwise = 0,
+    kRotate90DegreesCounterClockwise = 1,
+    kRotate180DegreesCounterClockwise = 2,
+    kRotate270DegreesCounterClockwise = 3
+};
+
+// The centre of src lands on the centre of dest, and backColor fills what src does not cover. src and dest must not overlap.
+vImage_Error vImageRotate90_ARGB8888(const vImage_Buffer *src, const vImage_Buffer *dest, uint8_t rotationConstant,
+                                     const Pixel_8888 backColor, vImage_Flags flags);
 
 #ifdef __cplusplus
 }

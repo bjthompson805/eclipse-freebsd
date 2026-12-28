@@ -119,6 +119,74 @@ static void testScaling(void)
 	free(wide);
 }
 
+static void testUnpremultiply(void)
+{
+	// opaque, half, transparent, and a color larger than its alpha
+	uint8_t rgba[16] = { 10, 20, 30, 255,  64, 128, 0, 128,  9, 9, 9, 0,  200, 50, 100, 100 };
+	const uint8_t expected[16] = { 10, 20, 30, 255,  128, 255, 0, 128,  0, 0, 0, 0,  255, 128, 255, 100 };
+	uint8_t argb[16], out[16];
+	for (int i = 0; i < 16; i += 4)
+		memcpy(argb + i, (uint8_t[]) { rgba[i + 3], rgba[i], rgba[i + 1], rgba[i + 2] }, 4);
+
+	vImage_Buffer s = makeBuffer(rgba, 2, 2, 8), d = makeBuffer(out, 2, 2, 8), a = makeBuffer(argb, 2, 2, 8);
+	CHECK(vImageUnpremultiplyData_RGBA8888(&s, &d, 0) == kvImageNoError);
+	CHECK(memcmp(out, expected, 16) == 0);
+	CHECK(vImageUnpremultiplyData_RGBA8888(&s, &s, 0) == kvImageNoError); // in place
+	CHECK(memcmp(rgba, expected, 16) == 0);
+	CHECK(vImageUnpremultiplyData_ARGB8888(&a, &d, 0) == kvImageNoError);
+	CHECK(memcmp(out + 4, (uint8_t[]) { 128, 128, 255, 0 }, 4) == 0);
+
+	vImage_Buffer small = makeBuffer(rgba, 1, 2, 8);
+	CHECK(vImageUnpremultiplyData_RGBA8888(&small, &d, 0) == kvImageRoiLargerThanInputBuffer);
+	CHECK(vImageUnpremultiplyData_RGBA8888(NULL, &d, 0) == kvImageNullPointerArgument);
+	CHECK(vImageUnpremultiplyData_RGBA8888(&s, &d, 0x10000) == kvImageUnknownFlagsBit);
+}
+
+// Pixels are single letters here: each stands for its four equal channels.
+static void setPixels(uint8_t* data, const char* letters)
+{
+	for (; *letters; letters++, data += 4)
+		memset(data, *letters, 4);
+}
+
+static int hasPixels(const uint8_t* data, const char* letters)
+{
+	for (; *letters; letters++, data += 4)
+		for (int c = 0; c < 4; c++)
+			if (data[c] != (uint8_t) *letters)
+				return 0;
+	return 1;
+}
+
+static void testGeometry(void)
+{
+	// abc
+	// def
+	uint8_t src[6 * 4], out[20 * 4];
+	const Pixel_8888 back = { '.', '.', '.', '.' };
+	setPixels(src, "abcdef");
+	vImage_Buffer s = makeBuffer(src, 3, 2, 12), same = makeBuffer(out, 3, 2, 12), turned = makeBuffer(out, 2, 3, 8);
+
+	CHECK(vImageHorizontalReflect_ARGB8888(&s, &same, 0) == kvImageNoError && hasPixels(out, "cbafed"));
+	CHECK(vImageVerticalReflect_ARGB8888(&s, &same, 0) == kvImageNoError && hasPixels(out, "defabc"));
+	CHECK(vImageHorizontalReflect_ARGB8888(&same, &same, 0) == kvImageNoError && hasPixels(out, "fedcba"));
+	CHECK(vImageVerticalReflect_ARGB8888(&same, &same, 0) == kvImageNoError && hasPixels(out, "cbafed"));
+	CHECK(vImageHorizontalReflect_ARGB8888(&s, &turned, 0) == kvImageRoiLargerThanInputBuffer);
+
+	CHECK(kRotate90DegreesClockwise == 3 && kRotate90DegreesCounterClockwise == 1);
+	CHECK(vImageRotate90_ARGB8888(&s, &same, kRotate0DegreesClockwise, back, 0) == kvImageNoError && hasPixels(out, "abcdef"));
+	CHECK(vImageRotate90_ARGB8888(&s, &turned, kRotate90DegreesClockwise, back, 0) == kvImageNoError && hasPixels(out, "daebfc"));
+	CHECK(vImageRotate90_ARGB8888(&s, &same, kRotate180DegreesClockwise, back, 0) == kvImageNoError && hasPixels(out, "fedcba"));
+	CHECK(vImageRotate90_ARGB8888(&s, &turned, kRotate270DegreesClockwise, back, 0) == kvImageNoError && hasPixels(out, "cfbead"));
+
+	// centred in a larger destination, and cut to a smaller one
+	vImage_Buffer large = makeBuffer(out, 5, 4, 20), narrow = makeBuffer(out, 1, 2, 4);
+	CHECK(vImageRotate90_ARGB8888(&s, &large, kRotate0DegreesClockwise, back, 0) == kvImageNoError);
+	CHECK(hasPixels(out, "......abc..def......"));
+	CHECK(vImageRotate90_ARGB8888(&s, &narrow, kRotate0DegreesClockwise, back, 0) == kvImageNoError && hasPixels(out, "be"));
+	CHECK(vImageRotate90_ARGB8888(&s, &same, 4, back, 0) == kvImageInvalidParameter);
+}
+
 static void testUnimplemented(void)
 {
 	uint8_t pixels[16] = { 0 };
@@ -127,7 +195,6 @@ static void testUnimplemented(void)
 
 	// Entry points that do no work must not report success
 	CHECK(vImagePermuteChannels_ARGB8888(&b, &b, map, 0) == kvImageUnsupportedConversion);
-	CHECK(vImageUnpremultiplyData_ARGB8888(&b, &b, 0) == kvImageUnsupportedConversion);
 
 	// vImageBuffer_InitWithCGImage is implemented (see vImageConverterTest.c); without a format or an image it has nothing to read
 	vImage_Buffer out = makeBuffer(pixels, 5, 5, 20);
@@ -140,6 +207,8 @@ int main(void)
 	testConstants();
 	testValidation();
 	testScaling();
+	testUnpremultiply();
+	testGeometry();
 	testUnimplemented();
 
 	if (g_failures)

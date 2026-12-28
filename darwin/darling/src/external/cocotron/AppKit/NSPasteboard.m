@@ -25,6 +25,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #import "NSPasteboardAliases.h"
 #import <LaunchServices/LaunchServices.h>
 #import <CoreFoundation/CFPasteboard_Private.h>
+#import <CoreGraphics/CGSSelection.h>
 #import <objc/runtime.h>
 
 // The pasteboard types. The UTI names are what macOS uses for NSPasteboardTypeXxx; the older
@@ -428,6 +429,10 @@ static const CFPasteboardProviderCallbacks providerCallbacks = {
 @implementation NSPasteboard
 
 + (NSPasteboard *) generalPasteboard {
+    // An application is connected to the window system, and the connection keeps this pasteboard in step with the
+    // host clipboard; a tool without one has it done by another process.
+    if (NSApp == nil)
+        _CGSHostClipboardEnsureService();
     return [self pasteboardWithName: NSGeneralPboard];
 }
 

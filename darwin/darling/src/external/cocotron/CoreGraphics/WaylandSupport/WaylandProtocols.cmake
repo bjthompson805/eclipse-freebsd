@@ -73,6 +73,7 @@ set(WAYLAND_PROTOCOL_FILES
 	"${CMAKE_CURRENT_LIST_DIR}/protocols/fifo-v1.xml"
 	# The following protocols are vendored so that the backends build on systems with older
 	# wayland-protocols releases. See protocols/README.md.
+	"${CMAKE_CURRENT_LIST_DIR}/protocols/ext-data-control-v1.xml"
 	"${CMAKE_CURRENT_LIST_DIR}/protocols/content-type-v1.xml"
 	"${CMAKE_CURRENT_LIST_DIR}/protocols/input-timestamps-unstable-v1.xml"
 	"${CMAKE_CURRENT_LIST_DIR}/protocols/keyboard-shortcuts-inhibit-unstable-v1.xml")

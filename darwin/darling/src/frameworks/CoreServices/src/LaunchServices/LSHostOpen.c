@@ -25,8 +25,7 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
  * libdbus-1 is the host's, used through Darling's wrapper library, which is
  * loaded only when a URL is opened. The wrapper is part of the GUI
  * component; without it, or on a slice where the host library is not used
- * (only x86_64 is), no URL is opened and kLSApplicationNotFoundErr is
- * returned.
+ * (i386), no URL is opened and kLSApplicationNotFoundErr is returned.
  */
 
 #include "LSHostOpen.h"
@@ -47,7 +46,7 @@ static pthread_once_t host_dbus_once = PTHREAD_ONCE_INIT;
 
 static void load_host_dbus(void)
 {
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__arm64__)
 	struct ls_host_dbus api;
 	const struct darling_dbus* shared = darling_dbus_get(0);
 

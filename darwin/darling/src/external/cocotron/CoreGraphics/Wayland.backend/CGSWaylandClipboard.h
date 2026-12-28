@@ -41,11 +41,17 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
     NSUInteger _selectionGeneration;
     uint32_t _changeSerial; // Serial of the input that made the pending change; 0 if none.
     BOOL _owned, _needsPublish, _publishQueued, _publishing;
+    // The objects are those of ext_data_control_v1: neither focus nor an input serial is needed, and there are no drags.
+    BOOL _control;
     void (^_hostChangeHandler)(void);
     id<CGSSelectionSource> _delegateSource;
 }
 
 - (id) initWithConnection: (CGSConnectionWayland *) connection manager: (struct wl_proxy *) manager seat: (struct wl_proxy *) seat;
+// The same with an ext_data_control_manager_v1.
+- (id) initWithConnection: (CGSConnectionWayland *) connection
+           controlManager: (struct wl_proxy *) manager
+                     seat: (struct wl_proxy *) seat;
 // Destroys the compositor objects; the connection calls this before it goes away.
 - (void) invalidate;
 // An input event of the seat that entitles the process to set the selection happened (a key press, a button press):

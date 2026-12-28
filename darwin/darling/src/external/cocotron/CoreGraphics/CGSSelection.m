@@ -29,7 +29,15 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <crt_externs.h>
 #include <signal.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 const NSUInteger CGSSelectionTransferLimit = 16 * 1024 * 1024;
@@ -238,6 +246,7 @@ id<CGSSelectionEndpoint> _CGSNativeConnectionNewSelection(NSString *name) {
 // when it changed and exports it; a change of the host's selection is imported into it, text at once and the
 // other types when they are read.
 @interface CGSHostClipboardBridge : NSObject <CGSSelectionSource> {
+@package
     id<CGSSelectionEndpoint> _clipboard;
     CFPasteboardRef _general;
     BOOL _exportPending;
@@ -403,4 +412,139 @@ void _CGSHostClipboardStart(id<CGSSelectionEndpoint> clipboard) {
         if (hostBridge == nil)
             hostBridge = [[CGSHostClipboardBridge alloc] initWithClipboard: clipboard];
     }
+}
+
+#pragma mark - The process that serves the clipboard to programs without a window
+
+// The process holds a lock on a file for as long as it runs, and writes to the file once the general pasteboard shows
+// the host clipboard (or it knows that it cannot); a file that is locked and empty is a process still starting.
+static const char *const kServerProgram = "/usr/libexec/pbhost";
+static const int kServerStartTimeout = 3000; // milliseconds
+
+static bool serving;
+
+bool _CGSHostClipboardIsServing(void) {
+    return serving;
+}
+
+// Opens the lock file of the compositor WAYLAND_DISPLAY names, in the session's private directory. -1 without one.
+static int openServerLock(void) {
+    const char *display = getenv("WAYLAND_DISPLAY");
+    const char *directory = getenv("XDG_RUNTIME_DIR");
+    char path[1024];
+
+    if (display == NULL || display[0] == '\0' || directory == NULL || directory[0] != '/')
+        return -1;
+    // The display may be the path of a socket.
+    const char *slash = strrchr(display, '/');
+    if (snprintf(path, sizeof(path), "%s/darling-pbhost-%s.lock", directory, slash ? slash + 1 : display) >= (int) sizeof(path))
+        return -1;
+    return open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+}
+
+// The process outlives the one that starts it, so it gets the session's environment and not all of the starter's.
+static char **copyServerEnvironment(void) {
+    static const char *const prefixes[] = {"HOME=", "USER=", "LOGNAME=", "PATH=", "TMPDIR=", "LANG=", "LC_",
+                                           "XDG_", "WAYLAND_DISPLAY=", "DBUS_SESSION_BUS_ADDRESS=", "DARLING_", "DYLD_"};
+    char **environment = *_NSGetEnviron();
+    size_t count = 0, kept = 0;
+
+    while (environment[count] != NULL)
+        count++;
+    char **result = calloc(count + 1, sizeof(char *));
+    for (size_t i = 0; result != NULL && i < count; i++)
+        for (size_t k = 0; k < sizeof(prefixes) / sizeof(prefixes[0]); k++)
+            if (strncmp(environment[i], prefixes[k], strlen(prefixes[k])) == 0) {
+                result[kept++] = environment[i];
+                break;
+            }
+    return result;
+}
+
+static bool startServer(void) {
+    // The shell exits at once, so the server is no child of this process, whose program may wait for all of its own.
+    // It gets none of the descriptors: a reader of this process' output must see it end when this process does.
+    char command[64];
+    snprintf(command, sizeof(command), "%s &", kServerProgram);
+    char *arguments[] = {"sh", "-c", command, NULL};
+    char **environment = copyServerEnvironment();
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attributes;
+    pid_t pid;
+
+    if (environment == NULL)
+        return false;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawnattr_init(&attributes);
+    posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT);
+    int error = posix_spawn(&pid, "/bin/sh", &actions, &attributes, arguments, environment);
+    posix_spawnattr_destroy(&attributes);
+    posix_spawn_file_actions_destroy(&actions);
+    free(environment);
+    if (error != 0)
+        return false;
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR)
+        ;
+    return true;
+}
+
+void _CGSHostClipboardEnsureService(void) {
+    static bool failed;
+    struct stat st;
+
+    if (serving || failed || access(kServerProgram, X_OK) != 0)
+        return;
+    int fd = openServerLock();
+    if (fd < 0)
+        return;
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+        // Nobody serves. The file is emptied under the lock, so what a server writes from now on stays.
+        ftruncate(fd, 0);
+        flock(fd, LOCK_UN);
+        failed = !startServer();
+    }
+    for (int waited = 0; !failed; waited += 5) {
+        if (fstat(fd, &st) != 0 || waited >= kServerStartTimeout)
+            failed = true;
+        else if (st.st_size > 0)
+            break;
+        else
+            usleep(5000);
+    }
+    close(fd);
+}
+
+int _CGSHostClipboardServe(void) {
+    int fd = openServerLock();
+    if (fd < 0)
+        return 1;
+    // A program that looks whether a server runs holds the lock for a moment.
+    for (int tries = 0; flock(fd, LOCK_EX | LOCK_NB) != 0; tries++) {
+        if (tries == 20)
+            return 0;
+        usleep(5000);
+    }
+    ftruncate(fd, 0);
+
+    setsid();
+    chdir("/");
+    serving = true;
+    if (CGSMainConnectionID() == 0 || hostBridge == nil) {
+        // Whoever waits goes on without the host clipboard.
+        write(fd, "unavailable\n", 12);
+        return 1;
+    }
+    // The compositor tells the selection, or that there is none, right after the device is made.
+    @autoreleasepool {
+        for (int waited = 0; [hostBridge->_clipboard changeCount] == 0 && waited < 1000; waited += 5)
+            usleep(5000);
+    }
+    dprintf(fd, "%d\n", (int) getpid());
+
+    // The connection ends the process when the compositor goes, which gives up the lock.
+    CFRunLoopRun();
+    return 0;
 }

@@ -22,6 +22,7 @@
 #include <vm/vm_extern.h>
 #include <vm/vm_map.h>
 #include <vm/vm_page.h>
+#include <vm/vm_pageout.h>
 #include <machine/cpufunc.h>
 
 #include <linux/module.h>
@@ -477,6 +478,43 @@ agx_bo_release_pages(struct agx_bo *bo)
 	kfree(bo);
 }
 
+/* How many UAT pages one search of memory makes room for. */
+#define	AGX_RECLAIM_MIN		256	/* 4 MB */
+#define	AGX_RECLAIM_MAX		4096	/* 64 MB */
+
+/*
+ * A zeroed UAT page, when the object needs `need` more (this one included).
+ *
+ * Once memory is fragmented there are plenty of free kernel pages and no
+ * aligned blocks of four, which the kernel then has to make by moving pages.
+ * Finding what to move means scanning all of memory, about 20 ms with 16 GB,
+ * and by default that makes room for two UAT pages: a screen-sized buffer
+ * took many seconds, with the compositor waiting. So each scan makes room for
+ * the rest of the object, and for some of the next ones.
+ */
+static struct page *
+agx_alloc_uat_page(size_t need)
+{
+	struct page *page;
+	int error, runs, tries;
+
+	runs = MIN(MAX(need, AGX_RECLAIM_MIN), AGX_RECLAIM_MAX);
+	for (tries = 0; tries < 3; tries++) {
+		page = alloc_pages(GFP_KERNEL | __GFP_ZERO | __GFP_NORETRY,
+		    AGX_PAGE_ORDER);
+		if (page != NULL)
+			return (page);
+		error = vm_page_reclaim_contig_domain_ext(PCPU_GET(domain),
+		    VM_ALLOC_NORMAL, AGX_PAGE / PAGE_SIZE, 0, ~(vm_paddr_t)0,
+		    AGX_PAGE, 0, runs);
+		if (error == ENOMEM)
+			vm_wait(NULL);
+		else if (error != 0)
+			break;
+	}
+	return (alloc_pages(GFP_KERNEL | __GFP_ZERO, AGX_PAGE_ORDER));
+}
+
 static struct agx_bo *
 agx_bo_create(struct drm_device *drm, size_t size)
 {
@@ -497,8 +535,7 @@ agx_bo_create(struct drm_device *drm, size_t size)
 		return (ERR_PTR(-ENOMEM));
 	}
 	for (i = 0; i < bo->npages; i++) {
-		bo->pages[i] = alloc_pages(GFP_KERNEL | __GFP_ZERO,
-		    AGX_PAGE_ORDER);
+		bo->pages[i] = agx_alloc_uat_page(bo->npages - i);
 		if (bo->pages[i] == NULL) {
 			agx_bo_release_pages(bo);
 			return (ERR_PTR(-ENOMEM));
@@ -1216,7 +1253,7 @@ agx_job_free(struct agx_job *job)
 	for (i = 0; i < job->n_deps; i++)
 		dma_fence_put(job->deps[i]);
 	dma_fence_put(job->done);
-	kfree(job);
+	kvfree(job);
 }
 
 static void
@@ -1931,7 +1968,8 @@ agx_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	    args->cmdbuf_size > 0x10000 || args->in_sync_count > AGX_MAX_SYNCS ||
 	    args->out_sync_count > AGX_MAX_SYNCS - args->in_sync_count)
 		return (-EINVAL);
-	job = kzalloc(sizeof(*job), GFP_KERNEL);
+	/* Every frame makes one, of 84 KB: not from contiguous memory. */
+	job = kvzalloc(sizeof(*job), GFP_KERNEL);
 	if (job == NULL)
 		return (-ENOMEM);
 	job->agx = agx;

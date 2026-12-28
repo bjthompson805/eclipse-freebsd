@@ -246,6 +246,18 @@ releases of wayland-protocols ship only version 2 of this XML, without the hold 
 - Copyright: 2015, 2021 Red Hat Inc.
 - Licence: the MIT permission notice at the top of the file.
 
+## ext-data-control
+
+`ext-data-control-v1.xml` is the staging `ext_data_control_manager_v1` protocol, which gives a client the clipboard
+without a focused window. Only `pbhost` uses it (see `_CGSHostClipboardServe()`), to keep the general pasteboard in step
+with the compositor's selection for programs that have no window.
+
+- Source: https://gitlab.freedesktop.org/wayland/wayland-protocols,
+  `staging/ext-data-control/ext-data-control-v1.xml` (wayland-protocols 1.49)
+- Copyright: 2018 Simon Ser, 2019 Ivan Molodetskikh, 2024 Neal Gompa
+- Licence: the permission notice at the top of the file (use, copy, modify, distribute and sell without fee,
+  provided the copyright and permission notice are kept; no warranty).
+
 ## Content type, input timestamps and shortcuts inhibition
 
 `content-type-v1.xml`, `input-timestamps-unstable-v1.xml` and `keyboard-shortcuts-inhibit-unstable-v1.xml` are kept here so
