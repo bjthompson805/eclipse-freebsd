@@ -1324,6 +1324,50 @@ void ImageLoader::weakBind(const LinkContext& context)
 }
 
 
+#ifdef DARLING
+// An image with chained fixups has no weak binding table, so the walk over the tables at launch doesn't
+// see its definitions. On macOS the system's libraries are in the dyld cache, and resolveWeak() patches
+// their uses there. Here they are images with tables: bind their uses to the definitions it missed, such
+// as a main executable's own operator new and delete, by the same rule (non-weak overrides weak, then
+// load order).
+void ImageLoader::bindTablesToChainedImages(const LinkContext& context, ImageLoader* images[],
+											const unsigned imageIndexes[], int count)
+{
+	const ImageLoader* chained[count];
+	int chainedCount = 0;
+	for (int i=0; i < count; ++i) {
+		if ( images[i]->usesChainedFixups() && images[i]->hasCoalescedExports() )
+			chained[chainedCount++] = images[i];
+	}
+	if ( chainedCount == 0 )
+		return;
+
+	for (int i=0; i < count; ++i) {
+		ImageLoader* image = images[i];
+		if ( image->weakSymbolsBound(imageIndexes[i]) || image->usesChainedFixups() || image->inSharedCache() )
+			continue;
+		ImageLoader::CoalIterator it;
+		image->initializeCoalIterator(it, i, imageIndexes[i]);
+		while ( !image->incrementCoalIterator(it) ) {
+			const ImageLoader::Symbol* sym = NULL;
+			const ImageLoader* foundIn = NULL;
+			for (int j=0; (j < chainedCount) && (sym == NULL); ++j)
+				sym = chained[j]->findExportedSymbol(it.symbolName, false, &foundIn);
+			if ( sym == NULL )
+				continue;
+			// one of them has it: is it also the one to use, among all images?
+			if ( !context.coalescedExportFinder(it.symbolName, &sym, &foundIn, nullptr) || !foundIn->usesChainedFixups() )
+				continue;
+			uintptr_t targetAddr = foundIn->getExportedSymbolAddress(sym, context);
+			if ( context.verboseWeakBind )
+				dyld::log("dyld: weak bind, setting all uses of %s in %s to 0x%lX from %s\n",
+							it.symbolName, image->getShortName(), targetAddr, foundIn->getShortName());
+			image->updateUsesCoalIterator(it, targetAddr, const_cast<ImageLoader*>(foundIn), 0, context);
+		}
+	}
+}
+#endif
+
 void ImageLoader::weakBindOld(const LinkContext& context)
 {
 	if ( context.verboseWeakBind )
@@ -1505,6 +1549,10 @@ void ImageLoader::weakBindOld(const LinkContext& context)
 
 			}
 		}
+
+#ifdef DARLING
+		bindTablesToChainedImages(context, imagesNeedingCoalescing, imageIndexes, count);
+#endif
 
 		for (int i=0; i < count; ++i) {
 			if ( imagesNeedingCoalescing[i]->weakSymbolsBound(imageIndexes[i]) )

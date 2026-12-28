@@ -881,7 +881,10 @@ private:
 													InitializerTimingList& timingInfo, ImageLoader::UninitedUpwards& ups);
 
 	void						weakBindOld(const LinkContext& context);
-
+#ifdef DARLING
+	static void					bindTablesToChainedImages(const LinkContext& context, ImageLoader* images[],
+														  const unsigned imageIndexes[], int count);
+#endif
 
 	recursive_lock*				fInitializerRecursiveLock;
 	union {
