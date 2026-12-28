@@ -32,6 +32,7 @@
 extern "C" {
 #endif
 
+struct vk_device;
 struct wsi_image;
 struct wsi_swapchain;
 
@@ -58,6 +59,9 @@ struct wsi_base_image_params {
 struct wsi_cpu_image_params {
    struct wsi_base_image_params base;
 
+   /* The backend does not consume the presented pixels. */
+   bool no_readback;
+
    /* size and the returned pointer are multiples of align */
    uint8_t *(*alloc_shm)(struct wsi_image *image, unsigned size, uint64_t align);
 };
@@ -72,6 +76,17 @@ struct wsi_drm_image_params {
    uint32_t num_modifier_lists;
    const uint32_t *num_modifiers;
    const uint64_t *const *modifiers;
+
+   /* The first modifier list holds the modifiers the window can be scanned
+    * out with. If it isn't empty but none of them is supported, use LINEAR
+    * when a later list allows it: display engines generally accept LINEAR,
+    * while the driver's preferred layout from the later lists can only be
+    * composited.
+    */
+   bool linear_scanout_fallback;
+
+   /* DRI3 window modifiers on Xwayland may be scanout-only. */
+   bool xwayland;
 };
 
 struct wsi_dxgi_image_params {
@@ -355,6 +370,10 @@ wsi_wl_surface_destroy(VkIcdSurfaceBase *icd_surface, VkInstance _instance,
                        const VkAllocationCallbacks *pAllocator);
 
 void
+wsi_x11_surface_destroy(VkIcdSurfaceBase *icd_surface, VkInstance _instance,
+                        const VkAllocationCallbacks *pAllocator);
+
+void
 wsi_win32_surface_destroy(VkIcdSurfaceBase *icd_surface, VkInstance _instance,
                           const VkAllocationCallbacks *pAllocator);
 
@@ -395,6 +414,19 @@ wsi_drm_configure_image(const struct wsi_swapchain *chain,
                         const VkSwapchainCreateInfoKHR *pCreateInfo,
                         const struct wsi_drm_image_params *params,
                         struct wsi_image_info *info);
+
+bool
+wsi_drm_select_modifier_list(const struct wsi_drm_image_params *params,
+                             const struct wsi_image_info *info,
+                             uint32_t *num_modifiers_out,
+                             const uint64_t **modifiers_out);
+
+bool
+wsi_drm_supported_modifiers_match(const struct wsi_image_info *info,
+                                  uint32_t num_candidates,
+                                  const uint64_t *candidates,
+                                  uint32_t current_num_modifiers,
+                                  const uint64_t *current_modifiers);
 
 VkResult
 wsi_dxgi_configure_image(const struct wsi_swapchain *chain,
@@ -580,6 +612,12 @@ wsi_display_setup_syncobj_fd(struct wsi_device *wsi_device,
 VkResult wsi_headless_init_wsi(struct wsi_device *wsi_device,
                                const VkAllocationCallbacks *alloc,
                                VkPhysicalDevice physical_device);
+
+bool wsi_headless_async_enabled(const struct wsi_device *wsi,
+                               const struct vk_device *device);
+
+VkResult wsi_headless_queue_present_async(struct vk_queue *queue,
+                                         const VkPresentInfoKHR *info);
 
 void wsi_headless_finish_wsi(struct wsi_device *wsi_device,
                              const VkAllocationCallbacks *alloc);

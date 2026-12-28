@@ -31,6 +31,7 @@ extern "C" {
 #include <deque>
 #include <algorithm>
 #include <string>
+#include "nir_constant_expressions.h"
 
 namespace {
 
@@ -707,6 +708,87 @@ TEST_F(nir_core_test, cf_tree_next_matches_recursive_lists)
          check(&current.impl->body);
       }
    }
+}
+
+TEST(nir_constant_expressions_test, float_to_int_range)
+{
+   static const struct {
+      nir_op op;
+      unsigned src_bit_size;
+      double value;
+      bool poison;
+      int64_t result;
+   } cases[] = {
+      {nir_op_f2i8, 32, -128.9, false, INT8_MIN},
+      {nir_op_f2i8, 32, -129.0, true},
+      {nir_op_f2i8, 32, 127.9, false, INT8_MAX},
+      {nir_op_f2i8, 32, 128.0, true},
+      {nir_op_f2i32, 64, -2147483648.9, false, INT32_MIN},
+      {nir_op_f2u8, 32, -0.9, false, 0},
+      {nir_op_f2u8, 32, -1.0, true},
+   };
+
+   for (const auto &c : cases) {
+      const unsigned dst_bit_size = nir_alu_type_get_type_size(nir_op_infos[c.op].output_type);
+      nir_const_value src = nir_const_value_for_float(c.value, c.src_bit_size);
+      nir_const_value *srcs[] = {&src};
+      nir_const_value dst = {};
+      uint16_t poison = 0;
+
+      nir_eval_const_opcode(c.op, &dst, &poison, 1, c.src_bit_size, srcs, 0);
+
+      SCOPED_TRACE(testing::Message() << nir_op_infos[c.op].name << "(" << c.value << ")");
+      EXPECT_EQ(poison != 0, c.poison);
+      if (!c.poison) {
+         EXPECT_EQ(nir_const_value_as_int(dst, dst_bit_size), c.result);
+      }
+   }
+}
+
+TEST_F(nir_core_test, agx_intrinsics_divergence)
+{
+   nir_def *u32 = nir_imm_int(b, 1);
+   nir_def *u16 = nir_imm_intN_t(b, 1, 16);
+   nir_def *d32 = nir_load_subgroup_invocation(b);
+   nir_def *d16 = nir_u2u16(b, d32);
+
+   nir_def *uvs = nir_load_uvs_index_agx(b);
+   nir_def *smp_u = nir_load_sampler_handle_agx(b, u32);
+   nir_def *smp_d = nir_load_sampler_handle_agx(b, d32);
+   nir_def *tex_w_u = nir_load_texture_descriptor_word_agx(b, u32);
+   nir_def *tex_w_d = nir_load_texture_descriptor_word_agx(b, d32);
+   nir_def *img_w_u = nir_load_image_descriptor_word_agx(b, u32);
+   nir_def *img_w_d = nir_load_image_descriptor_word_agx(b, d32);
+   nir_def *img_bs_u = nir_load_image_block_size_agx(b, u32);
+   nir_def *img_bs_d = nir_load_image_block_size_agx(b, d32);
+   nir_def *vbo_u = nir_load_vbo_stride_agx(b, u32);
+   nir_def *vbo_d = nir_load_vbo_stride_agx(b, d32);
+   nir_def *stip_u = nir_load_polygon_stipple_agx(b, u32);
+   nir_def *stip_d = nir_load_polygon_stipple_agx(b, d32);
+   nir_def *border_u = nir_hk_border_sampler_agx(b, u16, u16, u16);
+   nir_def *border_d0 = nir_hk_border_sampler_agx(b, d16, u16, u16);
+   nir_def *border_d1 = nir_hk_border_sampler_agx(b, u16, d16, u16);
+   nir_def *border_d2 = nir_hk_border_sampler_agx(b, u16, u16, d16);
+
+   nir_divergence_analysis(b->shader);
+
+   EXPECT_FALSE(uvs->divergent);
+   EXPECT_FALSE(smp_u->divergent);
+   EXPECT_TRUE(smp_d->divergent);
+   EXPECT_FALSE(tex_w_u->divergent);
+   EXPECT_TRUE(tex_w_d->divergent);
+   EXPECT_FALSE(img_w_u->divergent);
+   EXPECT_TRUE(img_w_d->divergent);
+   EXPECT_FALSE(img_bs_u->divergent);
+   EXPECT_TRUE(img_bs_d->divergent);
+   EXPECT_FALSE(vbo_u->divergent);
+   EXPECT_TRUE(vbo_d->divergent);
+   EXPECT_FALSE(stip_u->divergent);
+   EXPECT_TRUE(stip_d->divergent);
+   EXPECT_FALSE(border_u->divergent);
+   EXPECT_TRUE(border_d0->divergent);
+   EXPECT_TRUE(border_d1->divergent);
+   EXPECT_TRUE(border_d2->divergent);
 }
 
 }

@@ -9082,7 +9082,6 @@ interface_read:
       NIR_PASS(_, c.nir, nir_opt_deref);
       nir_remove_non_entrypoints(c.nir);
       NIR_PASS(_, c.nir, nir_lower_variable_initializers, nir_var_function_temp);
-      NIR_PASS(_, c.nir, nir_split_var_copies);
       NIR_PASS(_, c.nir, nir_lower_var_copies);
       NIR_PASS(_, c.nir, nir_lower_vars_to_ssa);
       NIR_PASS(_, c.nir, nir_opt_dce);

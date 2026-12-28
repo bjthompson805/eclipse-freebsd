@@ -186,6 +186,9 @@ typedef struct wsi_display_connector {
    uint32_t                     property[CONNECTOR_PROPERTY_MAX];
    uint32_t                     crtc_property[CRTC_PROPERTY_MAX];
    uint32_t                     plane_property[PLANE_PROPERTY_MAX];
+   bool                         black_background;
+   uint32_t                     opaque_blend_property;
+   uint64_t                     opaque_blend_value;
    uint32_t                     colorspace_enum[COLORSPACE_ENUM_MAX];
    uint64_t                     color_outcome_serial;
 #ifdef VK_USE_PLATFORM_XLIB_XRANDR_EXT
@@ -318,14 +321,44 @@ wsi_display_parse_edid(struct wsi_display_connector *connector, drmModePropertyB
 #endif
 }
 
+/* KHR_display exposes only opaque composition. Prefer ignoring pixel alpha.
+ * On a full-screen primary plane over black, pre-multiplied blending also
+ * gives src.rgb + (1 - src.a) * 0. Coverage would multiply RGB by src.a.
+ */
+bool
+wsi_display_select_opaque_blend(const drmModePropertyRes *prop,
+                                bool black_background, uint64_t *value)
+{
+   bool found = false;
+   for (int i = 0; i < prop->count_enums; i++) {
+      const struct drm_mode_property_enum *mode = &prop->enums[i];
+      if (!strcmp(mode->name, "None")) {
+         *value = mode->value;
+         return true;
+      }
+      if (black_background && !strcmp(mode->name, "Pre-multiplied")) {
+         *value = mode->value;
+         found = true;
+      }
+   }
+   return found;
+}
+
 /**
  * Creates the mapping from our property enums to the KMS property ID for that
  * property associated with the object.
  */
 static bool
-find_properties(struct wsi_display_connector *connector, uint32_t count_props, uint32_t *props, uint64_t *prop_values, int fd, uint32_t type)
+find_properties(struct wsi_display_connector *connector, uint32_t count_props,
+                uint32_t *props, uint64_t *prop_values, int fd, uint32_t type,
+                bool *oom_out, bool *transient_err_out)
 {
    uint32_t *prop_id, prop_count;
+
+   if (oom_out)
+      *oom_out = false;
+   if (transient_err_out)
+      *transient_err_out = false;
 
    switch (type) {
    case DRM_MODE_OBJECT_CONNECTOR:
@@ -350,21 +383,40 @@ find_properties(struct wsi_display_connector *connector, uint32_t count_props, u
     * verification at the bottom.
     */
    if (type == DRM_MODE_OBJECT_CRTC) {
+      /* Without BACKGROUND_COLOR, KMS specifies a black background. */
+      connector->black_background = true;
       prop_id[GAMMA_LUT] = -1;
       prop_id[DEGAMMA_LUT] = -1;
       prop_id[CTM] = -1;
+   } else if (type == DRM_MODE_OBJECT_PLANE) {
+      connector->opaque_blend_property = 0;
    } else if (type == DRM_MODE_OBJECT_CONNECTOR) {
       prop_id[HDR_OUTPUT_METADATA] = -1;
       prop_id[Colorspace] = -1;
    }
 
+   bool opaque_plane = true;
+
    /* Walk the list of properties seeing if their names match one of the
     * properties we care about controlling.
     */
    for (int p = 0; p < count_props; p++) {
+      errno = 0;
       drmModePropertyPtr prop = drmModeGetProperty(fd, props[p]);
-      if (!prop)
+      if (!prop) {
+         if (errno == ENOMEM) {
+            if (oom_out)
+               *oom_out = true;
+            return false;
+         }
+         if (type == DRM_MODE_OBJECT_CRTC)
+            connector->black_background = false;
+         if (type == DRM_MODE_OBJECT_PLANE)
+            opaque_plane = false;
+         if (transient_err_out)
+            *transient_err_out = true;
          continue;
+      }
 
 #define PROPERTY(x) if (!strcmp(prop->name, #x)) prop_id[x] = props[p]
       switch (type) {
@@ -381,6 +433,8 @@ find_properties(struct wsi_display_connector *connector, uint32_t count_props, u
          PROPERTY(GAMMA_LUT);
          PROPERTY(DEGAMMA_LUT);
          PROPERTY(CTM);
+         if (!strcmp(prop->name, "BACKGROUND_COLOR"))
+            connector->black_background = false;
          break;
       case DRM_MODE_OBJECT_PLANE:
          PROPERTY(FB_ID);
@@ -393,6 +447,12 @@ find_properties(struct wsi_display_connector *connector, uint32_t count_props, u
          PROPERTY(SRC_Y);
          PROPERTY(SRC_W);
          PROPERTY(SRC_H);
+         if (!strcmp(prop->name, "alpha") && prop_values[p] != UINT16_MAX)
+            opaque_plane = false;
+         if (!strcmp(prop->name, "pixel blend mode") &&
+             wsi_display_select_opaque_blend(prop, connector->black_background,
+                                             &connector->opaque_blend_value))
+            connector->opaque_blend_property = props[p];
          break;
       }
 #undef PROPERTY
@@ -423,6 +483,9 @@ find_properties(struct wsi_display_connector *connector, uint32_t count_props, u
 
       drmModeFreeProperty(prop);
    }
+
+   if (type == DRM_MODE_OBJECT_PLANE && !opaque_plane)
+      connector->opaque_blend_property = 0;
 
    /* verify that all required properties were found */
    for (int i = 0; i < prop_count; i++) {
@@ -460,15 +523,20 @@ find_object_properties(struct wsi_display_connector *connector, int fd, uint32_t
       mesa_loge("Failed to drmModeObjectGetProperties(obj=%d, type=0x%08x)", obj_id, type);
       return false;
    }
-   ret = find_properties(connector, props->count_props, props->props, props->prop_values, fd, type);
+   ret = find_properties(connector, props->count_props, props->props, props->prop_values, fd, type, NULL, NULL);
    drmModeFreeObjectProperties(props);
    return ret;
 }
 
 static bool
-find_connector_properties(struct wsi_display_connector *connector, drmModeConnectorPtr drm_connector, int fd)
+find_connector_properties(struct wsi_display_connector *connector,
+                          drmModeConnectorPtr drm_connector, int fd,
+                          bool *oom_out, bool *transient_err_out)
 {
-   return find_properties(connector, drm_connector->count_props, drm_connector->props, drm_connector->prop_values, fd, DRM_MODE_OBJECT_CONNECTOR);
+   return find_properties(connector, drm_connector->count_props,
+                          drm_connector->props, drm_connector->prop_values,
+                          fd, DRM_MODE_OBJECT_CONNECTOR, oom_out,
+                          transient_err_out);
 }
 
 #define wsi_for_each_display_mode(_mode, _conn)                 \
@@ -506,6 +574,7 @@ struct wsi_display_swapchain {
    struct wsi_swapchain            base;
    struct wsi_display              *wsi;
    VkIcdSurfaceDisplay             *surface;
+   bool                            use_alpha_format;
    uint64_t                        flip_sequence;
    VkResult                        status;
 
@@ -695,7 +764,7 @@ wsi_display_alloc_connector(struct wsi_display *wsi,
    connector->imported = imported;
    connector->has_vblank = true;
    list_inithead(&connector->display_modes);
-   list_addtail(&connector->list, &wsi->connectors);
+   list_inithead(&connector->list);
 
    return connector;
 }
@@ -715,34 +784,64 @@ wsi_display_free_connector(struct wsi_display *wsi,
 static struct wsi_display_connector *
 wsi_display_get_connector(struct wsi_device *wsi_device,
                           int drm_fd,
-                          uint32_t connector_id)
+                          uint32_t connector_id,
+                          VkResult *error_out)
 {
    struct wsi_display *wsi =
       (struct wsi_display *) wsi_device->wsi[VK_ICD_WSI_PLATFORM_DISPLAY];
 
-   if (drm_fd < 0)
-      return NULL;
+   if (error_out)
+      *error_out = VK_SUCCESS;
 
+   if (drm_fd < 0) {
+      if (error_out)
+         *error_out = VK_ERROR_UNKNOWN;
+      return NULL;
+   }
+
+   errno = 0;
    drmModeConnectorPtr drm_connector =
       drmModeGetConnector(drm_fd, connector_id);
 
-   if (!drm_connector)
+   if (!drm_connector) {
+      if (error_out) {
+         *error_out = errno == ENOMEM ? VK_ERROR_OUT_OF_HOST_MEMORY
+                                      : VK_ERROR_UNKNOWN;
+      }
       return NULL;
+   }
 
    struct wsi_display_connector *connector =
       wsi_display_find_connector(wsi_device, connector_id);
+   bool allocated = false;
 
    if (!connector) {
       connector = wsi_display_alloc_connector(wsi, connector_id, drm_fd != wsi->fd);
       if (!connector) {
          drmModeFreeConnector(drm_connector);
+         if (error_out)
+            *error_out = VK_ERROR_OUT_OF_HOST_MEMORY;
          return NULL;
       }
+      allocated = true;
    }
 
-   if (!find_connector_properties(connector, drm_connector, drm_fd)) {
+   bool prop_oom = false;
+   bool prop_transient = false;
+   if (!find_connector_properties(connector, drm_connector, drm_fd, &prop_oom,
+                                  &prop_transient)) {
       mesa_logd("Failed to find properties for connector");
+      if (allocated)
+         wsi_display_free_connector(wsi, connector);
       drmModeFreeConnector(drm_connector);
+      if (error_out) {
+         if (prop_oom)
+            *error_out = VK_ERROR_OUT_OF_HOST_MEMORY;
+         else if (prop_transient)
+            *error_out = VK_ERROR_UNKNOWN;
+         else
+            *error_out = VK_ERROR_FEATURE_NOT_PRESENT;
+      }
       return NULL;
    }
 
@@ -760,10 +859,17 @@ wsi_display_get_connector(struct wsi_device *wsi_device,
                                                       connector,
                                                       &drm_connector->modes[m]);
       if (result != VK_SUCCESS) {
+         if (allocated)
+            wsi_display_free_connector(wsi, connector);
          drmModeFreeConnector(drm_connector);
+         if (error_out)
+            *error_out = result;
          return NULL;
       }
    }
+
+   if (allocated)
+      list_addtail(&connector->list, &wsi->connectors);
 
    drmModeFreeConnector(drm_connector);
 
@@ -899,26 +1005,35 @@ wsi_get_connectors(VkPhysicalDevice physicalDevice)
       return VK_SUCCESS;
    }
 
+   errno = 0;
    drmModeResPtr mode_res = drmModeGetResources(wsi->fd);
 
    if (!mode_res) {
+      int err = errno;
       mtx_unlock(&wsi->connectors_mutex);
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+      return err == ENOMEM ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_SUCCESS;
    }
 
    /* Get current information */
+   bool scan_complete = true;
    for (int c = 0; c < mode_res->count_connectors; c++) {
+      VkResult conn_result = VK_SUCCESS;
       struct wsi_display_connector *connector =
          wsi_display_get_connector(wsi_device, wsi->fd,
-               mode_res->connectors[c]);
+               mode_res->connectors[c], &conn_result);
       if (!connector) {
-         drmModeFreeResources(mode_res);
-         mtx_unlock(&wsi->connectors_mutex);
-         return VK_ERROR_OUT_OF_HOST_MEMORY;
+         if (conn_result == VK_ERROR_OUT_OF_HOST_MEMORY) {
+            drmModeFreeResources(mode_res);
+            mtx_unlock(&wsi->connectors_mutex);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
+         if (conn_result != VK_ERROR_FEATURE_NOT_PRESENT)
+            scan_complete = false;
       }
    }
 
-   wsi->get_connectors_current = true;
+   if (scan_complete)
+      wsi->get_connectors_current = true;
    mtx_unlock(&wsi->connectors_mutex);
 
    drmModeFreeResources(mode_res);
@@ -1456,6 +1571,7 @@ wsi_display_surface_get_capabilities2(VkIcdSurfaceBase *icd_surface,
 struct wsi_display_surface_format {
    VkSurfaceFormatKHR surface_format;
    uint32_t           drm_format;
+   uint32_t           alpha_format;
 };
 
 static const struct wsi_display_surface_format
@@ -1479,28 +1595,32 @@ static const struct wsi_display_surface_format
          .format = VK_FORMAT_A2B10G10R10_UNORM_PACK32,
          .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
       },
-      .drm_format = DRM_FORMAT_XBGR2101010
+      .drm_format = DRM_FORMAT_XBGR2101010,
+      .alpha_format = DRM_FORMAT_ABGR2101010,
    },
    {
       .surface_format = {
          .format = VK_FORMAT_A2B10G10R10_UNORM_PACK32,
          .colorSpace = VK_COLOR_SPACE_HDR10_ST2084_EXT,
       },
-      .drm_format = DRM_FORMAT_XBGR2101010
+      .drm_format = DRM_FORMAT_XBGR2101010,
+      .alpha_format = DRM_FORMAT_ABGR2101010,
    },
    {
       .surface_format = {
          .format = VK_FORMAT_A2R10G10B10_UNORM_PACK32,
          .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
       },
-      .drm_format = DRM_FORMAT_XRGB2101010
+      .drm_format = DRM_FORMAT_XRGB2101010,
+      .alpha_format = DRM_FORMAT_ARGB2101010,
    },
    {
       .surface_format = {
          .format = VK_FORMAT_A2R10G10B10_UNORM_PACK32,
          .colorSpace = VK_COLOR_SPACE_HDR10_ST2084_EXT,
       },
-      .drm_format = DRM_FORMAT_XRGB2101010
+      .drm_format = DRM_FORMAT_XRGB2101010,
+      .alpha_format = DRM_FORMAT_ARGB2101010,
    },
    {
       .surface_format = {
@@ -1521,14 +1641,16 @@ static const struct wsi_display_surface_format
          .format = VK_FORMAT_R16G16B16A16_SFLOAT,
          .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
       },
-      .drm_format = DRM_FORMAT_XBGR16161616F
+      .drm_format = DRM_FORMAT_XBGR16161616F,
+      .alpha_format = DRM_FORMAT_ABGR16161616F,
    },
    {
       .surface_format = {
          .format = VK_FORMAT_R16G16B16A16_SFLOAT,
          .colorSpace = VK_COLOR_SPACE_HDR10_ST2084_EXT,
       },
-      .drm_format = DRM_FORMAT_XBGR16161616F
+      .drm_format = DRM_FORMAT_XBGR16161616F,
+      .alpha_format = DRM_FORMAT_ABGR16161616F,
    },
 };
 
@@ -1553,40 +1675,59 @@ get_sorted_vk_formats(struct wsi_device *wsi_device, VkSurfaceFormatKHR *sorted_
 static bool
 wsi_display_setup_crtc(wsi_display_connector *connector);
 
+uint32_t
+wsi_display_select_drm_format(VkSurfaceFormatKHR format,
+                              const uint32_t *formats, uint32_t count,
+                              bool allow_alpha, bool *use_alpha)
+{
+   *use_alpha = false;
+   for (unsigned i = 0; i < ARRAY_SIZE(available_surface_formats); i++) {
+      const struct wsi_display_surface_format *candidate = &available_surface_formats[i];
+      if (format.format != candidate->surface_format.format ||
+          format.colorSpace != candidate->surface_format.colorSpace)
+         continue;
+
+      bool has_alpha = false;
+      for (uint32_t j = 0; j < count; j++) {
+         if (formats[j] == candidate->drm_format)
+            return candidate->drm_format;
+         if (formats[j] == candidate->alpha_format)
+            has_alpha = true;
+      }
+
+      if (allow_alpha && candidate->alpha_format && has_alpha) {
+         *use_alpha = true;
+         return candidate->alpha_format;
+      }
+      break;
+   }
+
+   return DRM_FORMAT_INVALID;
+}
+
+static uint32_t
+select_surface_format(wsi_display_connector *connector, VkSurfaceFormatKHR format,
+                      bool *use_alpha)
+{
+   if (format.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT &&
+       !connector->metadata.supports_st2084)
+      return DRM_FORMAT_INVALID;
+
+   return wsi_display_select_drm_format(format, connector->formats,
+                                        connector->count_formats,
+                                        connector->opaque_blend_property != 0,
+                                        use_alpha);
+}
+
 static bool
 surface_format_supported(VkIcdSurfaceBase *icd_surface, VkSurfaceFormatKHR surface_format)
 {
    VkIcdSurfaceDisplay *surface = (VkIcdSurfaceDisplay *) icd_surface;
    wsi_display_mode *mode = wsi_display_mode_from_handle(surface->displayMode);
-   uint32_t i, drm_format = DRM_FORMAT_INVALID;
+   bool use_alpha;
 
-   for (i = 0; i < ARRAY_SIZE(available_surface_formats); i++) {
-      if (surface_format.format == available_surface_formats[i].surface_format.format &&
-          surface_format.colorSpace == available_surface_formats[i].surface_format.colorSpace) {
-         drm_format = available_surface_formats[i].drm_format;
-         break;
-      }
-   }
-
-   assert(i != ARRAY_SIZE(available_surface_formats));
-
-   if (!wsi_display_setup_crtc(mode->connector))
-      return false;
-
-   for (i = 0; i < mode->connector->count_formats; i++) {
-      if (mode->connector->formats[i] == drm_format)
-         break;
-   }
-   if (i == mode->connector->count_formats)
-      return false;
-
-   if (surface_format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
-      return true;
-
-   if (surface_format.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT)
-      return mode->connector->metadata.supports_st2084;
-
-   return false;
+   return wsi_display_setup_crtc(mode->connector) &&
+          select_surface_format(mode->connector, surface_format, &use_alpha) != DRM_FORMAT_INVALID;
 }
 
 static VkResult
@@ -2273,14 +2414,14 @@ wsi_display_acquire_next_image(struct wsi_swapchain *drv_chain,
          wsi_display_debug("image %d state %d\n", i, chain->images[i].state);
       }
 
-      if (ret == ETIMEDOUT) {
+      if (ret == thrd_timedout) {
          result = VK_TIMEOUT;
          goto done;
       }
 
       ret = wsi_display_wait_for_event(wsi, timeout);
 
-      if (ret && ret != ETIMEDOUT) {
+      if (ret && ret != thrd_timedout) {
          result = VK_ERROR_SURFACE_LOST_KHR;
          wsi_display_surface_error(chain, result);
          goto done;
@@ -2605,7 +2746,7 @@ wsi_display_fence_wait(struct wsi_display_fence *fence, uint64_t timeout)
          break;
       }
 
-      if (ret == ETIMEDOUT) {
+      if (ret == thrd_timedout) {
          wsi_display_debug("%9lu fence %lu timeout\n",
                            pthread_self(), fence->sequence);
          result = VK_TIMEOUT;
@@ -2617,7 +2758,7 @@ wsi_display_fence_wait(struct wsi_display_fence *fence, uint64_t timeout)
       else
          ret = wsi_display_wait_for_event(fence->wsi, timeout);
 
-      if (ret && ret != ETIMEDOUT) {
+      if (ret && ret != thrd_timedout) {
          wsi_display_debug("%9lu fence %lu error\n",
                            pthread_self(), fence->sequence);
          result = VK_ERROR_DEVICE_LOST;
@@ -3012,6 +3153,13 @@ drm_atomic_commit(wsi_display_connector *connector, struct wsi_display_image *im
       flags |= DRM_MODE_ATOMIC_ALLOW_MODESET;
 
       connector->color_outcome_serial = image->chain->color_outcome_serial;
+   }
+
+   if (image->chain->use_alpha_format) {
+      ret = drmModeAtomicAddProperty(req, plane_id, connector->opaque_blend_property,
+                                     connector->opaque_blend_value);
+      if (ret < 0)
+         goto out;
    }
 
    const uint32_t *prop = connector->plane_property;
@@ -3432,19 +3580,8 @@ wsi_display_surface_create_swapchain(
 
    assert(create_info->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR);
 
-   uint32_t drm_format = 0;
-
-   for (unsigned i = 0; i < ARRAY_SIZE(available_surface_formats); i++) {
-      if (create_info->imageFormat == available_surface_formats[i].surface_format.format &&
-          create_info->imageColorSpace == available_surface_formats[i].surface_format.colorSpace) {
-         drm_format = available_surface_formats[i].drm_format;
-         break;
-      }
-   }
-
-   /* the application provided an invalid format, bail */
-   if (drm_format == 0)
-      return VK_ERROR_DEVICE_LOST;
+   if (create_info->compositeAlpha != VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
+      return VK_ERROR_INITIALIZATION_FAILED;
 
    const unsigned num_images = create_info->minImageCount;
    struct wsi_display_swapchain *chain =
@@ -3476,6 +3613,17 @@ wsi_display_surface_create_swapchain(
       wsi_display_setup_connector(display_mode->connector, display_mode);
    if (result != VK_SUCCESS)
       goto fail_cond_destroy;
+
+   const VkSurfaceFormatKHR format = {
+      .format = create_info->imageFormat,
+      .colorSpace = create_info->imageColorSpace,
+   };
+   uint32_t drm_format = select_surface_format(display_mode->connector, format,
+                                               &chain->use_alpha_format);
+   if (drm_format == DRM_FORMAT_INVALID) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      goto fail_cond_destroy;
+   }
 
    uint32_t num_modifiers = 0;
    const uint64_t *modifiers = NULL;
@@ -3727,16 +3875,8 @@ wsi_display_init_wsi(struct wsi_device *wsi_device,
    if (wsi->fd != -1 && !local_drmIsMaster(wsi->fd))
       wsi->fd = -1;
 
-   /* wsi->fd will get modified as part of vkAcquireDRMDisplayEXT() and
-    * vkReleaseDisplay(), but we need to keep it around for the
-    * device-equivalence check in vkAcquireDRMDisplayEXT.
-    */
-   wsi->device_fd = wsi->fd;
-
-   wsi->syncobj_fd = wsi->fd;
-
    if (wsi->fd >= 0) {
-      drmSetClientCap(wsi->fd, DRM_CLIENT_CAP_ATOMIC, 1);
+      int atomic_ret = drmSetClientCap(wsi->fd, DRM_CLIENT_CAP_ATOMIC, 1);
       /* Drop master, so that others (vkAcquireDRMDisplayEXT, KMS-native
        * compositors after a VT switch) can get master when they open.
        */
@@ -3749,7 +3889,19 @@ wsi_display_init_wsi(struct wsi_device *wsi_device,
           */
          wsi_display_debug("wsi_display_init_wsi: drm fd %d failed to drop master", wsi->fd);
       }
+      if (atomic_ret != 0) {
+         wsi_display_debug("wsi_display_init_wsi: drm fd %d does not support atomic KMS", wsi->fd);
+         wsi->fd = -1;
+      }
    }
+
+   /* wsi->fd will get modified as part of vkAcquireDRMDisplayEXT() and
+    * vkReleaseDisplay(), but we need to keep it around for the
+    * device-equivalence check in vkAcquireDRMDisplayEXT.
+    */
+   wsi->device_fd = wsi->fd;
+
+   wsi->syncobj_fd = wsi->fd;
 
    wsi->alloc = alloc;
 
@@ -4163,6 +4315,7 @@ wsi_display_get_randr_output(struct wsi_device *wsi_device,
          if (!connector) {
             return NULL;
          }
+         list_addtail(&connector->list, &wsi->connectors);
       }
       connector->output = output;
    }
@@ -4324,7 +4477,10 @@ wsi_AcquireXlibDisplayEXT(VkPhysicalDevice physicalDevice,
    if (fd < 0)
       return VK_ERROR_INITIALIZATION_FAILED;
 
-   drmSetClientCap(fd, DRM_CLIENT_CAP_ATOMIC, 1);
+   if (drmSetClientCap(fd, DRM_CLIENT_CAP_ATOMIC, 1) != 0) {
+      close(fd);
+      return VK_ERROR_INITIALIZATION_FAILED;
+   }
 
    drmModeConnectorPtr drm_connector =
       drmModeGetConnector(fd, connector->id);
@@ -4334,7 +4490,7 @@ wsi_AcquireXlibDisplayEXT(VkPhysicalDevice physicalDevice,
       return VK_ERROR_INITIALIZATION_FAILED;
    }
 
-   bool success = find_connector_properties(connector, drm_connector, fd);
+   bool success = find_connector_properties(connector, drm_connector, fd, NULL, NULL);
    drmModeFreeConnector(drm_connector);
    if (!success) {
       close(fd);
@@ -4663,7 +4819,9 @@ wsi_AcquireDrmDisplayEXT(VkPhysicalDevice physicalDevice,
 
    drmModeFreeConnector(drm_connector);
 
-   drmSetClientCap(drmFd, DRM_CLIENT_CAP_ATOMIC, 1);
+   if (drmSetClientCap(drmFd, DRM_CLIENT_CAP_ATOMIC, 1) != 0)
+      return VK_ERROR_INITIALIZATION_FAILED;
+
    wsi->fd = drmFd;
    return VK_SUCCESS;
 }
@@ -4682,14 +4840,24 @@ wsi_GetDrmDisplayEXT(VkPhysicalDevice physicalDevice,
       return VK_ERROR_UNKNOWN;
    }
 
-   drmSetClientCap(drmFd, DRM_CLIENT_CAP_ATOMIC, 1);
+   if (drmSetClientCap(drmFd, DRM_CLIENT_CAP_ATOMIC, 1) != 0) {
+      *pDisplay = VK_NULL_HANDLE;
+      return VK_ERROR_INITIALIZATION_FAILED;
+   }
 
+   struct wsi_display *wsi =
+      (struct wsi_display *) wsi_device->wsi[VK_ICD_WSI_PLATFORM_DISPLAY];
+   VkResult conn_result = VK_SUCCESS;
+   mtx_lock(&wsi->connectors_mutex);
    struct wsi_display_connector *connector =
-      wsi_display_get_connector(wsi_device, drmFd, connectorId);
+      wsi_display_get_connector(wsi_device, drmFd, connectorId, &conn_result);
+   mtx_unlock(&wsi->connectors_mutex);
 
    if (!connector) {
       *pDisplay = VK_NULL_HANDLE;
-      return VK_ERROR_UNKNOWN;
+      return conn_result == VK_ERROR_OUT_OF_HOST_MEMORY
+                ? VK_ERROR_OUT_OF_HOST_MEMORY
+                : VK_ERROR_UNKNOWN;
    }
 
    *pDisplay = wsi_display_connector_to_handle(connector);

@@ -30,6 +30,7 @@
 #include "util/u_atomic.h"
 #include "util/xmlconfig.h"
 #include "vk_device.h"
+#include "vk_drm_syncobj.h"
 #include "vk_physical_device.h"
 #include "vk_log.h"
 #include "vk_util.h"
@@ -420,6 +421,41 @@ done:
    return result;
 }
 
+static VkResult
+wsi_copy_image_syncobj(struct vk_device *device, const struct wsi_image *image,
+                       const struct vk_sync_type *type, struct vk_sync **out)
+{
+   struct vk_sync *sync;
+   VkResult result = vk_sync_create(device, type, VK_SYNC_IS_SHAREABLE, 0, &sync);
+   if (result != VK_SUCCESS)
+      return result;
+
+   struct vk_drm_syncobj sources[WSI_ES_COUNT];
+   struct vk_sync_wait waits[WSI_ES_COUNT];
+   for (unsigned i = 0; i < WSI_ES_COUNT; i++) {
+      /* These are borrowed handles. The payload copy only reads the type,
+       * handle and timeline point of each source. */
+      sources[i] = (struct vk_drm_syncobj){
+         .base = {.type = type, .flags = VK_SYNC_IS_TIMELINE},
+         .syncobj = image->explicit_sync[i].handle,
+      };
+      waits[i] = (struct vk_sync_wait){
+         .sync = &sources[i].base,
+         .wait_value = image->explicit_sync[i].timeline,
+      };
+   }
+
+   const struct vk_sync_signal signal = {.sync = sync};
+   result = vk_drm_syncobj_copy_payloads(device, WSI_ES_COUNT, waits, 1, &signal);
+   if (result != VK_SUCCESS) {
+      vk_sync_destroy(device, sync);
+      return result;
+   }
+
+   *out = sync;
+   return VK_SUCCESS;
+}
+
 /**
  * Merges the explicit sync acquire/release timeline points for the image into
  * vk_sync, for the purpose of creating the AcquireNextImage fence/semaphores.
@@ -445,6 +481,13 @@ wsi_create_sync_for_image_syncobj(const struct wsi_swapchain *chain,
       /* Signal immediately, there is no release to forward. */
       return wsi_create_sync_imm(device, sync_out);
    }
+
+   /* Join both points on the DRM timeline and take a binary snapshot.
+    * Both points matter: the compositor may release a skipped frame before
+    * the application's rendering completes. */
+   if (vk_sync_type_is_drm_syncobj(sync_type) &&
+       !((req_features | VK_SYNC_FEATURE_TIMELINE) & ~sync_type->features))
+      return wsi_copy_image_syncobj(device, image, sync_type, sync_out);
 
    /* Transfer over to a new sync file with a
     * surrogate handle.
@@ -571,6 +614,108 @@ get_modifier_props(const struct wsi_image_info *info, uint64_t modifier)
          return &info->modifier_props[i];
    }
    return NULL;
+}
+
+bool
+wsi_drm_select_modifier_list(const struct wsi_drm_image_params *params,
+                             const struct wsi_image_info *info,
+                             uint32_t *num_modifiers_out,
+                             const uint64_t **modifiers_out)
+{
+   static const uint64_t linear_modifier = DRM_FORMAT_MOD_LINEAR;
+
+   for (uint32_t l = 0; l < params->num_modifier_lists; l++) {
+      for (uint32_t i = 0; i < params->num_modifiers[l]; i++) {
+         if (get_modifier_props(info, params->modifiers[l][i])) {
+            *num_modifiers_out = params->num_modifiers[l];
+            *modifiers_out = params->modifiers[l];
+            return true;
+         }
+      }
+
+      if (l == 0 && params->num_modifiers[0] > 0 &&
+          params->linear_scanout_fallback &&
+          get_modifier_props(info, DRM_FORMAT_MOD_LINEAR)) {
+         for (uint32_t m = 1; m < params->num_modifier_lists; m++) {
+            for (uint32_t i = 0; i < params->num_modifiers[m]; i++) {
+               if (params->modifiers[m][i] == DRM_FORMAT_MOD_LINEAR) {
+                  *num_modifiers_out = 1;
+                  *modifiers_out = &linear_modifier;
+                  return true;
+               }
+            }
+         }
+      }
+   }
+
+   return false;
+}
+
+bool
+wsi_drm_supported_modifiers_match(const struct wsi_image_info *info,
+                                  uint32_t num_candidates,
+                                  const uint64_t *candidates,
+                                  uint32_t current_num_modifiers,
+                                  const uint64_t *current_modifiers)
+{
+   uint32_t supported_count = 0;
+
+   for (uint32_t i = 0; i < num_candidates; i++) {
+      if (!get_modifier_props(info, candidates[i]))
+         continue;
+      supported_count++;
+      bool mod_found = false;
+      for (uint32_t j = 0; j < current_num_modifiers; j++) {
+         if (candidates[i] == current_modifiers[j]) {
+            mod_found = true;
+            break;
+         }
+      }
+      if (!mod_found)
+         return false;
+   }
+
+   return supported_count == current_num_modifiers;
+}
+
+/* An Xwayland window can advertise scanout modifiers which the server
+ * cannot import as DRI3 pixmaps. Keep the window order among modifiers
+ * usable by both the screen and the device. With no overlap, prefer
+ * LINEAR for scanout, then any usable screen layout. If the screen has
+ * no usable layout at all, retain the original window selection.
+ */
+static uint32_t
+xwayland_filter_modifiers(const struct wsi_drm_image_params *params,
+                          const struct wsi_image_info *info,
+                          uint64_t *window, uint32_t count)
+{
+   const uint64_t *screen = params->modifiers[1];
+   const uint32_t screen_count = params->num_modifiers[1];
+   uint32_t kept = 0;
+
+   for (uint32_t i = 0; i < count; i++) {
+      for (uint32_t j = 0; j < screen_count; j++) {
+         if (window[i] == screen[j]) {
+            window[kept++] = window[i];
+            break;
+         }
+      }
+   }
+   if (kept)
+      return kept;
+
+   for (uint32_t j = 0; j < screen_count; j++) {
+      if (!get_modifier_props(info, screen[j]))
+         continue;
+
+      if (screen[j] == DRM_FORMAT_MOD_LINEAR) {
+         window[0] = DRM_FORMAT_MOD_LINEAR;
+         return 1;
+      }
+      window[kept++] = screen[j];
+   }
+
+   return kept ? kept : count;
 }
 
 static VkResult
@@ -700,20 +845,23 @@ wsi_configure_native_image(const struct wsi_swapchain *chain,
       if (!image_modifiers)
          goto fail_oom;
 
+      uint32_t selected_count = 0;
+      const uint64_t *selected_modifiers = NULL;
       uint32_t image_modifier_count = 0;
-      for (uint32_t l = 0; l < params->num_modifier_lists; l++) {
-         /* Walk the modifier lists and construct a list of supported
-          * modifiers.
-          */
-         for (uint32_t i = 0; i < params->num_modifiers[l]; i++) {
-            if (get_modifier_props(info, params->modifiers[l][i]))
-               image_modifiers[image_modifier_count++] = params->modifiers[l][i];
+      if (wsi_drm_select_modifier_list(params, info,
+                                       &selected_count, &selected_modifiers)) {
+         for (uint32_t i = 0; i < selected_count; i++) {
+            if (get_modifier_props(info, selected_modifiers[i]))
+               image_modifiers[image_modifier_count++] = selected_modifiers[i];
          }
-
-         /* We only want to take the modifiers from the first list */
-         if (image_modifier_count > 0)
-            break;
       }
+
+      /* image_modifiers has room for the larger of the two lists. */
+      if (params->xwayland && params->num_modifier_lists == 2 &&
+          selected_modifiers == params->modifiers[0])
+         image_modifier_count = xwayland_filter_modifiers(params, info,
+                                                           image_modifiers,
+                                                           image_modifier_count);
 
       if (image_modifier_count > 0) {
          info->create.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;

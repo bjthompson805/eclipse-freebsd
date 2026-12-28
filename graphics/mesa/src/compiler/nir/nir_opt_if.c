@@ -199,11 +199,12 @@ opt_peel_loop_initial_if(nir_loop *loop)
    }
 
    /* We're about to re-arrange a bunch of blocks so make sure that we don't
-    * have deref uses which cross block boundaries.  We don't want a deref
-    * accidentally ending up in a phi.
+    * have deref or barycentric uses which cross block boundaries.  We don't
+    * want a deref or barycentric token accidentally ending up in a phi.
     */
-   nir_rematerialize_derefs_in_use_blocks_impl(
-      nir_cf_node_get_function(&loop->cf_node));
+   nir_function_impl *impl = nir_cf_node_get_function(&loop->cf_node);
+   nir_rematerialize_derefs_in_use_blocks_impl(impl);
+   nir_rematerialize_barycentrics_in_use_blocks_impl(impl);
 
    /* Before we do anything, convert the loop to LCSSA.  We're about to
     * replace a bunch of SSA defs with registers and this will prevent any of
@@ -1012,16 +1013,222 @@ evaluate_condition_use(nir_builder *b, nir_if *nif, nir_src *use_src,
    return progress;
 }
 
+#define OPT_IF_MAX_DOM_SUBTREE_BLOCKS 64
+#define OPT_IF_MAX_DOM_SUBTREE_INSTRS 256
+
 static bool
-opt_if_evaluate_condition_use(nir_builder *b, nir_if *nif)
+def_has_more_uses_than(const nir_def *def, unsigned limit)
+{
+   unsigned count = 0;
+   nir_foreach_use_including_if(_, def) {
+      if (++count > limit)
+         return true;
+   }
+   return false;
+}
+
+static unsigned
+dom_subtree_block_count(const nir_block *root)
+{
+   assert(root->dom_post_index > root->dom_pre_index);
+   return (root->dom_post_index - root->dom_pre_index + 1) / 2;
+}
+
+static void
+collect_dom_subtree_dfs(nir_block *block, nir_block **out, unsigned *count)
+{
+   out[(*count)++] = block;
+   for (unsigned i = 0; i < block->num_dom_children; i++)
+      collect_dom_subtree_dfs(block->dom_children[i], out, count);
+}
+
+static bool
+count_dom_blocks_within_budget(nir_block *const *blocks, unsigned num_blocks)
+{
+   unsigned budget = OPT_IF_MAX_DOM_SUBTREE_INSTRS;
+   for (unsigned i = 0; i < num_blocks; i++) {
+      nir_block *blk = blocks[i];
+      nir_foreach_instr(instr, blk) {
+         if (instr->type == nir_instr_type_phi)
+            continue;
+         if (budget == 0)
+            return false;
+         budget--;
+      }
+      for (unsigned s = 0; s < ARRAY_SIZE(blk->successors); s++) {
+         nir_block *succ = blk->successors[s];
+         if (!succ || (s == 1 && succ == blk->successors[0]))
+            continue;
+         nir_foreach_phi(phi, succ) {
+            if (budget == 0)
+               return false;
+            budget--;
+         }
+      }
+   }
+   return true;
+}
+
+struct eval_dom_state {
+   nir_builder *b;
+   nir_def *target_def;
+   const nir_if *skip_if;
+   const nir_instr *skip_alu;
+   bool bool_value;
+   bool ignore_bcsel;
+   bool progress;
+};
+
+static bool
+eval_dom_src_cb(nir_src *use_src, void *void_state)
+{
+   struct eval_dom_state *s = void_state;
+
+   if (use_src->ssa == s->target_def) {
+      if (nir_src_is_if(use_src)) {
+         if (nir_src_use_if(use_src) == s->skip_if)
+            return true;
+      } else if (nir_src_use_instr(use_src) == s->skip_alu) {
+         return true;
+      }
+
+      s->b->cursor = nir_before_src(use_src);
+      nir_src_rewrite(use_src, nir_imm_bool(s->b, s->bool_value));
+      s->progress = true;
+      return true;
+   }
+
+   /* Mirror evaluate_condition_use()'s 1-step propagation through ALU ops
+    * defined outside the dominated subtree (an ALU inside the subtree already
+    * had its matching source rewritten in-place above). */
+   if (!nir_def_is_alu(use_src->ssa))
+      return true;
+
+   nir_alu_instr *alu = nir_def_as_alu(use_src->ssa);
+   if (&alu->instr == s->skip_alu)
+      return true;
+
+   bool can_prop = false;
+   unsigned num_inputs = nir_op_infos[alu->op].num_inputs;
+   switch (alu->op) {
+   case nir_op_ior:
+   case nir_op_iand:
+   case nir_op_inot:
+   case nir_op_b2i32:
+      for (unsigned i = 0; i < num_inputs; i++) {
+         if (alu->src[i].src.ssa == s->target_def) {
+            can_prop = true;
+            break;
+         }
+      }
+      break;
+   case nir_op_bcsel:
+      can_prop = !s->ignore_bcsel && alu->src[0].src.ssa == s->target_def;
+      break;
+   default:
+      break;
+   }
+
+   if (!can_prop)
+      return true;
+
+   s->b->cursor = nir_before_src(use_src);
+   nir_def *def[NIR_MAX_VEC_COMPONENTS] = { 0 };
+   for (unsigned i = 0; i < num_inputs; i++) {
+      if (alu->src[i].src.ssa == s->target_def)
+         def[i] = nir_imm_bool(s->b, s->bool_value);
+      else
+         def[i] = alu->src[i].src.ssa;
+   }
+
+   nir_def *nalu = clone_alu_and_replace_src_defs(s->b, alu, def);
+   nir_src_rewrite(use_src, nalu);
+   s->progress = true;
+   return true;
+}
+
+static bool
+evaluate_cond_def_uses(nir_builder *b, nir_if *nif, nir_def *def,
+                       const nir_if *skip_if, const nir_instr *skip_alu,
+                       bool invert, enum branch_to_eval branch,
+                       bool has_unreachable)
+{
+   /* When the condition SSA has many uses (e.g. thousands of sibling guards
+    * sharing one predicate) and the dominated subtree of this if is small,
+    * scan the dominated subtree instead of walking the entire use list.
+    * This avoids O(ifs^2) behavior when all blocks are reachable. */
+   if (!has_unreachable) {
+      nir_block *then_root =
+         branch != else_branch ? nir_if_first_then_block(nif) : NULL;
+      nir_block *else_root =
+         branch != then_branch ? nir_if_first_else_block(nif) : NULL;
+
+      unsigned total_blocks = (then_root ? dom_subtree_block_count(then_root) : 0) +
+                              (else_root ? dom_subtree_block_count(else_root) : 0);
+
+      if (total_blocks <= OPT_IF_MAX_DOM_SUBTREE_BLOCKS &&
+          def_has_more_uses_than(def, OPT_IF_MAX_DOM_SUBTREE_BLOCKS)) {
+         nir_block *blocks[OPT_IF_MAX_DOM_SUBTREE_BLOCKS];
+         unsigned num_then = 0;
+         if (then_root)
+            collect_dom_subtree_dfs(then_root, blocks, &num_then);
+         unsigned num_total = num_then;
+         if (else_root)
+            collect_dom_subtree_dfs(else_root, blocks, &num_total);
+
+         if (count_dom_blocks_within_budget(blocks, num_total)) {
+            struct eval_dom_state state = {
+               .b = b,
+               .target_def = def,
+               .skip_if = skip_if,
+               .skip_alu = skip_alu,
+               .ignore_bcsel = branch != either_branch,
+               .progress = false,
+            };
+
+            for (unsigned i = 0; i < num_total; i++) {
+               nir_block *blk = blocks[i];
+               state.bool_value = (i < num_then) ? !invert : invert;
+
+               nir_foreach_instr_safe(instr, blk) {
+                  if (instr->type == nir_instr_type_phi)
+                     continue;
+                  nir_foreach_src(instr, eval_dom_src_cb, &state);
+               }
+
+               nir_if *child_if = nir_block_get_following_if(blk);
+               if (child_if)
+                  eval_dom_src_cb(&child_if->condition, &state);
+
+               nir_foreach_phi_src_leaving_block(blk, eval_dom_src_cb, &state);
+            }
+
+            return state.progress;
+         }
+      }
+   }
+
+   bool progress = false;
+   nir_foreach_use_including_if_safe(use_src, def) {
+      if (skip_if && nir_src_is_if(use_src) && nir_src_use_if(use_src) == skip_if)
+         continue;
+      if (skip_alu && !nir_src_is_if(use_src) &&
+          nir_src_use_instr(use_src) == skip_alu)
+         continue;
+      progress |= evaluate_condition_use(b, nif, use_src, invert, branch);
+   }
+
+   return progress;
+}
+
+static bool
+opt_if_evaluate_condition_use(nir_builder *b, nir_if *nif, bool has_unreachable)
 {
    bool progress = false;
 
    /* Evaluate any uses of the if condition inside the if branches */
-   nir_foreach_use_including_if_safe(use_src, nif->condition.ssa) {
-      if (!(nir_src_is_if(use_src) && nir_src_use_if(use_src) == nif))
-         progress |= evaluate_condition_use(b, nif, use_src, false, either_branch);
-   }
+   progress |= evaluate_cond_def_uses(b, nif, nif->condition.ssa, nif, NULL,
+                                      false, either_branch, has_unreachable);
 
    bool invert = false;
    nir_alu_instr *alu = nir_src_as_alu(nif->condition);
@@ -1039,10 +1246,9 @@ opt_if_evaluate_condition_use(nir_builder *b, nir_if *nif)
        * would have been replaced with a constant. See through the inot to
        * replace instances of x as well.
        */
-      nir_foreach_use_including_if_safe(use_src, alu->src[0].src.ssa) {
-         if (nir_src_is_if(use_src) || nir_src_use_instr(use_src) != &alu->instr)
-            progress |= evaluate_condition_use(b, nif, use_src, true, either_branch);
-      }
+      progress |= evaluate_cond_def_uses(b, nif, alu->src[0].src.ssa, NULL,
+                                         &alu->instr, true, either_branch,
+                                         has_unreachable);
 
       invert = true;
       alu = nir_src_as_alu(alu->src[0].src);
@@ -1063,10 +1269,8 @@ opt_if_evaluate_condition_use(nir_builder *b, nir_if *nif)
             if (def->num_components != 1)
                continue;
 
-            nir_foreach_use_including_if_safe(use_src, def) {
-               progress |= evaluate_condition_use(b, nif, use_src,
-                                                  invert, branch);
-            }
+            progress |= evaluate_cond_def_uses(b, nif, def, NULL, NULL,
+                                               invert, branch, has_unreachable);
 
             /* Just like above, if the op is inot, peel the inot off and try
              * some more.
@@ -1074,13 +1278,11 @@ opt_if_evaluate_condition_use(nir_builder *b, nir_if *nif)
             nir_alu_instr *alu_src = nir_src_as_alu(alu->src[i].src);
             if (alu_src != NULL && alu_src->op == nir_op_inot &&
                 nir_src_num_components(alu_src->src[0].src) == 1) {
-               nir_foreach_use_including_if_safe(use_src, alu_src->src[0].src.ssa) {
-                  if (nir_src_is_if(use_src) ||
-                      nir_src_use_instr(use_src) != &alu_src->instr) {
-                     progress |= evaluate_condition_use(b, nif, use_src,
-                                                        !invert, branch);
-                  }
-               }
+               progress |= evaluate_cond_def_uses(b, nif,
+                                                  alu_src->src[0].src.ssa,
+                                                  NULL, &alu_src->instr,
+                                                  !invert, branch,
+                                                  has_unreachable);
             }
          }
       }
@@ -1089,16 +1291,92 @@ opt_if_evaluate_condition_use(nir_builder *b, nir_if *nif)
    return progress;
 }
 
+struct rewrite_comp_state {
+   nir_builder *b;
+   nir_if *nif;
+   nir_scalar scalar;
+   nir_scalar new_scalar;
+   nir_def *new_ssa;
+   bool progress;
+};
+
+static bool
+rewrite_comp_src_cb(nir_src *use, void *void_state)
+{
+   struct rewrite_comp_state *s = void_state;
+
+   if (use->ssa != s->scalar.def)
+      return true;
+
+   if (nir_src_components_read(use) != BITFIELD64_BIT(s->scalar.comp))
+      return true;
+
+   if (!s->new_ssa) {
+      s->b->cursor = nir_before_cf_node(&s->nif->cf_node);
+      s->new_ssa = nir_mov_scalar(s->b, s->new_scalar);
+      if (s->scalar.def->num_components > 1) {
+         nir_def *vec = nir_undef(s->b, s->scalar.def->num_components,
+                                  s->scalar.def->bit_size);
+         s->new_ssa = nir_vector_insert_imm(s->b, vec, s->new_ssa,
+                                            s->scalar.comp);
+      }
+   }
+
+   nir_src_rewrite(use, s->new_ssa);
+   s->progress = true;
+   return true;
+}
+
 static bool
 rewrite_comp_uses_within_if(nir_builder *b, nir_if *nif, bool invert,
                             nir_scalar scalar, nir_scalar new_scalar)
 {
-   bool progress = false;
-
    nir_block *first = invert ? nir_if_first_else_block(nif) : nir_if_first_then_block(nif);
    nir_block *last = invert ? nir_if_last_else_block(nif) : nir_if_last_then_block(nif);
 
-   nir_def *new_ssa = NULL;
+   if (last->index - first->index < OPT_IF_MAX_DOM_SUBTREE_BLOCKS &&
+       def_has_more_uses_than(scalar.def, OPT_IF_MAX_DOM_SUBTREE_BLOCKS)) {
+      unsigned budget = OPT_IF_MAX_DOM_SUBTREE_INSTRS;
+      bool within_budget = true;
+      for (nir_block *block = first;; block = nir_block_cf_tree_next(block)) {
+         nir_foreach_instr(instr, block) {
+            if (budget == 0) {
+               within_budget = false;
+               break;
+            }
+            budget--;
+         }
+         if (!within_budget || block == last)
+            break;
+      }
+
+      if (within_budget) {
+         struct rewrite_comp_state state = {
+            .b = b,
+            .nif = nif,
+            .scalar = scalar,
+            .new_scalar = new_scalar,
+            .new_ssa = NULL,
+            .progress = false,
+         };
+         for (nir_block *block = first;; block = nir_block_cf_tree_next(block)) {
+            nir_foreach_instr_safe(instr, block)
+               nir_foreach_src(instr, rewrite_comp_src_cb, &state);
+            if (block == last)
+               break;
+         }
+         return state.progress;
+      }
+   }
+
+   struct rewrite_comp_state state = {
+      .b = b,
+      .nif = nif,
+      .scalar = scalar,
+      .new_scalar = new_scalar,
+      .new_ssa = NULL,
+      .progress = false,
+   };
    nir_foreach_use_safe(use, scalar.def) {
       if (nir_src_use_instr(use)->block->index < first->index ||
           nir_src_use_instr(use)->block->index > last->index)
@@ -1112,23 +1390,10 @@ rewrite_comp_uses_within_if(nir_builder *b, nir_if *nif, bool invert,
        * nir_src_components_read() is incomplete, then we risk the new component actually being
        * unused and some optimization later undoing the rewrite.
        */
-      if (nir_src_components_read(use) != BITFIELD64_BIT(scalar.comp))
-         continue;
-
-      if (!new_ssa) {
-         b->cursor = nir_before_cf_node(&nif->cf_node);
-         new_ssa = nir_mov_scalar(b, new_scalar);
-         if (scalar.def->num_components > 1) {
-            nir_def *vec = nir_undef(b, scalar.def->num_components, scalar.def->bit_size);
-            new_ssa = nir_vector_insert_imm(b, vec, new_ssa, scalar.comp);
-         }
-      }
-
-      nir_src_rewrite(use, new_ssa);
-      progress = true;
+      rewrite_comp_src_cb(use, &state);
    }
 
-   return progress;
+   return state.progress;
 }
 
 /*
@@ -1146,6 +1411,22 @@ rewrite_comp_uses_within_if(nir_builder *b, nir_if *nif, bool invert,
  *     if (c == (d=load_const))
  *        use(d)
  */
+
+static bool
+is_uniform_subgroup_op(nir_intrinsic_instr *intrin)
+{
+   switch (intrin->intrinsic) {
+   case nir_intrinsic_read_first_invocation:
+   case nir_intrinsic_read_invocation:
+      return true;
+   case nir_intrinsic_reduce:
+   case nir_intrinsic_clper_pan:
+      return nir_intrinsic_cluster_size(intrin) == 0;
+   default:
+      return false;
+   }
+}
+
 static bool
 opt_if_rewrite_uniform_uses(nir_builder *b, nir_if *nif, nir_scalar cond, unsigned iand_depth)
 {
@@ -1177,9 +1458,7 @@ opt_if_rewrite_uniform_uses(nir_builder *b, nir_if *nif, nir_scalar cond, unsign
       if (!nir_scalar_is_intrinsic(src_uni))
          continue;
       nir_intrinsic_instr *intrin = nir_def_as_intrinsic(src_uni.def);
-      if (intrin->intrinsic != nir_intrinsic_read_first_invocation &&
-          intrin->intrinsic != nir_intrinsic_read_invocation &&
-          (intrin->intrinsic != nir_intrinsic_reduce || nir_intrinsic_cluster_size(intrin)))
+      if (!is_uniform_subgroup_op(intrin))
          continue;
 
       nir_scalar intrin_src = { intrin->src[0].ssa, src_uni.comp };
@@ -1341,6 +1620,68 @@ srcs_equal_or_logical_inverse(nir_src src1, nir_src src2, bool *inverse)
    return false;
 }
 
+/* Eliminate bcsel(cond, phi, e) -> phi (and symmetric/negated forms) in the
+ * merge block of `if (cond)` when the phi already selects `e` on the non-phi
+ * arm. Removing these redundant selects creates no new phis and leaves the
+ * merge block phi-only so opt_if_merge() can merge adjacent same-condition ifs.
+ */
+static bool
+opt_simplify_redundant_bcsel_of_if_phi(nir_if *nif)
+{
+   nir_block *then_blk = nir_if_last_then_block(nif);
+   nir_block *else_blk = nir_if_last_else_block(nif);
+   if (nir_block_ends_in_jump(then_blk) || nir_block_ends_in_jump(else_blk))
+      return false;
+
+   nir_block *after_blk = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+   if (nir_block_num_preds(after_blk) != 2)
+      return false;
+
+   bool progress = false;
+
+   nir_foreach_instr_safe(instr, after_blk) {
+      if (instr->type != nir_instr_type_alu)
+         continue;
+
+      nir_alu_instr *bcsel = nir_instr_as_alu(instr);
+      if (bcsel->op != nir_op_bcsel)
+         continue;
+
+      if (bcsel->src[0].src.ssa->num_components != 1 ||
+          !nir_alu_has_trivial_src(bcsel, 1) ||
+          !nir_alu_has_trivial_src(bcsel, 2))
+         continue;
+
+      bool inverse = false;
+      if (!srcs_equal_or_logical_inverse(nif->condition, bcsel->src[0].src,
+                                         &inverse))
+         continue;
+
+      nir_def *t_def = bcsel->src[inverse ? 2 : 1].src.ssa;
+      nir_def *e_def = bcsel->src[inverse ? 1 : 2].src.ssa;
+      bool t_is_phi = nir_def_is_phi(t_def) && nir_def_block(t_def) == after_blk;
+      bool e_is_phi = nir_def_is_phi(e_def) && nir_def_block(e_def) == after_blk;
+
+      if (t_is_phi &&
+          nir_phi_get_src_from_block(nir_def_as_phi(t_def), else_blk)->src.ssa == e_def) {
+         nir_def_replace(&bcsel->def, t_def);
+         nir_instr_free(&bcsel->instr);
+         progress = true;
+         continue;
+      }
+
+      if (e_is_phi &&
+          nir_phi_get_src_from_block(nir_def_as_phi(e_def), then_blk)->src.ssa == t_def) {
+         nir_def_replace(&bcsel->def, e_def);
+         nir_instr_free(&bcsel->instr);
+         progress = true;
+         continue;
+      }
+   }
+
+   return progress;
+}
+
 static bool
 opt_if_merge(nir_if *nif)
 {
@@ -1441,6 +1782,77 @@ opt_if_merge(nir_if *nif)
    return true;
 }
 
+/**
+ * This optimization simplifies jumps in control flow which then allows other
+ * passes such as opt_if_simplification() and loop unrolling to progress
+ * further. Some backends also rely on this to fix convergent defs that escape
+ * half of a divergent if without a phi, which may break SSA invariants on
+ * the backend's physical control flow graph.
+ *
+ * from:
+ *
+ *     if (cond) {
+ *        ... then block instructions ...
+ *     } else {
+ *        ...
+ *        break;
+ *     }
+ *
+ * into:
+ *
+ *     if (cond) {
+ *     } else {
+ *        ...
+ *        break;
+ *     }
+ *     ... then block instructions ...
+ */
+static bool
+opt_if_fuse_successor(nir_if *nif, nir_opt_if_options options)
+{
+   if (options & nir_opt_if_avoid_fusing_successors)
+      return false;
+
+   nir_block *fuse_with =
+      nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+
+   nir_block *fuse_from, *fuse_to;
+
+   nir_block *then_last = nir_if_last_then_block(nif);
+   nir_block *else_last = nir_if_last_else_block(nif);
+
+   /* Choose the branch to fuse, skip any empty branches to avoid reporting
+    * progress infinitely.
+    */
+   if (nir_block_ends_in_jump(then_last) &&
+       (!exec_list_is_empty(&else_last->instr_list) ||
+        !exec_list_is_singular(&nif->else_list))) {
+      fuse_from = nir_if_first_else_block(nif);
+      fuse_to = else_last;
+   } else if (nir_block_ends_in_jump(else_last) &&
+              (!exec_list_is_empty(&then_last->instr_list) ||
+               !exec_list_is_singular(&nif->then_list))) {
+      fuse_from = nir_if_first_then_block(nif);
+      fuse_to = then_last;
+   } else {
+      return false;
+   }
+
+   /* Remove any phis in the successor. We can get single source phis from
+    * loop unrolling, dead control-flow passes, or if the optimization runs
+    * recursively on several nested branches that all end in a jump.
+    */
+   nir_remove_single_src_phis_block(fuse_with);
+
+   nir_cf_list list;
+   nir_cf_extract(&list, nir_before_block(fuse_from),
+                  nir_after_block(fuse_to));
+   assert(!exec_list_is_empty(&list.list));
+
+   nir_cf_reinsert(&list, nir_before_block(fuse_with));
+   return true;
+}
+
 static bool
 opt_if_cf_list(nir_builder *b, struct exec_list *cf_list,
                nir_opt_if_options options)
@@ -1457,7 +1869,13 @@ opt_if_cf_list(nir_builder *b, struct exec_list *cf_list,
                                     options);
          progress |= opt_if_cf_list(b, &nif->else_list,
                                     options);
-         progress |= opt_if_merge(nif);
+         bool merged;
+         do {
+            merged = opt_simplify_redundant_bcsel_of_if_phi(nif);
+            merged |= opt_if_merge(nif);
+            progress |= merged;
+         } while (merged);
+         progress |= opt_if_fuse_successor(nif, options);
          progress |= opt_if_simplification(b, nif);
          if (options & nir_opt_if_optimize_phi_true_false)
             progress |= opt_if_phi_is_condition(b, nif);
@@ -1522,7 +1940,8 @@ opt_if_regs_cf_list(struct exec_list *cf_list)
  * not do anything to cause the metadata to become invalid.
  */
 static bool
-opt_if_safe_cf_list(nir_builder *b, struct exec_list *cf_list, nir_opt_if_options options)
+opt_if_safe_cf_list(nir_builder *b, struct exec_list *cf_list,
+                    nir_opt_if_options options, bool has_unreachable)
 {
    bool progress = false;
    foreach_list_typed(nir_cf_node, cf_node, node, cf_list) {
@@ -1532,9 +1951,11 @@ opt_if_safe_cf_list(nir_builder *b, struct exec_list *cf_list, nir_opt_if_option
 
       case nir_cf_node_if: {
          nir_if *nif = nir_cf_node_as_if(cf_node);
-         progress |= opt_if_safe_cf_list(b, &nif->then_list, options);
-         progress |= opt_if_safe_cf_list(b, &nif->else_list, options);
-         progress |= opt_if_evaluate_condition_use(b, nif);
+         progress |= opt_if_safe_cf_list(b, &nif->then_list, options,
+                                         has_unreachable);
+         progress |= opt_if_safe_cf_list(b, &nif->else_list, options,
+                                         has_unreachable);
+         progress |= opt_if_evaluate_condition_use(b, nif, has_unreachable);
          nir_scalar cond = nir_scalar_resolved(nif->condition.ssa, 0);
          progress |= opt_if_rewrite_uniform_uses(b, nif, cond, 0);
          progress |= opt_if_phi_src_unused(b, nif);
@@ -1544,7 +1965,8 @@ opt_if_safe_cf_list(nir_builder *b, struct exec_list *cf_list, nir_opt_if_option
       case nir_cf_node_loop: {
          nir_loop *loop = nir_cf_node_as_loop(cf_node);
          assert(!nir_loop_has_continue_construct(loop));
-         progress |= opt_if_safe_cf_list(b, &loop->body, options);
+         progress |= opt_if_safe_cf_list(b, &loop->body, options,
+                                         has_unreachable);
          progress |= opt_split_alu_of_phi(b, loop, options);
          break;
       }
@@ -1564,7 +1986,16 @@ nir_opt_if_impl(nir_function_impl *impl, nir_opt_if_options options)
    nir_metadata_require(impl,
                         nir_metadata_block_index | nir_metadata_dominance);
 
-   bool progress_safe = opt_if_safe_cf_list(&b, &impl->body, options);
+   bool has_unreachable = false;
+   nir_foreach_block(block, impl) {
+      if (nir_block_is_unreachable(block)) {
+         has_unreachable = true;
+         break;
+      }
+   }
+
+   bool progress_safe = opt_if_safe_cf_list(&b, &impl->body, options,
+                                            has_unreachable);
    nir_progress(progress_safe, impl, nir_metadata_control_flow);
 
    bool progress = opt_if_cf_list(&b, &impl->body, options);
@@ -1646,8 +2077,12 @@ opt_if_merge_cf_list(struct exec_list *cf_list)
          progress |= opt_if_merge_cf_list(&nif->then_list);
          progress |= opt_if_merge_cf_list(&nif->else_list);
          /* Absorb every following if with the same condition. */
-         while (opt_if_merge(nif))
-            progress = true;
+         bool merged;
+         do {
+            merged = opt_simplify_redundant_bcsel_of_if_phi(nif);
+            merged |= opt_if_merge(nif);
+            progress |= merged;
+         } while (merged);
          break;
       }
 
@@ -1672,6 +2107,67 @@ nir_opt_if_merge(nir_shader *shader)
    nir_foreach_function_impl(impl, shader) {
       bool impl_progress = opt_if_merge_cf_list(&impl->body);
       progress |= nir_progress(impl_progress, impl, nir_metadata_none);
+   }
+   return progress;
+}
+
+/* Evaluate uses of enclosing `if` conditions inside their dominated branches
+ * without running the rest of nir_opt_if (loop peeling, phi/ALU splitting,
+ * etc.). Useful after late CFG transforms such as loop unrolling or guard
+ * coalescing expose redundant nested `if` conditions. */
+static bool
+opt_if_evaluate_condition_cf_list(nir_builder *b, struct exec_list *cf_list,
+                                  bool has_unreachable)
+{
+   bool progress = false;
+   foreach_list_typed(nir_cf_node, cf_node, node, cf_list) {
+      switch (cf_node->type) {
+      case nir_cf_node_block:
+         break;
+
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(cf_node);
+         progress |= opt_if_evaluate_condition_cf_list(b, &nif->then_list,
+                                                       has_unreachable);
+         progress |= opt_if_evaluate_condition_cf_list(b, &nif->else_list,
+                                                       has_unreachable);
+         progress |= opt_if_evaluate_condition_use(b, nif, has_unreachable);
+         break;
+      }
+
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(cf_node);
+         assert(!nir_loop_has_continue_construct(loop));
+         progress |= opt_if_evaluate_condition_cf_list(b, &loop->body,
+                                                       has_unreachable);
+         break;
+      }
+
+      case nir_cf_node_function:
+         UNREACHABLE("Invalid cf type");
+      }
+   }
+   return progress;
+}
+
+bool
+nir_opt_if_evaluate_condition(nir_shader *shader)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, shader) {
+      nir_metadata_require(impl,
+                           nir_metadata_block_index | nir_metadata_dominance);
+      bool has_unreachable = false;
+      nir_foreach_block(block, impl) {
+         if (nir_block_is_unreachable(block)) {
+            has_unreachable = true;
+            break;
+         }
+      }
+      nir_builder b = nir_builder_create(impl);
+      bool impl_progress = opt_if_evaluate_condition_cf_list(&b, &impl->body,
+                                                             has_unreachable);
+      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
    }
    return progress;
 }

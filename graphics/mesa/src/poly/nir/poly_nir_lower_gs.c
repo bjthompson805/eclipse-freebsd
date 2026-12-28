@@ -367,6 +367,17 @@ poly_load_per_vertex_input(nir_builder *b, nir_intrinsic_instr *intr,
    return nir_u2uN(b, value, intr->def.bit_size);
 }
 
+nir_def *
+poly_nir_gs_input_vertex(nir_builder *b, nir_def *vert)
+{
+   /* Calculate the vertex ID we're pulling, based on the topology class */
+   nir_def *vertex = vertex_id_for_topology_class(
+      b, vert, b->shader->info.gs.input_primitive);
+
+   nir_def *verts = load_vertex_param(b, grid[0]);
+   return nir_iadd(b, nir_imul(b, nir_load_instance_id(b), verts), vertex);
+}
+
 static bool
 lower_gs_inputs(nir_builder *b, nir_intrinsic_instr *intr, void *_)
 {
@@ -375,17 +386,25 @@ lower_gs_inputs(nir_builder *b, nir_intrinsic_instr *intr, void *_)
 
    b->cursor = nir_before_instr(&intr->instr);
 
-   /* Calculate the vertex ID we're pulling, based on the topology class */
-   nir_def *vert_in_prim = intr->src[0].ssa;
-   nir_def *vertex = vertex_id_for_topology_class(
-      b, vert_in_prim, b->shader->info.gs.input_primitive);
-
-   nir_def *verts = load_vertex_param(b, grid[0]);
-   nir_def *unrolled =
-      nir_iadd(b, nir_imul(b, nir_load_instance_id(b), verts), vertex);
-
+   nir_def *unrolled = poly_nir_gs_input_vertex(b, intr->src[0].ssa);
    nir_def *val = poly_load_per_vertex_input(b, intr, unrolled);
    nir_def_replace(&intr->def, val);
+   return true;
+}
+
+static bool
+load_tes_primitive_id(nir_builder *b, nir_intrinsic_instr *intr, void *_)
+{
+   if (intr->intrinsic != nir_intrinsic_load_primitive_id)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *id = nir_load_per_vertex_input(
+      b, 1, 32, nir_imm_int(b, 0), nir_imm_int(b, 0),
+      .dest_type = nir_type_uint32,
+      .io_semantics.location = VARYING_SLOT_PRIMITIVE_ID,
+      .io_semantics.num_slots = 1);
+   nir_def_replace(&intr->def, id);
    return true;
 }
 
@@ -636,29 +655,42 @@ lower_to_gs_rast(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 }
 
-/* Remove an atomic whose result is unused and, with data, an API store or
- * image store. */
 static bool
-strip_api_side_effect(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+is_api_atomic_intrinsic(nir_intrinsic_op op)
 {
-   switch (intr->intrinsic) {
+   switch (op) {
    case nir_intrinsic_global_atomic:
    case nir_intrinsic_global_atomic_swap:
    case nir_intrinsic_image_atomic:
    case nir_intrinsic_image_atomic_swap:
    case nir_intrinsic_bindless_image_atomic:
    case nir_intrinsic_bindless_image_atomic_swap:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* Remove an atomic whose result is unused and, with data, an API store or
+ * image store. */
+static bool
+strip_api_side_effect(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (is_api_atomic_intrinsic(intr->intrinsic)) {
       if (list_is_empty(&intr->def.uses)) {
          nir_instr_remove(&intr->instr);
          return true;
       }
 
       return false;
+   }
 
+   switch (intr->intrinsic) {
    case nir_intrinsic_store_global:
    case nir_intrinsic_image_store:
    case nir_intrinsic_bindless_image_store:
    case nir_intrinsic_fence_pbe_to_tex_agx:
+   case nir_intrinsic_bindless_image_fence_kk:
       if (data) {
          nir_instr_remove(&intr->instr);
          return true;
@@ -669,6 +701,29 @@ strip_api_side_effect(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    default:
       return false;
    }
+}
+
+static bool
+shader_has_api_atomic(const nir_shader *s)
+{
+   nir_foreach_block(block, nir_shader_get_entrypoint(s)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             is_api_atomic_intrinsic(nir_instr_as_intrinsic(instr)->intrinsic))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+strip_fence_mem_to_tex(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_fence_mem_to_tex_agx)
+      return false;
+
+   nir_instr_remove(&intr->instr);
+   return true;
 }
 
 /*
@@ -691,6 +746,10 @@ strip_api_side_effects(nir_shader *s, poly_nir_remove_dead_fn remove_dead,
       progress = false;
       NIR_PASS(progress, s, nir_shader_intrinsics_pass, strip_api_side_effect,
                nir_metadata_control_flow, (void *)true);
+      if (!shader_has_api_atomic(s)) {
+         NIR_PASS(progress, s, nir_shader_intrinsics_pass,
+                  strip_fence_mem_to_tex, nir_metadata_control_flow, NULL);
+      }
       NIR_PASS(progress, s, nir_opt_dce);
       NIR_PASS(progress, s, nir_opt_dead_cf_with_options,
                eliminate_local_ray_queries);
@@ -708,6 +767,95 @@ stream_multiplier(const nir_shader *gs)
 {
    unsigned nr_streams = util_last_bit(gs->info.gs.active_stream_mask);
    return util_next_power_of_two(nr_streams);
+}
+
+/*
+ * For PerVertexKHR fragment inputs, store the per-vertex outputs of the vertex
+ * this invocation shades in poly_geometry_params::per_vertex_buffer, and give
+ * it, in POLY_VERTEX_INDEX_SLOT, the indices there of the vertices of the
+ * primitive it provokes, in the order of that primitive's vertices (the
+ * rasterizer numbers them so, and the clipper keeps the provoking vertex's
+ * flat values). A vertex that provokes nothing points within its strip.
+ */
+static void
+write_per_vertex_outputs(nir_builder *b, const nir_shader *gs,
+                         const struct lower_gs_state *state,
+                         struct lower_gs_rast_state *rs)
+{
+   const uint64_t outputs = state->info->per_vertex_outputs;
+   const unsigned vertices_out = gs->info.gs.vertices_out;
+   nir_def *unrolled = nir_iadd(
+      b, nir_imul(b, rs->instance_id, load_geometry_param(b, grid[0])),
+      rs->primitive_id);
+   nir_def *first = nir_imul_imm(b, unrolled, vertices_out);
+   nir_def *buffer = load_geometry_param(b, per_vertex_buffer);
+
+   /* One raw word per component, as in the vertex output buffer. Vertices
+    * of the other streams share the output IDs and are not rasterized. */
+   nir_def *vertex = nir_iadd(b, first, rs->output_id);
+   if (state->info->multistream)
+      nir_push_if(b, nir_ieq(b, rs->stream, nir_load_rasterization_stream(b)));
+   u_foreach_bit64(slot, outputs) {
+      nir_def *value = nir_load_var(b, rs->outputs[slot].selected_var);
+      nir_def *el = nir_imm_int(b, util_bitcount64(outputs &
+                                                   BITFIELD64_MASK(slot)));
+      el = nir_iadd(b, nir_imul_imm(b, vertex, util_bitcount64(outputs)), el);
+      nir_store_global(b, nir_u2u32(b, value),
+                       nir_iadd(b, buffer, nir_u2u64(b, nir_imul_imm(b, el, 16))),
+                       .align_mul = 4);
+   }
+   if (state->info->multistream)
+      nir_pop_if(b, NULL);
+
+   nir_def *index[3];
+   if (rs->points) {
+      index[0] = index[1] = index[2] = vertex;
+   } else {
+      /* Positions within the strip; Vulkan numbers strip primitive t as
+       * (t, t + 1, t + 2), odd triangles (t, t + 2, t + 1) with the first
+       * vertex provoking and (t + 1, t, t + 2) with the last. */
+      const bool lines = mesa_vertices_per_prim(gs->info.gs.output_primitive) == 2;
+      nir_def *j = nir_load_var(b, rs->id_in_strip);
+      nir_def *last = nir_iadd_imm(b, nir_load_var(b, rs->output_strip_length), -1);
+      nir_def *provoking_last = nir_i2b(b, nir_load_provoking_last(b));
+      nir_def *t =
+         nir_bcsel(b, provoking_last, nir_iadd_imm(b, j, lines ? -1 : -2), j);
+      nir_def *pos[3];
+      if (lines) {
+         pos[0] = t;
+         pos[1] = pos[2] = nir_iadd_imm(b, t, 1);
+      } else {
+         nir_def *odd = nir_i2b(b, nir_iand_imm(b, t, 1));
+         nir_def *t1 = nir_iadd_imm(b, t, 1), *t2 = nir_iadd_imm(b, t, 2);
+         pos[0] = nir_bcsel(b, nir_iand(b, odd, provoking_last), t1, t);
+         pos[1] = nir_bcsel(b, odd, nir_bcsel(b, provoking_last, t, t2), t1);
+         pos[2] = nir_bcsel(b, nir_iand(b, odd, nir_inot(b, provoking_last)),
+                            t1, t2);
+      }
+
+      nir_def *strip = nir_isub(b, vertex, j);
+      for (unsigned k = 0; k < 3; ++k) {
+         nir_def *p = nir_imin(b, nir_imax(b, pos[k], nir_imm_int(b, 0)), last);
+         index[k] = nir_iadd(b, strip, p);
+      }
+   }
+
+   nir_store_output(b, nir_vec(b, index, 3), nir_imm_int(b, 0),
+                    .write_mask = 0x7, .src_type = nir_type_uint32,
+                    .io_semantics.location = POLY_VERTEX_INDEX_SLOT,
+                    .io_semantics.num_slots = 1);
+
+   /* Strips share vertices between primitives, so they carry no weights: the
+    * fragment shader reads the rasterizer's for these draws. Write the
+    * inputs a passthrough would, for the fragment shader to link. */
+   const unsigned weight_slots[2] = {POLY_BARYCENTRIC_SLOT,
+                                     POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT};
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_store_output(b, nir_imm_vec2(b, 0, 0), nir_imm_int(b, 0),
+                       .write_mask = 0x3, .src_type = nir_type_float32,
+                       .io_semantics.location = weight_slots[i],
+                       .io_semantics.num_slots = 1);
+   }
 }
 
 /*
@@ -829,8 +977,8 @@ create_gs_rast_shader(const nir_shader *gs, const struct lower_gs_state *state,
          ralloc_asprintf(shader, "%s-selected", slot_name));
    }
 
-   nir_shader_intrinsics_pass(shader, lower_to_gs_rast,
-                              nir_metadata_control_flow, &rs);
+   NIR_PASS(_, shader, nir_shader_intrinsics_pass, lower_to_gs_rast,
+            nir_metadata_control_flow, &rs);
 
    b->cursor = nir_after_impl(b->impl);
    if (gs->xfb_info) {
@@ -909,6 +1057,9 @@ create_gs_rast_shader(const nir_shader *gs, const struct lower_gs_state *state,
       }
    }
 
+   if (state->info->per_vertex_outputs)
+      write_per_vertex_outputs(b, gs, state, &rs);
+
    /* Forward each selected output to the rasterizer */
    u_foreach_bit64(slot, shader->info.outputs_written) {
       struct lower_output_to_var_slot *output = &rs.outputs[slot];
@@ -951,6 +1102,12 @@ create_gs_rast_shader(const nir_shader *gs, const struct lower_gs_state *state,
                           .src_type = type, .io_semantics.location = slot);
          pending &= ~mask;
       }
+   }
+
+   if (state->info->per_vertex_outputs) {
+      shader->info.outputs_written |= BITFIELD64_BIT(POLY_VERTEX_INDEX_SLOT) |
+                                      BITFIELD64_BIT(POLY_BARYCENTRIC_SLOT) |
+                                      BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT);
    }
 
    /* The geometry shader might not write point size - ensure it does, if we're
@@ -1327,54 +1484,9 @@ gs_api_primitive_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
-bool
-poly_nir_lower_gs_with_options(nir_shader *gs, nir_shader **gs_count,
-                               nir_shader **gs_copy, nir_shader **pre_gs,
-                               struct poly_gs_info *info,
-                               bool eliminate_local_ray_queries,
-                               bool main_side_effects,
-                               poly_nir_remove_dead_fn remove_dead)
+static void
+opt_lowered_gs(nir_shader *gs, bool eliminate_local_ray_queries)
 {
-   /* Lower I/O as assumed by the rest of GS lowering */
-   if (gs->xfb_info != NULL) {
-      /* Fold constant offset srcs for IO. */
-      NIR_PASS(_, gs, nir_opt_constant_folding);
-      NIR_PASS(_, gs, nir_io_add_intrinsic_xfb_info);
-   }
-
-   NIR_PASS(_, gs, nir_lower_io_to_scalar, nir_var_shader_out, NULL, NULL);
-
-   /* Collect output component counts so we can size the geometry output buffer
-    * appropriately, instead of assuming everything is vec4.
-    */
-   uint8_t component_counts[NUM_TOTAL_VARYING_SLOTS] = {0};
-   nir_shader_intrinsics_pass(gs, collect_components, nir_metadata_all,
-                              component_counts);
-
-   /* If geometry shader instancing is used, lower it away before linking
-    * anything. Otherwise, smash the invocation ID to zero.
-    */
-   if (gs->info.gs.invocations != 1) {
-      lower_gs_instancing(gs);
-   } else {
-      nir_function_impl *impl = nir_shader_get_entrypoint(gs);
-      nir_builder b = nir_builder_at(nir_before_impl(impl));
-
-      nir_shader_intrinsics_pass(gs, rewrite_invocation_id,
-                                 nir_metadata_control_flow, nir_imm_int(&b, 0));
-   }
-
-   NIR_PASS(_, gs, nir_shader_intrinsics_pass, gs_api_primitive_id,
-            nir_metadata_control_flow, NULL);
-   NIR_PASS(_, gs, nir_shader_intrinsics_pass, lower_gs_inputs,
-            nir_metadata_control_flow, NULL);
-
-   /* Lower geometry shader writes to contain all of the required counts, so we
-    * know where in the various buffers we should write vertices.
-    */
-   NIR_PASS(_, gs, lower_gs_intrinsics, main_side_effects);
-
-   /* Clean up after all that lowering we did */
    bool progress = false;
    do {
       progress = false;
@@ -1396,6 +1508,334 @@ poly_nir_lower_gs_with_options(nir_shader *gs, nir_shader **gs_count,
        */
       NIR_PASS(progress, gs, nir_opt_loop_unroll);
    } while (progress);
+}
+
+static bool
+has_api_side_effect(const nir_shader *s)
+{
+   nir_foreach_block(block, nir_shader_get_entrypoint(s)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (is_api_atomic_intrinsic(intr->intrinsic))
+            return true;
+         switch (intr->intrinsic) {
+         case nir_intrinsic_store_global:
+         case nir_intrinsic_store_ssbo:
+         case nir_intrinsic_ssbo_atomic:
+         case nir_intrinsic_ssbo_atomic_swap:
+         case nir_intrinsic_image_store:
+         case nir_intrinsic_bindless_image_store:
+         case nir_intrinsic_image_deref_store:
+         case nir_intrinsic_image_deref_atomic:
+         case nir_intrinsic_image_deref_atomic_swap:
+         case nir_intrinsic_fence_pbe_to_tex_agx:
+         case nir_intrinsic_fence_mem_to_tex_agx:
+            return true;
+         case nir_intrinsic_store_deref:
+         case nir_intrinsic_deref_atomic:
+         case nir_intrinsic_deref_atomic_swap:
+            if (nir_deref_mode_may_be(
+                   nir_src_as_deref(intr->src[0]),
+                   nir_var_mem_ssbo | nir_var_mem_global | nir_var_image))
+               return true;
+            break;
+         default:
+            break;
+         }
+      }
+   }
+   return false;
+}
+
+/*
+ * Recognize a load_global_constant emitted by Poly's own gs_api_primitive_id()
+ * or lower_gs_inputs(): either a direct field load from the vertex/geometry
+ * parameter buffer, or a per-vertex input load from
+ * poly_vertex_params::output_buffer. Application shaders cannot reference
+ * those internal Poly parameter buffers, so any other load_global_constant is
+ * conservatively treated as an application read (such as a lowered UBO) that
+ * could alias main's writes.
+ */
+static bool
+is_poly_param_buffer_addr(const nir_def *def, unsigned depth,
+                          bool require_vertex_param, uint64_t *const_offset)
+{
+   if (depth > 8)
+      return false;
+
+   if (nir_def_is_intrinsic(def)) {
+      const nir_intrinsic_instr *intr = nir_def_as_intrinsic(def);
+      if (intr->intrinsic == nir_intrinsic_load_vertex_param_buffer_poly ||
+          (!require_vertex_param &&
+           intr->intrinsic == nir_intrinsic_load_geometry_param_buffer_poly)) {
+         *const_offset = 0;
+         return true;
+      }
+      return false;
+   }
+
+   if (nir_def_is_alu(def)) {
+      const nir_alu_instr *alu = nir_def_as_alu(def);
+      if (alu->op == nir_op_iadd) {
+         for (unsigned i = 0; i < 2; ++i) {
+            if (nir_src_is_const(alu->src[1 - i].src)) {
+               uint64_t sub_off = 0;
+               if (is_poly_param_buffer_addr(alu->src[i].src.ssa, depth + 1,
+                                             require_vertex_param, &sub_off)) {
+                  *const_offset =
+                     sub_off + nir_src_comp_as_uint(alu->src[1 - i].src,
+                                                    alu->src[1 - i].swizzle[0]);
+                  return true;
+               }
+            }
+         }
+      }
+   }
+
+   return false;
+}
+
+static bool
+is_poly_vertex_output_buffer_addr(const nir_def *def, unsigned depth)
+{
+   if (depth > 8)
+      return false;
+
+   if (nir_def_is_intrinsic(def)) {
+      const nir_intrinsic_instr *intr = nir_def_as_intrinsic(def);
+      if (intr->intrinsic != nir_intrinsic_load_global_constant)
+         return false;
+      uint64_t off = 0;
+      return is_poly_param_buffer_addr(intr->src[0].ssa, 0, true, &off) &&
+             off == offsetof(struct poly_vertex_params, output_buffer);
+   }
+
+   if (nir_def_is_alu(def)) {
+      const nir_alu_instr *alu = nir_def_as_alu(def);
+      if (alu->op == nir_op_iadd) {
+         return is_poly_vertex_output_buffer_addr(alu->src[0].src.ssa,
+                                                  depth + 1) ||
+                is_poly_vertex_output_buffer_addr(alu->src[1].src.ssa,
+                                                  depth + 1);
+      }
+   }
+
+   return false;
+}
+
+static bool
+is_poly_private_constant_load(const nir_intrinsic_instr *intr)
+{
+   if (intr->intrinsic != nir_intrinsic_load_global_constant)
+      return false;
+
+   uint64_t off = 0;
+   if (is_poly_param_buffer_addr(intr->src[0].ssa, 0, false, &off))
+      return true;
+
+   return is_poly_vertex_output_buffer_addr(intr->src[0].ssa, 0);
+}
+
+/*
+ * Conservatively detect any instruction left in replay that could observe
+ * memory written by main, disagree when re-executed in the raster vertex
+ * subgroup/clock context instead of main's compute dispatch, or keep a
+ * memory-barrier loop alive in replay. Only Poly's own parameter and vertex
+ * input loads (is_poly_private_constant_load) are exempt; any other global,
+ * UBO, SSBO, image, or texture load (including load_global_constant from
+ * lowered UBOs or RGB32 buffer fetches) is treated as potentially aliasing
+ * main's writes.
+ */
+static bool
+replay_blocks_main_side_effects(const nir_shader *s)
+{
+   nir_foreach_block(block, nir_shader_get_entrypoint(s)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_tex)
+            return true;
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (nir_intrinsic_infos[intr->intrinsic].flags &
+             (NIR_INTRINSIC_SUBGROUP | NIR_INTRINSIC_QUADGROUP))
+            return true;
+         switch (intr->intrinsic) {
+         case nir_intrinsic_load_global_constant:
+            if (!is_poly_private_constant_load(intr))
+               return true;
+            break;
+         case nir_intrinsic_load_global:
+         case nir_intrinsic_load_global_bounded:
+         case nir_intrinsic_load_global_offset:
+         case nir_intrinsic_load_global_2x32:
+         case nir_intrinsic_load_global_constant_bounded:
+         case nir_intrinsic_load_global_constant_offset:
+         case nir_intrinsic_load_global_predicated_agx:
+         case nir_intrinsic_load_ubo:
+         case nir_intrinsic_load_ubo_vec4:
+         case nir_intrinsic_load_ssbo:
+         case nir_intrinsic_image_load:
+         case nir_intrinsic_bindless_image_load:
+         case nir_intrinsic_image_deref_load:
+         case nir_intrinsic_image_sparse_load:
+         case nir_intrinsic_bindless_image_sparse_load:
+         case nir_intrinsic_image_deref_sparse_load:
+         case nir_intrinsic_image_samples_identical:
+         case nir_intrinsic_bindless_image_samples_identical:
+         case nir_intrinsic_image_deref_samples_identical:
+         case nir_intrinsic_barrier:
+         case nir_intrinsic_shader_clock:
+         case nir_intrinsic_load_subgroup_size:
+         case nir_intrinsic_load_subgroup_invocation:
+         case nir_intrinsic_load_subgroup_id:
+         case nir_intrinsic_load_num_subgroups:
+         case nir_intrinsic_load_subgroup_eq_mask:
+         case nir_intrinsic_load_subgroup_ge_mask:
+         case nir_intrinsic_load_subgroup_gt_mask:
+         case nir_intrinsic_load_subgroup_le_mask:
+         case nir_intrinsic_load_subgroup_lt_mask:
+         case nir_intrinsic_load_active_subgroup_count_agx:
+         case nir_intrinsic_load_active_subgroup_invocation_agx:
+         case nir_intrinsic_quad_ballot_agx:
+         case nir_intrinsic_inverse_ballot:
+         case nir_intrinsic_ballot_bit_count_exclusive:
+         case nir_intrinsic_ballot_bit_count_inclusive:
+            return true;
+         case nir_intrinsic_load_deref:
+            if (nir_deref_mode_may_be(
+                   nir_src_as_deref(intr->src[0]),
+                   nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_mem_global |
+                      nir_var_image))
+               return true;
+            break;
+         default:
+            break;
+         }
+      }
+   }
+   return false;
+}
+
+static bool
+shader_has_ray_query(const nir_shader *s)
+{
+   nir_foreach_block(block, nir_shader_get_entrypoint(s)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_intrinsic_is_ray_query(nir_instr_as_intrinsic(instr)->intrinsic))
+            return true;
+      }
+   }
+   return false;
+}
+
+/*
+ * Decide whether POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT can safely execute
+ * all API stores and atomics in the main kernel and drop them from count/rast.
+ * Require that (1) the shader actually has API side effects and no unlowered
+ * native ray queries (so native ray queries stay on replay rather than moving
+ * into a potentially indirect main compute dispatch), (2) replay drops every
+ * single API store, atomic, and fence (so nothing is duplicated, lost on
+ * 0-vertex emission, or reordered between main and rast), and (3) replay retains
+ * no application memory/UBO/image/texture read, barrier, subgroup operation, or
+ * shader clock. Runs on the post-lower_gs_inputs() shader so the probe follows
+ * the exact same lower_gs_intrinsics()/opt_lowered_gs()/strip_api_side_effects()
+ * sequence as the real raster variant.
+ */
+static bool
+can_use_main_side_effects(const nir_shader *gs,
+                          poly_nir_remove_dead_fn remove_dead,
+                          bool eliminate_local_ray_queries)
+{
+   if (!has_api_side_effect(gs) || shader_has_ray_query(gs))
+      return false;
+
+   nir_shader *probe = nir_shader_clone(NULL, gs);
+   NIR_PASS(_, probe, lower_gs_intrinsics, true);
+   opt_lowered_gs(probe, eliminate_local_ray_queries);
+   strip_api_side_effects(probe, remove_dead, eliminate_local_ray_queries);
+
+   bool safe = !has_api_side_effect(probe) &&
+               !replay_blocks_main_side_effects(probe);
+   ralloc_free(probe);
+   return safe;
+}
+
+bool
+poly_nir_lower_gs_with_options(nir_shader *gs, nir_shader **gs_count,
+                               nir_shader **gs_copy, nir_shader **pre_gs,
+                               struct poly_gs_info *info,
+                               bool eliminate_local_ray_queries,
+                               enum poly_gs_side_effects side_effects,
+                               poly_nir_remove_dead_fn remove_dead,
+                               bool per_vertex)
+{
+   /* Lower I/O as assumed by the rest of GS lowering */
+   if (gs->xfb_info != NULL) {
+      /* Fold constant offset srcs for IO. */
+      NIR_PASS(_, gs, nir_opt_constant_folding);
+      NIR_PASS(_, gs, nir_io_add_intrinsic_xfb_info);
+   }
+
+   NIR_PASS(_, gs, nir_lower_io_to_scalar, nir_var_shader_out, NULL, NULL);
+
+   /* Collect output component counts so we can size the geometry output buffer
+    * appropriately, instead of assuming everything is vec4.
+    */
+   uint8_t component_counts[NUM_TOTAL_VARYING_SLOTS] = {0};
+   NIR_PASS(_, gs, nir_shader_intrinsics_pass, collect_components,
+            nir_metadata_all, component_counts);
+
+   /* If geometry shader instancing is used, lower it away before linking
+    * anything. Otherwise, smash the invocation ID to zero.
+    */
+   if (gs->info.gs.invocations != 1) {
+      lower_gs_instancing(gs);
+   } else {
+      nir_function_impl *impl = nir_shader_get_entrypoint(gs);
+      nir_builder b = nir_builder_at(nir_before_impl(impl));
+
+      NIR_PASS(_, gs, nir_shader_intrinsics_pass, rewrite_invocation_id,
+               nir_metadata_control_flow, nir_imm_int(&b, 0));
+   }
+
+   /* After tessellation, the primitive ID is the patch index the TES writes */
+   if (gs->info.prev_stage == MESA_SHADER_TESS_EVAL) {
+      NIR_PASS(_, gs, nir_shader_intrinsics_pass, load_tes_primitive_id,
+               nir_metadata_control_flow, NULL);
+   }
+
+   NIR_PASS(_, gs, nir_shader_intrinsics_pass, gs_api_primitive_id,
+            nir_metadata_control_flow, NULL);
+   NIR_PASS(_, gs, nir_shader_intrinsics_pass, lower_gs_inputs,
+            nir_metadata_control_flow, NULL);
+
+   bool main_side_effects = false;
+   switch (side_effects) {
+   case POLY_GS_SIDE_EFFECTS_REPLAY:
+      main_side_effects = false;
+      break;
+   case POLY_GS_SIDE_EFFECTS_MAIN:
+      main_side_effects = true;
+      break;
+   case POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT:
+      main_side_effects = can_use_main_side_effects(
+         gs, remove_dead, eliminate_local_ray_queries);
+      break;
+   default:
+      UNREACHABLE("invalid side effects mode");
+   }
+
+   /* Lower geometry shader writes to contain all of the required counts, so we
+    * know where in the various buffers we should write vertices.
+    */
+   NIR_PASS(_, gs, lower_gs_intrinsics, main_side_effects);
+
+   /* Clean up after all that lowering we did */
+   opt_lowered_gs(gs, eliminate_local_ray_queries);
+   bool progress = false;
 
    /* If we know counts at compile-time we can simplify, so try to figure out
     * the counts statically.
@@ -1442,6 +1882,13 @@ poly_nir_lower_gs_with_options(nir_shader *gs, nir_shader **gs_count,
    /* Ensure that outputs_written is still accurate after DCE. */
    nir_shader_gather_info(gs, nir_shader_get_entrypoint(gs));
 
+   if (per_vertex) {
+      info->per_vertex_outputs =
+         gs->info.outputs_written & BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32);
+      info->per_vertex_stride_B = gs->info.gs.vertices_out * 16 *
+                                  util_bitcount64(info->per_vertex_outputs);
+   }
+
    *gs_copy = create_gs_rast_shader(gs, &gs_state, main_side_effects,
                                     remove_dead, eliminate_local_ray_queries);
 
@@ -1482,23 +1929,8 @@ poly_nir_lower_gs_with_options(nir_shader *gs, nir_shader **gs_count,
             nir_metadata_none, &gs_state);
 
    /* Clean up after all that lowering we did */
-   nir_lower_global_vars_to_local(gs);
-   do {
-      progress = false;
-      NIR_PASS(progress, gs, nir_lower_var_copies);
-      NIR_PASS(progress, gs, nir_lower_variable_initializers,
-               nir_var_shader_temp);
-      NIR_PASS(progress, gs, nir_lower_vars_to_ssa);
-      NIR_PASS(progress, gs, nir_opt_copy_prop);
-      NIR_PASS(progress, gs, nir_opt_constant_folding);
-      NIR_PASS(progress, gs, nir_opt_algebraic);
-      NIR_PASS(progress, gs, nir_opt_cse);
-      NIR_PASS(progress, gs, nir_opt_dead_cf_with_options,
-               eliminate_local_ray_queries);
-      NIR_PASS(progress, gs, nir_opt_dce);
-      NIR_PASS(progress, gs, nir_opt_loop_unroll);
-
-   } while (progress);
+   NIR_PASS(_, gs, nir_lower_global_vars_to_local);
+   opt_lowered_gs(gs, eliminate_local_ray_queries);
 
    /* Strip remaining atomics, but not stores - since those are from us */
    if (!main_side_effects) {
@@ -1632,5 +2064,6 @@ poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
                   nir_shader **pre_gs, struct poly_gs_info *info)
 {
    return poly_nir_lower_gs_with_options(gs, gs_count, gs_copy, pre_gs, info,
-                                        false, false, NULL);
+                                         false, POLY_GS_SIDE_EFFECTS_REPLAY,
+                                         NULL, false);
 }

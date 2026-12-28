@@ -252,18 +252,27 @@ vk_shader_to_nir(struct vk_device *device,
    const struct vk_device_shader_ops *ops = device->shader_ops;
    const struct vk_properties *properties = &device->physical->properties;
 
+   struct vk_pipeline_robustness_state rs_local = *rs;
+   rs_local.shader_64bit_indexing =
+      (info->flags & VK_SHADER_CREATE_64_BIT_INDEXING_BIT_EXT) != 0;
+
    const mesa_shader_stage stage = vk_to_mesa_shader_stage(info->stage);
    const nir_shader_compiler_options *nir_options =
-      ops->get_nir_options(device->physical, stage, rs);
+      ops->get_nir_options(device->physical, stage, &rs_local);
    struct spirv_to_nir_options spirv_options =
-      ops->get_spirv_options(device->physical, stage, rs);
+      ops->get_spirv_options(device->physical, stage, &rs_local);
+
+   const VkShaderCreateInfoMESA *sinfo =
+      vk_find_struct_const(info->pNext, SHADER_CREATE_INFO_MESA);
+   const bool internal =
+      sinfo && (sinfo->flags & VK_SHADER_CREATE_DRIVER_INTERNAL_BIT_MESA);
 
    nir_shader *nir = vk_spirv_to_nir(device,
                                      info->pCode, info->codeSize,
                                      stage, info->pName,
                                      info->pSpecializationInfo,
                                      &spirv_options, nir_options,
-                                     false /* internal */, NULL);
+                                     internal, NULL);
    if (nir == NULL)
       return NULL;
 
@@ -275,15 +284,19 @@ vk_shader_to_nir(struct vk_device *device,
       info->flags & VK_SHADER_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT);
 
    if (ops->preprocess_nir != NULL)
-      ops->preprocess_nir(device->physical, nir, rs);
+      ops->preprocess_nir(device->physical, nir, &rs_local);
 
    const VkShaderDescriptorSetAndBindingMappingInfoEXT *desc_map =
       vk_find_struct_const(info->pNext,
                            SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT);
 
+   const vk_nir_lower_descriptor_heaps_options heap_options = {
+      .max_push_data_size = device->physical->properties.maxPushDataSize,
+   };
+
    bool heaps_progress = false;
    NIR_PASS(heaps_progress, nir, vk_nir_lower_descriptor_heaps,
-            desc_map, NULL, embedded_samplers_out);
+            desc_map, &heap_options, embedded_samplers_out);
    if (heaps_progress) {
       NIR_PASS(_, nir, nir_remove_dead_variables,
                nir_var_uniform | nir_var_image, NULL);
@@ -297,17 +310,20 @@ struct set_layouts {
    struct vk_descriptor_set_layout *set_layouts[MESA_VK_MAX_DESCRIPTOR_SETS];
 };
 
-static VkShaderCreateFlagsEXT
-extend_create_flags(VkShaderCreateFlagBitsEXT flags,
-                    uint32_t set_count,
-                    struct set_layouts *set_layouts)
+static VkShaderCreateFlagsMESA
+vk_shader_to_internal_flags(const VkShaderCreateInfoEXT *vk_info,
+                            struct set_layouts *set_layouts)
 {
-   if (!(flags & VK_SHADER_CREATE_DESCRIPTOR_HEAP_BIT_EXT)) {
-      for (uint32_t i = 0; i < set_count; i++) {
+   const VkShaderCreateInfoMESA *sinfo =
+      vk_find_struct_const(vk_info->pNext, SHADER_CREATE_INFO_MESA);
+   VkShaderCreateFlagsMESA internal_flags = sinfo ? sinfo->flags : 0;
+
+   if (!(vk_info->flags & VK_SHADER_CREATE_DESCRIPTOR_HEAP_BIT_EXT)) {
+      for (uint32_t i = 0; i < vk_info->setLayoutCount; i++) {
          if (set_layouts->set_layouts[i] == NULL)
             continue;
 
-         flags |=
+         internal_flags |=
             (set_layouts->set_layouts[i]->flags &
              VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) ?
             VK_SHADER_CREATE_DESCRIPTOR_BUFFER_BIT_MESA :
@@ -316,7 +332,7 @@ extend_create_flags(VkShaderCreateFlagBitsEXT flags,
       }
    }
 
-   return flags;
+   return internal_flags;
 }
 
 static void
@@ -334,8 +350,8 @@ vk_shader_compile_info_init(struct vk_shader_compile_info *info,
 
    *info = (struct vk_shader_compile_info) {
       .stage = nir->info.stage,
-      .flags = extend_create_flags(vk_info->flags,
-                                   vk_info->setLayoutCount, set_layouts),
+      .flags = vk_info->flags,
+      .internal_flags = vk_shader_to_internal_flags(vk_info, set_layouts),
       .next_stage_mask = vk_info->nextStage,
       .nir = nir,
       .robustness = rs,
@@ -564,6 +580,24 @@ vk_common_GetShaderBinaryDataEXT(VkDevice _device,
     * pretty fast on a null blob.
     */
    struct blob blob;
+   if (pData && shader->variable_binary_size) {
+      /* A new binary could be published between the two serializations
+       * below. Take one snapshot before touching the caller's buffer.
+       */
+      blob_init(&blob);
+      result = vk_shader_serialize(device, shader, &blob);
+      if (blob.out_of_memory)
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      else if (result == VK_SUCCESS && blob.size > *pDataSize)
+         result = VK_INCOMPLETE;
+
+      if (result == VK_SUCCESS)
+         memcpy(pData, blob.data, blob.size);
+      *pDataSize = result == VK_SUCCESS ? blob.size : 0;
+      blob_finish(&blob);
+      return result;
+   }
+
    blob_init_fixed(&blob, NULL, SIZE_MAX);
    result = vk_shader_serialize(device, shader, &blob);
    assert(result == VK_SUCCESS);
@@ -679,9 +713,11 @@ vk_common_CreateShadersEXT(VkDevice _device,
                .idx = i,
             };
          } else {
+            struct vk_pipeline_robustness_state rs = vk_robustness_disabled;
+            rs.shader_64bit_indexing =
+               (vk_info->flags & VK_SHADER_CREATE_64_BIT_INDEXING_BIT_EXT) != 0;
             struct vk_sampler_state_array embedded_samplers = {0};
-            nir_shader *nir = vk_shader_to_nir(device, vk_info,
-                                               &vk_robustness_disabled,
+            nir_shader *nir = vk_shader_to_nir(device, vk_info, &rs,
                                                &embedded_samplers);
             if (nir == NULL) {
                result = vk_errorf(device, VK_ERROR_UNKNOWN,
@@ -692,7 +728,7 @@ vk_common_CreateShadersEXT(VkDevice _device,
             struct vk_shader_compile_info info;
             struct set_layouts set_layouts;
             vk_shader_compile_info_init(&info, &set_layouts,
-                                        vk_info, &vk_robustness_disabled,
+                                        vk_info, &rs,
                                         &embedded_samplers, nir);
 
             struct vk_shader *shader;
@@ -720,6 +756,7 @@ vk_common_CreateShadersEXT(VkDevice _device,
 
    if (linked_count > 0) {
       struct set_layouts set_layouts[VK_MAX_LINKED_SHADER_STAGES];
+      struct vk_pipeline_robustness_state rss[VK_MAX_LINKED_SHADER_STAGES];
       struct vk_shader_compile_info infos[VK_MAX_LINKED_SHADER_STAGES];
       struct vk_sampler_state_array embedded_samplers[VK_MAX_LINKED_SHADER_STAGES];
       VkResult result = VK_SUCCESS;
@@ -734,8 +771,12 @@ vk_common_CreateShadersEXT(VkDevice _device,
       for (uint32_t l = 0; l < linked_count; l++) {
          const VkShaderCreateInfoEXT *vk_info = &pCreateInfos[linked[l].idx];
 
+         rss[l] = vk_robustness_disabled;
+         rss[l].shader_64bit_indexing =
+            (vk_info->flags & VK_SHADER_CREATE_64_BIT_INDEXING_BIT_EXT) != 0;
+
          nir_shader *nir = vk_shader_to_nir(device, vk_info,
-                                            &vk_robustness_disabled,
+                                            &rss[l],
                                             &embedded_samplers[l]);
          if (nir == NULL) {
             result = vk_errorf(device, VK_ERROR_UNKNOWN,
@@ -744,7 +785,7 @@ vk_common_CreateShadersEXT(VkDevice _device,
          }
 
          vk_shader_compile_info_init(&infos[l], &set_layouts[l],
-                                     vk_info, &vk_robustness_disabled,
+                                     vk_info, &rss[l],
                                      &embedded_samplers[l], nir);
       }
 

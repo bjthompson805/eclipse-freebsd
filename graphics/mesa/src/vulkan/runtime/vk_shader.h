@@ -94,7 +94,10 @@ struct vk_shader_compile_info {
     *    - VK_PIPELINE_CREATE_2_DISALLOW_OPACITY_MICROMAP_BIT_ARM
    */
    VkPipelineCreateFlags2KHR rt_flags;
+   VkShaderCreateFlagsMESA internal_flags;
    VkShaderStageFlags next_stage_mask;
+   /* Per-stage subset of vk_shader_hash_state_flag_bits, or zero if unknown. */
+   uint32_t hash_hints;
    struct nir_shader *nir;
 
    const struct vk_pipeline_robustness_state *robustness;
@@ -117,6 +120,11 @@ struct vk_shader {
    const struct vk_shader_ops *ops;
 
    mesa_shader_stage stage;
+
+   /* Set before returning from compile if the driver may publish a
+    * different binary for this shader in the background.
+    */
+   bool variable_binary_size;
 
    /* Stack size for RT shaders */
    VkDeviceSize stack_size;
@@ -221,6 +229,17 @@ vk_shader_destroy(struct vk_device *device,
    shader->ops->destroy(device, shader, alloc);
 }
 
+enum vk_shader_hash_state_flag_bits {
+   /** The fragment stage in this partition cannot discard or write
+    * SampleMask (proven from SPIR-V or precompiled NIR).
+    */
+   VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT = BITFIELD_BIT(0),
+
+   /** No module in this partition declares the corresponding SPIR-V type. */
+   VK_SHADER_HASH_STATE_NO_RAY_QUERY_BIT = BITFIELD_BIT(1),
+   VK_SHADER_HASH_STATE_NO_IMAGE_BIT = BITFIELD_BIT(2),
+};
+
 struct vk_device_shader_ops {
    /** Retrieves a NIR compiler options struct
     *
@@ -281,6 +300,16 @@ struct vk_device_shader_ops {
                       const struct vk_features *enabled_features,
                       VkShaderStageFlags stages,
                       blake3_hash blake3_out);
+
+   /** Optional variant of hash_state that also receives partition-level
+    * shader hints (vk_shader_hash_state_flag_bits).
+    */
+   void (*hash_state_with_hints)(struct vk_physical_device *device,
+                                 const struct vk_graphics_pipeline_state *state,
+                                 const struct vk_features *enabled_features,
+                                 VkShaderStageFlags stages,
+                                 uint32_t hints,
+                                 blake3_hash blake3_out);
 
    /** Compile (and potentially link) a set of shaders
     *

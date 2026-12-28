@@ -41,6 +41,8 @@ enum nir_spirv_execution_environment {
    NIR_SPIRV_OPENGL,
 };
 
+struct nir_shader;
+
 struct spirv_to_nir_options {
    enum nir_spirv_execution_environment environment;
 
@@ -73,6 +75,9 @@ struct spirv_to_nir_options {
 
    /* Whether or not the driver wants consume debug information (Debugging purposes). */
    bool debug_info;
+
+   /* Optional transform for driver-owned Vulkan shaders before inlining. */
+   bool (*nir_pre_inline)(struct nir_shader *nir);
 
    const struct spirv_capabilities *capabilities;
 
@@ -135,6 +140,9 @@ struct spirv_to_nir_options {
 
       /* Whether OpFMin/OpFMax/OpFClamp should behave like the NMax versions. */
       bool force_nan_preserve_min_max;
+
+      /* Whether GLSL.std.450 Fma should be always exact. */
+      bool force_exact_glsl_fma;
    } workarounds;
 
    /* In Debug Builds, instead of emitting an OS break on failure, just return NULL from
@@ -156,6 +164,14 @@ struct spirv_to_nir_options {
     * vkd3d-proton
     */
    bool store_dxbc_dxil_hashes;
+
+   /* If non-zero, OpStore of a constant 1D scalar array of at least this many
+    * bytes to SSBO, physical SSBO, or workgroup memory is lowered to a
+    * non-unrolled loop reading from shader->constant_data via load_constant
+    * instead of unrolling per-element scalar stores. Drivers enabling this
+    * must support nir_intrinsic_load_constant for the shader stage.
+    */
+   uint32_t large_constant_store_threshold_bytes;
 };
 
 enum spirv_verify_result {
