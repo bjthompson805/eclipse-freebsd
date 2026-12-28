@@ -242,6 +242,7 @@ agx_metal_launch_append(const struct agx_device *dev,
       .compiler_d = MAX2((uint32_t)info->agx3_staging_halfs * 2,
                          (uint32_t)info->agx3_preamble_staging_halfs * 2),
       .threadgroup_memory_size_B = tg_bytes,
+      .usc_clusters = dev->params.num_clusters_total,
    };
    /* the constant program, run by the state loader before the launch
     * (hk_cmd_dispatch.c:1891-1895) */

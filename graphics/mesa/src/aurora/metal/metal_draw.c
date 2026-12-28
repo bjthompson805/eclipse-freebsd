@@ -394,6 +394,7 @@ build_tile_program(struct agx_bg_eot_cache *cache, const struct agx_tilebuffer_l
                      compact_key.tib.tile_size},
       .uniform_ranges = &range,
       .uniform_range_count = 1,
+      .usc_clusters = ioto->bo->dev->params.num_clusters_total,
    };
    /* hk_m5_tile_program (1993-2001) takes this generator, or its template
     * form with the same ranges patched in */
@@ -472,6 +473,7 @@ build_graphics_program(const struct agx_linked_shader *linked,
          .nr_samples = tib->nr_samples,
          .tile_size_px = tib->tile_size,
       },
+      .usc_clusters = ioto->bo->dev->params.num_clusters_total,
    };
    if (desc.scratch_size)
       ERR("%s program: scratch not handled", fragment ? "fragment" : "vertex");

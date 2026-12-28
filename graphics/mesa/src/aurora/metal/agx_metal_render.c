@@ -851,6 +851,7 @@ finish_tile_program(struct agx_metal_pass *pass, const struct agx_bg_eot_shader 
       .imageblock = {tib->sample_size_B, tib->nr_samples, tib->tile_size},
       .uniform_ranges = ranges,
       .uniform_range_count = count,
+      .usc_clusters = pass->ctx->dev->params.num_clusters_total,
    };
    struct agx3_g17p_graphics_program program;
    if (!agx3_g17g_tile_program_generate(CHIP, &desc, store, &program) ||
@@ -1418,6 +1419,7 @@ build_graphics_program(struct agx_metal_pass *pass, const struct agx_linked_shad
       .imageblock = {.sample_size_B = tib->sample_size_B,
                      .nr_samples = tib->nr_samples,
                      .tile_size_px = tib->tile_size},
+      .usc_clusters = pass->ctx->dev->params.num_clusters_total,
    };
    /* scratch: on the M5 the program carries its size and the render
     * command's per-stage resources ask the firmware for that much
@@ -2149,6 +2151,7 @@ agx_metal_precomp_append(struct agx_metal_render_context *ctx, unsigned idx,
       .compiler_d_valid = prog->info.agx3_staging_known,
       .compiler_d = (uint32_t)prog->info.agx3_staging_halfs * 2,
       .threadgroup_memory_size_B = 0,
+      .usc_clusters = ctx->dev->params.num_clusters_total,
    };
    struct agx3_g17p_graphics_program program;
    struct agx3_g17p_native_compute_program_desc launch_desc = {
