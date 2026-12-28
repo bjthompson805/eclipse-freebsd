@@ -176,7 +176,9 @@ implement yet, and every sysctl name it does not translate. `darwin/launchd.sh`
 starts Darling's launchd by hand when the service is not installed.
 
 The service mounts the host's `/tmp` on the Darling root's (nullfs), so
-Darwin programs and the FreeBSD programs they run share it. Unmount
+Darwin programs and the FreeBSD programs they run share it. It also links
+`/private` to the Darling root's, unless something else is there, so
+FreeBSD programs find the `/private/tmp/...` names Darwin programs use. Unmount
 `/compat/darling/private/tmp` before deleting a Darling root: `rm -r` would
 empty the host's `/tmp`.
 

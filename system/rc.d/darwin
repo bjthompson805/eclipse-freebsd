@@ -223,6 +223,7 @@ darwin_start()
 	local pid
 
 	darwin_modules || return 1
+	darling_private /private
 	if [ ! -f "$mach_watch_pidfile" ] ||
 	    ! pgrep -qF "$mach_watch_pidfile" 2> /dev/null; then
 		darwin_helper "$mach_watch_pidfile" onemach_watch
@@ -254,6 +255,28 @@ apple_session()
 
 	exec "$darwin_libexec/apple-open" -d -u "$darwin_apple_user" \
 	    -s "$darwin_script" -r "$darwin_apple_root" -l "$darwin_libexec"
+}
+
+# The Darling root's /private for FreeBSD programs too, as the link $1
+# (/private). Darwin programs name files /private/tmp/... (macOS's /tmp is a
+# link there) and pass those names to FreeBSD programs they run, which look
+# only in the FreeBSD root. With darling_tmp's mount, /private/tmp is /tmp for
+# both. Anything else already at $1 is left alone, and a failure (a read-only
+# root) is only a warning.
+darling_private()
+{
+	local t="${darling_root}/private"
+
+	[ -d "$t" ] || return 0
+	if [ -L "$1" ] && [ "$(readlink "$1")" = "$t" ]; then
+		return 0
+	elif [ -L "$1" ] || [ -e "$1" ]; then
+		warn "$1 is there already and isn't a link to $t: left alone"
+	else
+		ln -s "$t" "$1" ||
+		    warn "no link $1 to $t: FreeBSD programs don't find Darwin's $1"
+	fi
+	return 0
 }
 
 # The host's /tmp as the Darling root's. Darwin programs look in the Darling
