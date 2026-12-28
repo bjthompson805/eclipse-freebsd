@@ -6,7 +6,9 @@
 #
 # apple_n1 creates n1w0 only after root is mounted and its firmware has
 # booted, often after netif has run (and before devd sees the link come
-# up). Wait for it and start DHCP on it.
+# up). Wait for it and start DHCP on it. The driver makes /dev/n1wifi once it
+# is done with the network to join at boot: without n1w0 by then, there is no
+# network to wait for (a desktop's Wi-Fi settings can still join one).
 
 . /etc/rc.subr
 
@@ -18,12 +20,13 @@ stop_cmd=":"
 n1w0_start()
 {
 	i=0
-	while [ $i -lt 30 ] && ! ifconfig n1w0 > /dev/null 2>&1; do
+	while [ $i -lt 45 ] && [ ! -c /dev/n1wifi ] &&
+	    ! ifconfig n1w0 > /dev/null 2>&1; do
 		sleep 1
 		i=$((i + 1))
 	done
 	if ! ifconfig n1w0 > /dev/null 2>&1; then
-		echo "n1w0: interface did not appear"
+		echo "n1w0: not connected to Wi-Fi"
 		return 1
 	fi
 	ifconfig n1w0 up

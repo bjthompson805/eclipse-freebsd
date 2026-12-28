@@ -1122,7 +1122,7 @@ static int n1_ctrl_rings(struct n1_softc *);
 static int n1_fn_start(struct n1_softc *, int, struct n1_ctx *);
 static int n1w_start(struct n1_softc *);
 static int n1_cchi_init(struct n1_softc *);
-static int n1w_join(struct n1_softc *);
+static int n1w_boot_join(struct n1_softc *);
 static int n1w_attach_if(struct n1_softc *);
 static int n1w_data_ring(struct n1_softc *, unsigned int);
 static void n1w_target(struct n1_softc *);
@@ -1442,13 +1442,7 @@ n1_start_ipc(struct n1_softc *sc)
 	n1w_target(sc);
 	if ((error = n1_alpha_start(sc)) == 0 &&
 	    (error = n1w_start(sc)) == 0) {
-		error = n1w_scan(sc);
-		/* An open boot network needs no hw.apple_n1.pmk */
-		if (error == 0 && sc->w.ssid[0] != '\0' &&
-		    (error = n1w_pick(sc)) == 0 &&
-		    (sc->w.have_pmk || sc->w.open) &&
-		    (error = n1w_join(sc)) == 0)
-			error = n1w_attach_if(sc);
+		error = n1w_boot_join(sc);
 		/* /dev/n1wifi: whatever the boot-time join did */
 		n1w_ctl_attach(sc);
 	}
@@ -2708,6 +2702,45 @@ n1w_join(struct n1_softc *sc)
 		device_printf(sc->dev, "wifi: roam scan off %d\n",
 		    n1w_cmd(sc, 0x20016, NULL, 0));
 	return (error != 0 ? error : sc->w.connect_status != 0 ? EIO : 0);
+}
+
+/*
+ * The boot-time scan and join (n1w_target's network), and n1w0. An access
+ * point now and then refuses a join that works a moment later (seen on the
+ * J815: event status 352), or is missed by the scan, and nothing after boot
+ * would try again: so up to three times.
+ */
+static int
+n1w_boot_join(struct n1_softc *sc)
+{
+	uint8_t pmk[sizeof(sc->w.pmk)];
+	int error, have, tries;
+
+	/* n1w_join erases the key it used */
+	have = sc->w.have_pmk;
+	memcpy(pmk, sc->w.pmk, sizeof(pmk));
+	for (tries = 0;; ) {
+		if ((error = n1w_scan(sc)) != 0 || sc->w.ssid[0] == '\0')
+			break;
+		if ((error = n1w_pick(sc)) == 0) {
+			/* An open boot network needs no hw.apple_n1.pmk */
+			if (!have && !sc->w.open)
+				break;
+			if ((error = n1w_join(sc)) == 0) {
+				error = n1w_attach_if(sc);
+				break;
+			}
+		}
+		if (++tries == 3 || !n1w_up(sc))
+			break;
+		device_printf(sc->dev, "wifi: joining \"%s\" failed (%d), "
+		    "trying again\n", sc->w.ssid, error);
+		memcpy(sc->w.pmk, pmk, sizeof(pmk));
+		sc->w.have_pmk = have;
+		pause("n1wtry", hz);
+	}
+	explicit_bzero(pmk, sizeof(pmk));
+	return (error);
 }
 
 /* Join target from the loader: hw.apple_n1.ssid, hw.apple_n1.pmk (hex) */

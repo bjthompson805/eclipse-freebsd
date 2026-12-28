@@ -383,8 +383,11 @@ fi
 if [ -n "${ECLIPSE_SHELL_REPO:-}" ]; then
 	step eclipse-shell
 	# Root through sudo for wheel (the user is in it), with its password.
-	printf '%%wheel ALL=(ALL:ALL) ALL\n' > "$BSDINSTALL_CHROOT/usr/local/etc/sudoers.d/wheel"
-	chmod 440 "$BSDINSTALL_CHROOT/usr/local/etc/sudoers.d/wheel"
+	# sudo reads these files in order and the last rule that matches wins:
+	# this one comes first, or it would ask eclipse-shell's helper, which
+	# has a rule without a password, for one.
+	printf '%%wheel ALL=(ALL:ALL) ALL\n' > "$BSDINSTALL_CHROOT/usr/local/etc/sudoers.d/00-wheel"
+	chmod 440 "$BSDINSTALL_CHROOT/usr/local/etc/sudoers.d/00-wheel"
 	home=$(pw -R "$BSDINSTALL_CHROOT" usershow "$ECLIPSE_USER" | cut -d: -f9)
 	owner=$(pw -R "$BSDINSTALL_CHROOT" usershow "$ECLIPSE_USER" | cut -d: -f3,4)
 	chroot "$BSDINSTALL_CHROOT" su -m "$ECLIPSE_USER" -c \
