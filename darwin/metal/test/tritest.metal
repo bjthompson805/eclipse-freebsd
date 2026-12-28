@@ -1,5 +1,5 @@
 // The first triangle on the M5 (metal_draw, mesa-aurora m5-metal
-// src/asahi/metal). No vertex buffers: positions from the vertex id.
+// src/aurora/metal). No vertex buffers: positions from the vertex id.
 // The triangle (-1,-1) (1,-1) (-1,1) in normalized device coordinates
 // (Metal's y points up) covers the lower-left half of the target.
 #include <metal_stdlib>

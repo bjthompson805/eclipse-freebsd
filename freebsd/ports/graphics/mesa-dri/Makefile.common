@@ -1,7 +1,7 @@
 # Makefile.common: what graphics/mesa-libs and graphics/mesa-dri share.
 #
-# Eclipse FreeBSD's Mesa (graphics/mesa in this repository: the asahi
-# Gallium driver and Honeykrisp, for the M5's GPU) in place of FreeBSD's.
+# Eclipse FreeBSD's Mesa (graphics/mesa in this repository: the aurora
+# Gallium driver and Borealis, for the M5's GPU) in place of FreeBSD's.
 # Both ports build the same tree with the same configuration, and each
 # installs its half of it, split
 # as FreeBSD's own mesa-libs and mesa-dri are, so the packages that depend
@@ -42,7 +42,7 @@ BUILD_DEPENDS+=	${PYTHON_PKGNAMEPREFIX}mako>0:textproc/py-mako@${PY_FLAVOR} \
 		libclc-llvm19>0:devel/libclc@llvm19 \
 		libglvnd>=0:graphics/libglvnd \
 		spirv-llvm-translator-llvm19>0:devel/spirv-llvm-translator@llvm19 \
-		wayland-protocols>=1.8:graphics/wayland-protocols
+		wayland-protocols>=1.50:graphics/wayland-protocols
 LIB_DEPENDS+=	libdisplay-info.so:sysutils/libdisplay-info \
 		libdrm.so:graphics/libdrm \
 		libexpat.so:textproc/expat2 \
@@ -60,8 +60,8 @@ LTO_UNSAFE=	Upstream recommends against LTO
 # The driver configuration. The ports framework turns every "auto" feature
 # on (--auto-features=enabled), so the ones the desktop does not use are
 # named here.
-MESON_ARGS+=	-Dvulkan-drivers=asahi \
-		-Dgallium-drivers=asahi \
+MESON_ARGS+=	-Dvulkan-drivers=aurora \
+		-Dgallium-drivers=aurora \
 		-Dplatforms=wayland,x11 \
 		-Degl=enabled -Dgbm=enabled -Dglx=dri -Dglvnd=enabled \
 		-Dgles1=enabled -Dgles2=enabled \
@@ -83,8 +83,8 @@ LDFLAGS+=	-L${LOCALBASE}/lib -Wl,--undefined-version
 
 MESA_HOSTDIR=	${WRKDIR}/host-build
 MESA_HOSTTOOLS=	src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2 \
-		src/asahi/clc/asahi_clc
-CONFIGURE_ENV+=	PATH=${MESA_HOSTDIR}/src/compiler/clc:${MESA_HOSTDIR}/src/compiler/spirv:${MESA_HOSTDIR}/src/asahi/clc:${PATH}
+		src/aurora/clc/asahi_clc
+CONFIGURE_ENV+=	PATH=${MESA_HOSTDIR}/src/compiler/clc:${MESA_HOSTDIR}/src/compiler/spirv:${MESA_HOSTDIR}/src/aurora/clc:${PATH}
 
 .include <bsd.port.pre.mk>
 
@@ -96,7 +96,7 @@ pre-configure:
 	    PKG_CONFIG_PATH=${LOCALBASE}/llvm19/libdata/pkgconfig \
 	    PATH=${LOCALBASE}/llvm19/bin:${PATH} \
 	    meson setup ${MESA_HOSTDIR} --buildtype=release \
-	    -Dvulkan-drivers=asahi -Dgallium-drivers= -Dtools= -Dplatforms= \
+	    -Dvulkan-drivers=aurora -Dgallium-drivers= -Dtools= -Dplatforms= \
 	    -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dllvm=enabled \
 	    -Dvalgrind=disabled -Dlibunwind=disabled -Dbuild-tests=false
 	${SETENV} ${MAKE_ENV} ninja -C ${MESA_HOSTDIR} ${_MAKE_JOBS} ${MESA_HOSTTOOLS}

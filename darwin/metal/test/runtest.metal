@@ -1,4 +1,4 @@
-// Kernels for metal_run (mesa-aurora m5-metal, src/asahi/metal/metal_run.c):
+// Kernels for metal_run (mesa-aurora m5-metal, src/aurora/metal/metal_run.c):
 // buffer 0 holds 0..N-1, buffer 1 receives out[i] = in[i] * MUL + ADD.
 #include <metal_stdlib>
 using namespace metal;

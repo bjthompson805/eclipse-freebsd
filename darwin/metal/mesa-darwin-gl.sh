@@ -2,7 +2,7 @@
 # Mesa's OpenGL stack (mesa-aurora m5-metal) as Mach-O arm64 for Darwin
 # processes on FreeBSD: EGL (Wayland, X11, surfaceless), libGL (GLX dri, for
 # the desktop GL entry points Darling's OpenGL.framework re-exports),
-# GLESv2 and libgallium with the asahi driver, built for a Darwin host with
+# GLESv2 and libgallium with the aurora driver, built for a Darwin host with
 # KMS/DRM (-Ddarwin-drm=true: darwin.ko passes the DRM ioctls through).
 # Installs into Darling's native stage ($NATIVE_STAGE,
 # prefix /usr/lib/native) with absolute install names, where Darling's
@@ -20,7 +20,7 @@ N=$MESA_HOST
 B=$OBJ/mesa-darwin-gl
 STAGE=$NATIVE_STAGE
 NATIVE=/usr/lib/native
-export PATH=$MESA_VENV/bin:$N/src/compiler/clc:$N/src/compiler/spirv:$N/src/asahi/clc:$PATH
+export PATH=$MESA_VENV/bin:$N/src/compiler/clc:$N/src/compiler/spirv:$N/src/aurora/clc:$PATH
 sed -e "s|@STAGE@|$NATIVE_STAGE|g" -e "s|@SDK@|$DARLING_SDK|g" -e "s|@MESA@|$MESA|g" \
     -e "s|@LIBCXX@|$DARLING/src/external/libcxx/include|g" -e "s|@DARLING_ROOT@|$DARLING_ROOT|g" \
     "$ROOT/darwin/metal/mesa-darwin.cross" > "$OBJ/mesa-darwin.cross"
@@ -29,7 +29,7 @@ if [ ! -f "$B/build.ninja" ]; then
 	meson setup "$B" "$MESA" \
 	    --cross-file "$OBJ/mesa-darwin.cross" \
 	    --prefix=$NATIVE --libdir=. --includedir=include --buildtype=release \
-	    -Ddarwin-drm=true -Dgallium-drivers=asahi -Dvulkan-drivers= \
+	    -Ddarwin-drm=true -Dgallium-drivers=aurora -Dvulkan-drivers= \
 	    -Dplatforms=wayland,x11 -Dglx=dri -Dglx-direct=false -Degl=enabled \
 	    -Dgbm=disabled -Dopengl=true -Dgles1=disabled -Dgles2=enabled \
 	    -Dglvnd=disabled -Dllvm=disabled -Dmesa-clc=system \

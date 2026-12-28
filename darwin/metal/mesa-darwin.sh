@@ -16,7 +16,7 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 N=$MESA_HOST
 B=$OBJ/mesa-darwin
 INDIUM=$DARLING/src/external/metal/deps/indium/include
-export PATH=$MESA_VENV/bin:$N/src/compiler/clc:$N/src/compiler/spirv:$N/src/asahi/clc:$PATH
+export PATH=$MESA_VENV/bin:$N/src/compiler/clc:$N/src/compiler/spirv:$N/src/aurora/clc:$PATH
 sed -e "s|@STAGE@|$NATIVE_STAGE|g" -e "s|@SDK@|$DARLING_SDK|g" -e "s|@MESA@|$MESA|g" \
     -e "s|@LIBCXX@|$DARLING/src/external/libcxx/include|g" -e "s|@DARLING_ROOT@|$DARLING_ROOT|g" \
     "$ROOT/darwin/metal/mesa-darwin.cross" > "$OBJ/mesa-darwin.cross"
@@ -32,5 +32,5 @@ if [ ! -f "$B/build.ninja" ]; then
 	    -Dshader-cache=disabled -Dvalgrind=disabled -Dlibunwind=disabled \
 	    -Dbuild-tests=false -Dindium-include-dir="$INDIUM"
 fi
-ninja -C "$B" "$@" src/asahi/metal/air_agx src/asahi/metal/metal_run src/asahi/metal/metal_draw \
-    src/asahi/metal/indium/libindium_agx.dylib src/asahi/metal/indium/indium_test
+ninja -C "$B" "$@" src/aurora/metal/air_agx src/aurora/metal/metal_run src/aurora/metal/metal_draw \
+    src/aurora/metal/indium/libindium_agx.dylib src/aurora/metal/indium/indium_test

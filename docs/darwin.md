@@ -16,8 +16,8 @@ and Apple (see [Darling and Apple](#darling-and-apple)).
 | Darling's userland (Apple's open source) | `darwin/darling` | dyld, libSystem, Libc, libmalloc, libdispatch, objc4, CoreFoundation, launchd, built by Darling's build system with `DARLING_NATIVE_KERNEL` |
 | Frameworks | `darwin/darling` | Foundation, AppKit (Cocotron, with windows and input through any Wayland compositor; tested on Hyprland), CoreAudio (through PulseAudio), IOKit, Security (keychain, TLS), CFNetwork, ImageIO |
 | Host libraries | built by `darling/src/native/macho/build-native-libs.sh` | Wayland, X11, cairo, freetype, fontconfig, PulseAudio, ffmpeg and others, built from their sources as Mach-O dylibs in `/compat/darling/usr/lib/native` |
-| Metal | `darwin/darling/src/external/metal`, `graphics/mesa/src/asahi/metal`, `graphics/mesa/src/compiler/air` | Darling's Metal.framework over Indium on AGX: Apple's shader IR (AIR, LLVM bitcode in `.metallib` files) goes through `air2nir` into NIR, then Mesa's AGX compiler; commands go to `agxdrm` like Honeykrisp's |
-| OpenGL | `darwin/metal/mesa-darwin-gl.sh` | Mesa's asahi GL driver and EGL as Mach-O, under Darling's OpenGL.framework |
+| Metal | `darwin/darling/src/external/metal`, `graphics/mesa/src/aurora/metal`, `graphics/mesa/src/compiler/air` | Darling's Metal.framework over Indium on AGX: Apple's shader IR (AIR, LLVM bitcode in `.metallib` files) goes through `air2nir` into NIR, then Mesa's AGX compiler; commands go to `agxdrm` like the Vulkan driver's |
+| OpenGL | `darwin/metal/mesa-darwin-gl.sh` | Mesa's aurora GL driver and EGL as Mach-O, under Darling's OpenGL.framework |
 
 ## Darling and Apple
 

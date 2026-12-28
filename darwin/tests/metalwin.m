@@ -2,7 +2,7 @@
  * metalwin: Metal in an AppKit window, a Darwin process on the M5: an
  * NSWindow whose content view is backed by a CAMetalLayer (Darling's
  * QuartzCore; drawables from IndiumKit on the window's Wayland surface,
- * mesa-aurora src/asahi/metal/indium/kit.cpp). A timer renders a frame
+ * mesa-aurora src/aurora/metal/indium/kit.cpp). A timer renders a frame
  * every 1/60 s: a clear colour that changes with the frame and the
  * tritest triangle (tri_vs + tri_fs_colour), presented with
  * presentDrawable:. Counts drawables handed out, nil drawables and

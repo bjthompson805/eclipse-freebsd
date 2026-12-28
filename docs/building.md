@@ -68,10 +68,17 @@ rewritten for the new version.
 
 **Mesa.** `graphics/mesa` is a whole source tree, not a patch: it is updated
 by a merge in a clone of mesa-aurora, whose `m5-metal` branch has the full
-history. `IMPORT` is the commit here that last imported Mesa.
+history. Merge Aurora's stable release tags, not its branches, betas or
+nightlies. (The current base, 27.0.0 Beta 3, is an exception: the tree was
+already past the last stable release.)
+
+`IMPORT` is the commit here that last imported Mesa, `TAG` the Aurora release
+to merge, and `aurora` a remote of the clone for
+`https://github.com/aurora-silicon/mesa.git`.
 
 ```sh
-E=$PWD MESA=~/code/mesa-aurora IMPORT=486da50bb8
+E=$PWD MESA=~/code/mesa-aurora TAG=aurora-VERSION
+IMPORT=$(git log -1 --format=%h --grep='^graphics/mesa: import')
 
 # 1. Bring the changes made here since the import to m5-metal.
 git -C $MESA switch m5-metal
@@ -82,17 +89,28 @@ git rev-parse HEAD:graphics/mesa
 git -C $MESA rev-parse 'm5-metal^{tree}'
 
 # 2. Merge the new Mesa, and resolve the conflicts there.
-git -C $MESA fetch origin
-git -C $MESA merge origin/aurora-wip
+git -C $MESA fetch aurora tag $TAG
+git -C $MESA -c merge.renameLimit=30000 merge -X find-renames=25% $TAG
 
-# 3. Import the result.
+# 3. Import the result. The clean removes what builds left in the tree
+#    (Python caches, Meson's downloads), which add -f would take too.
 git rm -rq graphics/mesa
+git clean -fdXq graphics/mesa
 git -C $MESA archive --prefix=graphics/mesa/ m5-metal | tar -xf - -C $E
 git add -f graphics/mesa
+# These two must be the same:
+git write-tree --prefix=graphics/mesa/
+git -C $MESA rev-parse 'm5-metal^{tree}'
 ```
 
-Commit the import on its own, then put its hash in `IMPORT` above and the
-new base commits in [sources-and-licenses.md](sources-and-licenses.md).
+Commit the import with a subject that starts with `graphics/mesa: import`
+(`IMPORT` above looks for it), and put the new base commits in
+[sources-and-licenses.md](sources-and-licenses.md). Everything Eclipse
+changes in Mesa is then one command in the clone:
+
+```sh
+git -C $MESA diff $TAG m5-metal
+```
 
 ### Kernel sources
 
@@ -106,9 +124,9 @@ own `apple_agx` firmware interface).
 
 | Script | Builds |
 |---|---|
-| `graphics/build-mesa.sh host` | Honeykrisp and the build-time tools (`mesa_clc`, `asahi_clc`, `vtn_bindgen2`), plus `air2nir` and `air_agx` for Metal shader work, in `obj/mesa-host` |
+| `graphics/build-mesa.sh host` | Borealis (Vulkan) and the build-time tools (`mesa_clc`, `asahi_clc`, `vtn_bindgen2`), plus `air2nir` and `air_agx` for Metal shader work, in `obj/mesa-host` |
 
-The desktop's Mesa (Vulkan and the asahi OpenGL driver, EGL, GBM, for
+The desktop's Mesa (Vulkan and the aurora OpenGL driver, EGL, GBM, for
 Wayland and X11) is the `mesa-libs` and `mesa-dri` packages of the
 package repository, built from this tree by `tools/pkg/build.sh`.
 

@@ -67,7 +67,7 @@ for stage; do
 		    { tail -30 "$LOGS/mesa-darwin-gl.txt"; exit 1; }
 		sh "$ROOT/darwin/metal/mesa-darwin.sh" > "$LOGS/mesa-darwin.txt" 2>&1 ||
 		    { tail -30 "$LOGS/mesa-darwin.txt"; exit 1; }
-		cp "$OBJ/mesa-darwin/src/asahi/metal/indium/libindium_agx.dylib" \
+		cp "$OBJ/mesa-darwin/src/aurora/metal/indium/libindium_agx.dylib" \
 		    "$NATIVE_STAGE/usr/lib/native/"
 		;;
 	gui)

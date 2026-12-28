@@ -47,7 +47,7 @@ SoC T8142), 16 GB, macOS 26.4 as the main system.
 | CPU | All 10 cores (6 efficiency, 4 performance), per-cluster frequency scaling |
 | Storage | Internal SSD (ANS2 NVMe) with ZFS root |
 | Display | Built-in panel through the DCP display coprocessor (`appledrm`) |
-| GPU | `agxdrm` kernel driver; Vulkan (Honeykrisp) and OpenGL (asahi) through Mesa |
+| GPU | `agxdrm` kernel driver; Vulkan (Borealis) and OpenGL (aurora) through Mesa |
 | Input | Keyboard, multitouch trackpad with haptic click, keyboard backlight |
 | Wireless | Wi-Fi (WPA2) and Bluetooth on the N1 chip |
 | Audio | Headphone jack, speakers with speaker protection (`speakersafetyd`) |
@@ -109,7 +109,7 @@ gets the patched builds.
 | `freebsd/src/` | FreeBSD 15.1 source with the M5 drivers, Mach and the Darwin ABI |
 | `freebsd/drm-kmod/` | The display (`appledrm`) and GPU (`agxdrm`) drivers |
 | `freebsd/ports/` | The ports this system patches (libdrm, libinput, Mesa, Hyprland) |
-| `graphics/mesa/` | Mesa: Honeykrisp on FreeBSD, the asahi GL driver, Metal on AGX |
+| `graphics/mesa/` | Mesa: Borealis (Vulkan) on FreeBSD, the aurora GL driver, Metal on AGX |
 | `darwin/darling/` | Darling, built for the native kernel |
 | `darwin/` | The Darwin layer's build, install and tests |
 | `audio/speakersafetyd/` | Speaker protection daemon |
