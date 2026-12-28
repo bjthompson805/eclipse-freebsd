@@ -1,8 +1,14 @@
 /*
- * inotify on kqueue, for a kernel with Darwin's ABI (FreeBSD with
- * darwin.ko), where FSEventsImpl.m has no Linux inotify. It gives
- * FSEventsImpl.m the inotify it was written against, so the stream logic
- * (delivery, latency, the macOS quirks) stays as it is:
+ * inotify for a kernel with Darwin's ABI (FreeBSD with darwin.ko), where
+ * FSEventsImpl.m has no Linux inotify. It gives FSEventsImpl.m the inotify
+ * it was written against, so the stream logic (delivery, latency, the macOS
+ * quirks) stays as it is.
+ *
+ * FreeBSD 15 has inotify itself, and darwin.ko offers it (ni_host). Its
+ * watches need no open descriptors, and it reports every file of a watched
+ * directory. Where that call doesn't work (a kernel without it, or the
+ * user's limit of inotify instances reached), an instance is emulated on
+ * kqueue:
  *
  * - inotify_init1() is a kqueue; each watch is an EVFILT_VNODE watch on an
  *   open descriptor (fflags NOTE_DELETE, WRITE, EXTEND, ATTRIB, LINK,
@@ -30,6 +36,7 @@
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -80,7 +87,28 @@ struct ni_inst {
 };
 
 static pthread_mutex_t ni_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct ni_inst *ni_list;
+static struct ni_inst *ni_list;		/* the emulated instances */
+
+/* darwin.ko's calls for FreeBSD's inotify (darwin_fsevents.c) */
+#define	NI_HOST_INIT	1
+#define	NI_HOST_ADD	2
+#define	NI_HOST_RM	3
+
+struct ni_host_args {
+	int32_t		fd;
+	uint32_t	arg;		/* the mask, or the watch to remove */
+	uint64_t	path;
+};
+
+extern int __mac_syscall(const char *policy, int call, void *arg);
+
+static int
+ni_host(int call, int fd, uint32_t arg, const char *path)
+{
+	struct ni_host_args args = { fd, arg, (uintptr_t)path };
+
+	return (__mac_syscall("FreeBSD.inotify", call, &args));
+}
 
 static struct ni_inst *
 ni_find(int kq)
@@ -91,6 +119,18 @@ ni_find(int kq)
 		if (in->kq == kq)
 			return (in);
 	return (NULL);
+}
+
+/* Whether the descriptor is an emulated instance, not the kernel's inotify. */
+static bool
+ni_emulated(int fd)
+{
+	bool r;
+
+	pthread_mutex_lock(&ni_lock);
+	r = ni_find(fd) != NULL;
+	pthread_mutex_unlock(&ni_lock);
+	return (r);
 }
 
 static struct ni_watch *
@@ -376,8 +416,11 @@ int
 __linux_inotify_init1(int flags)
 {
 	struct ni_inst *in;
+	int fd;
 
 	(void)flags;			/* the read is always non-blocking */
+	if ((fd = ni_host(NI_HOST_INIT, -1, 0, NULL)) >= 0)
+		return (fd);
 	if ((in = calloc(1, sizeof(*in))) == NULL)
 		return (-1);
 	if ((in->kq = kqueue()) < 0) {
@@ -406,6 +449,8 @@ __linux_inotify_add_watch(int kq, const char *path, uint32_t mask)
 	struct stat st;
 	int fd, i, wd = -1, oflags;
 
+	if (!ni_emulated(kq))
+		return (ni_host(NI_HOST_ADD, kq, mask, path));
 	oflags = O_RDONLY | O_NONBLOCK | O_CLOEXEC;
 	if (mask & IN_DONT_FOLLOW)
 		oflags |= O_NOFOLLOW;
@@ -463,6 +508,8 @@ __linux_inotify_rm_watch(int kq, int wd)
 	struct ni_inst *in;
 	struct ni_watch *w;
 
+	if (!ni_emulated(kq))
+		return (ni_host(NI_HOST_RM, kq, wd, NULL));
 	pthread_mutex_lock(&ni_lock);
 	if ((in = ni_find(kq)) == NULL || (w = ni_watch(in, wd)) == NULL) {
 		pthread_mutex_unlock(&ni_lock);
@@ -484,6 +531,8 @@ native_inotify_read(int kq, void *buf, size_t size)
 	ssize_t ret;
 	int i, n;
 
+	if (!ni_emulated(kq))
+		return (read(kq, buf, size));
 	pthread_mutex_lock(&ni_lock);
 	if ((in = ni_find(kq)) == NULL) {
 		pthread_mutex_unlock(&ni_lock);

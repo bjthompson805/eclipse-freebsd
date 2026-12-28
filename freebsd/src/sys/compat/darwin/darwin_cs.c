@@ -1729,6 +1729,8 @@ darwin_mac_syscall(struct thread *td, void *argp)
 	error = copyinstr((void *)a[0], policy, sizeof(policy), NULL);
 	if (error != 0)
 		return (error == ENAMETOOLONG ? D_ENOPOLICY : error);
+	if (strcmp(policy, "FreeBSD.inotify") == 0)
+		return (darwin_host_inotify(td, call, (void *)a[2]));
 	if (strcmp(policy, "AMFI") == 0 &&
 	    call == AMFI_CHECK_DYLD_POLICY_SELF) {
 		uint64_t args[2], out = AMFI_DYLD_OUTPUT_PERMISSIVE;

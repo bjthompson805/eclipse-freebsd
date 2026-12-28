@@ -170,6 +170,7 @@ int	darwin_fsevents_init(void);
 void	darwin_fsevents_fini(void);
 bool	darwin_fsevents_busy(void);
 bool	darwin_is_fsevents_fd(struct thread *td, int fd);
+int	darwin_host_inotify(struct thread *td, int call, const void *uarg);
 int	darwin_utimes(struct thread *, void *);
 int	darwin_futimes(struct thread *, void *);
 int	darwin_select(struct thread *, void *);

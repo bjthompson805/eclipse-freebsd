@@ -21,6 +21,9 @@
  * The device and watchers belong to darwin.ko: it stays loaded while a
  * watcher is open (darwin_fsevents_busy).  Darwin's ioctls reach them
  * through darwin_ioctl.c (group 's' on these descriptors only).
+ *
+ * Also here: FreeBSD's inotify for Darling's FSEvents framework, which has
+ * no fseventsd (darwin_host_inotify).
  */
 
 #include <sys/param.h>
@@ -31,11 +34,14 @@
 #include <sys/file.h>
 #include <sys/filedesc.h>
 #include <sys/filio.h>
+#include <sys/inotify.h>
 #include <sys/ioccom.h>
 #include <sys/kernel.h>
 #include <sys/malloc.h>
 #include <sys/proc.h>
+#include <sys/specialfd.h>
 #include <sys/stat.h>
+#include <sys/syscallsubr.h>
 #include <sys/ucred.h>
 #include <sys/user.h>
 #include <sys/vnode.h>
@@ -330,6 +336,46 @@ darwin_is_fsevents_fd(struct thread *td, int fd)
 	    vp->v_rdev == darwin_fsev_dev);
 	fdrop(fp, td);
 	return (r);
+}
+
+/*
+ * __mac_syscall("FreeBSD.inotify", call, arg): inotify(2) for Darling's
+ * FSEvents framework (native_inotify.c), which would otherwise need an open
+ * descriptor for every file it watches.  Not a macOS policy: another kernel
+ * answers ENOPOLICY, and the framework then uses kqueue.  The events, read
+ * with read(2), and the mask bits are FreeBSD's.
+ */
+#define	HOST_INOTIFY_INIT	1	/* arg unused; the new descriptor */
+#define	HOST_INOTIFY_ADD	2	/* the watch descriptor */
+#define	HOST_INOTIFY_RM		3
+
+struct darwin_host_inotify_args {
+	int32_t		fd;
+	uint32_t	arg;		/* ADD: the mask; RM: the watch */
+	uint64_t	path;		/* ADD: const char * */
+};
+CTASSERT(sizeof(struct darwin_host_inotify_args) == 16);
+
+int
+darwin_host_inotify(struct thread *td, int call, const void *uarg)
+{
+	struct darwin_host_inotify_args args;
+	struct specialfd_inotify si;
+	int error;
+
+	if (call == HOST_INOTIFY_INIT) {
+		si.flags = IN_NONBLOCK | IN_CLOEXEC;
+		return (kern_specialfd(td, SPECIALFD_INOTIFY, &si));
+	}
+	if (call != HOST_INOTIFY_ADD && call != HOST_INOTIFY_RM)
+		return (EINVAL);
+	error = copyin(uarg, &args, sizeof(args));
+	if (error != 0)
+		return (error);
+	if (call == HOST_INOTIFY_RM)
+		return (kern_inotify_rm_watch(args.fd, args.arg, td));
+	return (kern_inotify_add_watch(args.fd, AT_FDCWD,
+	    (const char *)(uintptr_t)args.path, args.arg, td));
 }
 
 /* Whether a watcher is open (darwin.ko must not unload then). */
