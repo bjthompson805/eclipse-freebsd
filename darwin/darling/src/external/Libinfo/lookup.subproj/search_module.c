@@ -785,6 +785,9 @@ search_addrinfo(si_mod_t *si, const void *node, const void *serv, uint32_t famil
 	search_si_private_t *pp;
 	si_list_t *list = NULL;
 	si_mod_t *src;
+#ifdef DARLING
+	int again = 0;
+#endif
 
 	if (err != NULL) *err = SI_STATUS_EAI_FAIL;
 
@@ -804,10 +807,17 @@ search_addrinfo(si_mod_t *si, const void *node, const void *serv, uint32_t famil
 		{
 			list = src->vtable->sim_addrinfo(src, node, serv, family, socktype, protocol, flags, interface, err);
 			if (list != NULL) return list;
+#ifdef DARLING
+			/* darling-resolver: no answer from DNS isn't "no such name" */
+			if ((err != NULL) && (*err == SI_STATUS_EAI_AGAIN)) again = 1;
+#endif
 		}
 	}
 
 	if ((i > 0) && (err != NULL)) *err = SI_STATUS_EAI_NONAME;
+#ifdef DARLING
+	if (again && (err != NULL)) *err = SI_STATUS_EAI_AGAIN;
+#endif
 	return NULL;
 }
 

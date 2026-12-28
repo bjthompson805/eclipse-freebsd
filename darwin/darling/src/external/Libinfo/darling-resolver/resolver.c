@@ -27,16 +27,30 @@
 // One DNS query with resolver state of its own. res_query keeps a single state for the whole process, so
 // lookups running at the same time on different threads (libcurl's threaded resolver starts several)
 // overwrote each other's and nearly all of them failed.
+//
+// res_ninit gives the time for the whole query (30 s) and the tries it is divided between (2), so a lost
+// packet was sent again only after 15 s. More tries in the same time: one each RES_TIMEOUT (5 s).
+//
+// *again is set if the query failed for now only (no answer, or the server's failure), so that the caller
+// can tell this from a name that doesn't exist.
 static int
-dr_query(const char *name, int class, int type, u_char *answer, int anslen)
+dr_query(const char *name, int class, int type, u_char *answer, int anslen, bool *again)
 {
 	struct __res_state state;
-	int l;
+	int l, tries;
 
 	memset(&state, 0, sizeof(state));
 	if (res_ninit(&state) != 0)
 		return -1;
+	if (state.nscount > 0)
+	{
+		tries = state.retrans / (RES_TIMEOUT * state.nscount);
+		if (tries > state.retry)
+			state.retry = tries;
+	}
 	l = res_nquery(&state, name, class, type, answer, anslen);
+	if (l < 0 && again != NULL && state.res_h_errno == TRY_AGAIN)
+		*again = true;
 	res_ndestroy(&state);
 	return l;
 }
@@ -76,7 +90,7 @@ dr_hostbyname(si_mod_t *si, const char *name, int af, const char *interface, uin
 	else
 		return NULL;
 
-	l = dr_query(name, ns_c_in, type, buf, sizeof(buf));
+	l = dr_query(name, ns_c_in, type, buf, sizeof(buf), NULL);
 	if (l < 0)
 		return NULL;
 
@@ -162,7 +176,7 @@ dr_hostbyaddr(si_mod_t *si, const void *addr, int af, const char *interface, uin
 	else
 		return NULL;
 
-	l = dr_query(ptr, ns_c_in, ns_t_ptr, buf, sizeof(buf));
+	l = dr_query(ptr, ns_c_in, ns_t_ptr, buf, sizeof(buf), NULL);
 	if (l < 0)
 		return NULL;
 
@@ -255,10 +269,11 @@ dr_addrinfo(si_mod_t *si, const void *node, const void *serv, uint32_t family, u
 		unsigned char buf[4096];
 		si_list_t *out = NULL;
 		si_list_t *list;
-		
+		bool again = false;
+
 		if (resolveV6)
 		{
-			l = dr_query((const char*) node, ns_c_in, ns_t_aaaa, buf, sizeof(buf));
+			l = dr_query((const char*) node, ns_c_in, ns_t_aaaa, buf, sizeof(buf), &again);
 			if (l < 0)
 				goto after_v6;
 
@@ -297,7 +312,7 @@ dr_addrinfo(si_mod_t *si, const void *node, const void *serv, uint32_t family, u
 after_v6:
 		if (resolveV4)
 		{
-			l = dr_query((const char*) node, ns_c_in, ns_t_a, buf, sizeof(buf));
+			l = dr_query((const char*) node, ns_c_in, ns_t_a, buf, sizeof(buf), &again);
 			if (l < 0)
 				goto after_v4;
 
@@ -344,6 +359,8 @@ after_v6:
 		}
 		
 after_v4:
+		if (out == NULL && again && err != NULL)
+			*err = SI_STATUS_EAI_AGAIN;
 		
 		return out;
 	}

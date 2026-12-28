@@ -135,7 +135,18 @@ static const char rcsid[] = "$Id: res_send.c,v 1.1 2006/03/01 19:01:38 majka Exp
 
 #define EXT(res) ((res)->_u._ext)
 
+#ifdef DARLING
+/*
+ * send_dg waits with poll(), so any descriptor will do. With pselect() every query failed at
+ * once in a process with FD_SETSIZE or more files open: here the process makes the queries
+ * itself, where on macOS mDNSResponder, with few files open, makes them for it.
+ */
+#include <limits.h>
+#include <poll.h>
+static const int highestFD = INT_MAX;
+#else
 static const int highestFD = FD_SETSIZE - 1;
+#endif
 
 #define MAX_HOOK_RETRIES 42
 
@@ -1241,9 +1252,14 @@ send_dg(res_state statp, const u_char *buf, int buflen, u_char *ans, int *anssiz
 	const HEADER *hp = (const HEADER *) buf;
 	HEADER *anhp = (HEADER *) ans;
 	const struct sockaddr *nsap;
-	int nsaplen, nfds;
+	int nsaplen;
 	struct timespec now, timeout, finish;
+#ifdef DARLING
+	struct pollfd pfds[2];	/* the socket, the interrupt pipe */
+#else
+	int nfds;
 	fd_set dsmask;
+#endif
 	int iface, rif, status;
 	uint64_t exit_requested;
 	int *interrupt_pipe;
@@ -1434,6 +1450,15 @@ nonow:
 		}
 	}
 
+#ifdef DARLING
+	pfds[0].fd = s;
+	pfds[0].events = POLLIN;
+	pfds[0].revents = 0;
+	pfds[1].fd = -1;	/* ignored by poll() */
+	pfds[1].events = POLLIN;
+	pfds[1].revents = 0;
+	if ((interrupt_pipe_enabled != 0) && (interrupt_pipe != NULL)) pfds[1].fd = interrupt_pipe[0];
+#else
 	FD_ZERO(&dsmask);
 	FD_SET(s, &dsmask);
 
@@ -1446,11 +1471,15 @@ nonow:
 			nfds = MAX(s, interrupt_pipe[0]) + 1;
 		}
 	}
+#endif
 
 	if (evCmpTime(finish, now) > 0) timeout = evSubTime(finish, now);
 	else timeout = evConsTime(0, 0);
 
-#ifdef USE_DNS_PSELECT
+#ifdef DARLING
+	/* rounded up, so as not to spin through the last millisecond */
+	n = poll(pfds, 2, (int)(timeout.tv_sec * 1000 + (timeout.tv_nsec + 999999) / 1000000));
+#elif defined(USE_DNS_PSELECT)
 	n = dns_pselect(nfds, &dsmask, NULL, NULL, &timeout, NULL);
 #else
 	n = pselect(nfds, &dsmask, NULL, NULL, &timeout, NULL);
@@ -1471,7 +1500,11 @@ nonow:
 	}
 
 	/* socket s and/or interrupt pipe got data */
+#ifdef DARLING
+	if ((interrupt_pipe_enabled != 0) && (interrupt_pipe != NULL) && ((interrupt_pipe[0] < 0) || (pfds[1].revents != 0)))
+#else
 	if ((interrupt_pipe_enabled != 0) && (interrupt_pipe != NULL) && ((interrupt_pipe[0] < 0) || (FD_ISSET(interrupt_pipe[0], &dsmask))))
+#endif
 	{
 		Dprint(statp->options & RES_DEBUG, (stdout, ";; cancelled\n"));
 		return DNS_RES_STATUS_CANCELLED;
