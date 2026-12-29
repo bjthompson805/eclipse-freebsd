@@ -960,7 +960,6 @@ static const struct {
 	{ 124,	SYS_fchmod,	"fchmod" },
 	{ 131,	SYS_flock,	"flock" },
 	{ 132,	SYS_mkfifo,	"mkfifo" },
-	{ 136,	SYS_mkdir,	"mkdir" },
 	{ 126,	SYS_setreuid,	"setreuid" },	/* sudo */
 	{ 127,	SYS_setregid,	"setregid" },
 	{ 137,	SYS_rmdir,	"rmdir" },
@@ -1244,6 +1243,7 @@ darwin_sysvec_init(void)
 	darwin_sysent_set(472, darwin_unlinkat, 3, "unlinkat");
 	darwin_sysent_set(473, darwin_readlinkat, 4, "readlinkat");
 	darwin_sysent_set(474, darwin_symlinkat, 3, "symlinkat");
+	darwin_sysent_set(136, darwin_mkdir, 2, "mkdir");
 	darwin_sysent_set(475, darwin_mkdirat, 3, "mkdirat");
 	darwin_sysent_set(138, darwin_utimes, 2, "utimes");
 	darwin_sysent_set(139, darwin_futimes, 2, "futimes");

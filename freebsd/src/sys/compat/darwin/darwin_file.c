@@ -2210,14 +2210,40 @@ darwin_symlinkat(struct thread *td, void *argp)
 	    (const char *)a[2], UIO_USERSPACE));
 }
 
+/*
+ * A path that exists only outside the Darling root (/home) has its parent in
+ * it (/compat/darling), so creating it would be tried there: EACCES, or a
+ * directory that hides the real one.  To the program it exists; mkdir -p
+ * (mkdir of each component, EEXIST being fine) depends on that.
+ */
+static int
+darwin_do_mkdir(struct thread *td, int fd, const char *path, int mode)
+{
+	struct stat sb;
+
+	if (kern_statat(td, AT_SYMLINK_NOFOLLOW, fd, path, UIO_USERSPACE,
+	    &sb) == 0)
+		return (EEXIST);
+	return (kern_mkdirat(td, fd, path, UIO_USERSPACE, mode));
+}
+
+/* mkdir(path, mode) */
+int
+darwin_mkdir(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+
+	return (darwin_do_mkdir(td, AT_FDCWD, (const char *)a[0], (int)a[1]));
+}
+
 /* mkdirat(fd, path, mode) */
 int
 darwin_mkdirat(struct thread *td, void *argp)
 {
 	register_t *a = argp;
 
-	return (kern_mkdirat(td, darwin_atfd((int)a[0]), (const char *)a[1],
-	    UIO_USERSPACE, (int)a[2]));
+	return (darwin_do_mkdir(td, darwin_atfd((int)a[0]),
+	    (const char *)a[1], (int)a[2]));
 }
 
 /*
