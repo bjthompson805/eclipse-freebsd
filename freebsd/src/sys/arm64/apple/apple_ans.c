@@ -77,6 +77,9 @@ struct apple_ans_softc {
 	struct callout		poll;
 	struct apple_rtkit	*rtk;
 
+	struct mtx		flush_mtx;
+	struct callout		flush;
+
 	bus_dma_tag_t		tcb_tag;
 	bus_dmamap_t		tcb_map;
 	void			*tcb_va;
@@ -92,6 +95,19 @@ static int ans_verbose = 1;
 SYSCTL_DECL(_hw_nvme);
 SYSCTL_INT(_hw_nvme, OID_AUTO, apple_ans_verbose, CTLFLAG_RWTUN, &ans_verbose,
     0, "Print Apple ANS firmware syslog");
+/*
+ * The SSD keeps acknowledged writes in a volatile cache until a Flush, for
+ * minutes if none comes, and loses them when the Mac is forced off. ZFS
+ * flushes with each transaction group; UFS and msdosfs never do. So flush
+ * here, this often, when something was written since the last Flush.
+ */
+static int ans_flush_interval = 5;
+SYSCTL_INT(_hw_nvme, OID_AUTO, apple_ans_flush_interval, CTLFLAG_RWTUN,
+    &ans_flush_interval, 0,
+    "Seconds between flushes of the SSD's write cache (0: only when asked)");
+static u_int ans_flushes;
+SYSCTL_UINT(_hw_nvme, OID_AUTO, apple_ans_flushes, CTLFLAG_RD, &ans_flushes,
+    0, "Flushes the driver sent by itself");
 /* M5 SMP experiment: spin this many seconds before touching ANS at attach. */
 static int ans_attach_delay;
 SYSCTL_INT(_hw_nvme, OID_AUTO, apple_ans_delay, CTLFLAG_RDTUN,
@@ -202,6 +218,31 @@ ans_poll(void *arg)
 	apple_rtkit_poll(sc->rtk);
 	if (!apple_rtkit_crashed(sc->rtk))
 		callout_schedule(&sc->poll, hz / 20);
+}
+
+static void
+ans_flush_done(void *arg __unused, const struct nvme_completion *cpl __unused)
+{
+	/* A failed one is noted again by nvme_qpair_apple_note. */
+}
+
+static void
+ans_flush(void *arg)
+{
+	struct apple_ans_softc *sc = arg;
+	struct nvme_controller *ctrlr = &sc->ctrlr;
+	uint32_t unflushed;
+	int i;
+
+	mtx_assert(&sc->flush_mtx, MA_OWNED);
+	unflushed = ans_flush_interval > 0 ?
+	    atomic_load_32(&ctrlr->apple_unflushed) : 0;
+	for (i = 0; i < NVME_MAX_NAMESPACES && unflushed >> i != 0; i++) {
+		if ((unflushed & (1u << i)) != 0 &&
+		    nvme_ns_cmd_flush(&ctrlr->ns[i], ans_flush_done, NULL) == 0)
+			ans_flushes++;
+	}
+	callout_schedule(&sc->flush, MAX(ans_flush_interval, 1) * hz);
 }
 
 static void
@@ -392,7 +433,15 @@ apple_ans_attach(device_t dev)
 	if (ans_probe_mode > 0)
 		kproc_create(ans_cpu1_probe, sc, NULL, 0, 0, "ans_cpu1_probe");
 
-	return (nvme_attach(dev));
+	error = nvme_attach(dev);
+	if (error == 0) {
+		mtx_init(&sc->flush_mtx, "apple_ans flush", NULL, MTX_DEF);
+		callout_init_mtx(&sc->flush, &sc->flush_mtx, 0);
+		mtx_lock(&sc->flush_mtx);
+		callout_reset(&sc->flush, hz, ans_flush, sc);
+		mtx_unlock(&sc->flush_mtx);
+	}
+	return (error);
 }
 
 static int
@@ -413,6 +462,9 @@ apple_ans_shutdown(device_t dev)
 	struct apple_ans_softc *sc = device_get_softc(dev);
 	int error;
 
+	/* (Not attached, not initialized.) The shutdown itself flushes. */
+	if (mtx_initialized(&sc->flush_mtx) && !SCHEDULER_STOPPED())
+		callout_drain(&sc->flush);
 	nvme_shutdown(dev);
 	if (sc->rtk == NULL || apple_rtkit_crashed(sc->rtk))
 		return (0);

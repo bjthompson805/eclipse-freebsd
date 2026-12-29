@@ -335,6 +335,7 @@ struct nvme_controller {
 	struct nvme_apple_tcb	*apple_tcb[2];	/* admin, I/O: indexed by cid */
 	uint64_t		apple_tcb_bus[2];
 	uint64_t		apple_flush_bus;	/* scratch PRP, if required */
+	uint32_t		apple_unflushed;	/* bit nsid - 1: writes since its last Flush */
 	/*
 	 * Keeps SQ doorbells out of a completion's TCB invalidate .. CQ
 	 * doorbell window: a doorbell inside it can lose the next completion

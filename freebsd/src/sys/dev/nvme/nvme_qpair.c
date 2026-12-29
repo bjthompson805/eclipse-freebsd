@@ -334,6 +334,29 @@ nvme_qpair_manual_complete_request(struct nvme_qpair *qpair,
 	nvme_free_request(req);
 }
 
+/* Apple ANS2: a command's namespace in apple_unflushed. */
+static uint32_t
+nvme_apple_ns_bit(const struct nvme_command *cmd)
+{
+	uint32_t nsid = le32toh(cmd->nsid);
+
+	return (nsid >= 1 && nsid <= 32 ? 1u << (nsid - 1) : 0);
+}
+
+/*
+ * Apple ANS2: note an I/O command that left something in the SSD's cache, or
+ * a Flush that failed to write it back, for apple_ans(4)'s flush timer.
+ */
+static void
+nvme_qpair_apple_note(struct nvme_controller *ctrlr,
+    const struct nvme_command *cmd, const struct nvme_completion *cpl)
+{
+	if (cmd->opc == NVME_OPC_READ ||
+	    (cmd->opc == NVME_OPC_FLUSH && !nvme_completion_is_error(cpl)))
+		return;
+	atomic_set_32(&ctrlr->apple_unflushed, nvme_apple_ns_bit(cmd));
+}
+
 /* Locked version of completion processor */
 /*
  * Apple ANS2: place the command in the slot named by its cid, describe its
@@ -366,6 +389,10 @@ nvme_qpair_apple_submit(struct nvme_qpair *qpair, struct nvme_tracker *tr)
 		sqe->prp1 = sqe->prp2 = htole64(ctrlr->apple_flush_bus);
 	tcb->prp1 = sqe->prp1;
 	tcb->prp2 = sqe->prp2;
+	/* A Flush covers what completed before it: clear before it starts. */
+	if (qpair->id != 0 && cmd->opc == NVME_OPC_FLUSH)
+		atomic_clear_32(&ctrlr->apple_unflushed,
+		    nvme_apple_ns_bit(cmd));
 
 	bus_dmamap_sync(qpair->dma_tag, qpair->queuemem_map,
 	    BUS_DMASYNC_PREREAD | BUS_DMASYNC_PREWRITE);
@@ -514,6 +541,10 @@ _nvme_qpair_process_completions(struct nvme_qpair *qpair)
 
 		done = true;
 		if (tr != NULL) {
+			/* Before a Flush its waiter may send next. */
+			if (apple && qpair->id != 0)
+				nvme_qpair_apple_note(qpair->ctrlr,
+				    &tr->req->cmd, &cpl);
 			nvme_qpair_complete_tracker(tr, &cpl, ERROR_PRINT_ALL);
 			qpair->sq_head = cpl.sqhd;
 		} else if (!in_panic) {
