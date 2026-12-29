@@ -357,6 +357,12 @@ if [ -n "${ECLIPSE_PACKAGES:-}" ]; then
 	env ASSUME_ALWAYS_YES=yes pkg -c "$BSDINSTALL_CHROOT" install -y pkg $ECLIPSE_PACKAGES >&2
 	rc=$?
 	[ $rc -eq 0 ] || error "The packages could not be installed (pkg's messages are above)."
+	# What a FreeBSD package needs, pkg takes from FreeBSD's repository even
+	# when Eclipse's has it patched (GTK brings libdrm), and then keeps it
+	# there: Hyprland cannot start with that one. Take Eclipse's.
+	env ASSUME_ALWAYS_YES=yes pkg -c "$BSDINSTALL_CHROOT" upgrade -y -r eclipse >&2
+	rc=$?
+	[ $rc -eq 0 ] || error "Eclipse FreeBSD's own packages could not be installed (pkg's messages are above)."
 fi
 
 if [ -n "${ECLIPSE_APPS:-}" ]; then

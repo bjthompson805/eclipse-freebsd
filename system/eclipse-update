@@ -119,6 +119,11 @@ ours=$(pkg rquery -U -r eclipse %n | grep '^FreeBSD-')
 [ -z "$ours" ] || pkg install --no-repo-update -r eclipse $ours ||
     die "Eclipse FreeBSD's base packages could not be installed; run this again"
 pkg upgrade --no-repo-update || die "the update did not finish; run this again"
+# pkg takes what a FreeBSD package needs from FreeBSD's repository, even when
+# Eclipse's has it patched (GTK brings libdrm), and never changes that by
+# itself.
+pkg upgrade --no-repo-update -r eclipse ||
+    die "the update did not finish; run this again"
 
 # pkg merges these two as text; their databases are made from them.
 pwd_mkdb -d "$root/etc" -p "$root/etc/master.passwd" || die "pwd_mkdb failed: check /etc/master.passwd before you restart"
