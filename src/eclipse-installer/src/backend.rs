@@ -8,6 +8,8 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
+use crate::clock::Moment;
+
 const BSDINSTALL: &str = "/usr/sbin/bsdinstall";
 /// eclipse-shell's repository, cloned for the new user when picked.
 pub const SHELL_REPO: &str = "https://github.com/bjthompson805/eclipse-shell";
@@ -123,12 +125,29 @@ pub fn pool_problem(index: &str, name: &str) -> Option<String> {
     run_root(&[BSDINSTALL, "targetpart", "pool", index, name]).err()
 }
 
-/// The date and time now in ZONE, as YYYY-MM-DD and HH:MM (date(1)'s: it
-/// reads the same zone files the install does).
-pub fn now_in(zone: &str) -> (String, String) {
-    let out = Command::new("/bin/date").env("TZ", zone).arg("+%Y-%m-%d %H:%M").output();
-    let now = out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned()).unwrap_or_default();
-    now.split_once(' ').map(|(d, t)| (d.to_owned(), t.to_owned())).unwrap_or_default()
+/// The date and time now in ZONE (date(1)'s: it reads the same zone files the
+/// install does).
+pub fn now_in(zone: &str) -> Option<Moment> {
+    let out = Command::new("/bin/date").env("TZ", zone).arg("+%Y-%m-%d %H:%M").output().ok()?;
+    Moment::parse(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The countries of zone1970.tab whose clocks have AM and PM (Unicode CLDR's
+/// hour cycles, as ICU 76's udatpg_getDefaultHourCycle gives them).
+const TWELVE_HOUR: &str = "AE AL AR AS AU BB BD BM BO BT CA CL CO CR CU CY DO DZ EC EG EH FJ FM GR GT GU GY \
+    HK HN IN IQ JM JO KI KP KR LB LR LY MH MO MX MY NA NI NZ PA PE PG PH PK PR PS PW PY QA SA SB SD SG SS SV \
+    SY TC TD TN TO TW US UY VE VU WS";
+
+/// Whether people in ZONE use AM and PM: by the first country zone1970.tab
+/// has for it. Not in UTC.
+pub fn twelve_hour(zone: &str) -> bool {
+    std::fs::read_to_string(format!("{ZONES}/zone1970.tab"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .find(|l| l.split('\t').nth(2) == Some(zone))
+        .and_then(|l| l.get(..2))
+        .is_some_and(|country| TWELVE_HOUR.split_whitespace().any(|c| c == country))
 }
 
 /// The time zones: zone1970.tab's (one per region of the world since 1970),

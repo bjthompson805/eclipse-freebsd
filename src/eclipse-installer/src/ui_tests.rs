@@ -59,10 +59,35 @@ fn tab_order() {
         ui.window.child_focus(gtk::DirectionType::TabBackward);
         at(first);
     }
-    for row in [&ui.full_name, &ui.login, &ui.hostname, &ui.home, &ui.date] {
+    for row in [&ui.full_name, &ui.login, &ui.hostname, &ui.home] {
         let pencil = find(row.upcast_ref(), "edit-icon").expect("libadwaita's pencil");
         assert!(!pencil.get_visible(), "{} shows its pencil", row.title());
     }
+
+    // The calendar closes with a day picked, not as the months are turned.
+    ui.stack.set_visible_child_name("system");
+    ui.clock.set_enable_expansion(true);
+    ui.clock.set_expanded(true);
+    settle();
+    let button = ui.picker.date_row.activatable_widget().and_downcast::<gtk::MenuButton>().unwrap();
+    let popover = button.popover().unwrap();
+    let calendar = popover.child().and_downcast::<gtk::Calendar>().unwrap();
+    ui.picker.set_moment(Moment { year: 2026, month: 12, day: 29, hour: 9, minute: 0 });
+    let day = |month, day| glib::DateTime::from_local(2026, month, day, 0, 0, 0.0).unwrap();
+    button.popup();
+    settle();
+    // (31 to 30: the day's number changes with the month.)
+    for (m, d) in [(11, 29), (10, 31), (11, 30)] {
+        calendar.select_day(&day(m, d));
+        settle();
+        assert!(popover.is_visible(), "closed at {m}-{d}");
+    }
+    let label = button.child().and_downcast::<gtk::Label>().unwrap();
+    assert_eq!(label.text(), "Monday, November 30, 2026");
+    calendar.select_day(&day(11, 3));
+    settle();
+    assert!(!popover.is_visible());
+    assert_eq!(ui.picker.moment().date1(), "202611030900");
     ui.window.destroy();
 }
 
@@ -96,18 +121,44 @@ fn fields_follow() {
     // The clock: the zone's time when the switch goes on, unchanged after.
     let ui = form();
     let pick = |z: &str| ui.zone.set_selected(ui.zones.iter().position(|x| x == z).unwrap() as u32);
-    pick("Asia/Tokyo");
+    pick("Europe/Berlin");
     ui.clock.set_enable_expansion(true);
-    let shown = (ui.date.text().to_string(), ui.time.text().to_string());
-    assert_eq!(shown, backend::now_in("Asia/Tokyo"));
+    let shown = ui.picker.moment();
+    assert_eq!(Some(shown), backend::now_in("Europe/Berlin"));
+    assert!(!ui.picker.twelve() && !ui.picker.half.get_visible());
     assert!(ui.clock_problem().is_none() && !ui.clock_changed());
+    // AM and PM where they are used; the time picked stays.
     pick("America/Denver");
-    assert_eq!(shown, (ui.date.text().to_string(), ui.time.text().to_string()));
+    assert!(ui.picker.twelve() && ui.picker.half.get_visible());
+    assert_eq!(shown, ui.picker.moment());
     ui.clock.set_enable_expansion(false);
     ui.clock.set_enable_expansion(true);
-    assert_eq!((ui.date.text().to_string(), ui.time.text().to_string()), backend::now_in("America/Denver"));
-    ui.time.set_text("03:04");
-    assert!(ui.clock_changed());
+    assert_eq!(Some(ui.picker.moment()), backend::now_in("America/Denver"));
+    // Every hour, by the hour and AM or PM, and back in the other zone.
+    let now = ui.picker.moment();
+    for hour in 0..24 {
+        ui.picker.set_moment(Moment { hour, ..now });
+        assert_eq!(ui.picker.moment().hour, hour);
+        pick("Europe/Berlin");
+        assert_eq!((ui.picker.moment().hour, ui.picker.hour.text().to_string()), (hour, format!("{hour:02}")));
+        pick("America/Denver");
+        assert_eq!(ui.picker.moment().hour, hour);
+    }
+    // Typed, and not yet left.
+    ui.picker.set_moment(Moment { year: 2027, month: 1, day: 31, hour: 0, minute: 0 });
+    ui.picker.hour.set_text("3");
+    ui.picker.minute.set_text("4");
+    ui.picker.half.set_active_name(Some("PM"));
+    assert_eq!(ui.picker.moment().date1(), "202701311504");
+    assert!(ui.clock_changed() && ui.clock_problem().is_none());
+    // A time summer time skips.
+    ui.picker.set_moment(Moment { year: 2027, month: 3, day: 14, hour: 2, minute: 30 });
+    assert!(ui.clock_problem().is_some());
+
+    // The regions' clocks.
+    for (zone, twelve) in [("America/New_York", true), ("Australia/Sydney", true), ("Asia/Kolkata", true), ("Europe/London", false), ("Asia/Tokyo", false), ("UTC", false)] {
+        assert_eq!(backend::twelve_hour(zone), twelve, "{zone}");
+    }
 
     tab_order();
 }

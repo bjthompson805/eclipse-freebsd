@@ -6,6 +6,7 @@
 //! sudo, which the recovery user has without a password.
 
 mod backend;
+mod clock;
 mod ui;
 mod widgets;
 

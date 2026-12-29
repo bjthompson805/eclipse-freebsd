@@ -9,6 +9,7 @@ use adw::prelude::*;
 use gtk::{gio, glib};
 
 use crate::backend::{self, Answers, Event, Network, Partition, User};
+use crate::clock::{ClockPicker, Moment};
 use crate::widgets::{self, DiskMap};
 
 /// The asking pages, in order; then "install" and "finish".
@@ -138,10 +139,9 @@ struct Ui {
     zones: Vec<String>,
     /// Setting the clock by hand: its switch shows the date and time.
     clock: adw::ExpanderRow,
-    date: adw::EntryRow,
-    time: adw::EntryRow,
+    picker: Rc<ClockPicker>,
     /// The date and time the switch filled in.
-    clock_shown: RefCell<(String, String)>,
+    clock_shown: Cell<Moment>,
     services: Vec<(&'static str, adw::SwitchRow)>,
     hardening: Vec<(&'static str, adw::SwitchRow)>,
 
@@ -325,9 +325,8 @@ impl Ui {
             zones,
             clock: adw::ExpanderRow::builder().title("Set the date and time").subtitle("In the time zone above").show_enable_switch(true).enable_expansion(false).build(),
             // Filled in when the switch is turned on (show_clock).
-            date: adw::EntryRow::builder().title("Date (YYYY-MM-DD)").build(),
-            time: adw::EntryRow::builder().title("Time (HH:MM)").build(),
-            clock_shown: RefCell::default(),
+            picker: ClockPicker::new(),
+            clock_shown: Cell::default(),
             services: SERVICES.iter().map(|(n, t, on)| (*n, switch(t, *on))).collect(),
             hardening: HARDENING.iter().map(|(n, t)| (*n, switch(t, false))).collect(),
             nets_list: boxed_list(),
@@ -512,8 +511,11 @@ impl Ui {
         g.add(&self.hostname);
         g.add(&self.keymap);
         g.add(&self.zone);
-        self.clock.add_row(&self.date);
-        self.clock.add_row(&self.time);
+        self.clock.add_row(&self.picker.date_row);
+        self.clock.add_row(&self.picker.time_row);
+        self.picker.set_twelve(backend::twelve_hour(&self.zone_name()));
+        let ui = self.clone();
+        self.zone.connect_selected_notify(move |_| ui.picker.set_twelve(backend::twelve_hour(&ui.zone_name())));
         let ui = self.clone();
         self.clock.connect_enable_expansion_notify(move |c| {
             if c.enables_expansion() {
@@ -844,8 +846,7 @@ impl Ui {
             _ => Some(self.root_pw.text().to_string()),
         };
         let zone = self.zone_name();
-        // date(1)'s ccyymmddHHMM, from the date and time typed.
-        let date = self.clock_changed().then(|| format!("{}{}", text(&self.date).replace('-', ""), text(&self.time).replace(':', "")));
+        let date = self.clock_changed().then(|| self.picker.moment().date1());
         let on = |rows: &[(&'static str, adw::SwitchRow)]| rows.iter().filter(|(_, r)| r.is_active()).map(|(n, _)| (*n).to_owned()).collect();
         Some(Answers {
             zfs,
@@ -911,7 +912,8 @@ impl Ui {
         row("Keyboard layout", km);
         row("Time zone", &a.time_zone);
         if a.date.is_some() {
-            row("Clock", &format!("Set to {} {}", self.date.text().trim(), self.time.text().trim()));
+            let m = self.picker.moment();
+            row("Clock", &format!("Set to {}, {}", m.date_words(), m.time_words(self.picker.twelve())));
         } else if self.clock.enables_expansion() {
             row("Clock", "Left as it is (the time shown was not changed)");
         }
@@ -1022,38 +1024,25 @@ impl Ui {
     }
 
     /// The date and time now in the chosen time zone, as bsdinstall shows
-    /// them; only when the switch is turned on, so what is typed stays.
+    /// them; only when the switch is turned on, so what is picked stays.
     fn show_clock(&self) {
-        let (date, time) = backend::now_in(&self.zone_name());
-        self.date.set_text(&date);
-        self.time.set_text(&time);
-        self.clock_shown.replace((date, time));
+        if let Some(now) = backend::now_in(&self.zone_name()) {
+            self.picker.set_moment(now);
+        }
+        self.clock_shown.set(self.picker.moment());
     }
 
     /// Whether the clock is to be set: the switch is on and the date or the
     /// time was changed. Left as shown they are the clock's own, already
     /// right, and setting them would only turn it back.
     fn clock_changed(&self) -> bool {
-        let shown = self.clock_shown.borrow();
-        self.clock.enables_expansion() && (self.date.text().trim() != shown.0 || self.time.text().trim() != shown.1)
+        self.clock.enables_expansion() && self.picker.moment() != self.clock_shown.get()
     }
 
-    /// Whether the date and time typed are ones date(1) takes.
+    /// Whether date(1) takes the date and time picked.
     fn clock_problem(&self) -> Option<&'static str> {
-        if !self.clock.enables_expansion() {
-            return None;
-        }
-        let d = self.date.text();
-        let t = self.time.text();
-        let digits = |s: &str, n: usize| s.len() == n && s.chars().all(|c| c.is_ascii_digit());
-        let dp: Vec<&str> = d.trim().split('-').collect();
-        let tp: Vec<&str> = t.trim().split(':').collect();
-        let ok = dp.len() == 3 && digits(dp[0], 4) && digits(dp[1], 2) && digits(dp[2], 2) && tp.len() == 2 && digits(tp[0], 2) && digits(tp[1], 2);
-        let n = |s: &str| s.parse::<u32>().unwrap_or(99);
-        if !ok || !(1..=12).contains(&n(dp[1])) || !(1..=31).contains(&n(dp[2])) || n(tp[0]) > 23 || n(tp[1]) > 59 {
-            return Some("Write the date as 2026-12-25 and the time as 14:30.");
-        }
-        None
+        (self.clock_changed() && !self.picker.moment().exists_in(&self.zone_name()))
+            .then_some("The clocks skip that time in this time zone: summer time starts then. Choose another time.")
     }
 
     async fn forward(self: &Rc<Self>) {
