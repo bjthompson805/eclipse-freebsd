@@ -120,10 +120,22 @@ step "Turning on the darwin service"
 sysrc darwin_enable=YES darwin_user="$user" || die "/etc/rc.conf could not be changed"
 start_darwin
 
-cat <<EOF
+if [ -n "$restart" ]; then
+	cat <<EOF
+
+Restart to finish
+=================
+Darling is installed, together with an updated kernel. Restart the Mac to
+use them: sudo shutdown -r now
+EOF
+else
+	cat <<EOF
 
 Darling is ready
 ================
+EOF
+fi
+cat <<EOF
 Run a macOS app from a terminal in your desktop with the program inside it:
 
     "./Some App.app/Contents/MacOS/Some App"

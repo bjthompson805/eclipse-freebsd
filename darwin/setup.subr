@@ -78,7 +78,22 @@ Check the network, then run this again: it carries on from here."
 METAL=/compat/darling/Library/Developer/Toolchains/Metal.xctoolchain
 darling_metal() { [ -d "$METAL" ]; }
 
+# new_kernel: true if /boot/kernel was replaced since the Mac started (the
+# packages can bring a newer one). Its mach.ko and darwin.ko are not for the
+# kernel that is running. (ctime: pkg keeps the time a file was built.)
+new_kernel() {
+	local boot
+	boot=$(sysctl -n kern.boottime | sed 's/^{ sec = \([0-9]*\),.*/\1/')
+	[ "$(stat -f %c /boot/kernel/kernel)" -gt "$boot" ]
+}
+
+# Starts the service, or sets restart if that has to wait for a restart.
+restart=
 start_darwin() {
+	if new_kernel && ! kldstat -q -m darwin; then
+		restart=1
+		return 0
+	fi
 	step "Starting the darwin service"
 	service darwin start ||
 	    die "the service did not start (its messages are above).

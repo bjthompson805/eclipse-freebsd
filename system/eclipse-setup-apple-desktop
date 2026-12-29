@@ -126,10 +126,22 @@ sysrc darwin_enable=YES darwin_user="$user" darwin_apple_enable=YES ||
     die "/etc/rc.conf could not be changed"
 start_darwin
 
-cat <<EOF
+if [ -n "$restart" ]; then
+	cat <<EOF
+
+Restart to finish
+=================
+The Apple desktop is set up, together with an updated kernel. Restart the
+Mac to use them: sudo shutdown -r now
+EOF
+else
+	cat <<EOF
 
 The Apple desktop is ready
 ==========================
+EOF
+fi
+cat <<EOF
 In a terminal in your FreeBSD desktop, as $user (without sudo):
 
     apple-desktop        the macOS desktop, in a window
