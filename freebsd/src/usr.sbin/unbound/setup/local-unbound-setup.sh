@@ -518,10 +518,14 @@ main() {
 	replace "${resolvconf_conf}" "${tmp_resolvconf_conf}"
 
 	#
-	# Finally, rewrite resolv.conf.
+	# Finally, rewrite resolv.conf.  On a new system's first boot it
+	# may not exist yet (DHCP has no lease): without this, the failed
+	# redirection would leave it empty.
 	#
 	local tmp_resolv_conf=$(tmp "${resolv_conf}")
-	gen_resolv_conf <"${D}${resolv_conf}" | unexpand >"${tmp_resolv_conf}"
+	local old_resolv_conf="${D}${resolv_conf}"
+	[ -f "${old_resolv_conf}" ] || old_resolv_conf=/dev/null
+	gen_resolv_conf <"${old_resolv_conf}" | unexpand >"${tmp_resolv_conf}"
 	replace "${resolv_conf}" "${tmp_resolv_conf}"
 }
 
