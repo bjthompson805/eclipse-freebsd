@@ -39,6 +39,7 @@
 #include <sys/mach/task.h>
 #include <sys/mach/task_special_ports.h>
 #include <sys/mach/thread.h>		/* current_task() */
+#include <sys/mach/task_server.h>	/* task_get_special_port() */
 
 static MALLOC_DEFINE(M_MACH_TIDT, "mach_task_id_token",
     "task identity tokens");

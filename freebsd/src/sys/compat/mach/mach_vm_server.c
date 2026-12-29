@@ -62,6 +62,9 @@ extern "C" {
 #include <sys/mach/mig.h>
 #include <sys/mach/mach_types.h>
 
+#include <vm/vm.h>
+#include <vm/vm_extern.h>	/* vmspace_free */
+
 #ifndef	mig_internal
 #define	mig_internal	static __inline__
 #endif	/* mig_internal */

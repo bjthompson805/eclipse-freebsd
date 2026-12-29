@@ -15,6 +15,7 @@
  * sys/mach/iokit_server.h.  Only this include is changed.
  */
 #include <sys/mach/iokit_server.h>
+#include <sys/mach/task.h>	/* task_deallocate */
 
 #ifndef	mig_internal
 #define	mig_internal	static __inline__
