@@ -301,6 +301,14 @@ for dist in $DISTRIBUTIONS; do
 	    error "$dist is not in $BSDINSTALL_DISTDIR (or its MANIFEST)."
 done
 
+# The clock now, not in the time step: the sets take minutes to install, and
+# the time would be late by that much.
+if [ -n "${ECLIPSE_DATE:-}" ]; then
+	TZ="$ECLIPSE_TIMEZONE" date "$ECLIPSE_DATE" > /dev/null ||
+	    error "The clock could not be set to $ECLIPSE_DATE."
+	unset ECLIPSE_DATE
+fi
+
 rm -rf "$BSDINSTALL_TMPETC" "$BSDINSTALL_TMPBOOT"
 mkdir -p "$BSDINSTALL_TMPETC" "$BSDINSTALL_TMPBOOT"
 
@@ -378,6 +386,30 @@ if [ -n "${ECLIPSE_ROOT_PASSWORD_FILE:-}" ]; then
 fi
 if [ -n "${ECLIPSE_USER:-}" ]; then
 	add_user || error "The user $ECLIPSE_USER could not be added (adduser's messages are above)."
+	# The reminder at login when darwin_enable is on without Darling: sh
+	# and bash have it from /usr/local/etc/profile.d (eclipse-system).
+	hint=/usr/local/libexec/darwin/login-hint
+	h=$BSDINSTALL_CHROOT$(pw -R "$BSDINSTALL_CHROOT" usershow "$ECLIPSE_USER" | cut -d: -f9)
+	owner=$(pw -R "$BSDINSTALL_CHROOT" usershow "$ECLIPSE_USER" | cut -d: -f3,4)
+	files=
+	# (An encrypted home is not mounted now.)
+	yes "${ECLIPSE_USER_ENCRYPT:-NO}" || case "$ECLIPSE_USER_SHELL" in
+	csh|tcsh)
+		printf '\n# Says if the darwin service is on without Darling (added by the installer)\nif (-x %s) %s\n' "$hint" "$hint" >> "$h/.login"
+		files="$h/.login"
+		;;
+	zsh)
+		printf '# Says if the darwin service is on without Darling (added by the installer)\n[ ! -x %s ] || %s\n' "$hint" "$hint" >> "$h/.zlogin"
+		files="$h/.zlogin"
+		;;
+	fish)
+		mkdir -p "$h/.config/fish/conf.d"
+		printf '# Says if the darwin service is on without Darling (added by the installer)\nstatus is-login; and test -x %s; and %s\n' "$hint" "$hint" > "$h/.config/fish/conf.d/eclipse-darwin.fish"
+		files="$h/.config $h/.config/fish $h/.config/fish/conf.d $h/.config/fish/conf.d/eclipse-darwin.fish"
+		;;
+	esac
+	# shellcheck disable=SC2086
+	[ -z "$files" ] || chown "$owner" $files
 fi
 
 if [ -n "${ECLIPSE_SHELL_REPO:-}" ]; then

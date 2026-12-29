@@ -1,0 +1,86 @@
+# darwin/setup.subr: what eclipse-setup-darling and
+# eclipse-setup-apple-desktop share (sourced; POSIX sh). They run on
+# installed systems, from /usr/local/libexec/darwin (the eclipse-system
+# package), and set prog (their name) and yes (not empty: ask nothing).
+
+DARWIN_DIR=${DARWIN_DIR:-/usr/local/libexec/darwin}
+. "$DARWIN_DIR/transfer.sh"
+TRANSFER=	# set by transfer_open
+
+# say LINE...
+say() { printf '%s\n' "$@"; }
+step() { printf '\n==> %s\n' "$*"; }
+die() { printf '\n%s: %s\n' "$prog" "$*" >&2; exit 1; }
+
+# interactive: someone is there to answer.
+interactive() { [ -z "$yes" ] && [ -t 0 ]; }
+
+# confirm QUESTION: yes unless the answer is no (always yes with -y).
+confirm() {
+	local answer
+	[ -z "$yes" ] || return 0
+	[ -t 0 ] || die "there is nobody to ask: \"$1\" Use -y to say yes."
+	printf '%s [Y/n] ' "$1"
+	read -r answer || return 1
+	case $answer in [nN]*) return 1 ;; esac
+}
+
+need_root() {
+	[ "$(id -u)" = 0 ] || die "this changes the system, so run it with sudo:
+    sudo $prog${1:+ $1}"
+}
+
+# Sets user: who runs macOS programs. The one set already, or whoever ran
+# sudo, or (a root login) the one asked for.
+pick_user() {
+	user=$(sysrc -qn darwin_user 2>/dev/null) || user=
+	[ -n "$user" ] || user=${SUDO_USER:-}
+	if [ -z "$user" ] || [ "$user" = root ]; then
+		user=
+		if interactive; then
+			say "" "macOS programs run as one user of this Mac, not as root."
+			printf 'Which user? '
+			read -r user || user=
+		fi
+		[ -n "$user" ] || die "which user will run macOS programs? Log in as that user and run this with sudo."
+	fi
+	id "$user" > /dev/null 2>&1 || die "there is no user \"$user\" on this system"
+	[ "$(id -u "$user")" != 0 ] || die "macOS programs cannot run as root: log in as your own user and use sudo"
+}
+
+# ask_transfer: sets transfer to the partition's name, empty if Enter.
+ask_transfer() {
+	local found
+	found=$(transfer_labels)
+	if [ -n "$found" ]; then
+		say "Partitions found that it could be:"
+		printf '%s\n' "$found" | sed 's/^/    /'
+	fi
+	printf '%s ' "$1"
+	read -r transfer || transfer=
+}
+
+# free_gb PATH: what is free there, in GB.
+free_gb() { df -k "$1" | awk 'END { print int($4 / 1048576) }'; }
+
+# have_pkg NAME
+have_pkg() { pkg info -e "$1"; }
+
+# install_pkgs NAME...
+install_pkgs() {
+	# (ECLIPSE_SETUP: the packages do not say to run the setup command)
+	env ASSUME_ALWAYS_YES=yes ECLIPSE_SETUP=1 pkg install "$@" ||
+	    die "the packages could not be installed (pkg's messages are above).
+Check the network, then run this again: it carries on from here."
+}
+
+# darling_metal: true if the Metal compiler is installed.
+METAL=/compat/darling/Library/Developer/Toolchains/Metal.xctoolchain
+darling_metal() { [ -d "$METAL" ]; }
+
+start_darwin() {
+	step "Starting the darwin service"
+	service darwin start ||
+	    die "the service did not start (its messages are above).
+If a kernel module is missing, update and restart first: sudo eclipse-update"
+}

@@ -123,6 +123,14 @@ pub fn pool_problem(index: &str, name: &str) -> Option<String> {
     run_root(&[BSDINSTALL, "targetpart", "pool", index, name]).err()
 }
 
+/// The date and time now in ZONE, as YYYY-MM-DD and HH:MM (date(1)'s: it
+/// reads the same zone files the install does).
+pub fn now_in(zone: &str) -> (String, String) {
+    let out = Command::new("/bin/date").env("TZ", zone).arg("+%Y-%m-%d %H:%M").output();
+    let now = out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned()).unwrap_or_default();
+    now.split_once(' ').map(|(d, t)| (d.to_owned(), t.to_owned())).unwrap_or_default()
+}
+
 /// The time zones: zone1970.tab's (one per region of the world since 1970),
 /// and UTC.
 pub fn time_zones() -> Vec<String> {

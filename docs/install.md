@@ -110,9 +110,11 @@ update itself. `README.txt` carries the same list for each release.
 - A desktop: install a Wayland compositor with pkg; Hyprland is the tested
   one (`pkg install hyprland`, see the [README](../README.md#the-desktop)).
   The GPU drivers come with it.
-- Speaker protection: `make install-freebsd` in `audio/speakersafetyd`,
-  then `sysrc speakersafetyd_enable=YES`.
-- The Darwin layer: [darwin.md](darwin.md).
+- macOS apps: `sudo eclipse-setup-darling`. macOS's own desktop, on ZFS only:
+  `sudo eclipse-setup-apple-desktop TRANSFER`. Both are optional and explain
+  themselves; see [darwin.md](darwin.md#setting-it-up).
+- The speakers need nothing: `speakersafetyd`, which protects them, is
+  installed and on.
 - A kernel of your own: `tools/build/kbuild.sh`, `drmkbuild.sh`, then
   `sudo sh tools/build/install-kernel.sh`. The boot object never changes for
   a kernel update. See [building.md](building.md).

@@ -1,0 +1,140 @@
+#!/bin/sh
+# eclipse-setup-apple-desktop: set up the Apple desktop, macOS's own programs
+# and desktop in a jail on /compat/apple: the eclipse-apple-desktop package
+# (and eclipse-darling, which it needs), the Apple root, made from this Mac's
+# own macOS on the transfer partition (apple/mkroot.sh), and the settings in
+# rc.conf. It is optional: Darling works without it. Needs FreeBSD on ZFS,
+# as each of macOS's volumes is a dataset. Run it again after a failure; it
+# only does what is missing.
+#
+# Usage: eclipse-setup-apple-desktop [-y] TRANSFER
+#   TRANSFER  the transfer partition's name (or device, or mount point)
+#   -y        ask nothing
+set -u
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
+prog=eclipse-setup-apple-desktop
+yes=
+NEED_GB=25	# a fresh Apple root is about 20 GB
+usage() {
+	cat <<EOF
+Usage: sudo $prog [-y] TRANSFER
+
+Sets up the Apple desktop: macOS's own desktop and apps, such as Safari, in
+a window of your FreeBSD desktop. Needs FreeBSD on ZFS and about $NEED_GB GB.
+
+  TRANSFER  the name of your transfer partition, the one you made to
+            install FreeBSD (TRANSFER in the guide)
+  -y        ask nothing
+EOF
+}
+while getopts yh o; do
+	case $o in
+	y) yes=1 ;;
+	h) usage; exit 0 ;;
+	*) usage >&2; exit 2 ;;
+	esac
+done
+shift $((OPTIND - 1))
+[ $# -le 1 ] || { usage >&2; exit 2; }
+transfer=${1:-}
+. "${DARWIN_DIR:-/usr/local/libexec/darwin}/setup.subr"
+need_root "${transfer:-TRANSFER}"
+trap transfer_close EXIT
+trap 'exit 130' INT TERM
+
+cat <<EOF
+Apple desktop setup
+===================
+This sets up macOS's own desktop and apps, such as Safari, in a window of
+your FreeBSD desktop. They come from your own Mac's macOS, through the
+transfer partition. Your macOS and its files are not changed.
+
+This will:
+  1. install the eclipse-apple-desktop package, and Darling, which it needs
+  2. copy macOS from the transfer partition to /compat/apple (about 20 GB)
+  3. turn it on
+
+EOF
+
+# All that can be wrong first, before anything is changed.
+rootds=$(zfs list -H -o name / 2>/dev/null) ||
+    die "the Apple desktop needs FreeBSD installed on ZFS, and this system is on UFS.
+Nothing was changed. macOS apps still work here through Darling:
+    sudo eclipse-setup-darling"
+pool=${rootds%%/*}
+apple=$(sysrc -qn darwin_apple_root 2>/dev/null) || apple=
+apple=${apple:-/compat/apple}
+partial=$pool/$(basename "$apple").partial
+pick_user
+
+if [ -e "$apple" ]; then
+	say "macOS is in $apple already: it is kept as it is."
+else
+	if [ -z "$transfer" ]; then
+		interactive || { usage >&2; exit 2; }
+		ask_transfer "Name of your transfer partition:"
+		[ -n "$transfer" ] || die "the transfer partition's name is needed. Nothing was changed."
+	fi
+	transfer_open "$transfer" 2>/dev/null ||
+	    die "there is no transfer partition \"$transfer\". Nothing was changed.
+Partitions it could be: $(transfer_labels | tr '\n' ' ')"
+	if ! transfer_prepared; then
+		say "One step in macOS comes first." ""
+		if darling_metal; then
+			transfer_put_scripts --macos
+		else
+			transfer_put_scripts --macos --metal
+		fi || die "the script for macOS could not be copied to $transfer"
+		exit 1
+	fi
+	if zfs list -H "$partial" > /dev/null 2>&1; then
+		say "An earlier setup did not finish and left an incomplete copy ($partial)."
+		confirm "Delete that copy and start again?" || exit 1
+		zfs destroy -r "$partial" && rm -df "$apple.partial" ||
+		    die "the incomplete copy could not be deleted"
+	fi
+	sh "$DARWIN_DIR/apple/mkroot.sh" -c "$TRANSFER" "$apple" ||
+	    die "this copy of macOS cannot be used (the reason is above). Nothing was changed."
+	free=$(($(zfs list -Hpo avail "$pool") / 1073741824))
+	[ "$free" -ge "$NEED_GB" ] ||
+	    die "there is not enough space: about $NEED_GB GB must be free, and $free GB are. Nothing was changed."
+fi
+say "The Apple desktop will be for the user: $user"
+confirm "Set it up now?" || exit 1
+
+step "Installing the packages"
+if have_pkg eclipse-apple-desktop && have_pkg eclipse-darling; then
+	say "eclipse-apple-desktop is installed already."
+else
+	install_pkgs eclipse-apple-desktop
+fi
+
+if [ -n "${TRANSFER:-}" ] && transfer_has_metal && ! darling_metal; then
+	step "Installing Apple's Metal compiler, for macOS apps in Darling"
+	transfer_install_metal /compat/darling ||
+	    say "It could not be installed; to retry later: sudo eclipse-setup-darling $transfer"
+fi
+
+if [ ! -e "$apple" ]; then
+	step "Copying macOS to $apple (about 20 GB: this takes a while)"
+	ECLIPSE_SETUP=1 sh "$DARWIN_DIR/apple/mkroot.sh" "$TRANSFER" "$apple" ||
+	    die "macOS could not be copied (the reason is above). Run this again to retry."
+fi
+
+step "Turning it on"
+sysrc darwin_enable=YES darwin_user="$user" darwin_apple_enable=YES ||
+    die "/etc/rc.conf could not be changed"
+start_darwin
+
+cat <<EOF
+
+The Apple desktop is ready
+==========================
+In a terminal in your FreeBSD desktop, as $user (without sudo):
+
+    apple-desktop        the macOS desktop, in a window
+    apple-open Safari    one app, in a window of its own
+
+The first start takes a few minutes: macOS sets itself up and restarts once.
+If macOS asks for a password, it is "$(sysrc -qn darwin_apple_password 2>/dev/null || echo darwin)".
+EOF

@@ -9,7 +9,7 @@
 #   darwin_enable="YES"
 #   darwin_user="you"           # the user Darling's launchd and jobs run as
 #   darling_root="/compat/darling"
-#   darwin_apple_enable="NO"    # the Apple root (darwin/apple/mkroot.sh):
+#   darwin_apple_enable="NO"    # the Apple root (eclipse-setup-apple-desktop):
 #                               # YES runs the daemon that starts its
 #                               # session when darwin_user opens an
 #                               # application of it (apple-open APP) and
@@ -222,6 +222,10 @@ darwin_start()
 {
 	local pid
 
+	if [ ! -x "$launchd" ]; then
+		warn "Darling is not installed in $darling_root: run eclipse-setup-darling (as root)"
+		return 1
+	fi
 	darwin_modules || return 1
 	darling_private /private
 	if [ ! -f "$mach_watch_pidfile" ] ||
@@ -229,7 +233,7 @@ darwin_start()
 		darwin_helper "$mach_watch_pidfile" onemach_watch
 	fi
 	if [ -z "$darwin_user" ]; then
-		warn "darwin_user is not set: Darling's launchd not started"
+		warn "darwin_user is not set: Darling's launchd not started (eclipse-setup-darling sets it)"
 	elif pid=$(darling_launchd_pid); then
 		echo "Darling launchd is running as pid $pid."
 	elif darling_tmp; then
@@ -240,7 +244,7 @@ darwin_start()
 		if [ -z "$darwin_apple_user" ]; then
 			warn "darwin_apple_user is not set: no Apple session daemon"
 		elif [ ! -x "$darwin_libexec/apple-open" ]; then
-			warn "no $darwin_libexec/apple-open: no Apple session daemon"
+			warn "no $darwin_libexec/apple-open: no Apple session daemon (eclipse-setup-apple-desktop installs it)"
 		elif [ ! -f "$apple_session_pidfile" ] ||
 		    ! pgrep -qF "$apple_session_pidfile" 2> /dev/null; then
 			darwin_helper "$apple_session_pidfile" oneapple_session
@@ -311,7 +315,17 @@ darling_tmp()
 
 darling_start()
 {
-	local pid
+	local pid db="${darling_root}/private/var/db/launchd.db"
+
+	# launchd runs as darwin_user, so its database is that user's. The
+	# overrides it starts with disable memberd, which must run as root and
+	# would respawn forever.
+	if [ ! -f "$db/com.apple.launchd/overrides.plist" ] &&
+	    [ -f "$darwin_libexec/overrides.plist" ]; then
+		mkdir -p "$db/com.apple.launchd"
+		install -m 600 "$darwin_libexec/overrides.plist" "$db/com.apple.launchd/"
+	fi
+	[ ! -d "$db" ] || chown -R "$darwin_user:$(id -gn "$darwin_user")" "$db"
 
 	# the system MDS databases (CSSM's module directory), which a root
 	# securityd installs at boot on macOS; once
@@ -540,7 +554,7 @@ apple_start()
 		return 0
 	fi
 	if [ ! -x "$r/sbin/launchd" ] || [ ! -f "$r/usr/share/firmlinks" ]; then
-		warn "no Apple root in $r (darwin/apple/mkroot.sh makes it)"
+		warn "no Apple root in $r (eclipse-setup-apple-desktop makes it)"
 		return 1
 	fi
 	darwin_modules || return 1

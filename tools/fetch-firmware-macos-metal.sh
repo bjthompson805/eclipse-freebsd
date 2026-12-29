@@ -10,8 +10,10 @@
 #
 #   firmware/         Wi-Fi, Bluetooth, trackpad and camera firmware sources
 #                     (the installer's eclipse-firmware converts them)
-#   macos-system/     the stub's macOS system, for darwin/setup.sh's Apple root
-#   metal-toolchain/  Xcode's Metal compiler, for the Darling root (optional)
+#   macos-system/     the stub's macOS system, for the Apple desktop
+#                     (eclipse-setup-apple-desktop; optional)
+#   metal-toolchain/  Xcode's Metal compiler, for Darling
+#                     (eclipse-setup-darling; optional)
 #
 # The firmware and the macOS system come from the stub ("MacOS Stub", or
 # --stub NAME), not from the running macOS: the stub's version is the one
@@ -46,10 +48,11 @@ them again.
   --firmware   Wi-Fi, Bluetooth, trackpad and camera firmware (about 50 MB,
                under a minute). The FreeBSD installer needs this.
   --macos      a copy of the stub's macOS system (about 15 GB, 15 to 30
-               minutes), for running macOS apps in FreeBSD later
-               (darwin/setup.sh). Your own files are never copied.
+               minutes), for the Apple desktop in FreeBSD later
+               (optional; needs FreeBSD on ZFS). Your own files are never
+               copied.
   --metal      Xcode's Metal shader compiler, if Xcode is installed
-               (optional, for the same).
+               (optional), for macOS games and 3D apps in FreeBSD.
   --stub NAME  the stub's volume name, if it is not "MacOS Stub".
   --help       this text.
 
@@ -481,5 +484,7 @@ say "Next:"
 [ -n "$want_fw" ] &&
     say "  - Install eclipse-boot.bin from Recovery and run the installer (README.txt)."
 [ -n "$want_macos" ] && [ -n "$macos_ok" ] &&
-    say "  - In FreeBSD, for macOS apps: sh darwin/setup.sh $(basename "$V")"
+    say "  - In FreeBSD, for the Apple desktop: sudo eclipse-setup-apple-desktop $(basename "$V")"
+[ -n "$want_metal" ] && [ -n "$metal_ok" ] &&
+    say "  - In FreeBSD, for macOS apps in Darling: sudo eclipse-setup-darling $(basename "$V")"
 [ -z "$want_fw" ] || [ -n "$fw_ok" ]

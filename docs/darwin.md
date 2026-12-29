@@ -25,7 +25,8 @@ Three names:
 
 - **darwin**: the whole layer: `mach.ko`, `darwin.ko`, the `darwin`
   service, and both userlands below.
-- **darling**: Darling's userland, in `/compat/darling`. Always installed.
+- **darling**: Darling's userland, in `/compat/darling`. Enough for most macOS
+  programs, and what apple needs to show its windows.
 - **apple**: Apple's own userland, in `/compat/apple`. Optional.
 
 | | Darling | Apple |
@@ -68,8 +69,8 @@ took mapping the cache itself. Set `compat.darwin.shared_region_drop` after
 replacing the cache on disk.
 
 The Apple root is the Mac's installed macOS 27.2.1 (26B131) system. In
-macOS, `tools/fetch-firmware-macos-metal.sh --macos` (see "Building and
-installing") writes it as tarballs to the transfer
+macOS, `tools/fetch-firmware-macos-metal.sh --macos` (see "Setting
+it up") writes it as tarballs to the transfer
 partition, the FAT32 partition both systems mount (`/System`, `/usr`
 without `/usr/local`, `/bin`, `/sbin`, the OS and App cryptexes with the
 dyld shared cache, WebKit and Safari, and `Safari.app`). In FreeBSD,
@@ -94,7 +95,46 @@ SDK, or measurements on real macOS, never from guesses. Where the port had
 to choose (for example, refusing an unknown sysctl rather than passing it
 through), the code says so.
 
-## Building and installing
+## Setting it up
+
+Installed systems need no checkout of this repository: the programs come
+from the package repository, and two commands set them up. Both explain what
+they do, check everything before they change anything, and can be run again
+(they only do what is missing).
+
+```sh
+sudo eclipse-setup-darling
+```
+
+installs Darling (`eclipse-darling`, about 100 MB to download), turns on the
+`darwin` service for you, and offers to install Apple's Metal compiler from
+the transfer partition. That compiler is optional: only programs that compile
+Metal shaders while they run (mostly games and 3D programs) need it. It comes
+from Xcode in your own macOS, because it can't be redistributed.
+
+```sh
+sudo eclipse-setup-apple-desktop TRANSFER
+```
+
+sets up the Apple desktop, which is optional and separate: macOS's own
+desktop and apps, from this Mac's macOS on the transfer partition
+(`TRANSFER` is that partition's name). It installs `eclipse-apple-desktop`,
+and Darling if it's missing, and makes `/compat/apple`. **It needs FreeBSD on
+ZFS**, because each of macOS's volumes becomes a dataset; Darling works on UFS too.
+Then `apple-desktop` opens the desktop, and `apple-open Safari` one app.
+
+If the transfer partition doesn't have what a command needs, it copies
+`fetch-firmware-macos-metal.sh` onto the partition and says what to run in
+macOS. With `darwin_enable="YES"` set by hand and no Darling, a message at
+login says how to install it.
+
+`pkg delete eclipse-darling` stops the service and removes Darling. The Metal
+compiler and what programs saved stay in `/compat/darling`.
+
+## Building it from source
+
+This is for developing the layer; `tools/pkg/darling.sh` makes the packages
+from the same build.
 
 Both roots are made by scripts, from this repository and one per-machine
 input: the transfer partition, the FAT32 partition that macOS and FreeBSD
@@ -161,8 +201,9 @@ Darling's Metal.framework runs it.
 Mac's `/compat/darling`: its files all come from the build, but for the
 Metal compiler (now installed from the transfer partition) and what
 Darling's daemons make as they run. Darwin programs the build runs still
-used the installed `/compat/darling` (darwin.ko's root), so a machine with
-no Darling root at all hasn't been tried yet.
+used the installed `/compat/darling` (darwin.ko's root), so building on a
+machine with no Darling root at all hasn't been tried yet. Installing the
+package on one has, in a jail (2026-12-28): launchd and its services start.
 
 ## Running programs
 

@@ -77,8 +77,11 @@ no virtual machine:
    Mesa that compiles Apple's shader IR (AIR) through NIR to AGX machine code.
 
 World of Warcraft's macOS client was the test case that drove this: it
-starts, opens its window, and plays its intro cinematic with sound. See
-[docs/darwin.md](docs/darwin.md).
+starts, opens its window, and plays its intro cinematic with sound.
+
+To set it up on an installed system, run `sudo eclipse-setup-darling`; no
+checkout of this repository is needed. See
+[docs/darwin.md](docs/darwin.md#setting-it-up).
 
 ## The desktop
 

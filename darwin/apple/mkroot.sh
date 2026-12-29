@@ -2,7 +2,9 @@
 # Build the Apple root (docs/darwin.md, "Darling and Apple") from the
 # tarballs tools/fetch-firmware-macos-metal.sh (--macos) wrote on a Mac. As
 # root:
-#   sh darwin/apple/mkroot.sh TRANSFER [DST]
+#   sh darwin/apple/mkroot.sh [-c] TRANSFER [DST]
+# (installed as /usr/local/libexec/darwin/apple/mkroot.sh, which
+# eclipse-setup-apple-desktop runs; -c only checks that it could)
 # TRANSFER is the transfer partition, the FAT32 partition it wrote them to
 # in macOS: its device,
 # FAT label or mount point (darwin/transfer.sh; it's mounted read-only for
@@ -46,9 +48,14 @@ set -eu
 VERSION=27.2.1
 BUILD=26B131
 
+check=
+if [ "${1:-}" = -c ]; then
+	check=1
+	shift
+fi
 HERE=$(cd "$(dirname "$0")" && pwd)
 DST=${2:-/compat/apple}
-[ -n "${1:-}" ] || { echo "usage: $0 TRANSFER [DST]" >&2; exit 2; }
+[ -n "${1:-}" ] || { echo "usage: $0 [-c] TRANSFER [DST]" >&2; exit 2; }
 DARWIN_DIR=$(cd "$HERE/.." && pwd)
 . "$DARWIN_DIR/transfer.sh"
 transfer_open "$1" || exit 1
@@ -83,6 +90,7 @@ if ! grep -q "ProductVersion:[[:space:]]*$VERSION\$" "$SRC/sw_vers.txt" ||
 	cat "$SRC/sw_vers.txt" >&2
 	exit 1
 fi
+[ -z "$check" ] || exit 0
 
 # macOS's own metadata stays behind: its file flags, its extended
 # attributes (com.apple.rootless and the like) and the AppleDouble "._"
@@ -139,6 +147,7 @@ zfs rename "$DSP" "$DS"
 zfs set mountpoint="$DST" "$DS"
 rmdir "$P" 2> /dev/null || true
 echo "== $DST: $(du -sh "$DST" | cut -f1)"
+[ -z "${ECLIPSE_SETUP:-}" ] || exit 0	# eclipse-setup-apple-desktop does that
 [ "$DST" = /compat/apple ] || r=" darwin_apple_root=$DST"
 echo "Start it with: sysrc darwin_apple_enable=YES${r:-};" \
     "service darwin apple_start"

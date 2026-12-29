@@ -1,0 +1,25 @@
+#!/bin/sh
+# Said at login: the darwin service is on in rc.conf, but what it runs is not
+# installed. Nothing otherwise. /usr/local/etc/profile.d/eclipse-darwin.sh
+# runs it for sh and bash; the installer adds it to other shells' files.
+PATH=/sbin:/bin:/usr/sbin:/usr/bin
+on() {
+	case $(sysrc -qn "$1" 2>/dev/null) in
+	[Yy][Ee][Ss]|[Tt][Rr][Uu][Ee]|[Oo][Nn]|1) return 0 ;;
+	esac
+	return 1
+}
+on darwin_enable || exit 0
+root=$(sysrc -qn darling_root 2>/dev/null)
+if [ ! -x "${root:-/compat/darling}/sbin/launchd" ]; then
+	echo "darwin_enable is on, but Darling, which runs macOS programs, is not"
+	echo "installed. To set it up, run: sudo eclipse-setup-darling"
+fi
+on darwin_apple_enable || exit 0
+root=$(sysrc -qn darwin_apple_root 2>/dev/null)
+if [ ! -x "${root:-/compat/apple}/sbin/launchd" ]; then
+	echo "darwin_apple_enable is on, but the Apple desktop is not set up. To set"
+	echo "it up, run: sudo eclipse-setup-apple-desktop TRANSFER"
+	echo "(TRANSFER is the name of your transfer partition)"
+fi
+exit 0

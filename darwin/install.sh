@@ -29,6 +29,10 @@
 #             against is installed
 # launchd runs as the user who ran sudo ($SUDO_USER; DARWIN_USER=name to
 # choose another). darwin/setup.sh does the whole install, builds included.
+#
+# This is for developing the layer. Installed systems use the packages
+# (tools/pkg/darling.sh) with eclipse-setup-darling and
+# eclipse-setup-apple-desktop.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 . "$ROOT/tools/env.sh"
@@ -92,26 +96,13 @@ fi
 
 echo "== the Darling root, $DARLING_ROOT"
 stage=$OBJ/darling-stage
-rm -rf "$stage"
-DESTDIR=$stage ninja -C "$DARLING_BUILD" install > "$LOGS/darling-install.txt" 2>&1 ||
-    { tail -30 "$LOGS/darling-install.txt"; exit 1; }
+sh "$DARWIN_DIR/stage.sh" "$stage"
 mkdir -p "$DARLING_ROOT"
-# (not private/tmp: the darwin service mounts the host's /tmp there, and
-# extracting the directory would set /tmp's own owner and mode)
-(cd "$stage/usr/local/libexec/darling" && tar -cf - --exclude ./private/tmp .) |
-    (cd "$DARLING_ROOT" && tar -xpf -)
+(cd "$stage" && tar -cf - .) | (cd "$DARLING_ROOT" && tar -xpf -)
 [ -d "$DARLING_ROOT/private/tmp" ] ||
     install -d -o root -g wheel -m 1777 "$DARLING_ROOT/private/tmp"
-if [ -d "$NATIVE_STAGE/usr/lib/native" ]; then
-	mkdir -p "$DARLING_ROOT/usr/lib/native"
-	(cd "$NATIVE_STAGE/usr/lib/native" && find . -name '*.dylib' | tar -cf - -T -) |
-	    (cd "$DARLING_ROOT/usr/lib/native" && tar -xpf -)
-fi
 
-# Apple's Metal compiler, which -newLibraryWithSource: runs (Darling's
-# Metal.framework runs it from Library/Developer/Toolchains/Metal.xctoolchain,
-# MTLDevice.mm). macOS's own metadata stays behind, as in the Apple root
-# (mkroot.sh).
+# Apple's Metal compiler, which -newLibraryWithSource: runs.
 if ! $have_transfer; then
 	# (-r without TRANSFER: the root's own, if it has one, stays)
 	if [ -d "$DARLING_ROOT/Library/Developer/Toolchains/Metal.xctoolchain" ]; then
@@ -122,10 +113,7 @@ if ! $have_transfer; then
 	fi
 elif transfer_has_metal; then
 	echo "== Apple's Metal compiler, from the transfer partition"
-	t=$DARLING_ROOT/Library/Developer/Toolchains
-	mkdir -p "$t"
-	cat "$TRANSFER"/metal-toolchain/toolchain.tar.gz.part-* |
-	    tar -xzpf - -C "$t" --no-fflags --no-xattrs --exclude '._*'
+	transfer_install_metal "$DARLING_ROOT"
 else
 	echo "== no Metal compiler on the transfer partition:" \
 	    "-newLibraryWithSource: won't work (compiled .metallib files do)"

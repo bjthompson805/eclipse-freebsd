@@ -32,8 +32,9 @@ headers base clang lacks.
 | `tools/build/drmkbuild.sh` | drm-kmod: the DRM core, `appledrm` (display), `agxdrm` (GPU) | `obj/drm-kmod/` |
 | `tools/build/world.sh` | FreeBSD's userland, installed unprivileged with a METALOG | `obj/world/` |
 | `tools/build/install-kernel.sh` | Installs the kernel, its modules and drm-kmod's (as root) | `/boot/kernel` or `/boot/$INSTKERNNAME` |
-| `tools/pkg/base.sh` | The base system's packages: `eclipse-kernel`, `eclipse-system`, and FreeBSD's `FreeBSD-powerd` and `FreeBSD-bluetooth` with this tree's `powerd` and `hccontrol` | `obj/pkg/base/` |
-| `tools/pkg/build.sh` | The package repository installed systems use: the base system's packages, and the patched ports and Mesa (`freebsd/ports`, `graphics/mesa`), built by poudriere against FreeBSD's quarterly packages, signed with `~/.config/eclipse-freebsd/pkg.key` | `obj/pkg/repo/` |
+| `tools/pkg/base.sh` | The base system's packages: `eclipse-kernel`, `eclipse-system`, `speakersafetyd`, and FreeBSD's `FreeBSD-powerd` and `FreeBSD-bluetooth` with this tree's `powerd` and `hccontrol` | `obj/pkg/base/` |
+| `tools/pkg/darling.sh` | The Darwin layer's packages, from `darwin/build.sh`'s build: `eclipse-darling` and `eclipse-apple-desktop` | `obj/pkg/darling/` |
+| `tools/pkg/build.sh` | The package repository installed systems use: the packages of `base.sh` and `darling.sh`, and the patched ports and Mesa (`freebsd/ports`, `graphics/mesa`), built by poudriere against FreeBSD's quarterly packages, signed with `~/.config/eclipse-freebsd/pkg.key` | `obj/pkg/repo/` |
 | `tools/pkg/publish.sh` | Uploads that repository to the `packages-15-aarch64` GitHub release (`system/pkg/eclipse.conf`) | |
 
 `KERNCONF` selects another kernel configuration. The kernel and modules take
@@ -78,7 +79,7 @@ the NVMe queues, and the merged code added it twice.
 
 Then build (`kbuild.sh` with `MODULES=1`, `drmkbuild.sh`,
 `boot/build-dtb.sh`), boot the kernel once with `nextboot`, run
-`tools/pkg/base.sh`, `build.sh` and `publish.sh`. `eclipse-update` moves
+`tools/pkg/base.sh`, `darling.sh`, `build.sh` and `publish.sh`. `eclipse-update` moves
 installed systems to a new release only when its `eclipse-kernel` is in the
 repository. For a security update of `powerd` or Bluetooth, run `base.sh`
 again: it starts from FreeBSD's newest package.
@@ -180,7 +181,8 @@ on a link; a second `ninja` run links it (`darwin/build.sh` retries once).
 
 ## Other
 
-- `audio/speakersafetyd`: `make install-freebsd` (Rust, from crates.io).
+- `audio/speakersafetyd`: `tools/pkg/base.sh` makes its package (Rust, from
+  crates.io); `make install-freebsd` installs a build of your own.
 - `src/n1wifi`: `make && sudo make install`; Wi-Fi status, scans and joins
   through `/dev/n1wifi`.
 - `tests/gpu`: Vulkan and DRM tests from the GPU bring-up, and the Vulkan

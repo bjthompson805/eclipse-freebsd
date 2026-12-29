@@ -29,8 +29,9 @@
 # against its MANIFEST; this repository's kernel.txz (the kernel, its
 # modules, the DRM modules, the DT overlays) and eclipse.txz (the M5 loader
 # settings; the n1w0, darwin and eclipse_firmware services; eclipsefw,
-# eclipse-firmware and eclipse-update; the pkg repository of this system's
-# packages, system/pkg; this tree's powerd and hccontrol), both made from the
+# eclipse-firmware, eclipse-update and the Darwin layer's setup commands; the
+# pkg repository of this system's packages, system/pkg; speakersafetyd; this
+# tree's powerd and hccontrol), both made from the
 # packages of tools/pkg/base.sh. The desktop (desktop.sh): Hyprland,
 # eclipse-shell and the
 # apps of an Eclipse FreeBSD desktop, and the recovery user, who logs in by
@@ -65,6 +66,8 @@ for p in eclipse-kernel eclipse-system FreeBSD-powerd FreeBSD-bluetooth; do
 	[ "$(ls "$PKGS/$p"-"${REL%-RELEASE}"[._]*.pkg 2>/dev/null | wc -l)" -eq 1 ] ||
 	    { echo "no $p package for $REL in $PKGS: run tools/pkg/base.sh" >&2; exit 1; }
 done
+[ "$(ls "$PKGS"/speakersafetyd-*.pkg 2>/dev/null | wc -l)" -eq 1 ] ||
+    { echo "no speakersafetyd package in $PKGS: run tools/pkg/base.sh" >&2; exit 1; }
 
 # base's tar sets the system immutable flag on some files (libc, passwd).
 [ ! -d "$I/stage" ] || chflags -R 0 "$I/stage"
@@ -90,12 +93,14 @@ step "eclipse.txz: eclipse-system, and this tree's programs of FreeBSD's base"
 e=$S/eclipse
 mkdir -p "$e/boot/firmware/apple"
 tar -xpf "$PKGS"/eclipse-system-*.pkg -C "$e" --exclude '+*'
+tar -xpf "$PKGS"/speakersafetyd-*.pkg -C "$e" --exclude '+*'
 # bsdinstall extracts this set after base.txz, whose powerd and hccontrol
 # these replace.
 tar -xpf "$PKGS"/FreeBSD-powerd-*.pkg -C "$e" /usr/sbin/powerd
 tar -xpf "$PKGS"/FreeBSD-bluetooth-*.pkg -C "$e" /usr/sbin/hccontrol
 for f in boot/loader.conf.d/eclipse.conf usr/local/etc/pkg/repos/eclipse.conf \
-    usr/local/sbin/eclipse-update usr/sbin/powerd usr/sbin/hccontrol; do
+    usr/local/sbin/eclipse-update usr/local/sbin/eclipse-setup-darling \
+    usr/local/sbin/speakersafetyd usr/sbin/powerd usr/sbin/hccontrol; do
 	[ -f "$e/$f" ] || { echo "$f is missing from the packages in $PKGS" >&2; exit 1; }
 done
 

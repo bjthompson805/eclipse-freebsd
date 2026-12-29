@@ -1,0 +1,138 @@
+#!/bin/sh
+# eclipse-setup-darling: set up Darling, which runs macOS programs on
+# FreeBSD: the eclipse-darling package, the darwin service (darwin_enable and
+# darwin_user in rc.conf), and, if wanted, Apple's Metal compiler from the
+# transfer partition. Run it again to add the Metal compiler later; it only
+# does what is missing.
+#
+# Usage: eclipse-setup-darling [-y] [TRANSFER]
+#   TRANSFER  the transfer partition's name (or device, or mount point), to
+#             install the Metal compiler from it
+#   -y        ask nothing (without TRANSFER: no Metal compiler)
+set -u
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
+prog=eclipse-setup-darling
+yes=
+usage() {
+	cat <<EOF
+Usage: sudo $prog [-y] [TRANSFER]
+
+Sets up Darling, which runs macOS programs on FreeBSD.
+
+  TRANSFER  the name of your transfer partition, to also install Apple's
+            Metal compiler from it (optional; you are asked otherwise)
+  -y        ask nothing
+EOF
+}
+while getopts yh o; do
+	case $o in
+	y) yes=1 ;;
+	h) usage; exit 0 ;;
+	*) usage >&2; exit 2 ;;
+	esac
+done
+shift $((OPTIND - 1))
+[ $# -le 1 ] || { usage >&2; exit 2; }
+transfer=${1:-}
+. "${DARWIN_DIR:-/usr/local/libexec/darwin}/setup.subr"
+need_root "$transfer"
+trap transfer_close EXIT
+trap 'exit 130' INT TERM
+
+cat <<EOF
+Darling setup
+=============
+Darling runs macOS programs on FreeBSD, in windows of your own desktop.
+
+This will:
+  1. install the eclipse-darling package
+  2. turn on the darwin service, now and each time the Mac starts
+  3. install Apple's Metal compiler, if you want it (optional)
+EOF
+pick_user
+say "" "macOS programs will run as the user: $user"
+
+# The Metal compiler's questions first, so the rest runs without any.
+metal=
+# metal_from NAME: opens the partition; metal=1 if it has the compiler, and
+# if it doesn't, puts the script for macOS on it (its instructions are said
+# at the end). Fails if there is no such partition.
+metal_from() {
+	transfer_open "$1" 2>/dev/null || return 1
+	if transfer_has_metal; then
+		metal=1
+		say "Found the Metal compiler on $1."
+	else
+		later=$(transfer_put_scripts --metal) || later="The script for macOS could not be copied to $1."
+		say "$1 does not have the Metal compiler yet. Darling will be set up" \
+		    "without it; how to add it is explained at the end."
+	fi
+}
+later=
+if [ -n "$transfer" ]; then
+	metal_from "$transfer" || die "there is no transfer partition \"$transfer\".
+Partitions it could be: $(transfer_labels | tr '\n' ' ')"
+elif darling_metal; then
+	say "" "The Metal compiler is installed already."
+elif interactive; then
+	cat <<EOF
+
+Optional: Apple's Metal compiler
+--------------------------------
+Some macOS apps, mostly games and 3D programs, compile their graphics code
+while they run, and that takes Apple's own compiler. Without it those apps
+may show wrong or missing graphics, or not start; other apps do not need it.
+
+Apple does not allow us to include it, so it is copied from Xcode in your
+own macOS, through the transfer partition: the one you made to install
+FreeBSD, named TRANSFER in the guide. It takes about 1.5 GB.
+
+You can skip this and run $prog again whenever you want it.
+
+EOF
+	while :; do
+		ask_transfer "Name of your transfer partition (or press Enter to skip):"
+		[ -n "$transfer" ] || { say "Skipping the Metal compiler."; break; }
+		metal_from "$transfer" && break
+		say "" "There is no transfer partition \"$transfer\"."
+	done
+fi
+
+if ! have_pkg eclipse-darling || [ -n "$metal" ]; then
+	[ "$(free_gb /)" -ge 3 ] || die "there is not enough space: about 3 GB must be free, and $(free_gb /) GB are"
+fi
+step "Installing Darling"
+if have_pkg eclipse-darling; then
+	say "eclipse-darling is installed already."
+else
+	install_pkgs eclipse-darling
+fi
+
+if [ -n "$metal" ]; then
+	step "Installing the Metal compiler (this takes a few minutes)"
+	transfer_install_metal /compat/darling && darling_metal ||
+	    die "the Metal compiler could not be copied from the transfer partition.
+Darling itself is installed; run this again to retry."
+	say "Done."
+fi
+
+step "Turning on the darwin service"
+sysrc darwin_enable=YES darwin_user="$user" || die "/etc/rc.conf could not be changed"
+start_darwin
+
+cat <<EOF
+
+Darling is ready
+================
+Run a macOS app from a terminal in your desktop with the program inside it:
+
+    "./Some App.app/Contents/MacOS/Some App"
+
+EOF
+if darling_metal; then
+	say "The Metal compiler is installed."
+elif [ -n "$later" ]; then
+	say "To add the Metal compiler (it needs Xcode, from the App Store, in macOS):" "" "$later"
+else
+	say "The Metal compiler is not installed. To add it later:" "" "    sudo $prog"
+fi

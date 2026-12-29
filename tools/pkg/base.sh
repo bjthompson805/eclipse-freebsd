@@ -7,8 +7,13 @@
 #                       /boot/kernel, and the device tree overlays. The
 #                       kernel it replaces stays in /boot/kernel.old, which
 #                       the loader's menu offers.
-#   eclipse-system      the M5 loader settings, services and firmware tools
-#   FreeBSD-powerd      FreeBSD's packages of these names with this tree's
+#   eclipse-system      the M5 loader settings, services and firmware tools,
+#                       and the setup commands of the Darwin layer, whose
+#                       packages darling.sh makes
+#   speakersafetyd      the speaker protection daemon (audio/speakersafetyd),
+#                       without which the speakers stay muted; eclipse-system
+#                       needs it, so that every system has it
+#   FreeBSD-powerd     FreeBSD's packages of these names with this tree's
 #   FreeBSD-bluetooth   powerd and hccontrol in them; everything else in
 #                       them is FreeBSD's. The eclipse repository's priority
 #                       makes pkg take these instead of FreeBSD's.
@@ -19,8 +24,9 @@
 #
 # Usage (on the Mac, not as root): sh tools/pkg/base.sh
 # Needs the kernel and modules (tools/build/kbuild.sh with MODULES=1), the
-# DRM modules (tools/build/drmkbuild.sh) and the overlays
-# (boot/build-dtb.sh). Writes the packages to $OBJ/pkg/base.
+# DRM modules (tools/build/drmkbuild.sh), the overlays (boot/build-dtb.sh)
+# and cargo, with the network for speakersafetyd's crates. Writes the
+# packages to $OBJ/pkg/base.
 set -eu
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 . "$ROOT/tools/env.sh"
@@ -34,10 +40,9 @@ W=$OBJ/pkg/base-work
 OUT=$OBJ/pkg/base
 # What is added to FreeBSD's version of a package with our program in it.
 REVISION=${REVISION:-1}
-WWW=https://github.com/bjthompson805/eclipse-freebsd
-step() { echo "== $*"; }
-die() { echo "$*" >&2; exit 1; }
+. "$ROOT/tools/pkg/lib.sh"
 
+command -v cargo > /dev/null || die "cargo is missing (tools/setup-host.sh)"
 [ "$(uname -p)" = aarch64 ] || die "run this on the Mac (FreeBSD/arm64)"
 [ "$(id -u)" != 0 ] || die "run this as a user, not root"
 command -v jq > /dev/null || die "jq is missing (tools/setup-host.sh)"
@@ -53,19 +58,46 @@ ls "$OBJ"/dtb/overlays/*.dtbo > /dev/null 2>&1 ||
 rm -rf "$W" "$OUT"
 mkdir -p "$W" "$OUT" "$RDL"
 
-# mkpkg NAME: the package from $W/NAME.ucl (its manifest), $W/NAME.plist and
-# the files in $W/NAME.
-mkpkg() {
-	pkg create -M "$W/$1.ucl" -p "$W/$1.plist" -r "$W/$1" -o "$OUT"
+step "speakersafetyd"
+s=$W/speakersafetyd
+ssd=$ROOT/audio/speakersafetyd
+(cd "$ssd" && CARGO_TARGET_DIR="$OBJ/speakersafetyd" cargo build -q --release --locked)
+mkdir -p "$s/usr/local/sbin" "$s/usr/local/etc/rc.d" \
+    "$s/usr/local/share/speakersafetyd/conf/apple" "$s/usr/local/share/licenses/speakersafetyd"
+install -s -m 555 "$OBJ/speakersafetyd/release/speakersafetyd" "$s/usr/local/sbin/"
+install -m 555 "$ssd/rc.d/speakersafetyd" "$s/usr/local/etc/rc.d/"
+install -m 444 "$ssd"/conf/apple/*.conf "$s/usr/local/share/speakersafetyd/conf/apple/"
+install -m 444 "$ssd/LICENSE" "$ssd/LICENCE.MIT" "$s/usr/local/share/licenses/speakersafetyd/"
+sver=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$ssd/Cargo.toml" | head -1).$(srcversion audio/speakersafetyd)
+cat > "$W/speakersafetyd.ucl" <<EOF
+name = "speakersafetyd"
+version = "$sver"
+origin = "audio/speakersafetyd"
+comment = "Speaker protection for Apple silicon Macs"
+desc = "Watches the speakers' temperature through their amplifiers and limits the volume before it can harm them. The speakers stay muted while it does not run. Its source is audio/speakersafetyd in $WWW."
+maintainer = "eclipse-freebsd"
+www = "$WWW"
+abi = "$ABI"
+prefix = "/usr/local"
+categories = [ audio ]
+licenselogic = "single"
+licenses = [ GPLv2 ]
+scripts {
+  post-install = <<EOS
+# On, unless rc.conf says something else already: without it there is no
+# sound from the speakers.
+r=\${PKG_ROOTDIR:-}
+sysrc -R "\$r/" -qn speakersafetyd_enable > /dev/null 2>&1 ||
+    sysrc -R "\$r/" speakersafetyd_enable=YES > /dev/null
+# Old copies, from the installer or a source install (see eclipse-system).
+for f in $(cd "$s" && find usr -type f | tr '\n' ' '); do
+	rm -f "\$r/\$f.pkgsave"
+done
+EOS
 }
-
-# plist DIR: every file in DIR, owned by root, with the mode it has there.
-plist() {
-	(cd "$1" && find . -type f -exec stat -f '%Lp %N' {} +) | sort -k 2 |
-	    while read -r mode f; do
-		echo "@(root,wheel,$mode) ${f#.}"
-	done
-}
+EOF
+plist "$s" > "$W/speakersafetyd.plist"
+mkpkg speakersafetyd
 
 step "eclipse-kernel"
 k=$W/eclipse-kernel
@@ -141,13 +173,22 @@ install -m 644 "$ROOT/system/pkg/eclipse.pub" "$e/usr/local/etc/pkg/keys/"
 install -m 555 "$ROOT"/system/rc.d/* "$e/usr/local/etc/rc.d/"
 cc -O2 -Wall -o "$e/usr/local/sbin/eclipsefw" "$ROOT/tools/installer/eclipsefw.c" \
     -lfetch -lz -lcrypto
-install -m 555 "$ROOT/system/eclipse-firmware" "$ROOT/system/eclipse-update" "$e/usr/local/sbin/"
+install -m 555 "$ROOT/system/eclipse-firmware" "$ROOT/system/eclipse-update" \
+    "$ROOT/system/eclipse-setup-darling" "$ROOT/system/eclipse-setup-apple-desktop" \
+    "$e/usr/local/sbin/"
+# What the two setup commands use, and the reminder at login.
+x=$e/usr/local/libexec/darwin
+mkdir -p "$x/apple" "$e/usr/local/etc/profile.d"
+install -m 444 "$ROOT/darwin/setup.subr" "$ROOT/darwin/transfer.sh" "$x/"
+install -m 555 "$ROOT/darwin/login-hint" "$ROOT/tools/fetch-firmware-macos-metal.sh" "$x/"
+install -m 555 "$ROOT/darwin/apple/mkroot.sh" "$x/apple/"
+install -m 444 "$ROOT/system/profile.d/eclipse-darwin.sh" "$e/usr/local/etc/profile.d/"
 cat > "$W/eclipse-system.ucl" <<EOF
 name = "eclipse-system"
 version = "$kver"
 origin = "base/eclipse-system"
 comment = "Eclipse FreeBSD's settings, services and firmware tools"
-desc = "The M5 loader settings (/boot/loader.conf.d/eclipse.conf), the n1w0, darwin and eclipse_firmware services, eclipse-firmware, eclipse-update, and the eclipse pkg repository."
+desc = "The M5 loader settings (/boot/loader.conf.d/eclipse.conf), the n1w0, darwin and eclipse_firmware services, eclipse-firmware, eclipse-update, eclipse-setup-darling, eclipse-setup-apple-desktop, and the eclipse pkg repository."
 maintainer = "eclipse-freebsd"
 www = "$WWW"
 abi = "$ABI"
@@ -156,7 +197,10 @@ categories = [ base ]
 licenselogic = "single"
 licenses = [ BSD2CLAUSE ]
 vital = true
-deps { eclipse-kernel { origin = "base/eclipse-kernel", version = "$kver" } }
+deps {
+  eclipse-kernel { origin = "base/eclipse-kernel", version = "$kver" }
+  speakersafetyd { origin = "audio/speakersafetyd", version = "$sver" }
+}
 scripts {
   post-install = <<EOS
 # Over the installer's files, which no package owned, pkg keeps those as
@@ -167,7 +211,7 @@ r=\${PKG_ROOTDIR:-}
 for f in boot/loader.conf.d/eclipse.conf usr/local/etc/pkg/repos/eclipse.conf; do
 	[ ! -f "\$r/\$f.pkgsave" ] || mv "\$r/\$f.pkgsave" "\$r/\$f"
 done
-for f in $(cd "$e" && find usr/local/etc/rc.d usr/local/sbin usr/local/etc/pkg/keys -type f | tr '\n' ' '); do
+for f in $(cd "$e" && find usr/local/etc/rc.d usr/local/etc/profile.d usr/local/sbin usr/local/libexec usr/local/etc/pkg/keys -type f | tr '\n' ' '); do
 	rm -f "\$r/\$f.pkgsave"
 done
 EOS

@@ -152,8 +152,9 @@ defaultroute_delay="0"
 # Display, GPU, I2C, the headphone codec, the speaker amps, the always-on
 # processor and audio DMA, and the sound card.
 kld_list="appledrm agxdrm uinput apple_i2c cs42l84 tas2764 apple_aop apple_admac apple_macaudio"
-# The Darwin layer is installed but off until darwin/setup.sh has made its
-# roots from the transfer partition.
+# Speaker protection: the speakers are muted without it.
+speakersafetyd_enable="YES"
+# macOS programs: eclipse-setup-darling installs Darling and turns this on.
 darwin_enable="NO"
 EOF
 f_dprintf "eclipseconfig: wrote %s" "$BSDINSTALL_TMPETC/rc.conf.eclipse"

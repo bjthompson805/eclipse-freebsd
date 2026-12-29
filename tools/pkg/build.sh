@@ -10,9 +10,9 @@
 #   bulk options go to poudriere bulk: -n shows what it would build and
 #   fetch and stops there, -v explains its fetch decisions.
 # Writes the signed repository to $OBJ/pkg/repo, with the base system's
-# packages (the kernel...), which tools/pkg/base.sh makes first. The packages
-# are built from the tracked files of the working tree (uncommitted changes
-# included).
+# packages (the kernel...), which tools/pkg/base.sh makes first, and the
+# Darwin layer's (tools/pkg/darling.sh, first too). The ports are built from
+# the tracked files of the working tree (uncommitted changes included).
 #
 # The signing key is $ECLIPSE_PKG_KEY (default
 # ~/.config/eclipse-freebsd/pkg.key); its public half is
@@ -44,8 +44,13 @@ ALL_ORIGINS="graphics/libdrm x11/libinput graphics/mesa-libs graphics/mesa-dri
 # is made only from a build of all.
 ORIGINS=${ORIGINS:-$ALL_ORIGINS}
 ECLIPSE_PKG_NAMES="libdrm libinput mesa-libs mesa-dri aquamarine hyprland"
-BASE_PKG_NAMES="eclipse-kernel eclipse-system FreeBSD-powerd FreeBSD-bluetooth"
+BASE_PKG_NAMES="eclipse-kernel eclipse-system speakersafetyd FreeBSD-powerd FreeBSD-bluetooth"
+DARWIN_PKG_NAMES="eclipse-darling eclipse-apple-desktop"
 step() { echo "== $*"; }
+for n in $DARWIN_PKG_NAMES; do
+	[ "$(ls "$P/darling/$n"-[0-9]*.pkg 2>/dev/null | wc -l)" -eq 1 ] ||
+	    { echo "no $n package in $P/darling: run tools/pkg/darling.sh first" >&2; exit 1; }
+done
 for n in $BASE_PKG_NAMES; do
 	[ "$(ls "$P/base/$n"-[0-9]*.pkg 2>/dev/null | wc -l)" -eq 1 ] ||
 	    { echo "no $n package in $P/base: run tools/pkg/base.sh first" >&2; exit 1; }
@@ -167,8 +172,11 @@ done
 for n in $BASE_PKG_NAMES; do
 	cp "$P/base/$n"-[0-9]*.pkg "$R/$n.pkg"
 done
+for n in $DARWIN_PKG_NAMES; do
+	cp "$P/darling/$n"-[0-9]*.pkg "$R/$n.pkg"
+done
 pkg repo "$R" "$KEY"
-for n in $ECLIPSE_PKG_NAMES $BASE_PKG_NAMES; do
+for n in $ECLIPSE_PKG_NAMES $BASE_PKG_NAMES $DARWIN_PKG_NAMES; do
 	pkg query -F "$R/$n.pkg" '%n-%v'
 done
 ls -l "$R"

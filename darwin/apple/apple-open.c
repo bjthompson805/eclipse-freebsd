@@ -649,8 +649,9 @@ client_main(const char *app)
 	strlcpy(sun.sun_path, SOCKET, sizeof(sun.sun_path));
 	if ((s = socket(AF_UNIX, SOCK_STREAM, 0)) < 0 ||
 	    connect(s, (struct sockaddr *)&sun, sizeof(sun)) != 0)
-		err(1, "the darwin service's Apple session daemon (%s; "
-		    "darwin_apple_enable)", SOCKET);
+		err(1, "the Apple desktop is not running; if it is not set "
+		    "up yet, run: sudo eclipse-setup-apple-desktop TRANSFER "
+		    "(%s)", SOCKET);
 	iov.iov_len = app == NULL ? strlcpy(req, "desktop", sizeof(req)) :
 	    (size_t)snprintf(req, sizeof(req), "open %s", app);
 	if (iov.iov_len >= sizeof(req))

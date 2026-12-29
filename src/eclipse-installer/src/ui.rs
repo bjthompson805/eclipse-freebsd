@@ -138,6 +138,8 @@ struct Ui {
     clock: adw::ExpanderRow,
     date: adw::EntryRow,
     time: adw::EntryRow,
+    /// The date and time the switch filled in.
+    clock_shown: RefCell<(String, String)>,
     services: Vec<(&'static str, adw::SwitchRow)>,
     hardening: Vec<(&'static str, adw::SwitchRow)>,
 
@@ -241,8 +243,6 @@ impl Ui {
         let us = keymaps.iter().position(|(f, _)| f == "us.kbd").unwrap_or(0);
         let keymap = combo("Keyboard layout", &names, us);
         keymap.set_subtitle("The console's; the desktop has its own");
-        let now = glib::DateTime::now_local().ok();
-        let fmt = |f: &str| now.as_ref().and_then(|n| n.format(f).ok()).map(|s| s.to_string()).unwrap_or_default();
         let switch = |title: &str, on: bool| adw::SwitchRow::builder().title(title).active(on).build();
         let (_, zfs) = radio_row("", "", None);
         // Clicking an offered partition on the map chooses it.
@@ -317,8 +317,10 @@ impl Ui {
             zone,
             zones,
             clock: adw::ExpanderRow::builder().title("Set the date and time").subtitle("In the time zone above").show_enable_switch(true).enable_expansion(false).build(),
-            date: adw::EntryRow::builder().title("Date (YYYY-MM-DD)").text(fmt("%Y-%m-%d")).build(),
-            time: adw::EntryRow::builder().title("Time (HH:MM)").text(fmt("%H:%M")).build(),
+            // Filled in when the switch is turned on (show_clock).
+            date: adw::EntryRow::builder().title("Date (YYYY-MM-DD)").build(),
+            time: adw::EntryRow::builder().title("Time (HH:MM)").build(),
+            clock_shown: RefCell::default(),
             services: SERVICES.iter().map(|(n, t, on)| (*n, switch(t, *on))).collect(),
             hardening: HARDENING.iter().map(|(n, t)| (*n, switch(t, false))).collect(),
             nets_list: boxed_list(),
@@ -399,11 +401,11 @@ impl Ui {
         self.parts_list.set_placeholder(Some(&placeholder("Looking at the SSD...")));
         g.add(&self.parts_list);
         page.add(&g);
-        let g = group("File system", "");
+        let g = group("File system", "macOS apps can run on either one, through Darling. The optional Apple desktop (macOS's own desktop, in a window) works only on ZFS.");
         let fs_list = boxed_list();
         let zfs_row = adw::ActionRow::builder().title("ZFS").subtitle("Recommended: snapshots, boot environments, compression").activatable_widget(&self.zfs).build();
         zfs_row.add_prefix(&self.zfs);
-        let (ufs_row, ufs) = radio_row("UFS", "FreeBSD's classic file system: simpler, less memory", Some(&self.zfs));
+        let (ufs_row, ufs) = radio_row("UFS", "FreeBSD's classic file system: simpler, less memory. No Apple desktop", Some(&self.zfs));
         self.zfs.set_active(true);
         fs_list.append(&zfs_row);
         fs_list.append(&ufs_row);
@@ -498,6 +500,12 @@ impl Ui {
         g.add(&self.zone);
         self.clock.add_row(&self.date);
         self.clock.add_row(&self.time);
+        let ui = self.clone();
+        self.clock.connect_enable_expansion_notify(move |c| {
+            if c.enables_expansion() {
+                ui.show_clock();
+            }
+        });
         g.add(&self.clock);
         page.add(&g);
         let g = group("Services", "Started at each boot.");
@@ -807,9 +815,9 @@ impl Ui {
             Some(u) if u.password_type == "yes" && self.same_root.is_active() => Some(u.password.clone()),
             _ => Some(self.root_pw.text().to_string()),
         };
-        let zone = self.zones.get(self.zone.selected() as usize).cloned().unwrap_or_else(|| "UTC".into());
+        let zone = self.zone_name();
         // date(1)'s ccyymmddHHMM, from the date and time typed.
-        let date = self.clock.enables_expansion().then(|| format!("{}{}", text(&self.date).replace('-', ""), text(&self.time).replace(':', "")));
+        let date = self.clock_changed().then(|| format!("{}{}", text(&self.date).replace('-', ""), text(&self.time).replace(':', "")));
         let on = |rows: &[(&'static str, adw::SwitchRow)]| rows.iter().filter(|(_, r)| r.is_active()).map(|(n, _)| (*n).to_owned()).collect();
         Some(Answers {
             zfs,
@@ -876,6 +884,8 @@ impl Ui {
         row("Time zone", &a.time_zone);
         if a.date.is_some() {
             row("Clock", &format!("Set to {} {}", self.date.text().trim(), self.time.text().trim()));
+        } else if self.clock.enables_expansion() {
+            row("Clock", "Left as it is (the time shown was not changed)");
         }
         let named = |names: &[String], all: &[(&str, &str)]| {
             if names.is_empty() {
@@ -973,6 +983,28 @@ impl Ui {
             return Some("Root's two passwords differ.");
         }
         None
+    }
+
+    /// The time zone chosen.
+    fn zone_name(&self) -> String {
+        self.zones.get(self.zone.selected() as usize).cloned().unwrap_or_else(|| "UTC".into())
+    }
+
+    /// The date and time now in the chosen time zone, as bsdinstall shows
+    /// them; only when the switch is turned on, so what is typed stays.
+    fn show_clock(&self) {
+        let (date, time) = backend::now_in(&self.zone_name());
+        self.date.set_text(&date);
+        self.time.set_text(&time);
+        self.clock_shown.replace((date, time));
+    }
+
+    /// Whether the clock is to be set: the switch is on and the date or the
+    /// time was changed. Left as shown they are the clock's own, already
+    /// right, and setting them would only turn it back.
+    fn clock_changed(&self) -> bool {
+        let shown = self.clock_shown.borrow();
+        self.clock.enables_expansion() && (self.date.text().trim() != shown.0 || self.time.text().trim() != shown.1)
     }
 
     /// Whether the date and time typed are ones date(1) takes.
