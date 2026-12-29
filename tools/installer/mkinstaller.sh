@@ -28,7 +28,7 @@
 # (/usr/freebsd-dist): FreeBSD's own base.txz for the release, checked
 # against its MANIFEST; this repository's kernel.txz (the kernel, its
 # modules, the DRM modules, the DT overlays) and eclipse.txz (the M5 loader
-# settings; the n1w0, darwin and eclipse_firmware services; eclipsefw,
+# settings; the n1w0, darwin, eclipse_bootok and eclipse_firmware services; eclipsefw,
 # eclipse-firmware, eclipse-update and the Darwin layer's setup commands; the
 # pkg repository of this system's packages, system/pkg; speakersafetyd; this
 # tree's powerd and hccontrol), both made from the

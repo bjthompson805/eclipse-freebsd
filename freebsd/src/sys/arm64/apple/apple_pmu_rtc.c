@@ -208,9 +208,9 @@ apple_pmu_rtc_settime(device_t dev, struct timespec *ts)
  * info-leg_scrpad, 0xf800 on the M5's Abbey). Every crash or unclean reset
  * raises it; macOS clears it once it has booted, and above some count iBoot
  * starts recoveryOS instead (the macOS reinstall screen). m1n1's proxyclient
- * clears it the same way (PMU.reset_panic_counter()). dev.apple_pmu_rtc.0
- * .boot_errors reads it; writing 0 clears it, which /etc/rc.local does once
- * a FreeBSD boot has come up.
+ * clears it the same way (PMU.reset_panic_counter()). dev.apple_rtc.0
+ * .boot_errors reads it; writing 0 clears it, which the eclipse_bootok
+ * service (system/rc.d) does once a FreeBSD boot has come up.
  */
 #define	PMU_LEG_SCRPAD		0xf800
 #define	PMU_LEG_BOOT_ERRORS	(PMU_LEG_SCRPAD + 2)
