@@ -237,6 +237,14 @@ CFLAGS+=	-ffreestanding
 # to treat it as a wraparound and not take shortcuts.
 #
 CFLAGS+=	-fwrapv
+#
+# From clang 20 on -fwrapv is only about integers, and pointer arithmetic that
+# overflows is undefined again. A clang 21 kernel without this did not start
+# the M5's SMC and froze.
+#
+.if ${COMPILER_TYPE} == "clang" && ${COMPILER_VERSION} >= 200000
+CFLAGS+=	-fwrapv-pointer
+.endif
 
 #
 # Stack Smashing Protection (SSP) support

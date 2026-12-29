@@ -1,22 +1,33 @@
 # The kernel's compiler. Sourced by kbuild.sh, drmkbuild.sh, modbuild.sh,
 # install-kernel.sh and tools/pkg/base.sh after tools/env.sh.
 #
-# Only clang $KERNEL_CLANG is known to make a kernel that works. With clang 21
-# (FreeBSD 15.2's cc) the SMC does not start and the Mac freezes within
-# minutes; the cause is not known yet. So the base cc is used when it is that
-# version, and the llvm$KERNEL_CLANG package when it is not.
+# Kernels from the versions in KNOWN_CLANG start and run: 19 (FreeBSD 15.1's
+# cc) and 21 (15.2's, with -fwrapv-pointer: sys/conf/kern.mk). The base cc is
+# used if it is one of them, and the llvm19 package if it is not.
 #
-# To try another one: KERNEL_CLANG=21 (with CROSS_TOOLCHAIN=llvm21, or without
+# To try another one: KERNEL_CLANG=22 (with CROSS_TOOLCHAIN=llvm22, or without
 # it when that is the base cc's version) and an OBJ of its own. Install such a
-# kernel with INSTKERNNAME and nextboot(8), not as the default.
+# kernel with INSTKERNNAME and nextboot(8), not as the default, and look for
+# "battery at" in dmesg: the SMC is what did not start with a bad one.
 
-KERNEL_CLANG=${KERNEL_CLANG:-19}
+KNOWN_CLANG="19 21"
 
 clang_major()
 {
 	"$1" --version 2> /dev/null | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -1
 }
 
+if [ -z "${KERNEL_CLANG:-}" ]; then
+	KERNEL_CLANG=19
+	for v in $KNOWN_CLANG; do
+		[ "$(clang_major /usr/bin/cc)" != "$v" ] || KERNEL_CLANG=$v
+	done
+	case ${CROSS_TOOLCHAIN:-} in
+	llvm*) for v in $KNOWN_CLANG; do
+		[ "$CROSS_TOOLCHAIN" != "llvm$v" ] || KERNEL_CLANG=$v
+	done ;;
+	esac
+fi
 if [ -z "${CROSS_TOOLCHAIN:-}" ] && [ "$(clang_major /usr/bin/cc)" != "$KERNEL_CLANG" ]; then
 	[ -f "/usr/local/share/toolchains/llvm$KERNEL_CLANG.mk" ] || {
 		echo "The kernel needs clang $KERNEL_CLANG; this system's cc is clang $(clang_major /usr/bin/cc)." >&2
