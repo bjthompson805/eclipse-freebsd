@@ -363,7 +363,11 @@ impl Ui {
             notes: RefCell::new(Vec::new()),
         });
         ui.log_view.set_buffer(Some(&ui.log));
+        for row in [&ui.password, &ui.password2, &ui.root_pw, &ui.root_pw2] {
+            widgets::skip_eye(row);
+        }
         ui.build_pages();
+        widgets::hide_pencils(&ui.stack);
         ui
     }
 

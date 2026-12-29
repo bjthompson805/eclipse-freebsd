@@ -80,6 +80,41 @@ pub fn close_button(window: &adw::ApplicationWindow) -> gtk::DrawingArea {
     area
 }
 
+/// Calls `f` with `w` and every widget in it.
+fn each(w: &gtk::Widget, f: &dyn Fn(&gtk::Widget)) {
+    f(w);
+    let mut child = w.first_child();
+    while let Some(c) = child {
+        each(&c, f);
+        child = c.next_sibling();
+    }
+}
+
+/// The text fields in `root` without libadwaita's pencil, an ornament that
+/// looks like a button. The row shows it again whenever it loses the focus.
+pub fn hide_pencils(root: &impl IsA<gtk::Widget>) {
+    each(root.upcast_ref(), &|w| {
+        if w.has_css_class("edit-icon") {
+            w.set_visible(false);
+            w.connect_visible_notify(|w| {
+                if w.get_visible() {
+                    w.set_visible(false);
+                }
+            });
+        }
+    });
+}
+
+/// Tab goes from a password to the next field, not to its eye button first:
+/// that is for the pointer only (the second field catches a mistyped one).
+pub fn skip_eye(row: &adw::PasswordEntryRow) {
+    each(row.upcast_ref(), &|w| {
+        if w.is::<gtk::Button>() {
+            w.set_focusable(false);
+        }
+    });
+}
+
 /// What a partition type is, in words.
 pub fn kind_name(kind: &str) -> &str {
     match kind {

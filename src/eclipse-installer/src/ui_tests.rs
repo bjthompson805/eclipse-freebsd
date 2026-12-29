@@ -1,6 +1,6 @@
 //! The form's fields that follow others, typed as a person does. They need
-//! a display (no window is shown) and GTK's one thread, so there is one
-//! test, run by hand: cargo test -- --ignored
+//! a display (Tab's way through them shows a window for a moment) and GTK's
+//! one thread, so there is one test, run by hand: cargo test -- --ignored
 
 use super::*;
 
@@ -15,6 +15,55 @@ fn type_in(row: &adw::EntryRow, text: &str) {
 fn form() -> Rc<Ui> {
     let app = adw::Application::builder().application_id("io.github.bjthompson805.EclipseInstallerTest").build();
     Ui::new(&app)
+}
+
+/// Lets GTK lay the window out.
+fn settle() {
+    for _ in 0..40 {
+        while glib::MainContext::default().iteration(false) {}
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn find(w: &gtk::Widget, class: &str) -> Option<gtk::Widget> {
+    if w.has_css_class(class) {
+        return Some(w.clone());
+    }
+    let mut child = w.first_child();
+    while let Some(c) = child {
+        if let Some(f) = find(&c, class) {
+            return Some(f);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
+/// One Tab from each text field to the next, and no pencils.
+fn tab_order() {
+    let ui = form();
+    ui.window.set_content(Some(&ui.stack));
+    ui.same_root.set_active(false);
+    ui.stack.set_visible_child_name("accounts");
+    ui.window.present();
+    settle();
+    let at = |row: &adw::PasswordEntryRow| {
+        let f = gtk::prelude::GtkWindowExt::focus(&ui.window).expect("something has the focus");
+        assert!(f.is::<gtk::Text>() && f.is_ancestor(row), "{} has the focus, not {}", f.type_().name(), row.title());
+    };
+    for (first, second) in [(&ui.password, &ui.password2), (&ui.root_pw, &ui.root_pw2)] {
+        first.grab_focus();
+        at(first);
+        ui.window.child_focus(gtk::DirectionType::TabForward);
+        at(second);
+        ui.window.child_focus(gtk::DirectionType::TabBackward);
+        at(first);
+    }
+    for row in [&ui.full_name, &ui.login, &ui.hostname, &ui.home, &ui.date] {
+        let pencil = find(row.upcast_ref(), "edit-icon").expect("libadwaita's pencil");
+        assert!(!pencil.get_visible(), "{} shows its pencil", row.title());
+    }
+    ui.window.destroy();
 }
 
 #[test]
@@ -59,4 +108,6 @@ fn fields_follow() {
     assert_eq!((ui.date.text().to_string(), ui.time.text().to_string()), backend::now_in("America/Denver"));
     ui.time.set_text("03:04");
     assert!(ui.clock_changed());
+
+    tab_order();
 }
