@@ -18,6 +18,8 @@
 set -e
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 . "$ROOT/tools/env.sh"
+. "$ROOT/tools/build/compiler.sh"
+check_kernel_clang
 DESTDIR=${DESTDIR:-}
 name=${INSTKERNNAME:-}
 if [ -z "$name" ]; then

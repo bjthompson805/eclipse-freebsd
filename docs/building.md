@@ -37,6 +37,10 @@ headers base clang lacks.
 | `tools/pkg/build.sh` | The package repository installed systems use: the packages of `base.sh` and `darling.sh`, and the patched ports and Mesa (`freebsd/ports`, `graphics/mesa`), built by poudriere against FreeBSD's quarterly packages, signed with `~/.config/eclipse-freebsd/pkg.key` | `obj/pkg/repo/` |
 | `tools/pkg/publish.sh` | Uploads that repository to the `packages-15-aarch64` GitHub release (`system/pkg/eclipse.conf`) | |
 
+The kernel is built with clang 19: the base `cc` if it is that version,
+otherwise the `llvm19` package (`pkg install llvm19`). Kernels from clang 21
+do not work yet; see `tools/build/compiler.sh`.
+
 `KERNCONF` selects another kernel configuration. The kernel and modules take
 about six minutes on the M5.
 

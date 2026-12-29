@@ -49,6 +49,8 @@ command -v jq > /dev/null || die "jq is missing (tools/setup-host.sh)"
 grep -q "^REVISION=\"$VER\"" "$SRC/sys/conf/newvers.sh" ||
     die "freebsd/src is not FreeBSD $VER"
 [ -f "$KOBJ/kernel" ] || die "no kernel at $KOBJ: run tools/build/kbuild.sh"
+# In a subshell: the programs below are built with the base cc.
+(. "$ROOT/tools/build/compiler.sh" && check_kernel_clang) || exit 1
 [ -n "$(find "$OBJ/drm-kmod" -name '*.ko' 2>/dev/null | head -1)" ] ||
     die "no DRM modules in $OBJ/drm-kmod: run tools/build/drmkbuild.sh"
 ls "$OBJ"/dtb/overlays/*.dtbo > /dev/null 2>&1 ||

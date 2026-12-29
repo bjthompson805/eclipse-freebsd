@@ -5,6 +5,8 @@
 set -e
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 . "$ROOT/tools/env.sh"
+. "$ROOT/tools/build/compiler.sh"
+check_kernel_clang
 K=$KOBJ
 D=$OBJ/kmod-$KERNCONF
 LOG=$LOGS/modbuild.txt

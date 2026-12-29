@@ -6,6 +6,8 @@
 set -e
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 . "$ROOT/tools/env.sh"
+. "$ROOT/tools/build/compiler.sh"
+check_kernel_clang
 KMODS=${1:-dmabuf ttm drm linuxkpi_video apple agx}
 K=$KOBJ
 D=$OBJ/drm-kmod
