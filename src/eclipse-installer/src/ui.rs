@@ -121,6 +121,8 @@ struct Ui {
     home: adw::EntryRow,
     /// The home was typed, not made from the user name.
     home_typed: Cell<bool>,
+    /// Set while the installer itself fills in a field (fill).
+    filling: Cell<bool>,
     home_perm: adw::EntryRow,
     zfs_home: adw::SwitchRow,
     encrypt: adw::SwitchRow,
@@ -197,6 +199,10 @@ fn placeholder(text: &str) -> gtk::Label {
     l.add_css_class("dim-label");
     l
 }
+
+#[cfg(test)]
+#[path = "ui_tests.rs"]
+mod tests;
 
 /// A user name from a full name: its first word, lowercase, letters and
 /// digits.
@@ -300,6 +306,7 @@ impl Ui {
             class: adw::EntryRow::builder().title("Login class").text("default").build(),
             home: adw::EntryRow::builder().title("Home folder").build(),
             home_typed: Cell::new(false),
+            filling: Cell::new(false),
             home_perm: adw::EntryRow::builder().title("Home folder permissions (empty: the default)").build(),
             zfs_home: adw::SwitchRow::builder().title("A ZFS dataset for the home folder").active(true).build(),
             encrypt: adw::SwitchRow::builder()
@@ -455,23 +462,26 @@ impl Ui {
             self.full_name.connect_changed(move |e| {
                 ui.avatar.set_text(Some(&e.text()));
                 if !ui.login_typed.get() {
-                    ui.login.set_text(&login_from(&e.text()));
+                    ui.fill(&ui.login, &login_from(&e.text()));
+                    ui.fill_home();
                 }
             });
+            // (While fill sets a field, its changes are not typed: GTK
+            // empties the text first, and says so.)
             let ui = self.clone();
             self.login.connect_changed(move |e| {
+                if ui.filling.get() {
+                    return;
+                }
                 // Typed: not what the full name makes.
                 if e.text() != login_from(&ui.full_name.text()) {
                     ui.login_typed.set(true);
                 }
-                // The home follows the user name until it is typed.
-                if !ui.home_typed.get() {
-                    ui.home.set_text(&format!("/home/{}", e.text()));
-                }
+                ui.fill_home();
             });
             let ui = self.clone();
             self.home.connect_changed(move |e| {
-                if e.text() != format!("/home/{}", ui.login.text()) {
+                if !ui.filling.get() && e.text() != format!("/home/{}", ui.login.text()) {
                     ui.home_typed.set(true);
                 }
             });
@@ -603,6 +613,20 @@ impl Ui {
     /// The user's chosen password type ("yes", "none", "random", "no").
     fn password_type(&self) -> &'static str {
         PASSWORD_TYPES.get(self.password_type.selected() as usize).map(|(t, _)| *t).unwrap_or("yes")
+    }
+
+    /// Fills in a field that follows another one.
+    fn fill(&self, row: &adw::EntryRow, text: &str) {
+        self.filling.set(true);
+        row.set_text(text);
+        self.filling.set(false);
+    }
+
+    /// The home follows the user name until it is typed.
+    fn fill_home(&self) {
+        if !self.home_typed.get() {
+            self.fill(&self.home, &format!("/home/{}", self.login.text()));
+        }
     }
 
     fn accounts_visibility(&self) {
@@ -968,6 +992,9 @@ impl Ui {
             }
             if !self.home.text().trim().starts_with('/') {
                 return Some("The home folder is a full path, as /home/you.");
+            }
+            if self.home.text().trim().ends_with('/') || self.home.text().trim() == "/home" {
+                return Some("The home folder needs a name of its own, as /home/you.");
             }
             if self.zfs.is_active() && self.encrypt.is_active() && self.home.text().trim() != format!("/home/{}", self.login.text().trim()) {
                 return Some("An encrypted home folder is /home/<user name>.");
