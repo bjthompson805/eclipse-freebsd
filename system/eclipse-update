@@ -132,6 +132,13 @@ cap_mkdb "$root/etc/login.conf"
 # FreeBSD's kernel must never be the one that starts.
 [ "$(pkg which -q "$root/boot/kernel/kernel")" = "eclipse-kernel-$kernel" ] ||
     die "/boot/kernel is not Eclipse FreeBSD's kernel: do not restart; run this again"
+# Nor may a kernel of the user's own (install-kernel.sh's kernel.N): it can be
+# older than the base system now is. It stays in /boot, in the loader's menu.
+own=$root/boot/loader.conf.d/kernel.conf
+if [ -f "$own" ]; then
+	mv "$own" "$own.off" || die "$own still picks another kernel: do not restart; remove it"
+	echo "Your own kernel no longer starts by default; /boot/kernel does. To undo: mv $own.off $own"
+fi
 new=$(find "$root/etc" "$root/boot/loader.conf.d" -name '*.pkgnew' 2>/dev/null)
 [ -z "$new" ] || printf 'These could not be merged with your changes; compare them with yours:\n%s\n' "$new"
 echo "Done: FreeBSD $("${root}/bin/freebsd-version" -u), kernel $kernel. Restart to use it."

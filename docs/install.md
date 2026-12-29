@@ -116,7 +116,9 @@ update itself. `README.txt` carries the same list for each release.
 - The speakers need nothing: `speakersafetyd`, which protects them, is
   installed and on.
 - A kernel of your own: `tools/build/kbuild.sh`, `drmkbuild.sh`, then
-  `sudo sh tools/build/install-kernel.sh`. The boot object never changes for
+  `sudo sh tools/build/install-kernel.sh`. It becomes `/boot/kernel.N` and
+  starts by default; `/boot/kernel` stays the package's. `eclipse-update`
+  makes `/boot/kernel` the default again. The boot object never changes for
   a kernel update. See [building.md](building.md).
 
 ## Getting back
@@ -124,4 +126,5 @@ update itself. `README.txt` carries the same list for each release.
 - **macOS**: hold the power button at start-up and pick macOS.
 - **A failed boot object**: install an earlier one from Recovery, as in
   step 3.
-- **A failed kernel**: at the loader prompt, `boot kernel.old`.
+- **A failed kernel**: pick another in the loader's menu, or at its prompt,
+  `boot kernel` (the package's) or `boot kernel.old`.
