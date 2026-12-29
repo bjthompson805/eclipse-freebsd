@@ -38,6 +38,7 @@ struct apple_rtkit *apple_rtkit_create(device_t dev, vm_offset_t asc,
 	    u_int flags);
 int	apple_rtkit_boot(struct apple_rtkit *rtk);
 /* Quiesces the IOP and puts it to sleep (polled, for shutdown handlers). */
+int	apple_rtkit_quiesce(struct apple_rtkit *rtk);
 int	apple_rtkit_shutdown(struct apple_rtkit *rtk);
 
 /* A system-endpoint buffer of a session a previous stage left running. */

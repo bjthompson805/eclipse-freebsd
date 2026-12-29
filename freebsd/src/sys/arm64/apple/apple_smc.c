@@ -10,10 +10,12 @@
 #include <sys/systm.h>
 #include <sys/bus.h>
 #include <sys/callout.h>
+#include <sys/eventhandler.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/module.h>
 #include <sys/proc.h>
+#include <sys/reboot.h>
 #include <sys/sx.h>
 
 #include <vm/vm.h>
@@ -28,6 +30,7 @@
 #include <arm64/apple/apple_rtkit.h>
 #include <arm64/apple/apple_smc.h>
 
+#define	SMC_START_RETRY		(30 * SBT_1S)
 #define	SMC_ENDPOINT		0x20
 #define	SMC_READ_KEY		0x10
 #define	SMC_WRITE_KEY		0x11
@@ -42,6 +45,8 @@ struct apple_smc_softc {
 	device_t		dev;
 	struct sx		lock;
 	struct apple_rtkit	*rtk;
+	bool			booted;		/* RTKit's handshake is done */
+	sbintime_t		retry_at;	/* after a failed start */
 	uint64_t		shmem_pa;
 	void			*shmem;
 	u_int			msgid;
@@ -108,6 +113,12 @@ apple_smc_wait(struct apple_smc_softc *sc, bool *done_when_false, uint64_t *pa)
 	return (ETIMEDOUT);
 }
 
+/*
+ * Starts the SMC session, at the first key read or written. The SMC says
+ * HELLO once in a session, so after a missing reply only what comes after the
+ * handshake is tried again. Every caller comes here until it works: they
+ * fail at once for a while instead of each waiting for the timeout.
+ */
 static int
 apple_smc_start(struct apple_smc_softc *sc)
 {
@@ -117,6 +128,11 @@ apple_smc_start(struct apple_smc_softc *sc)
 	bus_size_t size;
 	pcell_t xref;
 	int error;
+
+	if (sc->retry_at != 0 && sbinuptime() < sc->retry_at)
+		return (ENXIO);
+	if (sc->rtk != NULL)
+		goto start;
 
 	if (ofw_reg_to_paddr(node, 0, &pa, &size, NULL) != 0)
 		return (ENXIO);
@@ -129,9 +145,15 @@ apple_smc_start(struct apple_smc_softc *sc)
 
 	sc->rtk = apple_rtkit_create(sc->dev, asc, mbox, &apple_smc_rtkit_ops,
 	    sc, 0);
-	error = apple_rtkit_boot(sc->rtk);
-	if (error == 0)
-		error = apple_rtkit_start_ep(sc->rtk, SMC_ENDPOINT);
+start:
+	error = 0;
+	if (!sc->booted) {
+		error = apple_rtkit_boot(sc->rtk);
+		if (error == 0)
+			error = apple_rtkit_start_ep(sc->rtk, SMC_ENDPOINT);
+		if (error == 0)
+			sc->booted = true;
+	}
 	if (error == 0)
 		error = apple_rtkit_send(sc->rtk, SMC_ENDPOINT,
 		    SMC_INITIALIZE | SMC_MSG_ID(sc->msgid++));
@@ -139,6 +161,7 @@ apple_smc_start(struct apple_smc_softc *sc)
 		error = apple_smc_wait(sc, NULL, &sc->shmem_pa);
 	if (error != 0) {
 		device_printf(sc->dev, "RTKit start failed: %d\n", error);
+		sc->retry_at = sbinuptime() + SMC_START_RETRY;
 		return (error);
 	}
 	sc->shmem = pmap_mapdev(sc->shmem_pa, PAGE_SIZE);
@@ -251,6 +274,30 @@ apple_smc_probe(device_t dev)
 	return (BUS_PROBE_DEFAULT);
 }
 
+/*
+ * A restart doesn't reset the SMC. End the session, as m1n1 does after each
+ * of its own, or the next boot finds the SMC in the middle of this one.
+ * Powering off is an SMC command (apple_smc_reboot), so not then.
+ */
+static void
+apple_smc_shutdown(void *arg, int howto)
+{
+	struct apple_smc_softc *sc = arg;
+	int error;
+
+	if ((howto & (RB_POWEROFF | RB_HALT)) != 0 || KERNEL_PANICKED())
+		return;
+	sx_xlock(&sc->lock);
+	if (sc->booted) {
+		error = apple_rtkit_quiesce(sc->rtk);
+		device_printf(sc->dev, "session ended: %d\n", error);
+	}
+	/* no more of them */
+	sc->shmem = NULL;
+	sc->retry_at = SBT_MAX;
+	sx_xunlock(&sc->lock);
+}
+
 static int
 apple_smc_attach(device_t dev)
 {
@@ -265,6 +312,9 @@ apple_smc_attach(device_t dev)
 	for (child = OF_child(node); child > 0; child = OF_peer(child))
 		simplebus_add_device(dev, child, 0, NULL, -1, NULL);
 	bus_attach_children(dev);
+	/* before apple_wdog's reset, which is in the same list */
+	EVENTHANDLER_REGISTER(shutdown_final, apple_smc_shutdown, sc,
+	    SHUTDOWN_PRI_FIRST);
 	/* The battery sysctls start the SMC session: not this early. */
 	config_intrhook_oneshot(apple_smc_battery_hook, dev);
 	return (0);

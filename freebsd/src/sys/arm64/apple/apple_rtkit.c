@@ -617,6 +617,23 @@ rtkit_set_power(struct apple_rtkit *rtk, uint32_t type, uint32_t want,
 }
 
 /*
+ * Ends the session and leaves the IOP running, for one that is never put to
+ * sleep (the SMC): the next boot stage gets a HELLO from it. Polls.
+ */
+int
+apple_rtkit_quiesce(struct apple_rtkit *rtk)
+{
+	int error;
+
+	error = rtkit_set_power(rtk, MGMT_AP_PWR, PWR_QUIESCED,
+	    &rtk->ap_power);
+	if (error == 0)
+		error = rtkit_set_power(rtk, MGMT_IOP_PWR, PWR_QUIESCED,
+		    &rtk->iop_power);
+	return (error);
+}
+
+/*
  * Quiesces the IOP and puts it to sleep, as Linux's apple_rtkit_shutdown: a
  * storage IOP writes its caches back before acknowledging. Polled, for
  * shutdown handlers.
