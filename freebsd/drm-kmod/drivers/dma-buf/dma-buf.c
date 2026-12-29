@@ -44,8 +44,12 @@ __FBSDID("$FreeBSD$");
 #include <sys/unistd.h>
 #include <sys/capsicum.h>
 
+#include <sys/mman.h>
+
 #include <vm/vm.h>
 #include <vm/pmap.h>
+#include <vm/vm_extern.h>
+#include <vm/vm_object.h>
 
 #include <machine/stdarg.h>
 
@@ -153,26 +157,60 @@ dma_buf_fill_kinfo(struct file *fp, struct kinfo_file *kif,
 }
 
 static int
+dma_buf_mmap_cb(void *arg, struct vm_area_struct *vma)
+{
+	struct dma_buf *db = arg;
+
+	return (db->ops->mmap(db, vma));
+}
+
+static int
 dma_buf_mmap_fileops(struct file *fp, vm_map_t map, vm_offset_t *addr,
 	     vm_size_t size, vm_prot_t prot, vm_prot_t cap_maxprot,
 	     int flags, vm_ooffset_t foff, struct thread *td)
 {
 	struct dma_buf *db;
-	struct vm_area_struct vma;
+	vm_object_t object;
+	vm_prot_t maxprot;
+	vm_size_t dbsize;
+	int error;
 
 	if (!fp_is_db(fp))
 		return (EINVAL);
 
 	db = fp->f_data;
-	if (foff + size > db->size)
+	if (db->ops->mmap == NULL)
+		return (EOPNOTSUPP);
+	dbsize = round_page(db->size);
+	if (foff < 0 || foff > dbsize || size > dbsize - foff)
 		return (EINVAL);
 
-	vma.vm_start = *addr;
-	vma.vm_end = *addr + size;
-	vma.vm_pgoff = foff;
-	/* XXX do we need to fill in / propagate other flags? */
-	
-	return (-db->ops->mmap(db, &vma));
+	/* As for LinuxKPI's character devices: no private mappings. */
+	if ((flags & (MAP_PRIVATE | MAP_COPY)) != 0)
+		return (EINVAL);
+	maxprot = VM_PROT_NONE;
+	if ((fp->f_flag & FREAD) != 0)
+		maxprot |= VM_PROT_READ;
+	if ((fp->f_flag & FWRITE) != 0)
+		maxprot |= VM_PROT_WRITE;
+	maxprot &= cap_maxprot;
+	if ((prot & ~maxprot) != 0)
+		return (EACCES);
+
+	/*
+	 * The exporter only fills in a VMA. The object made from it is the
+	 * one the exporter's own device maps the buffer with, if it does:
+	 * a page can't be in two.
+	 */
+	error = lkpi_mmap_object(dma_buf_mmap_cb, db, dbsize, prot, &object,
+	    td);
+	if (error != 0)
+		return (error);
+	error = vm_mmap_object(map, addr, size, prot, maxprot, flags, object,
+	    foff, FALSE, td);
+	if (error != 0)
+		vm_object_deallocate(object);
+	return (error);
 }
 
 static int
@@ -578,7 +616,8 @@ dma_buf_export(const struct dma_buf_export_info *exp_info)
 	if ((err = falloc_noinstall(curthread, &fp)) != 0)
 		goto err;
 
-	finit(fp, exp_info->flags, DTYPE_DMABUF, db, &dma_buf_fileops);
+	/* O_RDONLY and O_RDWR to FREAD and FWRITE */
+	finit(fp, FFLAGS(exp_info->flags), DTYPE_DMABUF, db, &dma_buf_fileops);
 
 	db->linux_file = fp;
 	mutex_init(&db->lock);

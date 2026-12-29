@@ -1316,6 +1316,9 @@ linux_file_kqfilter(struct file *file, struct knote *kn)
 	return (error);
 }
 
+static int linux_vma_object(struct vm_area_struct *, vm_ooffset_t, vm_size_t,
+    int, bool, struct vm_object **, struct thread *);
+
 static int
 linux_file_mmap_single(struct file *fp, const struct file_operations *fop,
     vm_ooffset_t *offset, vm_size_t size, struct vm_object **object,
@@ -1325,7 +1328,6 @@ linux_file_mmap_single(struct file *fp, const struct file_operations *fop,
 	struct vm_area_struct *vmap;
 	struct mm_struct *mm;
 	struct linux_file *filp;
-	vm_memattr_t attr;
 	int error;
 
 	filp = (struct linux_file *)fp->f_data;
@@ -1373,10 +1375,31 @@ linux_file_mmap_single(struct file *fp, const struct file_operations *fop,
 		return (error);
 	}
 
+	error = linux_vma_object(vmap, *offset, size, nprot, false, object, td);
+	if (error == 0)
+		*offset = 0;
+	return (error);
+}
+
+/*
+ * Get the VM object for a VMA that a driver's mmap callback has filled in.
+ * Consumes "vmap". VMAs with the same vm_private_data share one object, and
+ * the first one's VMA serves it; "close_dup" says to call vm_ops->close on
+ * the others, for callbacks that take a reference each time.
+ */
+static int
+linux_vma_object(struct vm_area_struct *vmap, vm_ooffset_t offset,
+    vm_size_t size, int nprot, bool close_dup, struct vm_object **object,
+    struct thread *td)
+{
+	vm_memattr_t attr;
+	int error;
+
 	attr = pgprot2cachemode(vmap->vm_page_prot);
 
 	if (vmap->vm_ops != NULL) {
 		struct vm_area_struct *ptr;
+		vm_object_t shared;
 		void *vm_private_data;
 		bool vm_no_fault;
 
@@ -1389,7 +1412,8 @@ linux_file_mmap_single(struct file *fp, const struct file_operations *fop,
 		}
 
 		vm_private_data = vmap->vm_private_data;
-
+		shared = NULL;
+again:
 		rw_wlock(&linux_vma_lock);
 		TAILQ_FOREACH(ptr, &linux_vma_head, vm_entry) {
 			if (ptr->vm_private_data == vm_private_data)
@@ -1415,7 +1439,23 @@ linux_file_mmap_single(struct file *fp, const struct file_operations *fop,
 		}
 		rw_wunlock(&linux_vma_lock);
 
+		/*
+		 * The VMA in the list belongs to an object. If that isn't
+		 * there, it is being destroyed, and takes the VMA with it, or
+		 * being created. Wait: a new object would be left without a
+		 * VMA. Otherwise the reference keeps both until we are done.
+		 */
+		if (error == EEXIST) {
+			shared = cdev_pager_lookup(vm_private_data);
+			if (shared == NULL) {
+				pause("lkpivma", 1);
+				goto again;
+			}
+		}
+
 		if (error != 0) {
+			if (close_dup)
+				vmap->vm_ops->close(vmap);
 			/* free allocated VM area struct */
 			linux_cdev_handle_free(vmap);
 			/* check for stale VM area struct */
@@ -1426,19 +1466,24 @@ linux_file_mmap_single(struct file *fp, const struct file_operations *fop,
 		/* check if there is no fault handler */
 		if (vm_no_fault) {
 			*object = cdev_pager_allocate(vm_private_data, OBJT_DEVICE,
-			    &linux_cdev_pager_ops[1], size, nprot, *offset,
+			    &linux_cdev_pager_ops[1], size, nprot, offset,
 			    td->td_ucred);
 		} else {
 			*object = cdev_pager_allocate(vm_private_data, OBJT_MGTDEVICE,
-			    &linux_cdev_pager_ops[0], size, nprot, *offset,
+			    &linux_cdev_pager_ops[0], size, nprot, offset,
 			    td->td_ucred);
 		}
+
+		if (shared != NULL)
+			vm_object_deallocate(shared);
 
 		/* check if allocating the VM object failed */
 		if (*object == NULL) {
 			if (error == 0) {
 				/* remove VM area struct from list */
 				linux_cdev_handle_remove(vmap);
+				if (close_dup)
+					vmap->vm_ops->close(vmap);
 				/* free allocated VM area struct */
 				linux_cdev_handle_free(vmap);
 			}
@@ -1467,8 +1512,48 @@ linux_file_mmap_single(struct file *fp, const struct file_operations *fop,
 		vm_object_set_memattr(*object, attr);
 		VM_OBJECT_WUNLOCK(*object);
 	}
-	*offset = 0;
 	return (0);
+}
+
+/*
+ * The VM object for something that is mapped with a VMA callback but isn't a
+ * Linux file, such as a dma-buf. The VMA covers all "size" bytes of it, so
+ * that the object, which all its mappings share, does too. The callback
+ * returns a negative errno, and takes a reference that vm_ops->close drops.
+ */
+int
+lkpi_mmap_object(int (*mmap_cb)(void *, struct vm_area_struct *), void *arg,
+    vm_size_t size, int nprot, struct vm_object **object, struct thread *td)
+{
+	struct vm_area_struct *vmap;
+	struct mm_struct *mm;
+	int error;
+
+	linux_set_current(td);
+
+	/* As in linux_file_mmap_single(): the VMA keeps the mm_struct. */
+	mm = current->mm;
+	if (atomic_inc_not_zero(&mm->mm_users) == 0)
+		return (EINVAL);
+
+	vmap = kzalloc(sizeof(*vmap), GFP_KERNEL);
+	vmap->vm_end = size;
+	vmap->vm_flags = vmap->vm_page_prot = (nprot & VM_PROT_ALL);
+	vmap->vm_flags |= VM_SHARED;
+	vmap->vm_mm = mm;
+
+	if (unlikely(down_write_killable(&mm->mmap_sem))) {
+		error = EINTR;
+	} else {
+		error = -mmap_cb(arg, vmap);
+		up_write(&mm->mmap_sem);
+	}
+	if (error != 0) {
+		linux_cdev_handle_free(vmap);
+		return (error);
+	}
+
+	return (linux_vma_object(vmap, 0, size, nprot, true, object, td));
 }
 
 struct cdevsw linuxcdevsw = {

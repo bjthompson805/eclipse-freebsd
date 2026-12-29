@@ -127,6 +127,9 @@ struct vm_area_struct {
 	TAILQ_ENTRY(vm_area_struct) vm_entry;
 };
 
+int lkpi_mmap_object(int (*)(void *, struct vm_area_struct *), void *,
+    vm_size_t, int, struct vm_object **, struct thread *);
+
 struct vm_fault {
 	unsigned int flags;
 	pgoff_t	pgoff;
