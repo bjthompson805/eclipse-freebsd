@@ -239,8 +239,8 @@ CFLAGS+=	-ffreestanding
 CFLAGS+=	-fwrapv
 #
 # From clang 20 on -fwrapv is only about integers, and pointer arithmetic that
-# overflows is undefined again. A clang 21 kernel without this did not start
-# the M5's SMC and froze.
+# overflows is undefined again. The kernel does that too: link_elf.c adds
+# addresses to a NULL base, for one.
 #
 .if ${COMPILER_TYPE} == "clang" && ${COMPILER_VERSION} >= 200000
 CFLAGS+=	-fwrapv-pointer

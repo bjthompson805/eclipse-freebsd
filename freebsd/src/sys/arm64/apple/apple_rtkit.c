@@ -485,6 +485,9 @@ apple_rtkit_adopt(struct apple_rtkit *rtk,
 	return (0);
 }
 
+static int	rtkit_set_power(struct apple_rtkit *rtk, uint32_t type,
+		    uint32_t want, volatile uint32_t *state);
+
 int
 apple_rtkit_boot(struct apple_rtkit *rtk)
 {
@@ -584,6 +587,9 @@ apple_rtkit_boot(struct apple_rtkit *rtk)
 	}
 	if (rtk->flags & APPLE_RTKIT_EARLY_AP)
 		return (0);
+	if (rtk->flags & APPLE_RTKIT_WAIT_AP)
+		return (rtkit_set_power(rtk, MGMT_AP_PWR, PWR_ON,
+		    &rtk->ap_power));
 	return (apple_rtkit_send(rtk, EP_MGMT, MSG_TYPE_SET(MGMT_AP_PWR) |
 	    PWR_ON));
 }

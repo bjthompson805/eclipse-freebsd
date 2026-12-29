@@ -143,8 +143,13 @@ apple_smc_start(struct apple_smc_softc *sc)
 		return (ENXIO);
 	mbox = (vm_offset_t)pmap_mapdev(pa, size);
 
+	/*
+	 * As Linux, send nothing more until the SMC has acknowledged that the
+	 * AP is on: what comes right behind that message can get lost, and
+	 * then SMC_INITIALIZE is never answered.
+	 */
 	sc->rtk = apple_rtkit_create(sc->dev, asc, mbox, &apple_smc_rtkit_ops,
-	    sc, 0);
+	    sc, APPLE_RTKIT_WAIT_AP);
 start:
 	error = 0;
 	if (!sc->booted) {

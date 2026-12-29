@@ -28,6 +28,8 @@ struct apple_rtkit_ops {
 
 /* Send AP power ON before waiting for the IOP power ack (MTP). */
 #define	APPLE_RTKIT_EARLY_AP	0x1
+/* Wait for the ack of AP power ON before apple_rtkit_boot returns (SMC). */
+#define	APPLE_RTKIT_WAIT_AP	0x2
 
 /*
  * No locking inside: the caller serializes all calls on one instance.
