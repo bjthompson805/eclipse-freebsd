@@ -117,14 +117,15 @@ step "what the image does not need"
 # uses can go though their packages stay registered: toolchains other
 # packages list as dependencies (llvm19 is there for its OpenMP runtime,
 # gcc14 for its runtime libraries), headers, static libraries,
-# documentation, Python's numpy (Imath's bindings), and the Nerd Font
-# variants eclipse-shell does not use. mkinstaller.sh's check-elf.sh then
+# documentation, Python's numpy (Imath's bindings), and the JetBrains Mono
+# variant eclipse-shell does not use. mkinstaller.sh's check-elf.sh then
 # makes sure every program still finds its libraries.
 u=$m/usr/local
 # The toolchains, by their own file lists: llvm19 keeps its OpenMP runtime,
 # gcc14 its shared libraries, binutils nothing.
 {
-	pkgc query '%Fp' llvm19 | grep -v '/libomp[^/]*$'
+	# Only there when install.sh fell back to FreeBSD's PipeWire OSS plugin.
+	pkgc query '%Fp' llvm19 | grep -v '/libomp[^/]*$' || :
 	pkgc query '%Fp' gcc14 | grep -v '/lib/gcc14/[^/]*\.so[^/]*$'
 	pkgc query '%Fp' binutils
 } 2>/dev/null | sed "s|^|$m|" | xargs rm -f
@@ -134,8 +135,6 @@ rm -rf "$u"/include "$u"/share/doc "$u"/share/gtk-doc "$u"/share/man "$u"/share/
     "$u"/lib/python3.12/site-packages/numpy "$u"/lib/python3.12/test
 find "$u/lib" -name '*.a' -delete
 find "$u/share/fonts" -name 'JetBrainsMonoNL*' -delete
-find "$u/share/fonts" -name 'JetBrainsMonoNerdFontMono-*' -delete
-find "$u/share/fonts" -name 'JetBrainsMonoNerdFontPropo-*' -delete
 
 step "the recovery user's session"
 # Logs in by itself on the first console; ~/.profile starts the session.
