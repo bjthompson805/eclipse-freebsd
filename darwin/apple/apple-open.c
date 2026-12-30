@@ -726,8 +726,14 @@ idle_check(void)
 		return;
 	}
 	if (!jail_up()) {
-		/* (stopped by someone else, or by its guard) */
-		if (host_up() && now - opened > OPEN_GRACE)
+		/*
+		 * Stopped by its guard, which said why in FAILED_FILE: the
+		 * windows show nothing any more and go now.  By someone else,
+		 * or to start again (macOS restarts: no FAILED_FILE): they
+		 * may be needed again.
+		 */
+		if (host_up() && (access(FAILED_FILE, F_OK) == 0 ||
+		    now - opened > OPEN_GRACE))
 			session_stop("the Apple jail is gone");
 		return;
 	}
