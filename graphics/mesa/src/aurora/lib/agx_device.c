@@ -1003,6 +1003,15 @@ agx_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr,
    bo->_map_size = length ?: bo->size;
    bo->_map = os_mmap(fixed_addr, bo->_map_size, PROT_READ | PROT_WRITE,
                       flags, dev->fd, offset);
+#ifdef __FreeBSD__
+   /* agxdrm doesn't map another driver's dma-buf (the video decoder's
+    * pictures): there, that is for the dma-buf's own descriptor.
+    */
+   if (bo->_map == MAP_FAILED && bo->prime_fd >= 0) {
+      bo->_map = os_mmap(fixed_addr, bo->_map_size, PROT_READ | PROT_WRITE,
+                         flags, bo->prime_fd, 0);
+   }
+#endif
    if (bo->_map == MAP_FAILED) {
       bo->_map = NULL;
       bo->_map_size = 0;

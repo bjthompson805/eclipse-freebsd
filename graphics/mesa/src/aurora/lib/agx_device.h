@@ -486,6 +486,7 @@ agx_bo_map_placed(struct agx_bo *bo, void *fixed_addr, size_t length)
             .size = bo->size,
             .handle = bo->handle,
             .uapi_handle = bo->uapi_handle,
+            .prime_fd = bo->prime_fd,
             .has_mmap_offset = bo->has_mmap_offset,
             .mmap_offset = bo->mmap_offset,
          };
@@ -536,6 +537,7 @@ agx_bo_map_owned(struct agx_bo *bo, void *fixed_addr, size_t length,
       .size = bo->size,
       .handle = bo->handle,
       .uapi_handle = bo->uapi_handle,
+      .prime_fd = bo->prime_fd,
    };
    if (p_atomic_read(&bo->has_mmap_offset)) {
       copy.has_mmap_offset = true;
