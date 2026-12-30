@@ -572,10 +572,13 @@ gi_volname(struct thread *td, const struct statfs *sf, char *buf, size_t size)
 }
 
 /*
- * The same for a mount (a volume's root directory is named as the volume).
- * A firmlink's top is a directory of its volume, with its own name
- * (/Users is "Users": named as the Data volume, opendirectoryd and tccd
- * gave up at their start).
+ * The name of a mount's root directory, as in xnu (calc_varsize): that of
+ * "/" is its volume's name, any other's is its mount point's last name.  The
+ * Data volume's root is "Data": as "Macintosh HD - Data", CoreFoundation's
+ * paths and bookmarks of what is on it led nowhere (the Dock's Downloads was
+ * a question mark).  A firmlink's top is a directory of its volume, with its
+ * own name (/Users is "Users": named as the Data volume, opendirectoryd and
+ * tccd gave up at their start).
  */
 static void
 gi_mountname(struct thread *td, struct mount *mp, char *buf, size_t size)
@@ -590,7 +593,10 @@ gi_mountname(struct thread *td, struct mount *mp, char *buf, size_t size)
 	sf = malloc(sizeof(*sf), M_TEMP, M_WAITOK);
 	*sf = mp->mnt_stat;
 	prison_enforce_statfs(td->td_ucred, mp, sf);
-	gi_volname(td, sf, buf, size);
+	if (strcmp(darwin_path_view(sf->f_mntonname), "/") == 0)
+		gi_volname(td, sf, buf, size);
+	else
+		gi_lastname(darwin_path_view(sf->f_mntonname), buf, size);
 	free(sf, M_TEMP);
 }
 

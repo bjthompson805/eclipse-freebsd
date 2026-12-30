@@ -38,6 +38,7 @@
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
+#include <sys/md5.h>
 #include <sys/mount.h>
 #include <sys/mutex.h>
 #include <sys/vnode.h>
@@ -167,17 +168,52 @@ static void apfs_set_media(struct iokit_object *m, u_int unit,
     const char *name, uint64_t size, uint32_t block_size, const char *uuid);
 
 static void
-apfs_uuid_random(char *uuid, size_t len)
+apfs_uuid_string(uint8_t u[16], int version, char *uuid, size_t len)
 {
-	uint8_t u[16];
-
-	arc4rand(u, sizeof(u), 0);
-	u[6] = (u[6] & 0x0f) | 0x40;		/* a random (v4) UUID */
+	u[6] = (u[6] & 0x0f) | version << 4;
 	u[8] = (u[8] & 0x3f) | 0x80;
 	snprintf(uuid, len, "%02X%02X%02X%02X-%02X%02X-%02X%02X-"
 	    "%02X%02X-%02X%02X%02X%02X%02X%02X", u[0], u[1], u[2], u[3], u[4],
 	    u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14],
 	    u[15]);
+}
+
+static void
+apfs_uuid_random(char *uuid, size_t len)
+{
+	uint8_t u[16];
+
+	arc4rand(u, sizeof(u), 0);
+	apfs_uuid_string(u, 4, uuid, len);
+}
+
+/*
+ * The UUID of the system's disk, container or volume called what: made of
+ * the host's UUID and that name (as a version 3 UUID is), so that it is the
+ * same after each start, as a Mac's is.  Bookmarks hold it: with a new one
+ * at each load, the Dock took its Downloads for another folder every time.
+ * Without a host UUID, a random one.
+ */
+static void
+apfs_uuid_system(const char *what, char *uuid, size_t len)
+{
+	static const char prefix[] = "eclipse-apfs:";
+	char host[HOSTUUIDLEN];
+	uint8_t u[MD5_DIGEST_LENGTH];
+	MD5_CTX ctx;
+
+	getcredhostuuid(thread0.td_ucred, host, sizeof(host));
+	if (host[0] == '\0' || strcmp(host, DEFAULT_HOSTUUID) == 0) {
+		apfs_uuid_random(uuid, len);
+		return;
+	}
+	MD5Init(&ctx);
+	MD5Update(&ctx, prefix, sizeof(prefix) - 1);
+	MD5Update(&ctx, host, strlen(host));
+	MD5Update(&ctx, ":", 1);
+	MD5Update(&ctx, what, strlen(what));
+	MD5Final(u, &ctx);
+	apfs_uuid_string(u, 3, uuid, len);
 }
 
 /*
@@ -543,8 +579,9 @@ static const struct {
 #define	SYS_DATA		8	/* apfs_sys_volumes[]: the Data volume */
 
 /*
- * Each system volume's UUID, made at load: its AppleAPFSVolume's UUID and
- * getattrlist's VOL_UUID for its mount (darwin_apfs_sys_uuid).  The System
+ * Each system volume's UUID, the same at each load (apfs_uuid_system): its
+ * AppleAPFSVolume's UUID and getattrlist's VOL_UUID for its mount
+ * (darwin_apfs_sys_uuid).  The System
  * and Data volumes are one volume group, as on a Mac (VolGroupUUID), and
  * the group's UUID is kern.bootuuid, which apfs_boot_util looks the boot
  * volume up by (darwin_apfs_boot_uuid).
@@ -642,7 +679,7 @@ apfs_sys_partition(struct iokit_object *scheme, u_int i, uint64_t size)
 	struct iokit_object *part;
 	char uuid[40], loc[8];
 
-	apfs_uuid_random(uuid, sizeof(uuid));
+	apfs_uuid_system(apfs_sys_parts[i].name, uuid, sizeof(uuid));
 	part = iokit_entry_create(STORAGE_CLASSES("IOMedia"),
 	    apfs_sys_parts[i].name);
 	iokit_entry_set_property(part, "IOClass",
@@ -696,8 +733,9 @@ darwin_apfs_init(struct iokit_object *res)
 	scheme = apfs_sys_scheme(apfs_sys_disk(res, size));
 	CTASSERT(nitems(apfs_sys_uuid) == nitems(apfs_sys_volumes));
 	for (v = 0; v < nitems(apfs_sys_volumes); v++)
-		apfs_uuid_random(apfs_sys_uuid[v], sizeof(apfs_sys_uuid[v]));
-	apfs_uuid_random(apfs_sys_group, sizeof(apfs_sys_group));
+		apfs_uuid_system(apfs_sys_volumes[v].dev, apfs_sys_uuid[v],
+		    sizeof(apfs_sys_uuid[v]));
+	apfs_uuid_system("group", apfs_sys_group, sizeof(apfs_sys_group));
 	for (i = 0; i < nitems(apfs_sys_parts); i++) {
 		csize = i == SYS_ISC ? ISC_SIZE : size - ISC_SIZE;
 		ct = malloc(sizeof(*ct), M_DARWIN_APFS, M_WAITOK | M_ZERO);
@@ -707,7 +745,7 @@ darwin_apfs_init(struct iokit_object *res)
 		ct->size = csize;
 		ct->block_size = SYS_BLOCK_SIZE;
 		ct->max_volumes = 100;
-		apfs_uuid_random(ct->uuid, sizeof(ct->uuid));
+		apfs_uuid_system(ct->name, ct->uuid, sizeof(ct->uuid));
 		for (v = 0; v < nitems(apfs_sys_volumes); v++)
 			if (apfs_sys_volumes[v].part == i)
 				ct->volumes++;
