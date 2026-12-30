@@ -481,6 +481,14 @@ if [ -n "${ECLIPSE_SHELL_REPO:-}" ]; then
 	chown "$owner" $files
 fi
 rm -f "$BSDINSTALL_CHROOT/etc/resolv.conf"
+case " ${ECLIPSE_SERVICES:-} " in
+*" local_unbound "*)
+	# local-unbound-setup, at the first start, makes an empty resolv.conf
+	# if there is none. FreeBSD's programs then ask 127.0.0.1 all the
+	# same, but Darling's find no names.
+	printf 'nameserver 127.0.0.1\noptions edns0\n' > "$BSDINSTALL_CHROOT/etc/resolv.conf"
+	;;
+esac
 
 step finish
 # All the settings in place (rc.conf, sysctl.conf, loader.conf, ttys), as
