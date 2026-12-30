@@ -52,6 +52,11 @@ public:
 	OSStatus copySigningInfo(SecCSFlags flags, CFDictionaryRef *info) const;
     bool checkAppleSigned() const;
 	bool hasEntitlement(const char *name) const;
+#if defined(DARLING)
+	// The client is one of Darling's own programs (see clientid.cpp); with
+	// a path, the one installed there.
+	bool isSystemProgram(const std::string *path = NULL) const;
+#endif
 
 protected:
 	//

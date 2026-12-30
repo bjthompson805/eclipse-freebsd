@@ -28,6 +28,9 @@
 #include <Security/SecCodePriv.h>
 #include <Security/oidsattr.h>
 #include <Security/SecCertificatePriv.h>
+#if defined(DARLING)
+#include <sys/stat.h>
+#endif
 
 
 //
@@ -165,6 +168,55 @@ static std::string hashString(CFDataRef data)
 }
 
 
+#if defined(DARLING)
+//
+// Darling's own programs. On macOS these are signed by Apple, and keychain
+// items know them by that ("anchor apple"), whatever their version. Darling's
+// are signed ad hoc, which leaves only the hash of the build: after each
+// upgrade, security(1) could no longer read the items it had made. What
+// vouches for them here is where they are: an ad-hoc signed executable in a
+// system directory, that root owns and nobody else can write.
+//
+static bool isSystemProgram(SecStaticCodeRef code, CFDictionaryRef info)
+{
+	CFNumberRef flagsNumber = CFNumberRef(CFDictionaryGetValue(info, kSecCodeInfoFlags));
+	uint32_t flags = 0;
+	if (!flagsNumber || !CFNumberGetValue(flagsNumber, kCFNumberSInt32Type, &flags)
+		|| !(flags & kSecCodeSignatureAdhoc))
+		return false;
+	CFURLRef url = CFURLRef(CFDictionaryGetValue(info, kSecCodeInfoMainExecutable));
+	if (!url)
+		return false;
+	const std::string path = cfString(url);
+	if (path.find("/../") != std::string::npos)
+		return false;
+
+	static const char * const directories[] = {
+		"/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/", "/usr/libexec/", "/System/"
+	};
+	bool inSystem = false;
+	for (const char *directory : directories)
+		if (path.compare(0, strlen(directory), directory) == 0)
+			inSystem = true;
+	struct stat st;
+	return inSystem && ::lstat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode)
+		&& st.st_uid == 0 && (st.st_mode & (S_IWGRP | S_IWOTH)) == 0;
+}
+
+bool ClientIdentification::isSystemProgram(const std::string *path) const
+{
+	StLock<Mutex> _(mValidityCheckLock);
+	SecCodeRef code = processCode();
+	if (!code || SecCodeCheckValidity(code, kSecCSDefaultFlags, NULL) != noErr)
+		return false;
+	CFRef<CFDictionaryRef> info;
+	if (SecCodeCopySigningInformation(code, kSecCSSigningInformation, &info.aref()) != noErr)
+		return false;
+	return ::isSystemProgram(code, info) && (!path || *path == codePath(code));
+}
+#endif
+
+
 std::string ClientIdentification::partitionIdForProcess(SecStaticCodeRef code)
 {
 	static CFStringRef const appleReq = CFSTR("anchor apple");
@@ -199,9 +251,18 @@ std::string ClientIdentification::partitionIdForProcess(SecStaticCodeRef code)
 	if (OSStatus irc = SecCodeCopySigningInformation(code, kSecCSSigningInformation, &info.aref()))
 		MacOSError::throwMe(irc);
 
+#if defined(DARLING)
+	if (rc == errSecCSReqFailed && ::isSystemProgram(code, info))
+		rc = noErr;		// Darling's own: as Apple's
+	// the build signs with the file's name as the identifier
+	static CFStringRef const toolIdentifier = CFSTR("security");
+#else
+	static CFStringRef const toolIdentifier = CFSTR("com.apple.security");
+#endif
+
 	if (rc == noErr) {
         // for apple-signed code, make it canonical apple
-        if (CFEqual(CFDictionaryGetValue(info, kSecCodeInfoIdentifier), CFSTR("com.apple.security"))) {
+        if (CFEqual(CFDictionaryGetValue(info, kSecCodeInfoIdentifier), toolIdentifier)) {
 			return "apple-tool:";	// take security(1) into a separate partition so it can't automatically peek into Apple's own
         } else {
 			return "apple:";

@@ -89,6 +89,17 @@ bool CodeSignatures::verify(Process &process,
 			secinfo("codesign", "CS verify against unsigned binary failed");
 			return false;
 		default:
+#if defined(DARLING)
+			// One of Darling's own programs, and the item names it by its
+			// path: another build of the same program (see clientid.cpp).
+			{
+				const std::string aclPath = verifier.path();
+				if (process.isSystemProgram(&aclPath)) {
+					secinfo("codesign", "CS verify passed for system program %s", aclPath.c_str());
+					return true;
+				}
+			}
+#endif
 			secinfo("codesign", "CS verify failed OSStatus=%d", int32_t(rc));
 			return false;
 		}

@@ -133,7 +133,8 @@ void SecurityServerAcl::validate(AclAuthorization auth, const AccessCredentials 
         (auth == CSSM_ACL_AUTHORIZATION_MAC)            ||
         (auth == CSSM_ACL_AUTHORIZATION_DERIVE);
 
-    validatePartition(env, ui && readOperation);
+    // ObjectAcl::validate throws, so here the ACL has let the client in
+    validatePartition(env, ui && readOperation, readOperation);
 }
 
 void SecurityServerAcl::validate(AclAuthorization auth, const Context &context, Database *db)
@@ -146,7 +147,21 @@ void SecurityServerAcl::validate(AclAuthorization auth, const Context &context, 
 //
 // Partitioning support
 //
-void SecurityServerAcl::validatePartition(SecurityServerEnvironment& env, bool prompt)
+#if defined(DARLING)
+static bool onlyHashPartitions(CFArrayRef partitions)
+{
+	CFIndex count = CFArrayGetCount(partitions);
+	for (CFIndex n = 0; n < count; n++) {
+		CFStringRef partition = CFStringRef(CFArrayGetValueAtIndex(partitions, n));
+		if (CFGetTypeID(partition) != CFStringGetTypeID()
+			|| !CFStringHasPrefix(partition, CFSTR("cdhash:")))
+			return false;
+	}
+	return count > 0;
+}
+#endif
+
+void SecurityServerAcl::validatePartition(SecurityServerEnvironment& env, bool prompt, bool aclPassed)
 {
     // Avert your eyes!
     StMaybeLock<Mutex> lock(env.database && env.database->hasCommon() ? &(env.database->common()) : NULL);
@@ -178,6 +193,20 @@ void SecurityServerAcl::validatePartition(SecurityServerEnvironment& env, bool p
 					return;
 				} else {
 					secnotice("integrity", "ACL partition mismatch: client %s ACL %s", cfString(clientPartitionID).c_str(), cfString(partitionDebug).c_str());
+#if defined(DARLING)
+					// An item from before Darling's own programs had a
+					// partition of their own is in that of one build's hash.
+					// The ACL has let this program read the item: move it over.
+					if (aclPassed && env.database->process().isSystemProgram()
+						&& onlyHashPartitions(partitionList)) {
+						secnotice("integrity", "adding system program's partition");
+						env.acl.instantiateAcl();
+						this->addClientPartitionID(env.database->process());
+						env.acl.changedAcl();
+						Server::connection().overrideReturn(CSSMERR_CSP_APPLE_ADD_APPLICATION_ACL_SUBJECT);
+						return;
+					}
+#endif
 					if (prompt && extendPartition(env))
 						return;
 					MacOSError::throwMe(CSSM_ERRCODE_OPERATION_AUTH_DENIED);

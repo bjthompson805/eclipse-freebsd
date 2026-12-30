@@ -101,7 +101,7 @@ public:
 	Mutex aclSequence;
 	
 private:
-	void validatePartition(SecurityServerEnvironment& env, bool prompt);
+	void validatePartition(SecurityServerEnvironment& env, bool prompt, bool aclPassed = false);
 	bool extendPartition(SecurityServerEnvironment& env);
 };
 
