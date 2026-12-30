@@ -3,7 +3,8 @@
 # v4l2_request driver, against its software decoding, by each picture's MD5.
 # Usage: vatest.sh DRIVER-DIRECTORY [FILE ...]
 #   DRIVER-DIRECTORY has v4l2_request_drv_video.so
-#   FILE: H.265 in anything FFmpeg reads (default: the clips of test.sh)
+#   FILE: H.265 or H.264 in anything FFmpeg reads (default: the clips of
+#   test.sh and h264clips.sh)
 #   VATEST_DAMAGE=1: every FILE with bytes changed, too; those only have to
 #   leave the decoder working, whatever the pictures look like
 # As a user of the group video. The render node only names the GPU, which
@@ -13,9 +14,11 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 . "$ROOT/tools/env.sh"
 [ $# -ge 1 ] || { echo "usage: vatest.sh DRIVER-DIRECTORY [FILE ...]" >&2; exit 2; }
 export LIBVA_DRIVERS_PATH=$1 LIBVA_DRIVER_NAME=v4l2_request
+# (it offers 10-bit H.264 only when asked to)
+export LIBVA_V4L2_H264_HIGH10=ffmpeg
 shift
 out=$OBJ/avdtest
-[ $# -gt 0 ] || set -- "$out"/*.h265
+[ $# -gt 0 ] || set -- $(ls "$out"/*.h26[45] | grep -v damaged)
 frames=${VATEST_FRAMES:-60}
 
 md5()		# FILE SOFTWARE-FORMAT [hardware]
@@ -50,8 +53,9 @@ for f; do
 	fi
 	[ "${VATEST_DAMAGE:-0}" = 1 ] || continue
 	# (the same bytes each time)
+	damaged=$out/damaged.${f##*.}
 	for seed in 1 2 3; do
-		python3 -I - "$f" "$out/damaged.h265" $seed <<'EOF'
+		python3 -I - "$f" "$damaged" $seed <<'EOF'
 import random, sys
 d = bytearray(open(sys.argv[1], "rb").read())
 r = random.Random(int(sys.argv[3]))
@@ -59,7 +63,7 @@ for _ in range(20):
     d[r.randrange(400, len(d))] = r.randrange(256)
 open(sys.argv[2], "wb").write(d)
 EOF
-		md5 "$out/damaged.h265" $fmt hardware > "$out/hw.md5"
+		md5 "$damaged" $fmt hardware > "$out/hw.md5"
 		echo "  damaged ($seed): $(wc -l < "$out/hw.md5" | tr -d ' ')" \
 		    "pictures; restarts $(sysctl -n dev.apple_avd.0.restarts)"
 		[ "$(sysctl -n dev.apple_avd.0.failed)" = 0 ] ||

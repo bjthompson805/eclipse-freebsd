@@ -18,6 +18,8 @@ stays in their own repositories and is not needed to build anything here.
 | `boot/dts` | aurora-silicon/linux, `t8142-j815.dts` after the C preprocessor | | GPL-2.0+ OR MIT (as Linux's Apple device trees) |
 | `video/avd-fw` | aurora-silicon/avd-fw `main`, `f51f487e97bf` | AsahiLinux's avd-fw | MIT (`LICENSE`) |
 | `freebsd/src/sys/arm64/apple/avd/avd-hevc.c`, `avd-inst.h` | aurora-silicon/linux `main`, `0021a24a6817` (`drivers/media/platform/apple/avd`) | AsahiLinux's AVD driver | GPL-2.0 (`avd-hevc.c`; so the `apple_avd` module is too), MIT (`avd-inst.h`) |
+| `freebsd/src/sys/arm64/apple/avd/avd-h264.c`, `avd-h264-parse.c`, `avd-h264-parse.h`, `avd-h264-params.h` | aurora-silicon/linux `main`, `0021a24a6817` (`drivers/media/platform/apple/avd`) | AsahiLinux's AVD driver | GPL-2.0 |
+| `freebsd/src/sys/arm64/apple/avd/v4l2-h264.c`, `v4l2-h264.h` | aurora-silicon/linux `main`, `0021a24a6817` (`drivers/media/v4l2-core`, `include/media`) | Linux | GPL-2.0 (`v4l2-h264.c`), GPL-2.0+ (`v4l2-h264.h`) |
 | `audio/speakersafetyd` | bjthompson805/speakersafetyd, branch `freebsd`, `7b492f1` | aurora-silicon/speakersafetyd `main` | Its `LICENCE.MIT` and `LICENSE` (GPL-2.0) files |
 | `freebsd/ports` | bjthompson805/freebsd-ports, branch `m5`, `c6e059551` | FreeBSD ports `main` | BSD-2-Clause (the ports framework); the patches follow each port's software |
 

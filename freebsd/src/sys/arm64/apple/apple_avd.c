@@ -19,8 +19,8 @@
  *   tag in mailbox 1 and an interrupt.  avd_queue_test() sends jobs with a
  *   codec that doesn't exist, which the firmware refuses before it touches
  *   the decoder;
- * - pictures: a codec file (avd/avd-hevc.c, aurora's) turns the parameters
- *   of one into the decoder's program, which goes through a ring in the
+ * - pictures: a codec file (avd/avd-hevc.c or avd/avd-h264.c, aurora's)
+ *   turns the parameters of one into the decoder's program, which goes through a ring in the
  *   SRAM.  One picture at a time;
  * - programs: V4L2's stateless decoder interface (avd/avd_v4l2.c), and
  *   /dev/avd_test for tools/avd's test.
@@ -331,7 +331,7 @@ out:
 /*
  * The decoder on, until avd_power_put(): its domain, and in it its DART's
  * streams with their tables, which a power-down loses the registers of.  The
- * firmware is started by who needs it (avd_decode_hevc()).
+ * firmware is started by who needs it (avd_decode()).
  */
 static int
 avd_power_get(struct apple_avd_softc *sc)
@@ -1047,7 +1047,8 @@ avd_ctx_format(struct avd_ctx *ctx, uint32_t cw, uint32_t ch, uint32_t dw,
 	avd_fill_comp(&ctx->comp, dw, dh, depth);
 	ctx->comp.start_offset = plain;
 	ctx->picture_size = roundup2(plain + ctx->comp.size, AVD_ALIGN) +
-	    avd_hevc_picture_tail(dw, dh);
+	    (ctx->codec == AVD_CODEC_H264 ? avd_h264_picture_tail(ctx, dw, dh) :
+	    avd_hevc_picture_tail(dw, dh));
 	ctx->fifo_size = avd_fifo_size(cw, ch);
 }
 
@@ -1059,8 +1060,35 @@ avd_ctx_plain(const struct avd_ctx *ctx)
 	    ctx->decoded_fmt.fmt.pix_mp.height * 3 / 2);
 }
 
+/* p's program (the codec files' errors are negative). */
+static int
+avd_build(struct avd_ctx *ctx, struct avd_picture *p,
+    struct avd_decoded_buffer *dst, dma_addr_t *fifo, uint32_t *kicks)
+{
+	int error;
+
+	if (ctx->codec == AVD_CODEC_H264) {
+		if (ctx->priv == NULL && (error = avd_h264_open(ctx)) != 0)
+			return (-error);
+		return (-avd_h264_build(ctx, &p->h264, dst, fifo, kicks));
+	}
+	if (ctx->priv == NULL && avd_hevc_open(ctx) != 0)
+		return (ENOMEM);
+	return (-avd_hevc_build(ctx, &p->hevc, dst, fifo, kicks));
+}
+
+void
+avd_codec_close(struct avd_ctx *ctx)
+{
+
+	if (ctx->codec == AVD_CODEC_H264)
+		avd_h264_close(ctx);
+	else
+		avd_hevc_close(ctx);
+}
+
 int
-avd_decode_hevc(void *arg, struct avd_ctx *ctx, struct avd_hevc_picture *p,
+avd_decode(void *arg, struct avd_ctx *ctx, struct avd_picture *p,
     struct avd_decoded_buffer *dst, uint32_t *usec)
 {
 	struct apple_avd_softc *sc = arg;
@@ -1075,11 +1103,7 @@ avd_decode_hevc(void *arg, struct avd_ctx *ctx, struct avd_hevc_picture *p,
 		sx_xunlock(&sc->lock);
 		return (ENXIO);
 	}
-	/* (the codec files' errors are negative) */
-	if (ctx->priv == NULL && avd_hevc_open(ctx) != 0)
-		error = ENOMEM;
-	else
-		error = -avd_hevc_build(ctx, p, dst, &fifo, &kicks);
+	error = avd_build(ctx, p, dst, &fifo, &kicks);
 	if (error == 0) {
 		if ((error = avd_power_get(sc)) == 0) {
 			if (!sc->booted && (error = avd_boot(sc)) == 0)
@@ -1091,7 +1115,8 @@ avd_decode_hevc(void *arg, struct avd_ctx *ctx, struct avd_hevc_picture *p,
 				*usec = (sbinuptime() - start) / SBT_1US;
 			avd_power_put(sc);
 		}
-		avd_hevc_finish(ctx, dst);
+		if (ctx->codec == AVD_CODEC_HEVC)
+			avd_hevc_finish(ctx, dst);
 	}
 	if (error == 0) {
 		sc->pictures++;
@@ -1103,13 +1128,13 @@ avd_decode_hevc(void *arg, struct avd_ctx *ctx, struct avd_hevc_picture *p,
 }
 
 void
-avd_picture_free(struct avd_hevc_picture *p)
+avd_picture_free(struct avd_picture *p)
 {
 
 	if (p == NULL)
 		return;
-	free(p->slices, M_APPLEAVD);
-	free(p->entry_points, M_APPLEAVD);
+	free(p->hevc.slices, M_APPLEAVD);
+	free(p->hevc.entry_points, M_APPLEAVD);
 	free(p, M_APPLEAVD);
 }
 
@@ -1130,7 +1155,7 @@ avd_test_dtor(void *arg)
 	int i;
 
 	sx_xlock(&sc->lock);
-	avd_hevc_close(&t->ctx);
+	avd_codec_close(&t->ctx);
 	for (i = 0; i < AVD_PICTURES; i++)
 		avd_buf_free(&sc->avd, &t->ctx.pictures[i].mem);
 	avd_buf_free(&sc->avd, &t->ctx.coded);
@@ -1196,6 +1221,7 @@ avd_test_hevc(struct avd_test *t, struct avd_test_hevc *a)
 	struct apple_avd_softc *sc = t->sc;
 	struct avd_ctx *ctx = &t->ctx;
 	struct avd_decoded_buffer *dst;
+	struct avd_picture *pic;
 	struct avd_hevc_picture *p;
 	int error;
 
@@ -1205,7 +1231,8 @@ avd_test_hevc(struct avd_test *t, struct avd_test_hevc *a)
 	    a->num_entry_points > AVD_MAX_ENTRY_POINTS || a->data_size == 0 ||
 	    a->data_size > AVD_MAX_DATA || a->picture >= AVD_PICTURES)
 		return (EINVAL);
-	p = malloc(sizeof(*p), M_APPLEAVD, M_WAITOK | M_ZERO);
+	pic = malloc(sizeof(*pic), M_APPLEAVD, M_WAITOK | M_ZERO);
+	p = &pic->hevc;
 	p->num_slices = a->num_slices;
 	p->num_entry_points = a->num_entry_points;
 	p->payload = a->data_size;
@@ -1242,11 +1269,11 @@ avd_test_hevc(struct avd_test *t, struct avd_test_hevc *a)
 	}
 	if ((error = copyin(a->data, ctx->coded.cpu, a->data_size)) != 0)
 		goto out;
-	error = avd_decode_hevc(sc, ctx, p, dst, &a->usec);
+	error = avd_decode(sc, ctx, pic, dst, &a->usec);
 	if (error == 0 && a->out != NULL)
 		error = copyout(dst->mem.cpu, a->out, t->out_size);
 out:
-	avd_picture_free(p);
+	avd_picture_free(pic);
 	return (error);
 }
 

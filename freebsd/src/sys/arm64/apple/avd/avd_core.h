@@ -50,8 +50,8 @@ struct avd_mem *avd_mem_alloc(void *sc, size_t size);
 
 /*
  * A stream's formats: the coded size, the decoded one (at least that) and
- * the depth; the rest of ctx follows.  Sizes: width a multiple of 64,
- * height of 16.
+ * the depth, for ctx->codec; the rest of ctx follows.  Sizes: width a
+ * multiple of 64, height of 16.
  */
 void	avd_ctx_format(struct avd_ctx *ctx, uint32_t cw, uint32_t ch,
 	    uint32_t dw, uint32_t dh, uint32_t depth);
@@ -63,10 +63,11 @@ size_t	avd_ctx_plain(const struct avd_ctx *ctx);
  * parameters), EIO (the decoder failed; it goes on with the next one) or
  * ENXIO (it is given up).  Takes the decoder's lock.
  */
-int	avd_decode_hevc(void *sc, struct avd_ctx *ctx,
-	    struct avd_hevc_picture *p, struct avd_decoded_buffer *dst,
-	    uint32_t *usec);
-void	avd_picture_free(struct avd_hevc_picture *p);
+int	avd_decode(void *sc, struct avd_ctx *ctx, struct avd_picture *p,
+	    struct avd_decoded_buffer *dst, uint32_t *usec);
+void	avd_picture_free(struct avd_picture *p);
+/* The codec's own memory of a stream, which decoding makes, freed. */
+void	avd_codec_close(struct avd_ctx *ctx);
 
 /* avd_v4l2.c.  Detach: EBUSY while a program has it open. */
 int	avd_v4l2_attach(device_t dev, void *sc, struct avd_dev *avd,

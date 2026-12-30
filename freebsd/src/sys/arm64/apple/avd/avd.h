@@ -40,6 +40,12 @@ typedef uint64_t dma_addr_t;
 #undef ALIGN				/* <machine/param.h>'s takes one */
 #define	ALIGN(x, a)		roundup2(x, a)
 #define	round_down(x, a)	rounddown2(x, a)
+#define	min_t(type, a, b)	MIN((type)(a), (type)(b))
+#define	max_t(type, a, b)	MAX((type)(a), (type)(b))
+#define	WARN_ON(cond)		(cond)
+#define	S8_MIN			INT8_MIN
+#define	S8_MAX			INT8_MAX
+#define	U32_MAX			UINT32_MAX
 
 #define	IS_ENABLED(option)	0
 #define	VISIBLE_IF_KUNIT	static
@@ -126,6 +132,7 @@ struct avd_decoded_buffer {
 	struct {
 		bool	is_intra;
 	} hevc;
+	bool		h264_intra;
 	struct avd_buf	mem;
 };
 #define	vb2_to_avd_decoded_buf(b)					\
@@ -183,6 +190,7 @@ struct avd_fmt {
 #define	AVD_PICTURES	64
 struct avd_ctx {
 	struct avd_dev	*dev;
+	enum avd_codec	codec;		/* priv's, too */
 	struct avd_fmt	coded_fmt;	/* the size, aligned */
 	struct avd_fmt	decoded_fmt;
 	enum avd_image_fmt image_fmt;
@@ -238,6 +246,17 @@ avd_get_ref_buf(struct avd_ctx *ctx, struct vb2_v4l2_buffer *dst, u64 number)
 	return (vb2_to_avd_decoded_buf(&dst->vb2_buf));
 }
 
+/* The same, but NULL without one.  (A picture's memory stays the same.) */
+static inline struct vb2_buffer *
+avd_find_ref_gen(struct avd_ctx *ctx, u64 number, u32 *gen)
+{
+
+	*gen = 0;
+	if (number < AVD_PICTURES && ctx->pictures[number].valid)
+		return (&ctx->pictures[number].base.vb.vb2_buf);
+	return (NULL);
+}
+
 /* One picture at a time so far, so one bank of a codec's scratch memory. */
 static inline unsigned int
 avd_qfw_picture_banks(const struct avd_dev *avd __unused,
@@ -264,6 +283,19 @@ struct avd_hevc_picture {
 	u32	num_slices, num_entry_points;
 	u32	payload;		/* the coded data, in ctx->coded */
 };
+/* (a frame's slices, each after a start code; their headers are read here) */
+struct avd_h264_picture {
+	struct v4l2_ctrl_h264_sps	sps;
+	struct v4l2_ctrl_h264_pps	pps;
+	struct v4l2_ctrl_h264_decode_params decode;
+	struct v4l2_ctrl_h264_scaling_matrix scaling;
+	u32	payload;
+};
+/* The one of ctx->codec counts. */
+struct avd_picture {
+	struct avd_hevc_picture	hevc;
+	struct avd_h264_picture	h264;
+};
 
 /*
  * avd-hevc.c.  avd_hevc_build() makes ctx->job the program that decodes p
@@ -281,5 +313,14 @@ size_t	avd_hevc_picture_tail(u32 width, u32 height);
 int	avd_hevc_build(struct avd_ctx *ctx, struct avd_hevc_picture *p,
 	    struct avd_decoded_buffer *dst, dma_addr_t *fifo, u32 *kicks);
 void	avd_hevc_finish(struct avd_ctx *ctx, struct avd_decoded_buffer *dst);
+
+/* avd-h264.c, likewise; it needs no finish. */
+int	avd_h264_check_sps(struct avd_ctx *ctx,
+	    const struct v4l2_ctrl_h264_sps *sps);
+int	avd_h264_open(struct avd_ctx *ctx);
+void	avd_h264_close(struct avd_ctx *ctx);
+size_t	avd_h264_picture_tail(struct avd_ctx *ctx, u32 width, u32 height);
+int	avd_h264_build(struct avd_ctx *ctx, struct avd_h264_picture *p,
+	    struct avd_decoded_buffer *dst, dma_addr_t *fifo, u32 *kicks);
 
 #endif /* _ARM64_APPLE_AVD_AVD_H_ */
