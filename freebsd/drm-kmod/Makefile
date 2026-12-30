@@ -5,7 +5,7 @@ SYSDIR?=/usr/src/sys
 
 # Eclipse FreeBSD carries only the drivers this Mac uses; the amd, radeon
 # and i915 sources are left out of the tree.
-_VALID_KMODS=	dmabuf ttm drm dummygfx linuxkpi_video apple agx
+_VALID_KMODS=	dmabuf ttm drm dummygfx linuxkpi_video apple agx avd
 
 SUPPORTED_ARCH=	amd64 \
 		i386 \
@@ -24,7 +24,7 @@ DEFAULT_KMODS=	dmabuf		\
 		drm
 
 .if ${MACHINE_ARCH} == "aarch64"
-DEFAULT_KMODS+=	apple agx
+DEFAULT_KMODS+=	apple agx avd
 .endif
 
 .if defined(DUMMYGFX)

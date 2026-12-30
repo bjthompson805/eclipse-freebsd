@@ -32,7 +32,9 @@
 #include <linux/jiffies.h>
 #include <linux/workqueue.h>
 #include <linux/slab.h>
+#include <linux/dma-buf.h>
 #include <linux/dma-fence.h>
+#include <linux/scatterlist.h>
 #include <linux/dma-fence-chain.h>
 #include <linux/pci.h>
 
@@ -40,6 +42,7 @@
 #include <drm/drm_file.h>
 #include <drm/drm_gem.h>
 #include <drm/drm_ioctl.h>
+#include <drm/drm_prime.h>
 #include <drm/drm_syncobj.h>
 #include <drm/drm_vma_manager.h>
 
@@ -119,8 +122,8 @@ struct agx_pins {
 /*
  * Pages are allocated one at a time: large contiguous runs are not available.
  * pages[i] is the first kernel page of UAT page i, an aligned block of them.
- * A GEM_USERPTR object's pages are the caller's, held (held, nheld): not
- * ours to free.
+ * A GEM_USERPTR object's pages are the caller's, held (held, nheld), and an
+ * imported dma-buf's its exporter's (sgt): not ours to free.
  */
 struct agx_bo {
 	struct drm_gem_object	base;
@@ -131,6 +134,7 @@ struct agx_bo {
 	size_t			nheld;
 	struct agx_pins		*pins;		/* GEM_USERPTR: charged to */
 	bool			read_only;	/* GEM_USERPTR_READ_ONLY */
+	struct sg_table		*sgt;		/* another device's (a dma-buf) */
 };
 
 static vm_paddr_t
@@ -400,8 +404,12 @@ agx_bo_free(struct drm_gem_object *obj)
 	struct agx_bo *bo = to_bo(obj);
 	size_t i;
 
+	if (bo->sgt != NULL)
+		drm_prime_gem_destroy(obj, bo->sgt);
 	drm_gem_object_release(obj);
-	if (bo->held != NULL) {
+	if (bo->sgt != NULL) {
+		kvfree(bo->pages);
+	} else if (bo->held != NULL) {
 		/* the caller's pages: let them go, uncharge them */
 		vm_page_unhold_pages(bo->held, bo->nheld);
 		kvfree(bo->held);
@@ -446,6 +454,10 @@ agx_bo_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
 {
 	struct agx_bo *bo = to_bo(obj);
 
+	/* another device's pages may be in a VM object of its own already:
+	 * map the dma-buf itself */
+	if (bo->sgt != NULL)
+		return (-EINVAL);
 	if (vma->vm_end - vma->vm_start > bo->size)
 		return (-EINVAL);
 	vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
@@ -684,6 +696,7 @@ agx_ioctl_gem_bind_object(struct drm_device *drm, void *data,
 	if (obj == NULL)
 		return (-ENOENT);
 	if (to_bo(obj)->held != NULL ||	/* GEM_USERPTR: not this */
+	    to_bo(obj)->sgt != NULL ||
 	    args->offset > to_bo(obj)->size ||
 	    args->range > to_bo(obj)->size - args->offset) {
 		drm_gem_object_put(obj);
@@ -775,6 +788,78 @@ agx_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *file)
 	ret = drm_gem_handle_create(file, &bo->base, &args->handle);
 	drm_gem_object_put(&bo->base);
 	return (ret);
+}
+
+/*
+ * A dma-buf of another device's (the video decoder's pictures) as an object:
+ * its pages in place, which must be 16K blocks (see below). The exporter keeps
+ * them as long as the attachment that goes with the object is there.
+ */
+static struct drm_gem_object *
+agx_gem_prime_import_sg_table(struct drm_device *drm,
+    struct dma_buf_attachment *attach, struct sg_table *sgt)
+{
+	struct scatterlist *sg;
+	struct agx_bo *bo;
+	size_t at, size;
+	vm_paddr_t pa;
+	unsigned int i, off;
+
+	size = attach->dmabuf->size;
+	if (size == 0 || (size & (AGX_PAGE - 1)) != 0)
+		return (ERR_PTR(-EINVAL));
+	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
+	if (bo == NULL)
+		return (ERR_PTR(-ENOMEM));
+	bo->size = size;
+	bo->npages = size / AGX_PAGE;
+	bo->pages = kvcalloc(bo->npages, sizeof(*bo->pages), GFP_KERNEL);
+	if (bo->pages == NULL) {
+		kfree(bo);
+		return (ERR_PTR(-ENOMEM));
+	}
+	at = 0;
+	for_each_sg(sgt->sgl, sg, sgt->orig_nents, i) {
+		pa = page_to_phys(sg_page(sg)) + sg->offset;
+		if (((pa | sg->length) & (AGX_PAGE - 1)) != 0 ||
+		    sg->length > size - at)
+			goto fail;
+		for (off = 0; off < sg->length; off += AGX_PAGE)
+			bo->pages[(at + off) / AGX_PAGE] =
+			    PHYS_TO_VM_PAGE(pa + off);
+		at += sg->length;
+	}
+	if (at != size)
+		goto fail;
+	bo->sgt = sgt;
+	bo->base.funcs = &agx_bo_funcs;
+	drm_gem_private_object_init(drm, &bo->base, size);
+	return (&bo->base);
+fail:
+	kvfree(bo->pages);
+	kfree(bo);
+	return (ERR_PTR(-EINVAL));
+}
+
+/*
+ * What can be imported: our own objects, and the buffers of an exporter with
+ * mmap_object (avddmabuf), whose map_dma_buf needs nothing of the importer.
+ * Other DRM drivers' map theirs for the importing device with LinuxKPI's DMA
+ * functions, which agx_ldev isn't set up for (no dma_priv: a null pointer).
+ * The compositor tries that with the display's buffers, and does without.
+ */
+static struct drm_gem_object *
+agx_gem_prime_import(struct drm_device *drm, struct dma_buf *db)
+{
+	struct drm_gem_object *obj;
+
+	if (db->ops->map_dma_buf == drm_gem_map_dma_buf) {
+		obj = db->priv;
+		if (obj->dev != drm)
+			return (ERR_PTR(-EINVAL));
+	} else if (db->ops->mmap_object == NULL)
+		return (ERR_PTR(-EINVAL));
+	return (drm_gem_prime_import(drm, db));
 }
 
 /*
@@ -2108,6 +2193,8 @@ static const struct drm_driver agx_driver = {
 	.fops = &agx_fops,
 	.open = agx_open,
 	.postclose = agx_postclose,
+	.gem_prime_import = agx_gem_prime_import,
+	.gem_prime_import_sg_table = agx_gem_prime_import_sg_table,
 	.name = "asahi",
 	.desc = "Apple M5 GPU",
 	.major = 1,

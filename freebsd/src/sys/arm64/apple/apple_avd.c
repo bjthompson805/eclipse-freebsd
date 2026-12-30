@@ -46,6 +46,7 @@
 #include <sys/rwlock.h>
 #include <sys/sx.h>
 #include <sys/sysctl.h>
+#include <sys/taskqueue.h>
 #include <sys/vmem.h>
 
 #include <vm/vm.h>
@@ -199,6 +200,18 @@ struct apple_avd_softc {
 	bool		going;		/* detaching: no more opens */
 	u_int		pictures, restarts;
 	u_int		mems;		/* avd_mem there are (atomic) */
+
+	/*
+	 * The power (avd_power_get()): nothing of the decoder's or its DART's
+	 * may be read or written without it, which stops the machine.
+	 */
+	struct sx	power_lock;
+	u_int		power_users;
+	bool		powered;
+	bool		booted;		/* the firmware runs (also sc->lock) */
+	bool		intr_ok;	/* under mtx */
+	struct timeout_task power_task;
+	u_int		power_ups;
 	struct avd_v4l2	*v4l2;
 };
 
@@ -316,6 +329,78 @@ out:
 }
 
 /*
+ * The decoder on, until avd_power_put(): its domain, and in it its DART's
+ * streams with their tables, which a power-down loses the registers of.  The
+ * firmware is started by who needs it (avd_decode_hevc()).
+ */
+static int
+avd_power_get(struct apple_avd_softc *sc)
+{
+	int error, i;
+
+	error = 0;
+	sx_xlock(&sc->power_lock);
+	if (!sc->powered) {
+		error = apple_pmgr_set_domain(sc->dev, 0, true);
+		for (i = 0; i < AVD_STREAMS && error == 0; i++)
+			error = apple_dart_fw_restore(sc->dart[i]);
+		if (error == 0) {
+			sc->powered = true;
+			sc->power_ups++;
+			mtx_lock(&sc->mtx);
+			sc->intr_ok = true;
+			mtx_unlock(&sc->mtx);
+		} else
+			device_printf(sc->dev, "cannot power up: %d\n", error);
+	}
+	if (error == 0)
+		sc->power_users++;
+	sx_xunlock(&sc->power_lock);
+	return (error);
+}
+
+static void
+avd_power_put(struct apple_avd_softc *sc)
+{
+
+	sx_xlock(&sc->power_lock);
+	MPASS(sc->power_users > 0);
+	if (--sc->power_users == 0)
+		taskqueue_enqueue_timeout(taskqueue_thread, &sc->power_task,
+		    hz);
+	sx_xunlock(&sc->power_lock);
+}
+
+/* Off, a second after the last use. */
+static void
+avd_power_off(void *arg, int pending __unused)
+{
+	struct apple_avd_softc *sc = arg;
+	int error, i;
+
+	sx_xlock(&sc->power_lock);
+	if (sc->power_users != 0 || !sc->powered) {
+		sx_xunlock(&sc->power_lock);
+		return;
+	}
+	avd_stop(sc);
+	sc->booted = false;
+	/* an interrupt that is still on its way finds nothing to read */
+	mtx_lock(&sc->mtx);
+	sc->intr_ok = false;
+	mtx_unlock(&sc->mtx);
+	for (error = i = 0; i < AVD_STREAMS && error == 0; i++)
+		error = apple_dart_fw_block(sc->dart[i]);
+	if (error == 0)
+		error = apple_pmgr_set_domain(sc->dev, 0, false);
+	/* (it counts as off in any case: avd_power_get() sets it all up) */
+	sc->powered = false;
+	if (error != 0)
+		device_printf(sc->dev, "cannot power down: %d\n", error);
+	sx_xunlock(&sc->power_lock);
+}
+
+/*
  * n pages into m->obj and ma, zeroed, in blocks of the DART's pages, each
  * aligned and contiguous.  Write-combining, for a program's mappings too.
  */
@@ -358,20 +443,20 @@ avd_mem_map(struct apple_avd_softc *sc, struct avd_mem *m, vm_page_t *ma,
 	u_int i, len, start;
 	int error;
 
-	for (start = 0; start < n; start += len) {
+	if ((error = avd_power_get(sc)) != 0)
+		return (error);
+	for (start = 0; start < n && error == 0; start += len) {
 		for (len = 1; start + len < n && len < atop(16 << 20) &&
 		    VM_PAGE_TO_PHYS(ma[start + len]) ==
 		    VM_PAGE_TO_PHYS(ma[start]) + ptoa(len); len++)
 			;
-		for (i = 0; i < AVD_STREAMS; i++) {
+		for (i = 0; i < AVD_STREAMS && error == 0; i++)
 			error = apple_dart_fw_map_at(sc->dart[i], m->iova +
 			    ptoa(start), VM_PAGE_TO_PHYS(ma[start]),
 			    ptoa(len));
-			if (error != 0)
-				return (error);
-		}
 	}
-	return (0);
+	avd_power_put(sc);
+	return (error);
 }
 
 /* size bytes the decoder can reach, zeroed; NULL if there is no memory. */
@@ -412,6 +497,11 @@ avd_mem_alloc(void *arg, size_t size)
 		return (NULL);
 	}
 	pmap_qenter((vm_offset_t)m->va, ma, n);
+	/*
+	 * Nothing of these pages stays in the CPU's caches: neither we nor
+	 * the decoder see it there, but the GPU does, instead of the picture.
+	 */
+	cpu_dcache_wbinv_range(m->va, size);
 	memset(m->va, 0, size);
 	error = avd_mem_map(sc, m, ma, n);
 	free(ma, M_APPLEAVD);
@@ -442,10 +532,14 @@ avd_mem_rele(struct avd_mem *m)
 	if (atomic_fetchadd_int(&m->refs, -1) != 1)
 		return;
 	/* (ENOENT: a mapping that stopped half way) */
-	error = 0;
-	for (i = 0; i < AVD_STREAMS; i++)
-		if (apple_dart_fw_unmap(sc->dart[i], m->iova, m->size) == EIO)
-			error = EIO;
+	error = avd_power_get(sc);
+	if (error == 0) {
+		for (i = 0; i < AVD_STREAMS; i++)
+			if (apple_dart_fw_unmap(sc->dart[i], m->iova,
+			    m->size) == EIO)
+				error = EIO;
+		avd_power_put(sc);
+	}
 	pmap_qremove((vm_offset_t)m->va, atop(m->size));
 	kva_free((vm_offset_t)m->va, m->size);
 	/* memory the decoder may still reach is never given to others */
@@ -616,6 +710,10 @@ avd_intr(void *arg)
 	u_int n, slot;
 
 	mtx_lock(&sc->mtx);
+	if (!sc->intr_ok) {
+		mtx_unlock(&sc->mtx);
+		return;
+	}
 	sc->interrupts++;
 	/* (one answer a job at most, and one that it gave up) */
 	for (n = 0; n <= AVD_JOBS; n++) {
@@ -983,10 +1081,16 @@ avd_decode_hevc(void *arg, struct avd_ctx *ctx, struct avd_hevc_picture *p,
 	else
 		error = -avd_hevc_build(ctx, p, dst, &fifo, &kicks);
 	if (error == 0) {
-		start = sbinuptime();
-		error = avd_run_job(sc, ctx, fifo, kicks);
-		if (usec != NULL)
-			*usec = (sbinuptime() - start) / SBT_1US;
+		if ((error = avd_power_get(sc)) == 0) {
+			if (!sc->booted && (error = avd_boot(sc)) == 0)
+				sc->booted = true;
+			start = sbinuptime();
+			if (error == 0)
+				error = avd_run_job(sc, ctx, fifo, kicks);
+			if (usec != NULL)
+				*usec = (sbinuptime() - start) / SBT_1US;
+			avd_power_put(sc);
+		}
 		avd_hevc_finish(ctx, dst);
 	}
 	if (error == 0) {
@@ -1208,6 +1312,8 @@ avd_release(struct apple_avd_softc *sc)
 		vmem_destroy(sc->iovas);
 	if (sc->dart_regs != 0)
 		pmap_unmapdev((void *)sc->dart_regs, PAGE_SIZE);
+	taskqueue_drain_timeout(taskqueue_thread, &sc->power_task);
+	sx_destroy(&sc->power_lock);
 	sx_destroy(&sc->lock);
 	mtx_destroy(&sc->mtx);
 }
@@ -1248,6 +1354,13 @@ apple_avd_attach(device_t dev)
 	}
 	mtx_init(&sc->mtx, "apple_avd", NULL, MTX_DEF);
 	sx_init(&sc->lock, "apple_avd pictures");
+	sx_init(&sc->power_lock, "apple_avd power");
+	TIMEOUT_TASK_INIT(taskqueue_thread, &sc->power_task, 0,
+	    avd_power_off, sc);
+	/* on, and used by us until the end of this */
+	sc->power_users = 1;
+	sc->powered = true;
+	sc->intr_ok = true;
 	sc->avd.dev = dev;
 	sc->avd.variant = &avd_t8142;
 	sc->avd.sc = sc;
@@ -1298,6 +1411,7 @@ fail:
 		avd_release(sc);
 		return (error);
 	}
+	sc->booted = true;
 	device_printf(dev, "firmware ABI %u: %u frames queued, %u instruction "
 	    "FIFOs, features %#x; engines HEVC %d, H.264 %d, VP9 %d, AV1 %d\n",
 	    sc->info[1], sc->info[2], sc->info[10], sc->info[11],
@@ -1313,11 +1427,16 @@ fail:
 	    &sc->restarts, 0, "Starts of the firmware after a failed picture");
 	SYSCTL_ADD_UINT(ctx, top, OID_AUTO, "buffers", CTLFLAG_RD,
 	    &sc->mems, 0, "Buffers mapped for the decoder");
+	SYSCTL_ADD_BOOL(ctx, top, OID_AUTO, "powered", CTLFLAG_RD,
+	    &sc->powered, 0, "The decoder's power is on");
+	SYSCTL_ADD_UINT(ctx, top, OID_AUTO, "power_ups", CTLFLAG_RD,
+	    &sc->power_ups, 0, "Times the decoder was powered up again");
 	sc->cdev = make_dev(&avd_test_cdevsw, 0, UID_ROOT, GID_WHEEL, 0600,
 	    "avd_test");
 	sc->cdev->si_drv1 = sc;
 	if (avd_v4l2_attach(dev, sc, &sc->avd, &sc->v4l2) != 0)
 		device_printf(dev, "no video device\n");
+	avd_power_put(sc);
 	return (0);
 }
 
@@ -1341,8 +1460,12 @@ apple_avd_detach(device_t dev)
 		return (error);
 	}
 	destroy_dev(sc->cdev);
-	/* (the power stays on) */
-	avd_stop(sc);
+	/*
+	 * The power stays on, with the streams set up: the next attach looks
+	 * for their tables in the DART's registers.
+	 */
+	if (avd_power_get(sc) == 0)
+		avd_stop(sc);
 	avd_release(sc);
 	return (0);
 }
