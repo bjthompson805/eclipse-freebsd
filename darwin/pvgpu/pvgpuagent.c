@@ -14,6 +14,7 @@
  *   focus; and its title set to the window's;
  * - an application whose last window closed asked to quit;
  * - the cursor taken to the display whose host window the pointer is in;
+ * - macOS told that the user is active when there is input (user_active);
  * - the built-in display's host window shown only while something is on
  *   that display; or, asked for by apple-desktop, kept shown as the whole
  *   desktop, with the windows opened there (see desktop_window).
@@ -30,9 +31,11 @@
  */
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,6 +48,7 @@
 #include <sys/file.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 
 int	proc_name(int, void *, uint32_t);	/* libproc's */
 int	proc_pidpath(int, void *, uint32_t);
@@ -175,6 +179,33 @@ display_mode(uint32_t id, size_t pw, size_t ph, int set, int list)
 		release(now);
 	release(modes);
 	return (error == 0);
+}
+
+/*
+ * The same, set, by a process of its own ("pvgpuagent mode ID W H"): in the
+ * process that turned the display on (displays_power), CoreGraphics keeps
+ * the modes it had before, and the new size's are never among them.
+ */
+static int
+display_mode_fresh(uint32_t id, size_t pw, size_t ph)
+{
+	extern char **environ;
+	char path[1024], ids[16], ws[16], hs[16];
+	char *args[] = { path, "mode", ids, ws, hs, NULL };
+	pid_t pid;
+	int status;
+
+	if (proc_pidpath(getpid(), path, sizeof(path)) <= 0)
+		return (0);
+	snprintf(ids, sizeof(ids), "%#x", id);
+	snprintf(ws, sizeof(ws), "%zu", pw);
+	snprintf(hs, sizeof(hs), "%zu", ph);
+	if (posix_spawn(&pid, path, NULL, NULL, args, environ) != 0)
+		return (0);
+	while (waitpid(pid, &status, 0) < 0)
+		if (errno != EINTR)
+			return (0);
+	return (WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
 /*
@@ -465,6 +496,110 @@ display_set(unsigned index, unsigned width, unsigned height)
 	    strlen(buf) + 1));
 }
 
+/*
+ * The displays no window has are off in WindowServer: plugged in, but not
+ * in the desktop, so nothing is drawn for them (each had a wallpaper of its
+ * own, on the lock screen a 4K video decoded once a display).  They aren't
+ * unplugged, as one plugged in later has no menu bar (darwin_pvgpu.c's
+ * pvgpu_display_set): one turned off and on again has its menu bar and its
+ * place (without CGConfigureDisplayOrigin, which fails for one that is
+ * off).
+ *
+ * display_ids[N]: display N's ID (its serial number is N), as one that is
+ * off isn't in any list.  They stay off when the agent ends, so the IDs are
+ * in IDS_FILE too, for the next agent.  WindowServer starts with all of the
+ * displays on, so those of a session before this one are replaced.
+ */
+#define	IDS_FILE	"/private/tmp/darwin.displays.ids"
+static uint32_t display_ids[WINS];
+
+/* The IDs an agent before this one left. */
+static void
+displays_load(void)
+{
+	unsigned d, id;
+	FILE *f;
+
+	if ((f = fopen(IDS_FILE, "r")) == NULL)
+		return;
+	while (fscanf(f, "%u %u", &d, &id) == 2)
+		if (d > 0 && d < WINS)
+			display_ids[d] = id;
+	fclose(f);
+}
+
+/* The displays that are on, kept in display_ids and IDS_FILE. */
+static void
+displays_find(void)
+{
+	int (*get)(uint32_t, uint32_t *, uint32_t *) =
+	    sym("CGGetOnlineDisplayList");
+	int (*builtin)(uint32_t) = sym("CGDisplayIsBuiltin");
+	uint32_t (*serial)(uint32_t) = sym("CGDisplaySerialNumber");
+	uint32_t ids[32], n = 0, i, s;
+	int new = 0;
+	FILE *f;
+
+	if (get(32, ids, &n) != 0)
+		return;
+	for (i = 0; i < n && i < 32; i++) {
+		s = builtin(ids[i]) ? 0 : serial(ids[i]);
+		if (s > 0 && s < WINS && display_ids[s] != ids[i]) {
+			display_ids[s] = ids[i];
+			new = 1;
+		}
+	}
+	if (!new || (f = fopen(IDS_FILE, "w")) == NULL)
+		return;
+	for (i = 1; i < WINS; i++)
+		if (display_ids[i] != 0)
+			fprintf(f, "%u %u\n", i, display_ids[i]);
+	fclose(f);
+}
+
+/*
+ * The displays in mask (bit N: display N) turned on or off, those that
+ * aren't already, in one change of the desktop.  False if that failed.
+ */
+static int
+displays_power(unsigned mask, int on)
+{
+	static int (*active)(uint32_t), (*begin)(config_t *);
+	static int (*complete)(config_t, int), (*cancel)(config_t);
+	static int (*enable)(config_t, uint32_t, int);
+	config_t config;
+	unsigned d;
+	int error = 0;
+
+	if (enable == NULL) {
+		active = sym("CGDisplayIsActive");
+		begin = sym("CGBeginDisplayConfiguration");
+		complete = sym("CGCompleteDisplayConfiguration");
+		cancel = sym("CGCancelDisplayConfiguration");
+		enable = sym("SLSConfigureDisplayEnabled");
+	}
+	for (d = 1; d < WINS; d++)
+		if ((mask & 1u << d) != 0 && (display_ids[d] == 0 ||
+		    !active(display_ids[d]) == !on))
+			mask &= ~(1u << d);
+	if (mask == 0)
+		return (1);
+	if ((error = begin(&config)) == 0) {
+		for (d = 1; d < WINS && error == 0; d++)
+			if ((mask & 1u << d) != 0)
+				error = enable(config, display_ids[d], on);
+		/* 1: kCGConfigureForSession */
+		if (error != 0)
+			(void)cancel(config);
+		else
+			error = complete(config, 1);
+	}
+	if (error != 0)
+		printf("displays %#x: not turned %s, error %d\n", mask,
+		    on ? "on" : "off", error);
+	return (error == 0);
+}
+
 
 /*
  * Display index taken for a window: while the built-in display's host
@@ -721,6 +856,7 @@ agent_window(int pid, void *app, void *win)
 		display_size(2 * (unsigned)size.x,
 		    2 * ((unsigned)size.y + MENU_BAR), &dw, &dh);
 		r.w = 0;
+		(void)displays_power(1u << spare, 1);
 		(void)display_bounds(spare, &r, &id);
 		/*
 		 * A window of a fixed size: its host window's crop first, so
@@ -867,7 +1003,8 @@ agent_window(int pid, void *app, void *win)
 		 */
 		if (wins[d].modetries++ == 0)
 			wins[d].mode_ms = now_ms;
-		if (display_mode(id, wins[d].w, wins[d].h, 1, 0))
+		if (display_mode(id, wins[d].w, wins[d].h, 1, 0) ||
+		    display_mode_fresh(id, wins[d].w, wins[d].h))
 			wins[d].moded = 1;
 		else if (now_ms - wins[d].mode_ms >= 2000) {
 			/* (as WindowServer has it, then) */
@@ -1066,7 +1203,7 @@ agent_windows(void)
 	uint32_t mid;
 	int pids[64], npids = 0, pid, layer, i, onmain;
 	long count, j;
-	unsigned d;
+	unsigned d, displays_off;
 
 	/* 16: kCGWindowListExcludeDesktopElements */
 	if ((all = list(16, 0)) == NULL)
@@ -1194,6 +1331,14 @@ agent_windows(void)
 			wins[d].wid = 0;
 			app_leaving(wins[d].pid, 0);
 		}
+	/* (those just given back, those whose window went elsewhere, and at
+	 * the start all of them) */
+	displays_off = 0;
+	for (d = 1; d < WINS; d++)
+		if (wins[d].wid == 0)
+			displays_off |= 1u << d;
+	displays_find();
+	(void)displays_power(displays_off, 0);
 	for (i = 0; i < WINS; i++)
 		if (leaving[i].pid != 0 &&
 		    now_ms - leaving[i].ms >= LEAVING_MS) {
@@ -1352,6 +1497,65 @@ windows_thread(void *arg)
 }
 
 /*
+ * The user is at the Mac: said to powerd when there was input, at most
+ * every 5 seconds, or at once if the displays are asleep.  On a Mac the
+ * HID drivers tell the kernel's power management, which has none here:
+ * without this a locked session's displays went to sleep after 30 seconds
+ * and no input woke them (the desktop looked frozen).
+ */
+static void
+user_active(void)
+{
+	static double (*since)(int, uint32_t);
+	static int (*asleep)(uint32_t), (*declare)(void *, int, uint32_t *);
+	static uint32_t (*mainid)(void);
+	static void *name;
+	static uint32_t id;
+	static uint64_t last;
+	struct timespec ts;
+	uint64_t ms;
+	void *iokit, *(*str)(void *, const char *, uint32_t);
+	int sleeping, error;
+
+	if (since == NULL) {
+		since = sym("CGEventSourceSecondsSinceLastEventType");
+		asleep = sym("CGDisplayIsAsleep");
+		mainid = sym("CGMainDisplayID");
+		iokit = dlopen("/System/Library/Frameworks/IOKit.framework/"
+		    "IOKit", RTLD_NOW);
+		str = dlsym(RTLD_DEFAULT, "CFStringCreateWithCString");
+		if (iokit != NULL && str != NULL) {
+			declare = dlsym(iokit,
+			    "IOPMAssertionDeclareUserActivity");
+			name = str(NULL, "darwin.displays: input", 0x08000100);
+		}
+		if (declare == NULL || name == NULL) {
+			declare = NULL;
+			printf("agent: no IOPMAssertionDeclareUserActivity\n");
+		}
+	}
+	if (declare == NULL)
+		return;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	ms = (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+	/* (not more than 4 times a second: each pointer move comes here) */
+	if (ms - last < 250)
+		return;
+	sleeping = asleep(mainid());
+	if (!sleeping && ms - last < 5000)
+		return;
+	/* kCGEventSourceStateHIDSystemState, kCGAnyInputEventType */
+	if (since(1, ~0u) > (sleeping ? 1.5 : 5))
+		return;
+	last = ms;
+	/* kIOPMUserActiveLocal */
+	error = declare(name, 0, &id);
+	if (sleeping || error != 0)
+		printf("agent: input%s: user active, error %#x\n",
+		    sleeping ? " with the displays asleep" : "", error);
+}
+
+/*
  * The agent: a display for each window (agent_windows), and the
  * cursor taken to the display the host's pointer is
  * in (darwin_pvgpu.c's pvgpu_pointer and its sysctl
@@ -1400,6 +1604,7 @@ agent(void)
 	/* displays an agent before this one took */
 	for (i = 1; i < WINS; i++)
 		(void)display_set(i, 0, 0);
+	displays_load();
 	if (pthread_create(&thread, NULL, windows_thread, NULL) != 0) {
 		perror("pvgpuagent: pthread_create");
 		exit(1);
@@ -1413,6 +1618,7 @@ agent(void)
 			exit(1);
 		}
 		buf[len] = '\0';
+		user_active();
 		ev_at = 0;
 		if (sscanf(buf, "%u %u %d %d%n", &want, &on, &x, &y,
 		    &ev_at) != 4)
@@ -1691,6 +1897,10 @@ main(int argc, char **argv)
 		show(copy(cid));
 		return (0);
 	}
+	if (argc >= 5 && strcmp(argv[1], "mode") == 0)
+		/* "mode ID WIDTH HEIGHT": that mode set (display_mode_fresh) */
+		return (!display_mode((uint32_t)strtoul(argv[2], NULL, 0),
+		    atoi(argv[3]), atoi(argv[4]), 1, 0));
 	if (argc >= 3 && strcmp(argv[1], "modes") == 0) {
 		/* "modes ID [WIDTH HEIGHT]": its modes; that one set (2x) */
 		id = (uint32_t)strtoul(argv[2], NULL, 0);
