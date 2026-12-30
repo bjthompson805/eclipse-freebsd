@@ -264,10 +264,17 @@ pvgpu_fb_wants_vblank(struct darwin_pvgpu_conn *pc)
 	    pc->ports[IOMFB_NOTIFY_VSYNC] != NULL) || pc->nswaps != 0);
 }
 
-/* Arms the next vblank if a framebuffer wants it; pvgpu_fb_sx held. */
+/*
+ * Arms the next vblank if a framebuffer wants it; pvgpu_fb_sx held.  The
+ * vblanks are at the multiples of a period since boot, as a display's are
+ * at fixed times: a period after whenever this ran (and up to half of one
+ * late, C_PREL(1)), they slipped, and a video of 30 frames a second was
+ * shown at 27.
+ */
 static void
 pvgpu_vsync_arm(void)
 {
+	const sbintime_t period = SBT_1S / PVGPU_VSYNC_HZ;
 	struct darwin_pvgpu_conn *pc;
 
 	if (pvgpu_vsync_armed || pvgpu_vsync_stop)
@@ -279,7 +286,7 @@ pvgpu_vsync_arm(void)
 		return;
 	pvgpu_vsync_armed = true;
 	taskqueue_enqueue_timeout_sbt(taskqueue_thread, &pvgpu_vsync_task,
-	    SBT_1S / PVGPU_VSYNC_HZ, 0, C_PREL(1));
+	    (sbinuptime() / period + 1) * period, SBT_1MS / 4, C_ABSOLUTE);
 }
 
 /* One notification of TYPE to pc, if its client enabled it and set a port */
