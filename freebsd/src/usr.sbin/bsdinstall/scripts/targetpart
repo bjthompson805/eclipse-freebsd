@@ -335,6 +335,8 @@ run gpart modify -i "$idx" -t freebsd-zfs -l "${pool}0" "$disk"
 zpool labelclear -f "$dev" > /dev/null 2>&1
 run zpool create -f -o altroot="$BSDINSTALL_CHROOT" -o ashift=12 \
     -O compression=lz4 -O atime=off -O mountpoint=none -m none "$pool" "$dev"
+# (now, so that eclipseinstall exports it whatever fails next)
+echo "$pool" > "$BSDINSTALL_TMPETC/eclipse-pool"
 # (a here-document, not a pipe: run's exit must end this script)
 while read -r ds opts; do
 	case "$ds" in "#"*|"") continue ;; esac
@@ -358,5 +360,4 @@ kern.geom.label.disk_ident.enable="0"
 kern.geom.label.gptid.enable="0"
 EOF
 : > "$PATH_FSTAB"
-echo "$pool" > "$BSDINSTALL_TMPETC/eclipse-pool"
 exit 0

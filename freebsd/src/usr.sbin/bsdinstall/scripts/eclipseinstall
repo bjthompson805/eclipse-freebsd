@@ -120,6 +120,10 @@ error()
 	echo "$1" >&2
 	f_dprintf "eclipseinstall: error: %s" "$1"
 	[ -f "$PATH_FSTAB" ] && bsdinstall umount > /dev/null 2>&1
+	# A pool left imported keeps its partition in use, and the next try would
+	# not offer it.
+	[ -s "$BSDINSTALL_TMPETC/eclipse-pool" ] &&
+	    cd / && zpool export -f "$(cat "$BSDINSTALL_TMPETC/eclipse-pool")" > /dev/null 2>&1
 	exit 1
 }
 
@@ -145,7 +149,7 @@ password_file()
 # here first, as adduser makes one, with the password as its passphrase.
 add_user()
 {
-	local f=/tmp/eclipse-adduser zhome= home pw_type flags out
+	local f=/tmp/eclipse-adduser zhome= home pw_type flags out ds
 	home=${ECLIPSE_USER_HOME:-/home/$ECLIPSE_USER}
 	flags="-Z"
 	[ "$FS" = zfs ] && yes "${ECLIPSE_USER_ZFS_HOME:-YES}" && ! yes "${ECLIPSE_USER_ENCRYPT:-NO}" && flags=
@@ -179,6 +183,18 @@ add_user()
 		pw -R "$BSDINSTALL_CHROOT" usermod "$ECLIPSE_USER" -h 0 < "$ECLIPSE_USER_PASSWORD_FILE" || return 1
 	fi
 	echo "$out" | sed -n "s/^.*Password for ($ECLIPSE_USER) is: /@note The password of $ECLIPSE_USER is: /p"
+	if [ -z "$flags" ] || [ "${flags#-Z}" = "$flags" ]; then
+		# adduser made a dataset for the home, and mounted it from inside
+		# the new system: at $BSDINSTALL_CHROOT$home there, as the pool's
+		# altroot is ours. Mount it where the new system has it, or what
+		# comes next goes into root's empty directory below it.
+		ds="$(cat "$BSDINSTALL_TMPETC/eclipse-pool")$home"
+		! zfs mount | awk -v d="$ds" '$1 == d { f = 1 } END { exit !f }' ||
+		    zfs unmount "$ds" >&2 || return 1
+		zfs mount "$ds" >&2 || return 1
+		rmdir "$BSDINSTALL_CHROOT$BSDINSTALL_CHROOT$home" \
+		    "$BSDINSTALL_CHROOT$BSDINSTALL_CHROOT${home%/*}" 2>/dev/null
+	fi
 	if [ -n "$zhome" ]; then
 		# As adduser does for the dataset it makes.
 		chroot "$BSDINSTALL_CHROOT" zfs allow "$ECLIPSE_USER" create,destroy,mount,snapshot "$zhome" || return 1
