@@ -50,5 +50,9 @@ clip slices    640x480  30 yuv420p     bframes=3:slices=4:wpp=1
 clip scaling   640x480  30 yuv420p     bframes=3:scaling-list=default:wpp=0
 clip odd       854x482  30 yuv420p     bframes=3
 clip ten       640x480  30 yuv420p10le bframes=3
+# deblocking alone, with others' choices of strength, and none
+clip deblock   640x480  30 yuv420p     bframes=3:sao=0:strong-intra-smoothing=0
+clip strength  640x480  30 yuv420p     bframes=3:sao=0:strong-intra-smoothing=0:deblock=3,-2
+clip nodeblock 640x480  30 yuv420p     bframes=3:deblock=0:strong-intra-smoothing=0
 clip hd        1920x1080 30 yuv420p    bframes=3
 clip hd10      1920x1080 30 yuv420p10le bframes=3

@@ -21,10 +21,13 @@
  *   the decoder;
  * - pictures: a codec file (avd/avd-hevc.c, aurora's) turns the parameters
  *   of one into the decoder's program, which goes through a ring in the
- *   SRAM.  One picture at a time, through /dev/avd_test, for testing.
- * After a job that fails or doesn't end, the decoder's processor is stopped
- * and nothing more is decoded until the module is loaded again; memory the
- * decoder had is never given to others.
+ *   SRAM.  One picture at a time;
+ * - programs: V4L2's stateless decoder interface (avd/avd_v4l2.c), and
+ *   /dev/avd_test for tools/avd's test.
+ * After a job that fails or doesn't end (a damaged stream), the firmware is
+ * started again and the queue tried.  If that fails too the decoder is given
+ * up until the module is loaded again, and memory it had is never given to
+ * others.
  *
  * It isn't loaded at boot: kldload apple_avd.
  */
@@ -40,13 +43,20 @@
 #include <sys/module.h>
 #include <sys/mutex.h>
 #include <sys/rman.h>
+#include <sys/rwlock.h>
 #include <sys/sx.h>
 #include <sys/sysctl.h>
 #include <sys/vmem.h>
 
 #include <vm/vm.h>
+#include <vm/vm_param.h>
 #include <vm/pmap.h>
 #include <vm/vm_extern.h>
+#include <vm/vm_kern.h>
+#include <vm/vm_object.h>
+#include <vm/vm_page.h>
+#include <vm/vm_pageout.h>
+#include <vm/vm_pager.h>
 
 #include <machine/bus.h>
 #include <machine/resource.h>
@@ -59,6 +69,7 @@
 #include <arm64/apple/apple_pmgr.h>
 #include <arm64/apple/avd/avd.h>
 #include <arm64/apple/avd/avd-inst.h>
+#include <arm64/apple/avd/avd_core.h>
 #include <arm64/apple/avd/avd_test_ioctl.h>
 
 #define	AVD_FIRMWARE		"apple/avd-fw-v5-t2.bin"
@@ -134,12 +145,11 @@ enum {
 
 /*
  * The decoder's addresses for its memory, on each of its streams: below
- * 4 GB (none at 0), as many as apple_dart.c's leaf tables cover (32 of them,
- * 32 MB each, less the levels above).
+ * 4 GB, none at 0 (apple_dart.c has leaf tables for that many).
  */
 #define	AVD_STREAMS		3
 #define	AVD_IOVA_BASE		0x02000000ul
-#define	AVD_IOVA_SIZE		0x38000000ul
+#define	AVD_IOVA_SIZE		0xfe000000ul
 #define	AVD_PAGE_SIZE		16384
 #define	AVD_MEM_MAX		(256ul << 20)
 
@@ -187,15 +197,9 @@ struct apple_avd_softc {
 	struct cdev	*cdev;
 	u_int		opens;		/* under lock */
 	bool		going;		/* detaching: no more opens */
-	u_int		pictures;
-};
-
-/* Memory the decoder can reach. */
-struct avd_mem {
-	void		*va;
-	vm_paddr_t	pa;
-	uint64_t	iova;		/* the decoder's address for it */
-	size_t		size;
+	u_int		pictures, restarts;
+	u_int		mems;		/* avd_mem there are (atomic) */
+	struct avd_v4l2	*v4l2;
 };
 
 MALLOC_DEFINE(M_APPLEAVD, "apple_avd", "Apple Video Decoder");
@@ -311,69 +315,149 @@ out:
 	return (error);
 }
 
-/* size bytes the decoder can reach, zeroed; NULL if there is no memory. */
-static struct avd_mem *
-avd_mem_alloc(struct apple_avd_softc *sc, size_t size)
+/*
+ * n pages into m->obj and ma, zeroed, in blocks of the DART's pages, each
+ * aligned and contiguous.  Write-combining, for a program's mappings too.
+ */
+static int
+avd_mem_pages(struct avd_mem *m, vm_page_t *ma, u_int n)
 {
+	const u_int block = AVD_PAGE_SIZE / PAGE_SIZE;
+	vm_page_t p;
+	u_int i, j, tries;
+
+	VM_OBJECT_WLOCK(m->obj);
+	for (i = 0; i < n; i += block) {
+		tries = 0;
+		while ((p = vm_page_alloc_contig(m->obj, i, VM_ALLOC_NORMAL |
+		    VM_ALLOC_ZERO, block, 0, (1ul << 42) - 1, AVD_PAGE_SIZE, 0,
+		    VM_MEMATTR_WRITE_COMBINING)) == NULL) {
+			VM_OBJECT_WUNLOCK(m->obj);
+			if (tries++ >= 3)
+				return (ENOMEM);
+			if (vm_page_reclaim_contig(VM_ALLOC_NORMAL, block, 0,
+			    (1ul << 42) - 1, AVD_PAGE_SIZE, 0) == ENOMEM)
+				vm_wait(NULL);
+			VM_OBJECT_WLOCK(m->obj);
+		}
+		for (j = 0; j < block; j++) {
+			vm_page_valid(&p[j]);
+			vm_page_xunbusy(&p[j]);
+			ma[i + j] = &p[j];
+		}
+	}
+	VM_OBJECT_WUNLOCK(m->obj);
+	return (0);
+}
+
+/* The pages on each stream at m->iova, a contiguous run at a time. */
+static int
+avd_mem_map(struct apple_avd_softc *sc, struct avd_mem *m, vm_page_t *ma,
+    u_int n)
+{
+	u_int i, len, start;
+	int error;
+
+	for (start = 0; start < n; start += len) {
+		for (len = 1; start + len < n && len < atop(16 << 20) &&
+		    VM_PAGE_TO_PHYS(ma[start + len]) ==
+		    VM_PAGE_TO_PHYS(ma[start]) + ptoa(len); len++)
+			;
+		for (i = 0; i < AVD_STREAMS; i++) {
+			error = apple_dart_fw_map_at(sc->dart[i], m->iova +
+			    ptoa(start), VM_PAGE_TO_PHYS(ma[start]),
+			    ptoa(len));
+			if (error != 0)
+				return (error);
+		}
+	}
+	return (0);
+}
+
+/* size bytes the decoder can reach, zeroed; NULL if there is no memory. */
+struct avd_mem *
+avd_mem_alloc(void *arg, size_t size)
+{
+	struct apple_avd_softc *sc = arg;
 	struct avd_mem *m;
+	vm_page_t *ma;
 	vmem_addr_t iova;
-	int error, i;
+	u_int n;
+	int error;
 
 	if (size == 0 || size > AVD_MEM_MAX)
 		return (NULL);
 	size = roundup2(size, AVD_PAGE_SIZE);
-	m = malloc(sizeof(*m), M_APPLEAVD, M_WAITOK | M_ZERO);
-	m->size = size;
-	m->va = kmem_alloc_contig(size, M_WAITOK | M_ZERO, 0,
-	    (1ul << 42) - 1, AVD_PAGE_SIZE, 0, VM_MEMATTR_WRITE_COMBINING);
-	if (m->va == NULL) {
-		free(m, M_APPLEAVD);
-		return (NULL);
-	}
-	m->pa = pmap_kextract((vm_offset_t)m->va);
+	n = atop(size);
 	/* (NOWAIT: what is needed may only come free with this stream) */
 	if (vmem_alloc(sc->iovas, size, M_BESTFIT | M_NOWAIT, &iova) != 0) {
 		device_printf(sc->dev, "no addresses left for %#zx bytes\n",
 		    size);
-		kmem_free(m->va, size);
+		return (NULL);
+	}
+	m = malloc(sizeof(*m), M_APPLEAVD, M_WAITOK | M_ZERO);
+	ma = mallocarray(n, sizeof(*ma), M_APPLEAVD, M_WAITOK);
+	m->sc = sc;
+	m->refs = 1;
+	m->size = size;
+	m->iova = iova;
+	m->obj = vm_pager_allocate(OBJT_PHYS, NULL, size, VM_PROT_DEFAULT, 0,
+	    NULL);
+	if (avd_mem_pages(m, ma, n) != 0 ||
+	    (m->va = (void *)kva_alloc(size)) == NULL) {
+		vm_object_deallocate(m->obj);
+		vmem_free(sc->iovas, iova, size);
+		free(ma, M_APPLEAVD);
 		free(m, M_APPLEAVD);
 		return (NULL);
 	}
-	m->iova = iova;
-	for (error = i = 0; i < AVD_STREAMS && error == 0; i++)
-		error = apple_dart_fw_map_at(sc->dart[i], m->iova, m->pa,
-		    size);
+	pmap_qenter((vm_offset_t)m->va, ma, n);
+	memset(m->va, 0, size);
+	error = avd_mem_map(sc, m, ma, n);
+	free(ma, M_APPLEAVD);
+	atomic_add_int(&sc->mems, 1);
 	if (error != 0) {
+		/* (out of the DART's tables, most likely) */
 		device_printf(sc->dev, "cannot map %#zx bytes: %d\n", size,
 		    error);
-		/*
-		 * The memory and its addresses are kept for good: a stream may
-		 * have part of it.  (Out of tables, or the DART is stuck.)
-		 */
-		free(m, M_APPLEAVD);
+		avd_mem_rele(m);
 		return (NULL);
 	}
 	return (m);
 }
 
-static void
-avd_mem_free(struct apple_avd_softc *sc, struct avd_mem *m)
+void
+avd_mem_hold(struct avd_mem *m)
 {
+
+	atomic_add_int(&m->refs, 1);
+}
+
+void
+avd_mem_rele(struct avd_mem *m)
+{
+	struct apple_avd_softc *sc = m->sc;
 	int error, i;
 
+	if (atomic_fetchadd_int(&m->refs, -1) != 1)
+		return;
+	/* (ENOENT: a mapping that stopped half way) */
 	error = 0;
 	for (i = 0; i < AVD_STREAMS; i++)
-		if (apple_dart_fw_unmap(sc->dart[i], m->iova, m->size) != 0)
+		if (apple_dart_fw_unmap(sc->dart[i], m->iova, m->size) == EIO)
 			error = EIO;
+	pmap_qremove((vm_offset_t)m->va, atop(m->size));
+	kva_free((vm_offset_t)m->va, m->size);
 	/* memory the decoder may still reach is never given to others */
 	if (error != 0)
 		device_printf(sc->dev, "%#zx bytes at %#jx kept: cannot "
 		    "unmap\n", m->size, (uintmax_t)m->iova);
 	else if (!sc->failed) {
-		kmem_free(m->va, m->size);
+		vm_object_deallocate(m->obj);
 		vmem_free(sc->iovas, m->iova, m->size);
 	}
 	free(m, M_APPLEAVD);
+	atomic_subtract_int(&sc->mems, 1);
 }
 
 /* The codec files' memory; their errors are negative. */
@@ -396,7 +480,7 @@ avd_buf_free(struct avd_dev *avd, struct avd_buf *buf)
 {
 
 	if (buf->mem != NULL)
-		avd_mem_free(avd->sc, buf->mem);
+		avd_mem_rele(buf->mem);
 	memset(buf, 0, sizeof(*buf));
 }
 
@@ -633,18 +717,25 @@ avd_queue_test(struct apple_avd_softc *sc)
 			}
 		}
 	}
-	device_printf(sc->dev, "queue: %u jobs refused as they should be, %u "
-	    "interrupts, %u stray answers\n", i, sc->interrupts, sc->strays);
 	return (0);
 }
 
-/* What there is to say of a job that failed; the decoder is given up. */
+/*
+ * What there is to say of a job that failed (not of each one: a damaged
+ * stream has many), and the decoder reset (avd_pm_recover()): the engine that
+ * had the picture stays stuck in it if only the firmware is started again.
+ * Its memory is taken away first, so that nothing is being written then,
+ * and given back after: the reset clears the DART too.
+ */
 static void
-avd_give_up(struct apple_avd_softc *sc, u_int vp, int error, uint32_t status)
+avd_restart(struct apple_avd_softc *sc, u_int vp, int error, uint32_t status)
 {
+	static struct timeval said;
 	uint32_t v[8];
 	u_int i;
 
+	if (!ratecheck(&said, &(const struct timeval){ .tv_sec = 10 }))
+		goto restart;
 	for (i = 0; i < nitems(v); i++)
 		v[i] = bus_read_4(sc->res[AVD_CTRL], AVD_VP_STATUS(vp) + i * 4);
 	device_printf(sc->dev, "the picture failed: error %d, status %#x; "
@@ -661,6 +752,28 @@ avd_give_up(struct apple_avd_softc *sc, u_int vp, int error, uint32_t status)
 		device_printf(sc->dev, "DART error %#x at %#x%08x\n", v[0],
 		    v[2], v[1]);
 	}
+restart:
+	sc->restarts++;
+	avd_stop(sc);
+	mtx_lock(&sc->mtx);
+	for (i = 0; i < AVD_JOBS; i++)
+		sc->jobs[i].busy = false;
+	sc->failed = false;
+	mtx_unlock(&sc->mtx);
+	for (error = i = 0; i < AVD_STREAMS && error == 0; i++)
+		error = apple_dart_fw_block(sc->dart[i]);
+	if (error == 0) {
+		/* what is under way runs into faults */
+		pause_sbt("avdreset", 5 * SBT_1MS, 0, C_PREL(1));
+		error = apple_pmgr_reset_domain(sc->dev, 0);
+	}
+	for (i = 0; i < AVD_STREAMS && error == 0; i++)
+		error = apple_dart_fw_restore(sc->dart[i]);
+	if (error == 0 && (error = avd_boot(sc)) == 0 &&
+	    (error = avd_queue_test(sc)) == 0)
+		return;
+	device_printf(sc->dev, "not reset (%d): the decoder is given up\n",
+	    error);
 	mtx_lock(&sc->mtx);
 	sc->failed = true;
 	mtx_unlock(&sc->mtx);
@@ -741,7 +854,7 @@ avd_run_job(struct apple_avd_softc *sc, struct avd_ctx *ctx, uint64_t fifo,
 		if (error == 0)
 			error = avd_wait(sc, slot, &status);
 		if (error != 0 || status != 0) {
-			avd_give_up(sc, vp, error, status);
+			avd_restart(sc, vp, error, status);
 			error = EIO;
 		}
 	}
@@ -756,7 +869,7 @@ avd_mem_test(struct apple_avd_softc *sc)
 	struct avd_mem *m;
 	vm_paddr_t pa;
 	uint64_t iova;
-	size_t size;
+	size_t off, size;
 	int i;
 
 	m = avd_mem_alloc(sc, 1 << 20);
@@ -765,16 +878,19 @@ avd_mem_test(struct apple_avd_softc *sc)
 	iova = m->iova;
 	size = m->size;
 	for (i = 0; i < AVD_STREAMS; i++)
-		if (apple_dart_fw_lookup(sc->dart[i], iova, size, &pa) != 0 ||
-		    pa != m->pa) {
-			device_printf(sc->dev, "stream %d: %#jx isn't "
-			    "mapped\n", i, (uintmax_t)iova);
-			avd_mem_free(sc, m);
-			return (EIO);
-		}
-	avd_mem_free(sc, m);
+		for (off = 0; off < size; off += AVD_PAGE_SIZE)
+			if (apple_dart_fw_lookup(sc->dart[i], iova + off,
+			    AVD_PAGE_SIZE, &pa) != 0 ||
+			    pa != vtophys((char *)m->va + off)) {
+				device_printf(sc->dev, "stream %d: %#jx isn't "
+				    "mapped\n", i, (uintmax_t)(iova + off));
+				avd_mem_rele(m);
+				return (EIO);
+			}
+	avd_mem_rele(m);
 	for (i = 0; i < AVD_STREAMS; i++)
-		if (apple_dart_fw_lookup(sc->dart[i], iova, size, &pa) == 0) {
+		if (apple_dart_fw_lookup(sc->dart[i], iova, AVD_PAGE_SIZE,
+		    &pa) == 0) {
 			device_printf(sc->dev, "stream %d: %#jx is still "
 			    "mapped\n", i, (uintmax_t)iova);
 			return (EIO);
@@ -813,9 +929,90 @@ avd_fill_comp(struct avd_comp *comp, uint32_t w, uint32_t h, uint32_t depth)
 	comp->size = y + y_meta + uv + uv_meta;
 }
 
+void
+avd_ctx_format(struct avd_ctx *ctx, uint32_t cw, uint32_t ch, uint32_t dw,
+    uint32_t dh, uint32_t depth)
+{
+	size_t plain;
+
+	ctx->coded_fmt.fmt.pix_mp.width = cw;
+	ctx->coded_fmt.fmt.pix_mp.height = ch;
+	ctx->decoded_fmt.fmt.pix_mp.width = dw;
+	ctx->decoded_fmt.fmt.pix_mp.height = dh;
+	ctx->decoded_fmt.fmt.pix_mp.plane_fmt[0].bytesperline =
+	    dw * (depth > 8 ? 2 : 1);
+	ctx->image_fmt = depth > 8 ? AVD_IMG_FMT_420_10BIT :
+	    AVD_IMG_FMT_420_8BIT;
+	ctx->decomp = true;
+	plain = avd_ctx_plain(ctx);
+	/* the plain picture, the compressed one, the codec's */
+	avd_fill_comp(&ctx->comp, dw, dh, depth);
+	ctx->comp.start_offset = plain;
+	ctx->picture_size = roundup2(plain + ctx->comp.size, AVD_ALIGN) +
+	    avd_hevc_picture_tail(dw, dh);
+	ctx->fifo_size = avd_fifo_size(cw, ch);
+}
+
+size_t
+avd_ctx_plain(const struct avd_ctx *ctx)
+{
+
+	return ((size_t)ctx->decoded_fmt.fmt.pix_mp.plane_fmt[0].bytesperline *
+	    ctx->decoded_fmt.fmt.pix_mp.height * 3 / 2);
+}
+
+int
+avd_decode_hevc(void *arg, struct avd_ctx *ctx, struct avd_hevc_picture *p,
+    struct avd_decoded_buffer *dst, uint32_t *usec)
+{
+	struct apple_avd_softc *sc = arg;
+	dma_addr_t fifo;
+	sbintime_t start;
+	uint32_t kicks;
+	int error;
+
+	dst->valid = false;
+	sx_xlock(&sc->lock);
+	if (sc->failed) {
+		sx_xunlock(&sc->lock);
+		return (ENXIO);
+	}
+	/* (the codec files' errors are negative) */
+	if (ctx->priv == NULL && avd_hevc_open(ctx) != 0)
+		error = ENOMEM;
+	else
+		error = -avd_hevc_build(ctx, p, dst, &fifo, &kicks);
+	if (error == 0) {
+		start = sbinuptime();
+		error = avd_run_job(sc, ctx, fifo, kicks);
+		if (usec != NULL)
+			*usec = (sbinuptime() - start) / SBT_1US;
+		avd_hevc_finish(ctx, dst);
+	}
+	if (error == 0) {
+		sc->pictures++;
+		dst->valid = true;
+		rmb();
+	}
+	sx_xunlock(&sc->lock);
+	return (error);
+}
+
+void
+avd_picture_free(struct avd_hevc_picture *p)
+{
+
+	if (p == NULL)
+		return;
+	free(p->slices, M_APPLEAVD);
+	free(p->entry_points, M_APPLEAVD);
+	free(p, M_APPLEAVD);
+}
+
 /* /dev/avd_test: see avd/avd_test_ioctl.h. */
 struct avd_test {
 	struct apple_avd_softc *sc;
+	struct sx	lock;
 	struct avd_ctx	ctx;
 	bool		set;
 	size_t		out_size;	/* of a plain picture */
@@ -829,14 +1026,14 @@ avd_test_dtor(void *arg)
 	int i;
 
 	sx_xlock(&sc->lock);
-	if (t->set)
-		avd_hevc_close(&t->ctx);
+	avd_hevc_close(&t->ctx);
 	for (i = 0; i < AVD_PICTURES; i++)
 		avd_buf_free(&sc->avd, &t->ctx.pictures[i].mem);
 	avd_buf_free(&sc->avd, &t->ctx.coded);
 	free(t->ctx.job.segments, M_APPLEAVD);
 	sc->opens--;
 	sx_xunlock(&sc->lock);
+	sx_destroy(&t->lock);
 	free(t, M_APPLEAVD);
 }
 
@@ -859,6 +1056,7 @@ avd_test_open(struct cdev *cdev, int flags __unused, int type __unused,
 	}
 	sc->opens++;
 	sx_xunlock(&sc->lock);
+	sx_init(&t->lock, "avd_test");
 	error = devfs_set_cdevpriv(t, avd_test_dtor);
 	if (error != 0)
 		avd_test_dtor(t);
@@ -878,24 +1076,10 @@ avd_test_setup(struct avd_test *t, struct avd_test_setup *s)
 		return (EINVAL);
 	w = roundup2(MAX(s->width, 64), 64);
 	h = roundup2(MAX(s->height, 64), 16);
-	ctx->coded_fmt.fmt.pix_mp.width = w;
-	ctx->coded_fmt.fmt.pix_mp.height = h;
-	ctx->decoded_fmt = ctx->coded_fmt;
-	s->stride = w * (s->bit_depth > 8 ? 2 : 1);
-	ctx->decoded_fmt.fmt.pix_mp.plane_fmt[0].bytesperline = s->stride;
-	ctx->image_fmt = s->bit_depth > 8 ? AVD_IMG_FMT_420_10BIT :
-	    AVD_IMG_FMT_420_8BIT;
-	ctx->decomp = true;
-	t->out_size = (size_t)s->stride * h * 3 / 2;
-	/* the plain picture, the compressed one, the codec's */
-	avd_fill_comp(&ctx->comp, w, h, s->bit_depth);
-	ctx->comp.start_offset = t->out_size;
-	ctx->picture_size = roundup2(t->out_size + ctx->comp.size,
-	    AVD_ALIGN) + avd_hevc_picture_tail(w, h);
-	ctx->fifo_size = avd_fifo_size(w, h);
-	if (avd_hevc_open(ctx) != 0)
-		return (ENOMEM);
+	avd_ctx_format(ctx, w, h, w, h, s->bit_depth);
+	t->out_size = avd_ctx_plain(ctx);
 	t->set = true;
+	s->stride = ctx->decoded_fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
 	s->rows = h;
 	s->pictures = AVD_PICTURES;
 	s->picture_size = t->out_size;
@@ -909,12 +1093,9 @@ avd_test_hevc(struct avd_test *t, struct avd_test_hevc *a)
 	struct avd_ctx *ctx = &t->ctx;
 	struct avd_decoded_buffer *dst;
 	struct avd_hevc_picture *p;
-	dma_addr_t fifo;
-	sbintime_t start;
-	uint32_t kicks;
 	int error;
 
-	if (!t->set || sc->failed)
+	if (!t->set)
 		return (ENXIO);
 	if (a->num_slices == 0 || a->num_slices > AVD_MAX_SLICES ||
 	    a->num_entry_points > AVD_MAX_ENTRY_POINTS || a->data_size == 0 ||
@@ -957,24 +1138,11 @@ avd_test_hevc(struct avd_test *t, struct avd_test_hevc *a)
 	}
 	if ((error = copyin(a->data, ctx->coded.cpu, a->data_size)) != 0)
 		goto out;
-	/* (the codec files' errors are negative) */
-	if ((error = -avd_hevc_build(ctx, p, dst, &fifo, &kicks)) != 0)
-		goto out;
-	start = sbinuptime();
-	error = avd_run_job(sc, ctx, fifo, kicks);
-	a->usec = (sbinuptime() - start) / SBT_1US;
-	avd_hevc_finish(ctx, dst);
-	if (error != 0)
-		goto out;
-	sc->pictures++;
-	dst->valid = true;
-	rmb();
-	if (a->out != NULL)
+	error = avd_decode_hevc(sc, ctx, p, dst, &a->usec);
+	if (error == 0 && a->out != NULL)
 		error = copyout(dst->mem.cpu, a->out, t->out_size);
 out:
-	free(p->slices, M_APPLEAVD);
-	free(p->entry_points, M_APPLEAVD);
-	free(p, M_APPLEAVD);
+	avd_picture_free(p);
 	return (error);
 }
 
@@ -987,7 +1155,7 @@ avd_test_ioctl(struct cdev *cdev __unused, u_long cmd, caddr_t data,
 
 	if ((error = devfs_get_cdevpriv((void **)&t)) != 0)
 		return (error);
-	sx_xlock(&t->sc->lock);
+	sx_xlock(&t->lock);
 	switch (cmd) {
 	case AVD_TEST_SETUP:
 		error = avd_test_setup(t, (struct avd_test_setup *)data);
@@ -999,7 +1167,7 @@ avd_test_ioctl(struct cdev *cdev __unused, u_long cmd, caddr_t data,
 		error = ENOTTY;
 		break;
 	}
-	sx_xunlock(&t->sc->lock);
+	sx_xunlock(&t->lock);
 	return (error);
 }
 
@@ -1141,9 +1309,15 @@ fail:
 	    &sc->pictures, 0, "Pictures decoded");
 	SYSCTL_ADD_BOOL(ctx, top, OID_AUTO, "failed", CTLFLAG_RD,
 	    &sc->failed, 0, "The decoder was given up");
+	SYSCTL_ADD_UINT(ctx, top, OID_AUTO, "restarts", CTLFLAG_RD,
+	    &sc->restarts, 0, "Starts of the firmware after a failed picture");
+	SYSCTL_ADD_UINT(ctx, top, OID_AUTO, "buffers", CTLFLAG_RD,
+	    &sc->mems, 0, "Buffers mapped for the decoder");
 	sc->cdev = make_dev(&avd_test_cdevsw, 0, UID_ROOT, GID_WHEEL, 0600,
 	    "avd_test");
 	sc->cdev->si_drv1 = sc;
+	if (avd_v4l2_attach(dev, sc, &sc->avd, &sc->v4l2) != 0)
+		device_printf(dev, "no video device\n");
 	return (0);
 }
 
@@ -1152,13 +1326,20 @@ apple_avd_detach(device_t dev)
 {
 	struct apple_avd_softc *sc = device_get_softc(dev);
 
+	int error;
+
+	/* (a dma-buf that is still somewhere holds its buffer) */
 	sx_xlock(&sc->lock);
-	if (sc->opens != 0) {
+	if (sc->opens != 0 || sc->mems != 0) {
 		sx_xunlock(&sc->lock);
 		return (EBUSY);
 	}
 	sc->going = true;
 	sx_xunlock(&sc->lock);
+	if (sc->v4l2 != NULL && (error = avd_v4l2_detach(sc->v4l2)) != 0) {
+		sc->going = false;
+		return (error);
+	}
 	destroy_dev(sc->cdev);
 	/* (the power stays on) */
 	avd_stop(sc);

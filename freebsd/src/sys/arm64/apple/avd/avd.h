@@ -176,8 +176,11 @@ struct avd_fmt {
 	} fmt;
 };
 
-/* A stream: a size, its pictures and the codec's own state. */
-#define	AVD_PICTURES	(V4L2_HEVC_DPB_ENTRIES_NUM_MAX + 1)
+/*
+ * A stream: a size, its pictures (as many as a program may have buffers for)
+ * and the codec's own state.
+ */
+#define	AVD_PICTURES	64
 struct avd_ctx {
 	struct avd_dev	*dev;
 	struct avd_fmt	coded_fmt;	/* the size, aligned */
@@ -269,6 +272,9 @@ struct avd_hevc_picture {
  * done with it (or was never given it).
  */
 int	avd_hevc_check(struct avd_ctx *ctx, const struct avd_hevc_picture *p);
+/* A sequence for this coded size, before there are pictures. */
+int	avd_hevc_check_sps(struct avd_ctx *ctx,
+	    const struct v4l2_ctrl_hevc_sps *sps);
 int	avd_hevc_open(struct avd_ctx *ctx);
 void	avd_hevc_close(struct avd_ctx *ctx);
 size_t	avd_hevc_picture_tail(u32 width, u32 height);

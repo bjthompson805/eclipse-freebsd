@@ -116,6 +116,89 @@ apple_pmgr_power_on_node(device_t dev, phandle_t node)
 	return (apple_pmgr_enable_domains(dev, node, 0));
 }
 
+/* The register of the power-domains entry #index of dev's node. */
+static int
+apple_pmgr_domain_reg(device_t dev, int index, bus_addr_t *pap)
+{
+	bus_addr_t pa;
+	bus_size_t size;
+	pcell_t *cells, reg;
+	phandle_t ps;
+	int n;
+
+	n = OF_getencprop_alloc_multi(ofw_bus_get_node(dev), "power-domains",
+	    sizeof(*cells), (void **)&cells);
+	if (n <= index) {
+		if (n > 0)
+			OF_prop_free(cells);
+		return (ENOENT);
+	}
+	ps = OF_node_from_xref(cells[index]);
+	OF_prop_free(cells);
+	if (!ofw_bus_node_is_compatible(ps, "apple,t8103-pmgr-pwrstate") ||
+	    OF_getencprop(ps, "reg", &reg, sizeof(reg)) <= 0 ||
+	    ofw_reg_to_paddr(OF_parent(ps), 0, &pa, &size, NULL) != 0)
+		return (ENXIO);
+	*pap = pa + reg;
+	return (0);
+}
+
+/*
+ * Reset what is in one power domain (as apple_pmgr_set_domain() names it),
+ * which must be on and stays on: the device is quiesced, then the reset
+ * pulsed (Linux's apple_pmgr_reset_assert() and _deassert()). All its
+ * registers are as after a power-up, a DART's in the domain too: nothing may
+ * use it meanwhile. EBUSY, with nothing reset, if the device stays busy.
+ */
+int
+apple_pmgr_reset_domain(device_t dev, int index)
+{
+	const uint32_t keep = ~(PMGR_FLAGS | PMGR_BUSY);
+	volatile uint32_t *va;
+	bus_addr_t pa;
+	uint32_t val;
+	int error, i;
+
+	error = apple_pmgr_domain_reg(dev, index, &pa);
+	if (error != 0)
+		return (error);
+	va = pmap_mapdev(pa, sizeof(uint32_t));
+	if (PMGR_PS_ACTUAL(*va) != PMGR_PS_ACTIVE) {
+		error = ENXIO;
+		goto out;
+	}
+	*va = (*va & keep) | PMGR_DEV_DISABLE;
+	for (i = 0; i < 5000 && ((val = *va) & PMGR_BUSY) != 0; i++)
+		DELAY(1);
+	if ((val & PMGR_BUSY) != 0) {
+		device_printf(dev, "power domain %#lx: busy, not reset (%#x)\n",
+		    pa, val);
+		*va = (val & keep) & ~PMGR_DEV_DISABLE;
+		error = EBUSY;
+		goto out;
+	}
+	*va = (*va & keep) | PMGR_RESET;
+	(void)*va;
+	DELAY(2);
+	*va = (*va & keep) & ~PMGR_RESET;
+	*va = (*va & keep) & ~PMGR_DEV_DISABLE;
+	/* it comes up again (4 for a moment): not to be touched before */
+	for (i = 0; i < 5000; i++) {
+		val = *va;
+		if (PMGR_PS_ACTUAL(val) == PMGR_PS_ACTIVE)
+			break;
+		DELAY(1);
+	}
+	if (PMGR_PS_ACTUAL(val) != PMGR_PS_ACTIVE)
+		error = ETIMEDOUT;
+	if (bootverbose || error != 0)
+		device_printf(dev, "power domain %#lx: reset (%#x)\n", pa,
+		    val);
+out:
+	pmap_unmapdev(__DEVOLATILE(void *, va), sizeof(uint32_t));
+	return (error);
+}
+
 /*
  * Switch one power domain, the power-domains entry #index of dev's node, on
  * or off, without its parents (which must already be on). For drivers that
@@ -125,26 +208,13 @@ int
 apple_pmgr_set_domain(device_t dev, int index, bool on)
 {
 	bus_addr_t pa;
-	bus_size_t size;
-	pcell_t *cells, reg;
-	phandle_t ps;
 	vm_offset_t va;
 	uint32_t old, val, want;
-	int error, i, n;
+	int error, i;
 
-	n = OF_getencprop_alloc_multi(ofw_bus_get_node(dev), "power-domains",
-	    sizeof(*cells), (void **)&cells);
-	if (n <= index) {
-		OF_prop_free(cells);
-		return (ENOENT);
-	}
-	ps = OF_node_from_xref(cells[index]);
-	OF_prop_free(cells);
-	if (!ofw_bus_node_is_compatible(ps, "apple,t8103-pmgr-pwrstate") ||
-	    OF_getencprop(ps, "reg", &reg, sizeof(reg)) <= 0 ||
-	    ofw_reg_to_paddr(OF_parent(ps), 0, &pa, &size, NULL) != 0)
-		return (ENXIO);
-	pa += reg;
+	error = apple_pmgr_domain_reg(dev, index, &pa);
+	if (error != 0)
+		return (error);
 
 	want = on ? PMGR_PS_ACTIVE : 0;
 	error = 0;

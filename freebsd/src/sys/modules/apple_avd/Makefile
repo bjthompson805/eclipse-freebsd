@@ -1,8 +1,11 @@
 .PATH: ${SRCTOP}/sys/arm64/apple ${SRCTOP}/sys/arm64/apple/avd
 
 KMOD=	apple_avd
-SRCS=	apple_avd.c avd-hevc.c
-SRCS+=	bus_if.h device_if.h ofw_bus_if.h opt_platform.h
+SRCS=	apple_avd.c avd-hevc.c avd_v4l2.c
+SRCS+=	bus_if.h device_if.h ofw_bus_if.h opt_platform.h vnode_if.h
+
+# drm-kmod's avddmabuf.ko uses them
+EXPORT_SYMS=	apple_avd_set_dmabuf avd_mem_hold avd_mem_rele
 
 # (as it is upstream)
 CWARNFLAGS.avd-hevc.c=	-Wno-cast-qual

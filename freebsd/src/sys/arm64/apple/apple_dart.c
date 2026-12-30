@@ -464,7 +464,7 @@ apple_dart_map_stream(device_t dev, phandle_t dart, u_int sid, uint64_t iova,
  */
 #define	DART_PTE_TO_PA(pte)	(((pte) & 0x3ffffffc00ul) << 4)
 #define	DART_FW_CHUNK		(DART_PAGE_SIZE * DART_PTES)	/* one leaf */
-#define	DART_FW_TABLES		32
+#define	DART_FW_TABLES		160	/* 4 GB and more, 32 MB a leaf */
 
 struct apple_dart_fw {
 	SLIST_ENTRY(apple_dart_fw) link;	/* under apple_dart_lock */
@@ -851,6 +851,56 @@ apple_dart_fw_attach_window(device_t dev, phandle_t node, int index,
 
 	return (apple_dart_fw_attach_own_range(dev, node, index, levels,
 	    window, fwp));
+}
+
+/*
+ * A stream cut off from memory (what it still asks for faults), and given
+ * its tables back: around a reset or a power-down of a domain the DART is
+ * in, which loses its registers, not the tables in memory.  A stream made by
+ * apple_dart_fw_attach_own() or _window(), of a DART that isn't locked.
+ */
+int
+apple_dart_fw_block(struct apple_dart_fw *fw)
+{
+	int error;
+
+	mtx_lock(&fw->mtx);
+	DART_WR4(fw->regs, DART_T8110_TCR(fw->sid), 0);
+	DART_WR4(fw->regs, DART_T8110_TTBR(fw->sid), 0);
+	error = apple_dart_tlb_flush(fw->dev, fw->regs, fw->sid);
+	mtx_unlock(&fw->mtx);
+	return (error);
+}
+
+int
+apple_dart_fw_restore(struct apple_dart_fw *fw)
+{
+	bus_size_t streams;
+	uint32_t tcr;
+	int error;
+
+	mtx_lock(&fw->mtx);
+	if (DART_RD4(fw->regs, DART_T8110_PROTECT) &
+	    DART_T8110_PROTECT_TTBR_TCR) {
+		mtx_unlock(&fw->mtx);
+		return (EPERM);
+	}
+	DART_WR4(fw->regs, DART_T8110_TCR(fw->sid), 0);
+	DART_WR4(fw->regs, DART_T8110_TTBR(fw->sid),
+	    (fw->root_pa >> DART_PAGE_SHIFT) << 2 | DART_T8110_TTBR_VALID);
+	error = apple_dart_tlb_flush(fw->dev, fw->regs, fw->sid);
+	if (error == 0) {
+		tcr = DART_T8110_TCR_TRANSLATE |
+		    (fw->levels == 3 ? DART_T8110_TCR_FOUR_LEVEL : 0);
+		DART_WR4(fw->regs, DART_T8110_TCR(fw->sid), tcr);
+		streams = DART_T8110_ENABLE_STREAMS + 4 * (fw->sid / 32);
+		DART_WR4(fw->regs, streams, DART_RD4(fw->regs, streams) |
+		    1u << (fw->sid % 32));
+		if (DART_RD4(fw->regs, DART_T8110_TCR(fw->sid)) != tcr)
+			error = EIO;
+	}
+	mtx_unlock(&fw->mtx);
+	return (error);
 }
 
 int

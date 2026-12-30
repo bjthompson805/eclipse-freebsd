@@ -580,6 +580,17 @@ static void stream_slice_dqtblk(struct avd_ctx *ctx, struct avd_hevc_run *run,
 			     V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_SAO_LUMA) |
 		     AVD_OP_DBLK_OFF0(sl->slice_tc_offset_div2) |
 		     AVD_OP_DBLK_OFF1(sl->slice_beta_offset_div2) |
+#ifndef __linux__
+		     /*
+		      * Whether the slice is deblocked. Upstream's guess below
+		      * leaves it off for a stream without SAO and strong intra
+		      * smoothing whose pps_deblocking_filter_control_present
+		      * isn't known, as from VA-API: small errors at the edges
+		      * of blocks (Apple's 4K wallpaper videos).
+		      */
+		     AVD_OP_DBLK_FLAG_EN(!(sl->flags &
+			     V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_DEBLOCKING_FILTER_DISABLED)) |
+#else
 		     /* i wonder what this should actually be */
 		     AVD_OP_DBLK_FLAG_EN(
 			     !(sl->flags &
@@ -591,6 +602,7 @@ static void stream_slice_dqtblk(struct avd_ctx *ctx, struct avd_hevc_run *run,
 			      pps->flags &
 				      (V4L2_HEVC_PPS_FLAG_DEBLOCKING_FILTER_OVERRIDE_ENABLED |
 				       V4L2_HEVC_PPS_FLAG_DEBLOCKING_FILTER_CONTROL_PRESENT))) |
+#endif
 		     AVD_OP_DBLK_FLAG_FULL_EN(
 			     sl->flags &
 			     V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_LOOP_FILTER_ACROSS_SLICES_ENABLED) |
@@ -2654,6 +2666,17 @@ avd_hevc_close(struct avd_ctx *ctx)
 	avd_hevc_stop(ctx);
 }
 
+/* (Without block sizes: a program asking for a format, avd_hevc_try_ctrl().) */
+int
+avd_hevc_check_sps(struct avd_ctx *ctx, const struct v4l2_ctrl_hevc_sps *sps)
+{
+
+	if (sps->log2_min_luma_coding_block_size_minus3 == 0 &&
+	    sps->log2_diff_max_min_luma_coding_block_size == 0)
+		return (avd_hevc_validate_sps_fmt(ctx, sps));
+	return (avd_hevc_validate_sps(ctx, sps));
+}
+
 /* What a picture's memory has after the picture itself: motion vectors. */
 size_t
 avd_hevc_picture_tail(u32 width, u32 height)
@@ -2731,7 +2754,7 @@ avd_hevc_build(struct avd_ctx *ctx, struct avd_hevc_picture *p,
 	run->base.y_out = vb->addr;
 	run->base.uv_out = vb->addr +
 	    (u64)ctx->decoded_fmt.fmt.pix_mp.plane_fmt[0].bytesperline *
-	    fmt_height(ctx);
+	    ctx->decoded_fmt.fmt.pix_mp.height;
 	run->base.comp_out = vb->addr + ctx->comp.start_offset;
 	run->addresses.mv_color = vb->addr + round_down(vb->size -
 	    mv_color_size(fmt_width(ctx), fmt_height(ctx)), AVD_ALIGN);

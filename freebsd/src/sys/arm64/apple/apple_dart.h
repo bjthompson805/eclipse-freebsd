@@ -53,6 +53,9 @@ int	apple_dart_fw_attach_own(device_t dev, phandle_t node, int index,
 int	apple_dart_fw_attach_window(device_t dev, phandle_t node, int index,
 	    int levels, uint64_t base, uint64_t size,
 	    struct apple_dart_fw **fwp);
+/* Such a stream's memory taken away and given back, around a reset. */
+int	apple_dart_fw_block(struct apple_dart_fw *fw);
+int	apple_dart_fw_restore(struct apple_dart_fw *fw);
 int	apple_dart_fw_map(struct apple_dart_fw *fw, vm_paddr_t pa,
 	    size_t size, uint64_t *iova);
 int	apple_dart_fw_map_at(struct apple_dart_fw *fw, uint64_t iova,
