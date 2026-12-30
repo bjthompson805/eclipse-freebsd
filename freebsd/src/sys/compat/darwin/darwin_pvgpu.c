@@ -1696,9 +1696,13 @@ darwin_pvgpu_submit(struct darwin_pvgpu_accel_conn *ac, const uint64_t *args)
  * -[AppleParavirtComputePipelineState parseReply:] reads them right after
  * IOConnectCallMethod.  Unanswered, VideoToolbox's kernels had a
  * threadExecutionWidth of 0 and every dispatch was empty.
+ *
+ * The host compiles one shader at a time, so an answer can wait for several:
+ * CoreAnimation's largest alone took it 15 s once.  The wait can be long, as
+ * it ends when the host does or the caller is signalled.
  */
 #define	PVGPU_UC_COMPUTE_PIPELINE	0x10a
-#define	PVGPU_METHOD_WAIT	10	/* s: a host that never answers */
+#define	PVGPU_METHOD_WAIT	60	/* s: a host that never answers */
 
 static bool
 pvgpu_method_waits(uint32_t selector)
