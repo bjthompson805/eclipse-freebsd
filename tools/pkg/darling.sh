@@ -67,6 +67,11 @@ scripts {
 r=\${PKG_ROOTDIR:-}
 find "\$r/compat/darling" -xdev -name '*.pkgsave' ! -path '*/private/etc/*' -delete
 rm -f "\$r/usr/local/libexec/darwin/overrides.plist.pkgsave"
+# The developer folder's link: some programs (Claude Code) read it to see if
+# /usr/bin's tools, git for one, are usable. Not a file of the package's: one
+# that is there is the user's choice (xcode-select -s).
+link=\$r/compat/darling/private/var/db/xcode_select_link
+[ -L "\$link" ] || ln -s /Library/Developer/DarlingCLT "\$link"
 [ -n "\${ECLIPSE_SETUP:-}\${PKG_UPGRADE:-}" ] ||
     echo "To set up Darling, run: sudo eclipse-setup-darling"
 EOS

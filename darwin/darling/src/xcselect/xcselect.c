@@ -152,8 +152,11 @@ bool xcselect_get_developer_dir_path(char* path, size_t path_len, bool* is_cmd_l
 		}
 	}
 
+	// An install makes this link to Darling's own tools, for programs that
+	// look for developer tools by reading it. That is the default, not a
+	// choice: Xcode or Apple's command line tools, if installed, come first.
 	p = get_developer_dir_from_symlink("/var/db/xcode_select_link");
-	if (p)
+	if (p && strcmp(p, "/Library/Developer/DarlingCLT") != 0)
 		goto have_path;
 
 	p = get_developer_dir_from_symlink("/usr/share/xcode-select/xcode_dir_link");

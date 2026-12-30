@@ -107,6 +107,11 @@ mkdir -p "$DARLING_ROOT"
 (cd "$stage" && tar -cf - .) | (cd "$DARLING_ROOT" && tar -xpf -)
 [ -d "$DARLING_ROOT/private/tmp" ] ||
     install -d -o root -g wheel -m 1777 "$DARLING_ROOT/private/tmp"
+# The developer folder's link: some programs (Claude Code) read it to see if
+# /usr/bin's tools, git for one, are usable. One that is there is the user's
+# choice (xcode-select -s). tools/pkg/darling.sh does the same.
+link=$DARLING_ROOT/private/var/db/xcode_select_link
+[ -L "$link" ] || ln -s /Library/Developer/DarlingCLT "$link"
 
 # Apple's Metal compiler, which -newLibraryWithSource: runs.
 if ! $have_transfer; then
