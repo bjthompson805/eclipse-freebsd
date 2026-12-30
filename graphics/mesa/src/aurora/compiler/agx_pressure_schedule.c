@@ -5007,7 +5007,10 @@ agx_ilp_schedule(agx_context *ctx)
       }
    }
 
-   const unsigned budget = dynamic ? agx3_register_budget(ctx) : 0;
+   /* Once, not in each block: it walks the whole program, and scheduling a
+    * block only reorders instructions, which changes nothing it reads. */
+   const unsigned file_budget = agx3_register_budget(ctx);
+   const unsigned budget = dynamic ? file_budget : 0;
    const unsigned load_budget =
       dynamic ? agx_ilp_effective_register_budget(ctx) : 0;
    const signed g18_static_compute_cap =
@@ -5917,7 +5920,7 @@ agx_ilp_schedule(agx_context *ctx)
        *   device loads within the shader's occupancy step so memory latency
        *   overlaps instead of serializing one load at a time. */
       const signed m5_frag_budget =
-         (m5_fragment_ilp && !dynamic) ? (signed)agx3_register_budget(ctx) : 0;
+         (m5_fragment_ilp && !dynamic) ? (signed)file_budget : 0;
       const bool m5_frag_spilling =
          m5_fragment_ilp && !dynamic && m5_frag_budget > AGX_ILP_M5_OCCUPANCY_MARGIN &&
          (program_ra_peak >= m5_frag_budget - AGX_ILP_M5_OCCUPANCY_MARGIN ||
@@ -5926,7 +5929,7 @@ agx_ilp_schedule(agx_context *ctx)
          agx3b_fragment_ilp ? agx_ilp_agx3b_fragment_max_halves(ctx) : 0;
       const signed agx3b_frag_budget =
          agx3b_fragment_ilp
-            ? MIN2((signed)agx3_register_budget(ctx), agx3b_frag_max)
+            ? MIN2((signed)file_budget, agx3b_frag_max)
             : 0;
       const bool agx3b_frag_spilling =
          agx3b_fragment_ilp &&
@@ -5988,7 +5991,7 @@ agx_ilp_schedule(agx_context *ctx)
                agx3b_frag_step_cap >=
                program_step_ra_peak + AGX_ILP_M5_FRAG_SAMPLE_MIN_HEADROOM;
             const signed agx3b_max_ra_ceil =
-               MIN2((signed)agx3_register_budget(ctx) - AGX_ILP_M5_LOAD_HEADROOM,
+               MIN2((signed)file_budget - AGX_ILP_M5_LOAD_HEADROOM,
                     agx3b_frag_max - AGX_ILP_M5_OCCUPANCY_MARGIN);
             if (agx3b_max_ra_ceil > 0) {
                agx3b_occ_ceil = agx3b_granule_cap;
@@ -6637,7 +6640,7 @@ agx_ilp_schedule(agx_context *ctx)
                const signed step_ra_peak =
                   ilp_block_ra_demand(ctx, block, step_sizes, memctx);
                if (step_ra_peak > 0 &&
-                   step_ra_peak <= (signed)agx3_register_budget(ctx)) {
+                   step_ra_peak <= (signed)file_budget) {
                   static const unsigned windows[] = {6, 4, 3, 2};
                   for (unsigned w = 0; w < ARRAY_SIZE(windows) && !scheduled;
                        ++w) {
