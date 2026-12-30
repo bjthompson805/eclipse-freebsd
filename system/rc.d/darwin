@@ -563,15 +563,20 @@ apple_start()
 	sysctl -q compat.darwin.apple_reboot=0 > /dev/null
 	rm -f "$apple_user_ready"
 	# a devfs mounted there by hand would show every device: the jail
-	# mounts its own, with the jail ruleset (4) plus darwin.ko's
-	# /dev/fsevents and "console", which is made a link to a log file
-	# below (4 hides links made later too). launchd spawns its boot tasks
-	# with /dev/console as their stdin, stdout and stderr.
+	# mounts its own, with what the jail ruleset (4) is made of plus
+	# darwin.ko's /dev/fsevents and "console", which is made a link to a
+	# log file below (1 hides links made later too). launchd spawns its
+	# boot tasks with /dev/console as their stdin, stdout and stderr.
+	# Not "include 4": 4 includes 1 (hide everything), 2 and 3, and
+	# devfs follows one level of includes (vfs.devfs.rule_depth), so that
+	# hid nothing and the jail had the host's disks and /dev/mem.
 	while mount -t devfs | grep -q " on $r/dev "; do
 		umount "$r/dev" || return 1
 	done
 	devfs rule -s "$darwin_apple_ruleset" delset
-	devfs rule -s "$darwin_apple_ruleset" add include 4
+	devfs rule -s "$darwin_apple_ruleset" add include 1
+	devfs rule -s "$darwin_apple_ruleset" add include 2
+	devfs rule -s "$darwin_apple_ruleset" add include 3
 	devfs rule -s "$darwin_apple_ruleset" add path console unhide
 	devfs rule -s "$darwin_apple_ruleset" add path fsevents unhide
 	# disk images' (darwin.ko's); not "disk*", which is the host's
