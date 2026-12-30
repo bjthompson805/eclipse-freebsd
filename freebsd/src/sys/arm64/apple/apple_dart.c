@@ -651,9 +651,10 @@ apple_dart_fw_enter(struct apple_dart_fw *fw, uint64_t iova, vm_paddr_t pa,
 	return (apple_dart_tlb_flush(fw->dev, fw->regs, fw->sid));
 }
 
-int
-apple_dart_fw_attach(device_t dev, phandle_t node, int index,
-    struct apple_dart_fw **fwp)
+/* window: {base, size}, or NULL for the one "apple,dma-range" names. */
+static int
+apple_dart_fw_attach_range(device_t dev, phandle_t node, int index,
+    const uint64_t *window, struct apple_dart_fw **fwp)
 {
 	struct apple_dart_fw *fw;
 	pcell_t *cells, range[4];
@@ -678,8 +679,13 @@ apple_dart_fw_attach(device_t dev, phandle_t node, int index,
 	sid = cells[2 * index + 1];
 	OF_prop_free(cells);
 	/* The client's window, or else the whole DART's (the ISP's). */
-	if (OF_getencprop(node, "apple,dma-range", range, sizeof(range)) !=
-	    sizeof(range) &&
+	if (window != NULL) {
+		range[0] = window[0] >> 32;
+		range[1] = window[0] & 0xffffffff;
+		range[2] = window[1] >> 32;
+		range[3] = window[1] & 0xffffffff;
+	} else if (OF_getencprop(node, "apple,dma-range", range,
+	    sizeof(range)) != sizeof(range) &&
 	    OF_getencprop(dart, "apple,dma-range", range, sizeof(range)) !=
 	    sizeof(range))
 		return (EINVAL);
@@ -763,6 +769,14 @@ apple_dart_fw_attach(device_t dev, phandle_t node, int index,
 	return (0);
 }
 
+int
+apple_dart_fw_attach(device_t dev, phandle_t node, int index,
+    struct apple_dart_fw **fwp)
+{
+
+	return (apple_dart_fw_attach_range(dev, node, index, NULL, fwp));
+}
+
 /*
  * apple_dart_fw_attach(), and where the stream has no live table, first give
  * it an empty one of ours (uncached, as apple_dart_fw_new_table()'s), so the
@@ -771,9 +785,9 @@ apple_dart_fw_attach(device_t dev, phandle_t node, int index,
  * levels: 2 (IOVA[35:25], [24:14]; TCR TRANSLATE only, as macOS runs the
  * M5 ISP DARTs) or 3 (42 bits, FOUR_LEVEL).
  */
-int
-apple_dart_fw_attach_own(device_t dev, phandle_t node, int index, int levels,
-    struct apple_dart_fw **fwp)
+static int
+apple_dart_fw_attach_own_range(device_t dev, phandle_t node, int index,
+    int levels, const uint64_t *window, struct apple_dart_fw **fwp)
 {
 	pcell_t *cells;
 	phandle_t dart;
@@ -782,7 +796,7 @@ apple_dart_fw_attach_own(device_t dev, phandle_t node, int index, int levels,
 	u_int sid;
 	int error, n;
 
-	error = apple_dart_fw_attach(dev, node, index, fwp);
+	error = apple_dart_fw_attach_range(dev, node, index, window, fwp);
 	if (error != ENXIO)
 		return (error);
 
@@ -817,7 +831,26 @@ apple_dart_fw_attach_own(device_t dev, phandle_t node, int index, int levels,
 	device_printf(dev, "DART sid %u: own table at %#jx\n", sid,
 	    (uintmax_t)pa);
 	/* The root is leaked on purpose: the DART walks it from now on. */
-	return (apple_dart_fw_attach(dev, node, index, fwp));
+	return (apple_dart_fw_attach_range(dev, node, index, window, fwp));
+}
+
+int
+apple_dart_fw_attach_own(device_t dev, phandle_t node, int index, int levels,
+    struct apple_dart_fw **fwp)
+{
+
+	return (apple_dart_fw_attach_own_range(dev, node, index, levels, NULL,
+	    fwp));
+}
+
+int
+apple_dart_fw_attach_window(device_t dev, phandle_t node, int index,
+    int levels, uint64_t base, uint64_t size, struct apple_dart_fw **fwp)
+{
+	const uint64_t window[2] = { base, size };
+
+	return (apple_dart_fw_attach_own_range(dev, node, index, levels,
+	    window, fwp));
 }
 
 int
