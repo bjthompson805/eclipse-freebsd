@@ -9,8 +9,11 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 . "$ROOT/tools/env.sh"
 
 # Build tools. dtc from ports: base dtc cannot parse the J815 device tree.
-sudo pkg install -y git gmake python3 dtc rustup-init cmake ninja meson \
-    pkgconf bison flex llvm19 py311-mako py311-pyyaml py311-packaging \
+# (py312: the version python3 is; fonttools for Darling's Helvetica Neue, jq
+# for tools/pkg.)
+sudo pkg install -y git gmake python3 dtc rustup-init cmake ninja meson jq \
+    pkgconf bison flex llvm19 py312-mako py312-pyyaml py312-packaging \
+    py312-fonttools \
     spirv-tools spirv-llvm-translator-llvm19 glslang libclc-llvm19 \
     wayland wayland-protocols libdrm u-boot-tools
 
