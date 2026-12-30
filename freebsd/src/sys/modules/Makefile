@@ -43,6 +43,7 @@ SUBDIR=	\
 	${_allwinner} \
 	${_apple_admac} \
 	${_apple_aop} \
+	${_apple_avd} \
 	${_apple_fpwm} \
 	${_apple_i2c} \
 	${_apple_isp} \
@@ -754,6 +755,7 @@ _rockchip=	rockchip
 # backlight, Secure Enclave
 _apple_admac=	apple_admac
 _apple_aop=	apple_aop
+_apple_avd=	apple_avd
 _apple_fpwm=	apple_fpwm
 _apple_i2c=	apple_i2c
 _apple_isp=	apple_isp
