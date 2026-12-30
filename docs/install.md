@@ -115,6 +115,9 @@ update itself. `README.txt` carries the same list for each release.
   themselves; see [darwin.md](darwin.md#setting-it-up).
 - The speakers need nothing: `speakersafetyd`, which protects them, is
   installed and on.
+- DNS: with FreeBSD's local resolver on (`local_unbound`), names are looked
+  up through the network's own DNS servers
+  (`/var/unbound/conf.d/eclipse-forward.conf`).
 - A kernel of your own: `tools/build/kbuild.sh`, `drmkbuild.sh`, then
   `sudo sh tools/build/install-kernel.sh`. It becomes `/boot/kernel.N` and
   starts by default; `/boot/kernel` stays the package's. `eclipse-update`

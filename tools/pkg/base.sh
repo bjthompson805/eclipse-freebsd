@@ -175,6 +175,9 @@ install -m 644 "$ROOT/system/pkg/eclipse.pub" "$e/usr/local/etc/pkg/keys/"
 install -m 555 "$ROOT"/system/rc.d/* "$e/usr/local/etc/rc.d/"
 cc -O2 -Wall -o "$e/usr/local/sbin/eclipsefw" "$ROOT/tools/installer/eclipsefw.c" \
     -lfetch -lz -lcrypto
+# local_unbound uses the network's DNS servers (mkinstaller.sh packs it too).
+mkdir -p "$e/var/unbound/conf.d"
+install -m 644 "$ROOT/system/unbound-forward.conf" "$e/var/unbound/conf.d/eclipse-forward.conf"
 install -m 555 "$ROOT/system/eclipse-firmware" "$ROOT/system/eclipse-update" \
     "$ROOT/system/eclipse-setup-darling" "$ROOT/system/eclipse-setup-apple-desktop" \
     "$e/usr/local/sbin/"
@@ -190,7 +193,7 @@ name = "eclipse-system"
 version = "$kver"
 origin = "base/eclipse-system"
 comment = "Eclipse FreeBSD's settings, services and firmware tools"
-desc = "The M5 loader settings (/boot/loader.conf.d/eclipse.conf), the n1w0, darwin, eclipse_bootok and eclipse_firmware services, eclipse-firmware, eclipse-update, eclipse-setup-darling, eclipse-setup-apple-desktop, and the eclipse pkg repository."
+desc = "The M5 loader settings (/boot/loader.conf.d/eclipse.conf), the n1w0, darwin, eclipse_bootok and eclipse_firmware services, the DNS resolver's settings, eclipse-firmware, eclipse-update, eclipse-setup-darling, eclipse-setup-apple-desktop, and the eclipse pkg repository."
 maintainer = "eclipse-freebsd"
 www = "$WWW"
 abi = "$ABI"

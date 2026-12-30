@@ -28,7 +28,8 @@
 # (/usr/freebsd-dist): FreeBSD's own base.txz for the release, checked
 # against its MANIFEST; this repository's kernel.txz (the kernel, its
 # modules, the DRM modules, the DT overlays) and eclipse.txz (the M5 loader
-# settings; the n1w0, darwin, eclipse_bootok and eclipse_firmware services; eclipsefw,
+# settings; the n1w0, darwin, eclipse_bootok and eclipse_firmware services; the
+# DNS resolver's settings; eclipsefw,
 # eclipse-firmware, eclipse-update and the Darwin layer's setup commands; the
 # pkg repository of this system's packages, system/pkg; speakersafetyd; this
 # tree's powerd and hccontrol), both made from the
@@ -100,7 +101,8 @@ tar -xpf "$PKGS"/FreeBSD-powerd-*.pkg -C "$e" /usr/sbin/powerd
 tar -xpf "$PKGS"/FreeBSD-bluetooth-*.pkg -C "$e" /usr/sbin/hccontrol
 for f in boot/loader.conf.d/eclipse.conf usr/local/etc/pkg/repos/eclipse.conf \
     usr/local/sbin/eclipse-update usr/local/sbin/eclipse-setup-darling \
-    usr/local/sbin/speakersafetyd usr/sbin/powerd usr/sbin/hccontrol; do
+    usr/local/sbin/speakersafetyd usr/sbin/powerd usr/sbin/hccontrol \
+    var/unbound/conf.d/eclipse-forward.conf; do
 	[ -f "$e/$f" ] || { echo "$f is missing from the packages in $PKGS" >&2; exit 1; }
 done
 
@@ -110,7 +112,10 @@ d=$m/usr/freebsd-dist
 mkdir -p "$d"
 cp "$RDL/base.txz" "$d/"
 tar -cJf "$d/kernel.txz" --uid 0 --gid 0 -C "$k" boot
-tar -cJf "$d/eclipse.txz" --uid 0 --gid 0 -C "$e" boot usr
+# Of var only the file: with its directories, /var/unbound would become root's,
+# and the resolver couldn't write there.
+tar -cJf "$d/eclipse.txz" --uid 0 --gid 0 -C "$e" boot usr \
+    var/unbound/conf.d/eclipse-forward.conf
 {
 	grep '^base.txz	' "$RDL/MANIFEST"
 	for s in kernel eclipse; do
