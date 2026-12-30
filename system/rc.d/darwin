@@ -1069,12 +1069,12 @@ apple_user_fail()
 
 # apple_user_desktop: waits for the Dock, which loginwindow starts once
 # UserAccountUpdater has ended.  At a user's first login that runs
-# plug-ins, which take a second in all, but Screen Time's never finishes
-# (2026-12-29, why isn't known) and the login stopped at its progress bar.
-# loginwindow goes on when it is killed, but as it didn't succeed runs it
-# again at each login.  (The SystemVersionStampAsNumber and
-# BuildVersionStampAsNumber that loginwindow has in it made no difference
-# in the user's com.apple.loginwindow preferences, any host's or this one's.)
+# plug-ins, which take a second in all; once it has succeeded, loginwindow
+# doesn't run it again for the same macOS.  With a mach.ko from before
+# 2026-12-30 Screen Time's plug-in never finished: ScreenTimeAgent refuses
+# its connection, and it wasn't told (ipc_port_clear_receiver;
+# darwin/tests/xpcreject.c).  Should one hang again, it is killed after
+# 10 s: loginwindow then goes on, and runs it again at the next login.
 apple_user_desktop()
 {
 	local t=0 n=0

@@ -732,6 +732,16 @@ ipc_port_clear_receiver(
 
 	ipc_port_set_mscount(port, 0);
 	port->ip_seqno = 0;
+
+	/*
+	 * The guard is the old receiver's, and doesn't go with the right
+	 * (xnu).  libxpc's client guards the port it sends a service; when
+	 * the service refused the connection, its mach_port_destruct() of
+	 * that port failed on the client's guard, the port lived on and the
+	 * client waited for its reply forever.
+	 */
+	port->ip_context = 0;
+	port->ip_guarded = port->ip_strict_guard = 0;
 }
 
 /*
