@@ -585,6 +585,28 @@ apple_sep()
 	    logger -p daemon.err -t darwin "the Secure Enclave wasn't started: $out"
 }
 
+# apple_unlocked: macOS starts with its screen unlocked, and doesn't lock it
+# when idle: that is the FreeBSD desktop's to do. After 20 minutes without
+# input the screen saver locked it, and loginwindow keeps that for the next
+# automatic login (autoLoginUserScreenLocked), which then asked for the
+# password. Files only, before launchd: loginwindow reads them as it starts.
+# A user's own screen saver time is kept.
+apple_unlocked()
+{
+	local f d=$darwin_apple_root/System/Volumes/Data own
+
+	pb() { timeout 20 jexec apple /usr/libexec/PlistBuddy "$@" > /dev/null 2>&1; }
+	f=/Library/Preferences/com.apple.loginwindow.plist
+	[ ! -e "$d$f" ] || pb -c "Delete :autoLoginUserScreenLocked" "$f"
+	# (made at the user's first login; the host's UUID is all zeros here)
+	f=/Users/$darwin_apple_user/Library/Preferences/ByHost
+	own=$(stat -f %u:%g "$d$f" 2> /dev/null) || return 0
+	f=$f/com.apple.screensaver.00000000-0000-0000-0000-000000000000.plist
+	pb -c "Print :idleTime" "$f" && return 0
+	pb -c "Add :idleTime integer 0" "$f"
+	[ ! -e "$d$f" ] || { chown "$own" "$d$f"; chmod 600 "$d$f"; }
+}
+
 apple_start()
 {
 	local r=$darwin_apple_root
@@ -652,6 +674,7 @@ apple_start()
 	    tr '|' '\n')" > /dev/null
 	# the login agents, before launchd reads them (no restart for them)
 	[ -z "$darwin_apple_user" ] || apple_agents > /dev/null
+	[ -z "$darwin_apple_user" ] || apple_unlocked
 	echo "Starting Apple launchd in $r."
 	touch "$darwin_apple_log" && chmod 644 "$darwin_apple_log"
 	# daemon(8) supervises it so launchd isn't a session leader (its own
