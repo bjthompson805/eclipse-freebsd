@@ -111,6 +111,12 @@ find "$KOBJ/modules" -name '*.ko' -exec install -m 555 {} "$k/boot/kernel/" \;
 find "$OBJ/drm-kmod" -name '*.ko' -exec install -m 555 {} "$k/boot/kernel/" \;
 kldxref "$k/boot/kernel"
 install -m 444 "$OBJ"/dtb/overlays/*.dtbo "$k/boot/dtb/overlays/"
+# The video decoder's firmware (video/avd-fw), which its driver reads.
+sh "$ROOT/tools/build/build-avdfw.sh"
+DESTDIR=$k sh "$ROOT/tools/build/build-avdfw.sh" install
+[ -s "$k/boot/firmware/apple/avd-fw-v5-t2.bin" ] || die "no video decoder firmware in the package"
+[ -f "$k/boot/kernel/apple_avd.ko" ] && [ -f "$k/boot/kernel/avddmabuf.ko" ] ||
+    die "the video decoder's modules are missing (kbuild.sh, drmkbuild.sh)"
 kver=$VER.$(date -u +%Y%m%d%H%M)
 drm=$(find "$OBJ/drm-kmod" -name '*.ko' -exec basename {} \; | sort -u | tr '\n' ' ')
 cat > "$W/eclipse-kernel.ucl" <<EOF
@@ -159,6 +165,7 @@ done
 # pkg keeps files it did not install itself as *.pkgsave: the installer's
 # kernel, which /boot/kernel.old has.
 find "\$r/boot/kernel" "\$r/boot/dtb/overlays" -name '*.pkgsave' -delete
+rm -f "\$r/boot/firmware/apple/avd-fw-v5-t2.bin.pkgsave"
 EOS
 }
 EOF
@@ -173,6 +180,8 @@ install -m 644 "$ROOT/system/loader.conf" "$e/boot/loader.conf.d/eclipse.conf"
 install -m 644 "$ROOT/system/pkg/eclipse.conf" "$e/usr/local/etc/pkg/repos/"
 install -m 644 "$ROOT/system/pkg/eclipse.pub" "$e/usr/local/etc/pkg/keys/"
 install -m 555 "$ROOT"/system/rc.d/* "$e/usr/local/etc/rc.d/"
+mkdir -p "$e/usr/local/etc/rc.conf.d"
+install -m 644 "$ROOT/system/rc.conf.d/kld" "$e/usr/local/etc/rc.conf.d/"
 cc -O2 -Wall -o "$e/usr/local/sbin/eclipsefw" "$ROOT/tools/installer/eclipsefw.c" \
     -lfetch -lz -lcrypto
 # local_unbound uses the network's DNS servers (mkinstaller.sh packs it too).
@@ -216,7 +225,7 @@ r=\${PKG_ROOTDIR:-}
 for f in boot/loader.conf.d/eclipse.conf usr/local/etc/pkg/repos/eclipse.conf; do
 	[ ! -f "\$r/\$f.pkgsave" ] || mv "\$r/\$f.pkgsave" "\$r/\$f"
 done
-for f in $(cd "$e" && find usr/local/etc/rc.d usr/local/etc/profile.d usr/local/sbin usr/local/libexec usr/local/etc/pkg/keys -type f | tr '\n' ' '); do
+for f in $(cd "$e" && find usr/local/etc/rc.d usr/local/etc/rc.conf.d usr/local/etc/profile.d usr/local/sbin usr/local/libexec usr/local/etc/pkg/keys -type f | tr '\n' ' '); do
 	rm -f "\$r/\$f.pkgsave"
 done
 EOS

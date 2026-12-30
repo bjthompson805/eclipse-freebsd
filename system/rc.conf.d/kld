@@ -1,0 +1,9 @@
+# Eclipse FreeBSD: modules every system loads, after rc.conf's kld_list
+# (rc.d/kld reads this file next to rc.conf). To leave them out, set
+# eclipse_video_enable="NO" in /etc/rc.conf.
+#
+# The video decoder (apple_avd), and its pictures on the GPU without a copy.
+case ${eclipse_video_enable:-YES} in
+[Nn][Oo]|[Ff][Aa][Ll][Ss][Ee]|[Oo][Ff][Ff]|0) ;;
+*)	kld_list="${kld_list:-} apple_avd avddmabuf" ;;
+esac
