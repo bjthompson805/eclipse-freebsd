@@ -62,8 +62,6 @@ character list and the world need. Known gaps on the way:
 - Metal: function constants (compiled as 0, and not reflected),
   `supportsDepth24Stencil8PixelFormat`, compute pipeline reflection, and an
   `image_write` gap in two shader-corpus kernels.
-- WoW crashes while it quits (SIGBUS once, SIGILL once, 2026-12-27); nothing
-  is lost, and the cause is not looked into.
 - Mesa's on-disk shader cache needs zstd or zlib in the Darwin build (Indium
   has its own cache meanwhile).
 - Darling's securityd leaves its notification-ring members unset when the

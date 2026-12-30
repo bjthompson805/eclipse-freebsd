@@ -74,10 +74,14 @@ static BOOL hidesCursorAccessories;
     [self notifyDisplayOfCandidateRectChange];
 }
 
-// Without an input method, the only marked text is the client's own.
+// Tells the input system to drop the conversion in progress. The client clears
+// its own marked text when it sends this, so it is sent nothing back: clients
+// call this from their -unmarkText, and World of Warcraft recursed until its
+// stack ran out when this called -unmarkText in turn.
+// The window system's input method is not reset: its interface
+// (CGSInputMethod.h) has no call for that.
+// Test: tests/appkit-discard-marked-text.m
 - (void) discardMarkedText {
-    if ([_client respondsToSelector: @selector(unmarkText)])
-        [_client unmarkText];
 }
 
 static BOOL isInsertableText(NSString *text) {
