@@ -80,6 +80,18 @@
 # can have run, so after a change the jail restarts once (the guard's
 # reboot path); the next start logs the user in.
 #
+# The user is made before the first start with a display: sysadminctl
+# scales the account's picture on the GPU, and with pvgpuhost attached and
+# busy it waited for that until it was killed, each time (2026-12-29).
+# With none attached GPU work completes at once.  apple_setup starts the
+# jail for this alone and stops it again; eclipse-setup-apple-desktop runs
+# it, and apple-open's daemon before it starts pvgpuhost.  It does nothing
+# once the user is there.
+#
+# apple_user writes what it is doing to apple-user.status in /var/run,
+# and why there is no login to apple-user.failed: apple_setup and
+# apple-open's daemon pass both on to whoever is waiting.
+#
 # The session is a Mac's: launchd runs every daemon and agent a Mac does
 # (the Dock, the wallpaper, the Finder, ...), and what doesn't work here is
 # fixed, not turned off.  The one exception is bluetoothd, which stays
@@ -126,9 +138,12 @@ apple_guard_cmd="apple_guard"
 apple_restart_cmd="apple_restart"
 apple_net_cmd="apple_net"
 apple_user_cmd="apple_user"
+apple_setup_cmd="apple_setup"
+apple_setup_run_cmd="apple_setup_run"
+apple_host_crashed_cmd="apple_host_crashed"
 apple_session_cmd="apple_session"
 mach_watch_cmd="mach_watch"
-extra_commands="status apple_start apple_stop apple_guard apple_restart apple_net apple_user apple_session mach_watch"
+extra_commands="status apple_start apple_stop apple_guard apple_restart apple_net apple_user apple_setup apple_setup_run apple_host_crashed apple_session mach_watch"
 
 load_rc_config $name
 
@@ -165,6 +180,13 @@ apple_user_restarted="/var/run/apple-user.restarted"
 # gui/UID domain alone was up already before a restart killed what was
 # opened in it)
 apple_user_ready="/var/run/apple-user.ready"
+# what apple_user is doing, and why it gave up (a line each)
+apple_user_status="/var/run/apple-user.status"
+apple_user_failed="/var/run/apple-user.failed"
+# there while apple_setup runs; "done" in it once apple_user is
+apple_setup_state="/var/run/apple-setup.state"
+apple_setup_lock="/var/run/apple-setup.lock"
+apple_user_log="/var/log/apple-user.log"
 mach_watch_pidfile="/var/run/mach-watch.pid"
 
 # This script's own path, for the helpers it runs under daemon(8). At boot
@@ -561,7 +583,8 @@ apple_start()
 	sysctl -q compat.darwin.apple_root="$r" > /dev/null
 	# no reboot request left over from an earlier jail
 	sysctl -q compat.darwin.apple_reboot=0 > /dev/null
-	rm -f "$apple_user_ready"
+	rm -f "$apple_user_ready" "$apple_user_failed"
+	echo "starting macOS" > "$apple_user_status"
 	# a devfs mounted there by hand would show every device: the jail
 	# mounts its own, with what the jail ruleset (4) is made of plus
 	# darwin.ko's /dev/fsevents and "console", which is made a link to a
@@ -652,7 +675,14 @@ apple_guard()
 			logger -s -t darwin "Apple jail stopped by its guard:" \
 			    "${f} MB free (at least $darwin_apple_minfree)," \
 			    "$n processes (at most $darwin_apple_maxproc)"
+			if [ "$f" -lt "$darwin_apple_minfree" ]; then
+				r="The Mac was running out of memory ($f MB free). Close other programs and try again."
+			else
+				r="macOS ran too many processes ($n)."
+			fi
+			echo "macOS was stopped. $r" > "$apple_user_failed"
 			apple_kill
+			darwin_notify "The Apple desktop was stopped" "$r"
 			break
 		fi
 		sleep 1
@@ -945,6 +975,127 @@ apple_displays_agent()
 	EOF
 }
 
+# apple_has_user: true if the Mac user is there (opendirectoryd's record of
+# it, which is there with the jail stopped too).
+apple_has_user()
+{
+	[ -e "$darwin_apple_root/System/Volumes/Data/private/var/db/dslocal/nodes/Default/users/$darwin_apple_user.plist" ]
+}
+
+# apple_setup: the Mac user made, before the first start with a display
+# (see the top).  Prints what it is doing, and "error: ..." if it fails.
+# One at a time: a second one waits, and then finds the user there.
+apple_setup()
+{
+	[ -n "$darwin_apple_user" ] || return 0
+	if apple_has_user && [ ! -e "$apple_setup_state" ]; then
+		return 0
+	fi
+	lockf -k "$apple_setup_lock" /bin/sh "$darwin_script" oneapple_setup_run
+}
+
+apple_setup_run()
+{
+	local s last="" t=0 since=0 why=""
+
+	if apple_has_user && [ ! -e "$apple_setup_state" ]; then
+		return 0
+	fi
+	# one left by a setup that was killed, or a session with no user in it
+	if jls -j apple > /dev/null 2>&1; then
+		apple_stop > /dev/null
+	fi
+	echo "setting macOS up for its first start (once; it takes a minute or so)"
+	: > "$apple_setup_state"
+	rm -f "$apple_user_restarted"
+	# Before macOS first starts, not by apple_user: Setup Assistant began,
+	# and the RAM disk it makes for its user (darwin_diskimage.c) outlived
+	# the jail, half made.  The next session said "The disk you attached
+	# was not readable by this computer".
+	touch "$darwin_apple_root/System/Volumes/Data/private/var/db/.AppleSetupDone"
+	if ! apple_start > /dev/null; then
+		rm -f "$apple_setup_state"
+		echo "error: macOS didn't start (the reason is above)"
+		return 1
+	fi
+	while [ "$(cat "$apple_setup_state" 2> /dev/null)" != done ]; do
+		if [ -s "$apple_user_failed" ]; then
+			why=$(cat "$apple_user_failed")
+			break
+		fi
+		s=$(cat "$apple_user_status" 2> /dev/null)
+		if ! jls -j apple > /dev/null 2>&1; then
+			why="macOS stopped while it was $s ($darwin_apple_log)"
+			break
+		fi
+		if [ $t -ge 600 ]; then
+			why="macOS was still $s after $t seconds ($darwin_apple_log)"
+			break
+		fi
+		if [ "$s" != "$last" ]; then
+			echo "$s"
+			last=$s since=$t
+		elif [ $((t - since)) -gt 0 ] && [ $(((t - since) % 15)) = 0 ]; then
+			echo "still $s ($((t - since)) s)"
+		fi
+		sleep 1; t=$((t + 1))
+	done
+	apple_stop > /dev/null
+	rm -f "$apple_setup_state"
+	[ -n "$why" ] || return 0
+	echo "error: $why"
+	return 1
+}
+
+# apple_host_crashed (apple-open's daemon runs it): the display ended by a
+# signal, and the windows with it.
+apple_host_crashed()
+{
+	darwin_notify "The Apple desktop closed" \
+	    "Its display program crashed. Details: /var/log/pvgpuhost.log"
+}
+
+# apple_user_fail REASON: there will be no login; whoever waits is told.
+# (Not when the jail was stopped meanwhile: that is why, and what stopped
+# it may have written so.)
+apple_user_fail()
+{
+	if jls -j apple > /dev/null 2>&1 && [ ! -s "$apple_user_failed" ]; then
+		logger -t darwin "apple_user: $*"
+		echo "$*" > "$apple_user_failed"
+	fi
+	rm -f "$apple_user_pidfile"
+}
+
+# apple_user_desktop: waits for the Dock, which loginwindow starts once
+# UserAccountUpdater has ended.  At a user's first login that runs
+# plug-ins, which take a second in all, but Screen Time's never finishes
+# (2026-12-29, why isn't known) and the login stopped at its progress bar.
+# loginwindow goes on when it is killed, but as it didn't succeed runs it
+# again at each login.  (The SystemVersionStampAsNumber and
+# BuildVersionStampAsNumber that loginwindow has in it made no difference
+# in the user's com.apple.loginwindow preferences, any host's or this one's.)
+apple_user_desktop()
+{
+	local t=0 n=0
+
+	until pgrep -j apple -x Dock > /dev/null 2>&1; do
+		jls -j apple > /dev/null 2>&1 || return 1
+		if pgrep -j apple -x UserAccountUpdater > /dev/null 2>&1; then
+			n=$((n + 1))
+			if [ $n -ge 10 ]; then
+				logger -t darwin "apple_user: UserAccountUpdater" \
+				    "didn't finish in $n s: ended, so that the" \
+				    "login goes on"
+				pkill -KILL -j apple -x UserAccountUpdater
+				n=0
+			fi
+		fi
+		[ $t -lt 180 ] || return 1
+		sleep 1; t=$((t + 1))
+	done
+}
+
 # apple_user (daemon(8) runs it): the automatic login described at the
 # top.  Every command but the restart and the kcpassword file is Apple's,
 # run in the jail.
@@ -958,17 +1109,28 @@ apple_user()
 	until aj /usr/bin/dscl . -read /Users/root UniqueID > /dev/null 2>&1; do
 		jls -j apple > /dev/null 2>&1 || { rm -f "$apple_user_pidfile"; return 0; }
 		[ $t -ge 120 ] && {
-			logger -t darwin "apple_user: no opendirectoryd in the Apple jail"
-			rm -f "$apple_user_pidfile"
+			apple_user_fail "macOS's user directory (opendirectoryd)" \
+			    "didn't answer in $t seconds ($darwin_apple_log)"
 			return 1
 		}
 		sleep 2; t=$((t + 2))
 	done
 	if ! aj /usr/bin/dscl . -read "/Users/$u" UniqueID > /dev/null 2>&1; then
+		echo "making the macOS user $u" > "$apple_user_status"
 		aj /usr/sbin/sysadminctl -addUser "$u" -fullName "$u" -UID 501 \
-		    -password "$p" -admin -home "/Users/$u" > /dev/null 2>&1
+		    -password "$p" -admin -home "/Users/$u" \
+		    > "$apple_user_log" 2>&1
+		r=$?
+		if ! aj /usr/bin/dscl . -read "/Users/$u" UniqueID > /dev/null 2>&1; then
+			[ $r = 124 ] && s="no answer in 60 seconds" ||
+			    s="exit status $r"
+			apple_user_fail "macOS couldn't make the user $u" \
+			    "(sysadminctl: $s; $apple_user_log)"
+			return 1
+		fi
 		changed="$changed user"
 	fi
+	echo "setting up the login" > "$apple_user_status"
 	# A password opendirectoryd can check.  For a user eligible for a
 	# SecureToken it stores the password only along with a SEP credential,
 	# whose AppleKeyStore verifier (selector 76) this key store refuses, so
@@ -980,8 +1142,12 @@ apple_user()
 		    2> /dev/null | grep -q ';DisabledTags;SecureToken' ||
 		    aj /usr/bin/dscl . -append "/Users/$u" AuthenticationAuthority \
 		    ';DisabledTags;SecureToken'
-		aj /usr/bin/dscl . -passwd "/Users/$u" "$p" > /dev/null 2>&1 ||
-		    logger -t darwin "apple_user: could not set $u's password"
+		aj /usr/bin/dscl . -passwd "/Users/$u" "$p" > /dev/null 2>&1
+		if ! aj /usr/bin/dscl . -authonly "$u" "$p" > /dev/null 2>&1; then
+			apple_user_fail "macOS didn't take the password for $u" \
+			    "(darwin_apple_password in /etc/rc.conf)"
+			return 1
+		fi
 		changed="$changed password"
 	fi
 	# The home, the user's: createhomedir copies the user template as the
@@ -1083,11 +1249,18 @@ apple_user()
 	changed="$changed$(apple_agents)"
 	# Once the login works: wait for its session (the gui/UID domain).
 	id=""
-	if [ -z "$changed" ]; then
+	if [ -z "$changed" ] && [ ! -e "$apple_setup_state" ]; then
+		echo "logging $u in" > "$apple_user_status"
 		id=$(aj /usr/bin/id -u "$u")
 		t=0
 		until aj /bin/launchctl print "gui/$id" > /dev/null 2>&1; do
-			[ $t -ge 120 ] && break
+			jls -j apple > /dev/null 2>&1 || { rm -f "$apple_user_pidfile"; return 0; }
+			[ $t -ge 180 ] && {
+				apple_user_fail "macOS didn't log $u in within" \
+				    "$t seconds ($darwin_apple_log," \
+				    "/var/log/pvgpuhost.log)"
+				return 1
+			}
 			sleep 2; t=$((t + 2))
 		done
 	fi
@@ -1116,8 +1289,18 @@ apple_user()
 		aj /bin/launchctl disable system/com.apple.bluetoothd
 		changed="$changed bluetoothd"
 	fi
-	if [ -z "$changed" ]; then
+	if [ -e "$apple_setup_state" ]; then
+		# apple_setup stops the jail; the next start is with a display
+		logger -t darwin "apple_user: set up $u ($changed )"
+		echo done > "$apple_setup_state"
+	elif [ -z "$changed" ]; then
 		rm -f "$apple_user_restarted"
+		echo "waiting for the macOS desktop" > "$apple_user_status"
+		if ! apple_user_desktop; then
+			apple_user_fail "the macOS desktop (the Dock) didn't" \
+			    "start ($darwin_apple_log, /var/log/pvgpuhost.log)"
+			return 1
+		fi
 		touch "$apple_user_ready"
 	elif [ "$(cat "$apple_user_restarted" 2> /dev/null)" = "$changed" ]; then
 		logger -t darwin "apple_user: the same changes again after a" \
@@ -1127,6 +1310,7 @@ apple_user()
 		logger -t darwin "apple_user: set up $u ($changed );" \
 		    "restarting the Apple jail"
 		echo "$changed" > "$apple_user_restarted"
+		echo "restarting macOS with its new settings" > "$apple_user_status"
 		sysctl -q compat.darwin.apple_reboot=1 > /dev/null
 	fi
 	rm -f "$apple_user_pidfile"

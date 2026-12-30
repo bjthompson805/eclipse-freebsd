@@ -125,13 +125,19 @@ step "Turning it on"
 sysrc darwin_enable=YES darwin_user="$user" darwin_apple_enable=YES ||
     die "/etc/rc.conf could not be changed"
 start_darwin
+if [ -z "$restart" ]; then
+	step "Setting up macOS and its user"
+	service darwin oneapple_setup ||
+	    die "macOS could not be set up (the reason is above).
+Run this again to retry: it carries on from here."
+fi
 
 if [ -n "$restart" ]; then
 	cat <<EOF
 
 Restart to finish
 =================
-The Apple desktop is set up, together with an updated kernel. Restart the
+The Apple desktop is installed, together with an updated kernel. Restart the
 Mac to use them: sudo shutdown -r now
 EOF
 else
@@ -147,6 +153,6 @@ In a terminal in your FreeBSD desktop, as $user (without sudo):
     apple-desktop        the macOS desktop, in a window
     apple-open Safari    one app, in a window of its own
 
-The first start takes a few minutes: macOS sets itself up and restarts once.
+The first start takes a few minutes, and the command says what it is waiting for.
 If macOS asks for a password, it is "$(sysrc -qn darwin_apple_password 2>/dev/null || echo darwin)".
 EOF

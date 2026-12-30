@@ -28,7 +28,9 @@
  *
  * Messages: the command sends "open APP" with the connection's descriptor
  * (SCM_RIGHTS); the daemon answers with lines of text, the last one "ok"
- * or "error: ...".
+ * or "error: ...".  While it waits for something it says for what, every
+ * TELL_SECS at least, and a wait ends in an error with the reason.  With no
+ * terminal to show that on, the command shows the error as a notification.
  *
  * Run as apple-desktop (a link to this), the command asks for the whole
  * desktop instead: "desktop", and the daemon starts what "open" starts,
@@ -73,14 +75,21 @@
 #define	OPENS_FILE	"/private/tmp/darwin.displays.opens"
 /* rc.d/darwin's apple_user is done and won't restart the jail */
 #define	READY_FILE	"/var/run/apple-user.ready"
+/* what it is doing, and why there will be no login; and apple_setup runs */
+#define	STATUS_FILE	"/var/run/apple-user.status"
+#define	FAILED_FILE	"/var/run/apple-user.failed"
+#define	SETUP_FILE	"/var/run/apple-setup.state"
 #define	IDLE_SECS	20	/* idle this long: the session stops */
 #define	OPEN_GRACE	90	/* an open's window may take this long */
 #define	HOST_SECS	20	/* pvgpuhost attaches within this */
 #define	SESSION_SECS	300	/* the login session is up within this */
 #define	REGISTER_SECS	30	/* and LaunchServices knows its applications */
+#define	TELL_SECS	15	/* the client hears something this often */
+#define	BUSY_SECS	5	/* no word from the daemon: another's turn */
 
 static const char *user, *script, *root, *libexec;
 static pid_t host = -1;
+static int host_status;	/* how the last one ended (wait(2)) */
 static bool hosting;	/* host started, and the session not stopped since */
 static time_t opened;
 static volatile sig_atomic_t stop;
@@ -136,6 +145,109 @@ run(char *const argv[])
 	return (WIFEXITED(status) ? WEXITSTATUS(status) : -1);
 }
 
+/*
+ * argv run and waited for, the lines it writes passed on to client c: its
+ * standard error's, and its output's too if all.  Its exit status.
+ */
+static int
+run_say(int c, char *const argv[], bool all)
+{
+	char buf[400];
+	struct pollfd pfd;
+	size_t len = 0;
+	ssize_t n;
+	pid_t pid, done = 0;
+	int fd, p[2], status = -1;
+
+	if (pipe(p) != 0)
+		return (-1);
+	if ((pid = fork()) < 0) {
+		close(p[0]);
+		close(p[1]);
+		return (-1);
+	}
+	if (pid == 0) {
+		if ((fd = open("/dev/null", O_RDWR)) >= 0) {
+			dup2(fd, 0);
+			dup2(fd, 1);
+		}
+		if (all)
+			dup2(p[1], 1);
+		dup2(p[1], 2);
+		closefrom(3);
+		/* (the daemon's is ignored, and a script's pipes want it) */
+		signal(SIGPIPE, SIG_DFL);
+		execv(argv[0], argv);
+		_exit(127);
+	}
+	close(p[1]);
+	pfd.fd = p[0];
+	pfd.events = POLLIN;
+	/* until argv ends, not end of file: what it left running in the
+	 * background may have the pipe */
+	for (;;) {
+		if (done == 0)
+			done = waitpid(pid, &status, WNOHANG);
+		if (poll(&pfd, 1, done == 0 ? 200 : 0) <= 0) {
+			if (done != 0)
+				break;
+			continue;
+		}
+		n = read(p[0], buf + len, 1);
+		if (n == 0) {
+			if (done == 0)
+				while ((done = waitpid(pid, &status, 0)) < 0 &&
+				    errno == EINTR)
+					;
+			break;
+		}
+		if (n < 0)
+			continue;
+		if (buf[len] == '\n' || len == sizeof(buf) - 2) {
+			buf[len + (buf[len] != '\n')] = '\0';
+			if (buf[0] != '\0')
+				say(c, "%s", buf);
+			len = 0;
+		} else
+			len++;
+	}
+	close(p[0]);
+	return (done == pid && WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+}
+
+/* The last line of the file path (of its last 4 KB); false if it has none. */
+static bool
+last_line(const char *path, char *line, size_t size)
+{
+	char buf[4096], *p;
+	struct stat st;
+	ssize_t n;
+	int fd;
+
+	if ((fd = open(path, O_RDONLY | O_CLOEXEC)) < 0)
+		return (false);
+	n = fstat(fd, &st) != 0 ? -1 : pread(fd, buf, sizeof(buf) - 1,
+	    MAX(st.st_size - (off_t)sizeof(buf) + 1, 0));
+	close(fd);
+	while (n > 0 && buf[n - 1] == '\n')
+		n--;
+	if (n <= 0)
+		return (false);
+	buf[n] = '\0';
+	p = strrchr(buf, '\n');
+	strlcpy(line, p != NULL ? p + 1 : buf, size);
+	return (true);
+}
+
+/* Whether client c has closed its end. */
+static bool
+client_gone(int c)
+{
+	char b;
+
+	return (recv(c, &b, 1, MSG_PEEK | MSG_DONTWAIT) == 0);
+}
+
 static bool
 jail_up(void)
 {
@@ -146,9 +258,8 @@ jail_up(void)
 static bool
 host_up(void)
 {
-	int status;
 
-	if (host > 0 && waitpid(host, &status, WNOHANG) == host)
+	if (host > 0 && waitpid(host, &host_status, WNOHANG) == host)
 		host = -1;
 	return (host > 0);
 }
@@ -360,12 +471,29 @@ apple_uid(char *uid, size_t size)
 static bool
 session_ready(int c, int wl, char *uid, size_t uidsize)
 {
+	char *const setup_argv[] = { "/bin/sh", __DECONST(char *, script),
+	    "oneapple_setup", NULL };
 	char *const start_argv[] = { "/bin/sh", __DECONST(char *, script),
 	    "oneapple_start", NULL };
-	char domain[32], path[MAXPATHLEN];
-	time_t until;
-	bool up = false;
+	/* (SCRIPT is another package's: an older one makes the user itself) */
+	char *const has_setup_argv[] = { "/usr/bin/grep", "-q",
+	    "^apple_setup_cmd=", __DECONST(char *, script), NULL };
+	char domain[32], path[MAXPATHLEN], line[400];
+	char last[400] = "starting macOS";
+	time_t begun, now, since, told;
 
+	/*
+	 * The user made, if it isn't there yet, with no display: rc.d/darwin
+	 * says why.  (SETUP_FILE: eclipse-setup-apple-desktop is at it, and
+	 * the jail that runs is its; this waits for it.)
+	 */
+	if ((!jail_up() || access(SETUP_FILE, F_OK) == 0) &&
+	    run(has_setup_argv) == 0 && run_say(c, setup_argv, true) != 0) {
+		/* (it said why, unless it was the script that failed) */
+		say(c, "error: macOS could not be set up; to try again, run "
+		    "this again");
+		return (false);
+	}
 	opened = time(NULL);
 	if (!host_start(c, wl))
 		return (false);
@@ -373,7 +501,7 @@ session_ready(int c, int wl, char *uid, size_t uidsize)
 		say(c, "starting the Apple session");
 		snprintf(path, sizeof(path), "%s%s", root, IDLE_FILE);
 		(void)unlink(path);
-		if (run(start_argv) != 0 || !jail_up()) {
+		if (run_say(c, start_argv, false) != 0 || !jail_up()) {
 			say(c, "error: the Apple jail didn't start (%s "
 			    "oneapple_start)", script);
 			host_stop();
@@ -385,25 +513,60 @@ session_ready(int c, int wl, char *uid, size_t uidsize)
 	 * apple_user is done with it (READY_FILE).  apple_user restarts the
 	 * jail when it changed a setting, and the gui/UID domain was up
 	 * before that: an application opened in it then was killed with the
-	 * session it had just been reported open in.
+	 * session it had just been reported open in.  Meanwhile c is told
+	 * what apple_user is doing (STATUS_FILE), and why it gave up if it
+	 * did (FAILED_FILE).  A session that didn't come up is stopped, so
+	 * that the next request starts afresh.
 	 */
-	until = time(NULL) + SESSION_SECS;
-	while (!up && !stop && time(NULL) < until) {
-		opened = time(NULL);
+	begun = since = told = time(NULL);
+	while (!stop) {
+		opened = now = time(NULL);
 		if (access(READY_FILE, F_OK) == 0 && jail_up() &&
 		    apple_uid(uid, uidsize)) {
 			char *const argv[] = { "/usr/sbin/jexec", "apple",
 			    "/bin/launchctl", "print", domain, NULL };
 
 			snprintf(domain, sizeof(domain), "gui/%s", uid);
-			up = run(argv) == 0;
+			if (run(argv) == 0)
+				return (true);
 		}
-		if (!up)
-			sleep(2);
+		if (last_line(FAILED_FILE, line, sizeof(line))) {
+			say(c, "error: %s", line);
+			session_stop("macOS didn't log the user in");
+			return (false);
+		}
+		if (!host_up()) {
+			say(c, "error: the display (pvgpuhost) ended (%s)",
+			    HOST_LOG);
+			return (false);		/* idle_check stops the rest */
+		}
+		if (last_line(STATUS_FILE, line, sizeof(line)) &&
+		    strcmp(line, last) != 0) {
+			strlcpy(last, line, sizeof(last));
+			say(c, "%s", last);
+			since = told = now;
+		} else if (now - told >= TELL_SECS) {
+			say(c, "still %s (%ld s)", last, (long)(now - since));
+			told = now;
+		}
+		if (now - begun >= SESSION_SECS) {
+			if (!last_line(HOST_LOG, line, sizeof(line)))
+				line[0] = '\0';
+			say(c, "the display's last message: %s", line);
+			say(c, "error: no login session for %s after %d s: "
+			    "macOS was still %s (%s, /var/log/messages)", user,
+			    SESSION_SECS, last, HOST_LOG);
+			session_stop("the login session didn't come up");
+			return (false);
+		}
+		/* The one who asked has gone (^C): the session may come up
+		 * all the same, and idle_check stops it if it isn't used. */
+		if (client_gone(c))
+			return (false);
+		sleep(1);
 	}
-	if (!up)
-		say(c, "error: no login session for %s in the Apple jail", user);
-	return (up);
+	say(c, "error: the darwin service is stopping");
+	return (false);
 }
 
 /*
@@ -541,6 +704,8 @@ serve(int c)
 static void
 idle_check(void)
 {
+	char *const crashed_argv[] = { "/bin/sh", __DECONST(char *, script),
+	    "oneapple_host_crashed", NULL };
 	char path[MAXPATHLEN];
 	struct stat st;
 	time_t now = time(NULL);
@@ -551,6 +716,12 @@ idle_check(void)
 	 * keep the compositor from starting again.
 	 */
 	if (hosting && !host_up()) {
+		/* it crashed: the user, whose windows went, is told */
+		if (WIFSIGNALED(host_status) &&
+		    WTERMSIG(host_status) != SIGHUP &&
+		    WTERMSIG(host_status) != SIGINT &&
+		    WTERMSIG(host_status) != SIGTERM)
+			(void)run(crashed_argv);
 		session_stop("the display (pvgpuhost) ended");
 		return;
 	}
@@ -638,7 +809,8 @@ client_main(const char *app)
 		char buf[CMSG_SPACE(sizeof(int))];
 	} cm;
 	struct sockaddr_un sun = { .sun_family = AF_UNIX };
-	char req[256], line[512];
+	char req[256], line[512], why[512] = "";
+	struct pollfd pfd;
 	struct iovec iov = { req, 0 };
 	struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1,
 	    .msg_control = &cm, .msg_controllen = sizeof(cm) };
@@ -666,15 +838,35 @@ client_main(const char *app)
 	close(wl);
 	if ((f = fdopen(s, "r")) == NULL)
 		err(1, "fdopen");
+	setlinebuf(stdout);
+	/* the daemon serves one request at a time */
+	pfd.fd = s;
+	pfd.events = POLLIN;
+	if (poll(&pfd, 1, BUSY_SECS * 1000) == 0)
+		printf("the Apple session is busy with another request; "
+		    "waiting for it\n");
 	while (fgets(line, sizeof(line), f) != NULL) {
 		line[strcspn(line, "\n")] = '\0';
 		if (strcmp(line, "ok") == 0)
 			rc = 0;
-		else if (strncmp(line, "error: ", 7) == 0)
+		else if (strncmp(line, "error: ", 7) == 0) {
 			warnx("%s", line + 7);
-		else
+			/* (the first says the reason) */
+			if (why[0] == '\0')
+				strlcpy(why, line + 7, sizeof(why));
+		} else
 			printf("%s\n", line);
 	}
+	if (rc != 0 && why[0] == '\0') {
+		strlcpy(why, "the darwin service stopped before it answered "
+		    "(/var/log/messages)", sizeof(why));
+		warnx("%s", why);
+	}
+	/* started from a menu or a key: no terminal shows any of this */
+	if (rc != 0 && !isatty(STDERR_FILENO))
+		execlp("notify-send", "notify-send", "-u", "critical", "-a",
+		    "darwin", app == NULL ? "The Apple desktop didn't open" :
+		    "The macOS app didn't open", why, (char *)NULL);
 	return (rc);
 }
 

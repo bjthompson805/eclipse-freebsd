@@ -123,6 +123,13 @@ and Darling if it's missing, and makes `/compat/apple`. **It needs FreeBSD on
 ZFS**, because each of macOS's volumes becomes a dataset; Darling works on UFS too.
 Then `apple-desktop` opens the desktop, and `apple-open Safari` one app.
 
+The setup also makes your macOS user (if the kernel was updated too, the first
+`apple-desktop` after the restart does). While `apple-desktop` and `apple-open`
+wait, they say what for; if macOS doesn't come up, they stop it and say why,
+in a notification when there is no terminal. The details are in
+`/var/log/messages`, `/var/log/apple-user.log` (making the user),
+`/var/log/apple-launchd.log` (macOS) and `/var/log/pvgpuhost.log` (the display).
+
 If the transfer partition doesn't have what a command needs, it copies
 `fetch-firmware-macos-metal.sh` onto the partition and says what to run in
 macOS. With `darwin_enable="YES"` set by hand and no Darling, a message at
