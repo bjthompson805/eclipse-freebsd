@@ -25,6 +25,10 @@
 #ifndef _LINUX_GPLV2_DMA_BUF_H_
 #define _LINUX_GPLV2_DMA_BUF_H_
 
+#ifdef __FreeBSD__
+#include <sys/param.h>
+#include <sys/selinfo.h>
+#endif
 #include <linux/iosys-map.h>
 #include <linux/file.h>
 #include <linux/err.h>
@@ -98,6 +102,14 @@ struct dma_buf_ops {
 	void (*unmap)(struct dma_buf *, unsigned long, void *);
 	
 	int (*mmap)(struct dma_buf *, struct vm_area_struct *vma);
+#ifdef __FreeBSD__
+	/*
+	 * In place of mmap, for an exporter whose memory is a VM object: that
+	 * object, with a reference for the caller. (Its pages can't be put
+	 * into another one, as those of a mmap are.)
+	 */
+	struct vm_object *(*mmap_object)(struct dma_buf *);
+#endif
 
 	int (*vmap)(struct dma_buf *dmabuf, struct iosys_map *map);
 	void (*vunmap)(struct dma_buf *dmabuf, struct iosys_map *map);
@@ -119,15 +131,16 @@ struct dma_buf {
 	void *priv;
 	struct dma_resv *resv;
 
-	/* poll support */
-	wait_queue_head_t poll;
-
+	/*
+	 * poll support: the fence each direction waits for, if any, held; its
+	 * callback wakes sel. Under lock.
+	 */
+	struct selinfo sel;
 	struct dma_buf_poll_cb_t {
 		struct dma_fence_cb cb;
-		wait_queue_head_t *poll;
-
-		unsigned long active;
-	} cb_excl, cb_shared;
+		struct dma_fence *fence;
+		struct selinfo *sel;
+	} cb_in, cb_out;
 };
 
 struct dma_buf_attachment {

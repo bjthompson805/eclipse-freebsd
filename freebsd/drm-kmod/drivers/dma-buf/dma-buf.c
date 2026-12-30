@@ -41,6 +41,8 @@ __FBSDID("$FreeBSD$");
 #include <sys/fcntl.h>
 #include <sys/file.h>
 #include <sys/filio.h>
+#include <sys/poll.h>
+#include <sys/selinfo.h>
 #include <sys/unistd.h>
 #include <sys/capsicum.h>
 
@@ -76,6 +78,7 @@ struct db_list {
 static struct db_list db_list;
 MALLOC_DEFINE(M_DMABUF, "dmabuf", "dmabuf allocator");
 
+static void dma_buf_poll_disarm(struct dma_buf_poll_cb_t *);
 static fo_close_t dma_buf_close;
 static fo_stat_t dma_buf_stat;
 static fo_fill_kinfo_t dma_buf_fill_kinfo;
@@ -119,8 +122,9 @@ dma_buf_close(struct file *fp, struct thread *td)
 
 	db = fp->f_data;
 
-	MPASS(db->cb_shared.active == 0);
-	MPASS(db->cb_excl.active == 0);
+	dma_buf_poll_disarm(&db->cb_in);
+	dma_buf_poll_disarm(&db->cb_out);
+	seldrain(&db->sel);
 
 	/* release DMA buffer */
 	db->ops->release(db);
@@ -179,7 +183,7 @@ dma_buf_mmap_fileops(struct file *fp, vm_map_t map, vm_offset_t *addr,
 		return (EINVAL);
 
 	db = fp->f_data;
-	if (db->ops->mmap == NULL)
+	if (db->ops->mmap == NULL && db->ops->mmap_object == NULL)
 		return (EOPNOTSUPP);
 	dbsize = round_page(db->size);
 	if (foff < 0 || foff > dbsize || size > dbsize - foff)
@@ -202,10 +206,14 @@ dma_buf_mmap_fileops(struct file *fp, vm_map_t map, vm_offset_t *addr,
 	 * one the exporter's own device maps the buffer with, if it does:
 	 * a page can't be in two.
 	 */
-	error = lkpi_mmap_object(dma_buf_mmap_cb, db, dbsize, prot, &object,
-	    td);
-	if (error != 0)
-		return (error);
+	if (db->ops->mmap_object != NULL) {
+		object = db->ops->mmap_object(db);
+	} else {
+		error = lkpi_mmap_object(dma_buf_mmap_cb, db, dbsize, prot,
+		    &object, td);
+		if (error != 0)
+			return (error);
+	}
 	error = vm_mmap_object(map, addr, size, prot, maxprot, flags, object,
 	    foff, FALSE, td);
 	if (error != 0)
@@ -238,12 +246,83 @@ dma_buf_seek(struct file *fp, off_t offset, int whence, struct thread *td)
 	return (0);
 }
 
+/* Called with the fence's lock. */
+static void
+dma_buf_poll_cb(struct dma_fence *fence, struct dma_fence_cb *cb)
+{
+	struct dma_buf_poll_cb_t *pc;
+
+	pc = container_of(cb, struct dma_buf_poll_cb_t, cb);
+	selwakeup(pc->sel);
+}
+
+/* After this the callback isn't running and won't. */
+static void
+dma_buf_poll_disarm(struct dma_buf_poll_cb_t *pc)
+{
+
+	if (pc->fence != NULL) {
+		dma_fence_remove_callback(pc->fence, &pc->cb);
+		dma_fence_put(pc->fence);
+		pc->fence = NULL;
+	}
+}
+
+/*
+ * Whether the buffer's fences of this usage are all signalled. If not, the
+ * first that isn't wakes the pollers, who then look again.
+ */
+static bool
+dma_buf_poll_ready(struct dma_buf *db, struct dma_buf_poll_cb_t *pc,
+    enum dma_resv_usage usage)
+{
+	struct dma_resv_iter cursor;
+	struct dma_fence *fence;
+
+	dma_buf_poll_disarm(pc);
+	dma_resv_iter_begin(&cursor, db->resv, usage);
+	dma_resv_for_each_fence_unlocked(&cursor, fence) {
+		if (dma_fence_is_signaled(fence))
+			continue;
+		pc->fence = dma_fence_get(fence);
+		if (dma_fence_add_callback(fence, &pc->cb,
+		    dma_buf_poll_cb) == 0)
+			break;
+		/* signalled just now */
+		dma_fence_put(pc->fence);
+		pc->fence = NULL;
+	}
+	dma_resv_iter_end(&cursor);
+	return (pc->fence == NULL);
+}
+
+/*
+ * As on Linux: readable when what writes the buffer is done, writable when
+ * what reads it is, too.
+ */
 static int
 dma_buf_poll(struct file *fp, int events,
 	     struct ucred *active_cred, struct thread *td)
 {
-	// TODO: implement this when we need it (mostly used for cross-device fence sync)
-	return (ENOTSUP);
+	struct dma_buf *db;
+	int revents;
+
+	if (!fp_is_db(fp))
+		return (POLLNVAL);
+	db = fp->f_data;
+	revents = 0;
+	mutex_lock(&db->lock);
+	/* first, so that no wakeup is missed */
+	if ((events & (POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM)) != 0)
+		selrecord(td, &db->sel);
+	if ((events & (POLLIN | POLLRDNORM)) != 0 &&
+	    dma_buf_poll_ready(db, &db->cb_in, DMA_RESV_USAGE_WRITE))
+		revents |= events & (POLLIN | POLLRDNORM);
+	if ((events & (POLLOUT | POLLWRNORM)) != 0 &&
+	    dma_buf_poll_ready(db, &db->cb_out, DMA_RESV_USAGE_READ))
+		revents |= events & (POLLOUT | POLLWRNORM);
+	mutex_unlock(&db->lock);
+	return (revents);
 }
 
 static long
@@ -604,9 +683,7 @@ dma_buf_export(const struct dma_buf_export_info *exp_info)
 	db->size = exp_info->size;
 	db->exp_name = exp_info->exp_name;
 	db->owner = exp_info->owner;
-	init_waitqueue_head(&db->poll);
-	db->cb_excl.poll = db->cb_shared.poll = &db->poll;
-	db->cb_excl.active = db->cb_shared.active = 0;
+	db->cb_in.sel = db->cb_out.sel = &db->sel;
 
 	if (ro == NULL) {
 		ro = (struct dma_resv *)&db[1];
