@@ -5,11 +5,14 @@
  * air_agx: Apple AIR (a .metallib or a bare module) all the way to M5
  * machine code, offline, with agx_metal_compile. One line per function:
  *
- *   NAME <tab> STAGE <tab> ok <tab> size=N gprs=N        compiled
+ *   NAME <tab> STAGE <tab> ok <tab> size=N gprs=N crc=X  compiled (crc: its
+ *                                      code's, to compare two compilers)
  *   NAME <tab> STAGE <tab> fail <tab> step: why           where it stopped
  *   NAME <tab> STAGE <tab> skip <tab> why                 not attempted yet
  *
  * AIR_AGX_SAMPLES (1, 2, 4 or 8; default 1): the fragments' sample count.
+ * AIR_AGX_COLOUR (an MTLPixelFormat number, such as 80 for BGRA8Unorm): colour
+ * attachment 0's format, which a fragment that reads it needs to compile.
  * usage: air_agx FILE [FUNCTION]
  */
 
@@ -23,9 +26,11 @@
 #include <unistd.h>
 
 #include "agx_metal.h"
+#include "agx_metal_texture.h"
 #include "compiler/air/nir_air.h"
 #include "compiler/glsl_types.h"
 #include "compiler/shader_enums.h"
+#include "util/crc32.h"
 #include "util/ralloc.h"
 
 static struct agx_metal_compile_options options = { .samples = 1 };
@@ -76,9 +81,10 @@ compile_one(const char *name, const void *bitcode, size_t size)
 
    printf("%s\t%s\t", name, stage_name(shader.stage));
    if (st == AGX_METAL_OK) {
-      printf("ok\tsize=%u gprs=%u%s%s\n", shader.part.info.main_size,
-             shader.part.info.nr_gprs, shader.indexed ? " indexed" : "",
-             shader.cprog ? " cprog" : "");
+      printf("ok\tsize=%u gprs=%u crc=%08x%s%s\n", shader.part.info.main_size,
+             shader.part.info.nr_gprs,
+             util_hash_crc32(shader.part.binary, shader.part.info.binary_size),
+             shader.indexed ? " indexed" : "", shader.cprog ? " cprog" : "");
       free(shader.part.binary);
    } else {
       printf(st == AGX_METAL_SKIP ? "skip\t" : "fail\t");
@@ -103,6 +109,16 @@ main(int argc, char **argv)
          fprintf(stderr, "air_agx: AIR_AGX_SAMPLES must be 1, 2, 4 or 8\n");
          return 2;
       }
+   }
+   static enum pipe_format colours[8]; /* NONE after the first */
+   s = getenv("AIR_AGX_COLOUR");
+   if (s) {
+      colours[0] = (enum pipe_format)agx_metal_pixel_format_to_pipe(atoi(s));
+      if (colours[0] == PIPE_FORMAT_NONE) {
+         fprintf(stderr, "air_agx: AIR_AGX_COLOUR: no such colour format\n");
+         return 2;
+      }
+      options.colour_formats = colours;
    }
    glsl_type_singleton_init_or_ref();
    setvbuf(stdout, NULL, _IOLBF, 0);
