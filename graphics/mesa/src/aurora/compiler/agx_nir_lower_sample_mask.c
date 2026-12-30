@@ -776,8 +776,11 @@ instrs_after_last_demote(struct exec_list *list)
          return instrs;
       } else if (node->type == nir_cf_node_if) {
          nir_if *nif = nir_cf_node_as_if(node);
-         return instrs + MAX2(instrs_after_last_demote(&nif->then_list),
-                              instrs_after_last_demote(&nif->else_list));
+         /* Not in MAX2, which evaluates the larger one twice: that doubled the
+          * work with each level of nested ifs. */
+         const unsigned then_instrs = instrs_after_last_demote(&nif->then_list);
+         const unsigned else_instrs = instrs_after_last_demote(&nif->else_list);
+         return instrs + MAX2(then_instrs, else_instrs);
       } else {
          return instrs;
       }
