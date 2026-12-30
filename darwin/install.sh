@@ -56,6 +56,12 @@ install_pvgpu() {
 		install -m 555 "$DARWIN_DIR/pvgpu/$p" "$d/$p"
 		echo "== $d/$p"
 	done
+	# sepctl: the service starts the Secure Enclave's driver with it
+	if [ -x "$ROOT/tools/sep/sepctl" ]; then
+		mkdir -p "$d"
+		install -m 555 "$ROOT/tools/sep/sepctl" "$d/sepctl"
+		echo "== $d/sepctl"
+	fi
 	# apple-open: the service's daemon, and the user's commands (apple-open
 	# and apple-desktop, the whole desktop: the same program)
 	if [ -x "$DARWIN_DIR/apple/apple-open" ]; then

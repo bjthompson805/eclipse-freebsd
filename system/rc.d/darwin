@@ -567,6 +567,24 @@ apple_kill()
 	    warn "a firmlink of $darwin_apple_root is still in use"
 }
 
+# apple_sep: the Secure Enclave's read-only driver, apple_sep(4), started
+# once per boot (the enclave takes it once; it stays until a restart, and the
+# system can't suspend meanwhile). mobileactivationd asks the enclave for a
+# certificate and without an answer crashes, over and over. macOS works
+# without it otherwise, so a failure is only logged (the driver's in dmesg).
+apple_sep()
+{
+	local out
+
+	[ -x "$darwin_libexec/sepctl" ] || return 0
+	kldload -n apple_sep > /dev/null 2>&1
+	# "idle": loaded and not started yet
+	[ "$(sysctl -n dev.apple_sep.0.phase 2> /dev/null)" = idle ] || return 0
+	out=$("$darwin_libexec/sepctl" load 2>&1) &&
+	    out=$("$darwin_libexec/sepctl" start 2>&1) ||
+	    logger -p daemon.err -t darwin "the Secure Enclave wasn't started: $out"
+}
+
 apple_start()
 {
 	local r=$darwin_apple_root
@@ -580,6 +598,8 @@ apple_start()
 		return 1
 	fi
 	darwin_modules || return 1
+	# takes a second or two: alongside the rest
+	apple_sep < /dev/null > /dev/null 2>&1 &
 	sysctl -q compat.darwin.apple_root="$r" > /dev/null
 	# no reboot request left over from an earlier jail
 	sysctl -q compat.darwin.apple_reboot=0 > /dev/null

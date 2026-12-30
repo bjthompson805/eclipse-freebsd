@@ -6,7 +6,8 @@
 #                          Mach-O host libraries, and Mesa for Darwin
 #   eclipse-apple-desktop  the programs that show the Apple root's desktop
 #                          (pvgpuhost, pvgpuagent, apple-open and
-#                          apple-desktop). The Apple root itself is made on
+#                          apple-desktop), and sepctl, for the Secure
+#                          Enclave's driver. The Apple root itself is made on
 #                          each Mac from its own macOS.
 #
 # Neither has anything of Apple's closed software in it: the Metal compiler
@@ -95,10 +96,10 @@ x=$a/usr/local/libexec/darwin
 mkdir -p "$x" "$a/usr/local/bin"
 DARLING_ROOT=$d/compat/darling sh "$ROOT/darwin/build.sh" pvgpu
 install -m 555 "$ROOT/darwin/pvgpu/pvgpuhost" "$ROOT/darwin/pvgpu/pvgpuagent" \
-    "$ROOT/darwin/apple/apple-open" "$x/"
+    "$ROOT/darwin/apple/apple-open" "$ROOT/tools/sep/sepctl" "$x/"
 ln -s ../libexec/darwin/apple-open "$a/usr/local/bin/apple-open"
 ln -s ../libexec/darwin/apple-open "$a/usr/local/bin/apple-desktop"
-aver=1.$(srcversion darwin/pvgpu darwin/apple)
+aver=1.$(srcversion darwin/pvgpu darwin/apple tools/sep)
 cat > "$W/eclipse-apple-desktop.ucl" <<EOF
 name = "eclipse-apple-desktop"
 version = "$aver"

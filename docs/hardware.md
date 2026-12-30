@@ -42,7 +42,7 @@ under m1n1's hypervisor.
 | Suspend and resume | Not implemented |
 | External displays | The display driver's external-display support is stubbed |
 | Microphones | The headset microphone path exists in `cs42l84`; recording was not verified |
-| Touch ID | Not supported (needs the Secure Enclave) |
+| Touch ID | Not supported (`apple_sep`, the Secure Enclave's driver, only reads and has no Touch ID part) |
 
 ## Notes per part
 
