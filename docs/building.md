@@ -109,6 +109,14 @@ Then set `PORTREVISION` one higher than FreeBSD's (1 if it has none) and
 build. A patch that no longer applies stops the build and has to be
 rewritten for the new version.
 
+**libva-v4l2_request**, the video decoder's VA-API driver, is a port of our
+own (`freebsd/ports/multimedia`). To take a new version, set `GH_TAGNAME` to
+Aurora's commit and `PORTVERSION` to its version and date, and write the
+archive's hash and size into `distinfo`. `tools/avd/build-vadriver.sh`
+builds the same commit without poudriere, and `tools/avd/vatest.sh` tests
+the result. The kernel's V4L2 headers come from `freebsd/src`: raise
+`PORTREVISION` when those change.
+
 **Mesa.** `graphics/mesa` is a whole source tree, not a patch: it is updated
 by a three-way merge of that directory, in this repository; no other clone
 is needed. Merge Aurora's stable release tags, not its branches, betas or

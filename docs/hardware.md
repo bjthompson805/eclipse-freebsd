@@ -26,7 +26,7 @@ under m1n1's hypervisor.
 | Headphone jack | `apple_aop`, `apple_admac`, `apple_macaudio`, `cs42l84` | Playback with jack detection, as `/dev/dsp0` |
 | Speakers | `apple_macaudio`, `tas2764`, `speakersafetyd` | Six amplifiers with speaker protection (the speakers stay muted until `speakersafetyd` runs) |
 | Camera | `apple_isp` | V4L2 `/dev/video0`, NV12 at up to 1280×720, tuned with the sensor's setfile |
-| Video decoder | `apple_avd` | In progress: HEVC and H.264 (not interlaced), 8 and 10 bits, up to 4K, with the open firmware (`video/avd-fw`), as a V4L2 stateless decoder. VA-API programs use it through Aurora's `libva-v4l2_request`, which has no package here yet. With `avddmabuf` loaded, the GPU takes the pictures where they are, without a copy. The decoder is off when nothing uses it. Not loaded at boot |
+| Video decoder | `apple_avd` | In progress: HEVC and H.264 (not interlaced), 8 and 10 bits, up to 4K, with the open firmware (`video/avd-fw`), as a V4L2 stateless decoder. VA-API programs use it through Aurora's `libva-v4l2_request` (the package of that name). With `avddmabuf` loaded, the GPU takes the pictures where they are, without a copy. The decoder is off when nothing uses it. Not loaded at boot |
 | I2C | `apple_i2c` | Works (audio codecs) |
 | Battery, AC | `apple_smc`, `apple_smc_battery` | Charge, cycles, voltage, AC line; charge limit |
 | Temperatures | `apple_smc_temp` | Board temperatures and the firmware's thermal pressure level |

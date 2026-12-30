@@ -1,7 +1,5 @@
-diff --git a/src/driver.c b/src/driver.c
-index 70fe22d..89ff8ca 100644
---- a/src/driver.c
-+++ b/src/driver.c
+--- src/driver.c.orig
++++ src/driver.c
 @@ -323,6 +323,15 @@ const struct v4l2r_format_info *v4l2r_capture_format_info(struct v4l2r_context *
  static int devnode_from_devnum(uint32_t major, uint32_t minor, char *path,
  			       size_t path_size)

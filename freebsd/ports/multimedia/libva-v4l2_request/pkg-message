@@ -1,0 +1,16 @@
+[
+{ type: install
+  message: <<EOM
+The video decoder's kernel module has to be loaded (kldload apple_avd), and
+its users have to be in the group video:
+
+	pw groupmod video -m USER
+
+Programs find the driver by themselves. Most need to be told to decode in
+hardware, though: mpv --hwdec=vaapi, ffmpeg -hwaccel vaapi.
+
+10-bit H.264 is off unless LIBVA_V4L2_H264_HIGH10=ffmpeg is in the
+program's environment.
+EOM
+}
+]

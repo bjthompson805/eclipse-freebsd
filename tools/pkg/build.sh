@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build Eclipse FreeBSD's package repository: the ports this system patches
-# (freebsd/ports: libdrm, libinput, Mesa, aquamarine, Hyprland), built by
+# (freebsd/ports: libdrm, libinput, Mesa, aquamarine, Hyprland) and its own
+# (libva-v4l2_request, the video decoder's VA-API driver), built by
 # poudriere in a clean FreeBSD 15.1 jail against the ports tree FreeBSD's
 # packages (quarterly or latest: BRANCH) come from, with every other
 # dependency taken from those packages. Installed systems get them from the
@@ -39,11 +40,11 @@ latest)	PBRANCH=main PTREE=main ;;
 esac
 KEY=${ECLIPSE_PKG_KEY:-$HOME/.config/eclipse-freebsd/pkg.key}
 ALL_ORIGINS="graphics/libdrm x11/libinput graphics/mesa-libs graphics/mesa-dri
-    x11-toolkits/aquamarine x11-wm/hyprland"
+    multimedia/libva-v4l2_request x11-toolkits/aquamarine x11-wm/hyprland"
 # ORIGINS (default: all of them) builds only some, to test; the repository
 # is made only from a build of all.
 ORIGINS=${ORIGINS:-$ALL_ORIGINS}
-ECLIPSE_PKG_NAMES="libdrm libinput mesa-libs mesa-dri aquamarine hyprland"
+ECLIPSE_PKG_NAMES="libdrm libinput mesa-libs mesa-dri libva-v4l2_request aquamarine hyprland"
 BASE_PKG_NAMES="eclipse-kernel eclipse-system speakersafetyd FreeBSD-powerd FreeBSD-bluetooth"
 DARWIN_PKG_NAMES="eclipse-darling eclipse-apple-desktop"
 step() { echo "== $*"; }
@@ -108,6 +109,10 @@ rm -rf "$O"
 mkdir -p "$O"
 git -C "$ROOT" archive "$rev" freebsd/ports | tar -xf - -C "$O" --strip-components 2
 rm -f "$O/build.sh"
+# The kernel's V4L2 headers, for the video decoder's driver.
+v4l2=sys/arm64/apple/v4l2
+mkdir -p "$O/multimedia/libva-v4l2_request/files/include/${v4l2#sys/}"
+cp "$SRC/$v4l2"/*.h "$O/multimedia/libva-v4l2_request/files/include/${v4l2#sys/}/"
 # The Mesa version: VERSION, then the time of its last change.
 if git -C "$ROOT" diff --quiet HEAD -- graphics/mesa; then
 	when=$(git -C "$ROOT" log -1 --format=%cd --date=format-local:%Y%m%d%H%M -- graphics/mesa)
@@ -140,7 +145,9 @@ step "poudriere bulk (Mesa $mver)"
 # keeps those packages as they are. Our packages link against the same
 # libraries (sonames) as FreeBSD's.
 # OURS_ONLY=1 skips the first pass, to retry ours after a failure.
-[ -n "${OURS_ONLY:-}" ] || pqdeps bulk -j "$JAIL" -p "$PTREE" -b "$BRANCH" "$@" $ORIGINS
+# FreeBSD has no libva-v4l2_request: what it needs instead.
+theirs=$(echo $ORIGINS | sed 's,multimedia/libva-v4l2_request,multimedia/libva,')
+[ -n "${OURS_ONLY:-}" ] || pqdeps bulk -j "$JAIL" -p "$PTREE" -b "$BRANCH" "$@" $theirs
 # aquamarine and Hyprland after the others: with -S poudriere does not know
 # that FreeBSD's packages they need depend on our Mesa, and would install
 # them before our Mesa is built.

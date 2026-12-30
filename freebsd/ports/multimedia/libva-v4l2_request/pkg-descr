@@ -1,0 +1,6 @@
+With this driver, programs that decode video through VA-API (FFmpeg, mpv,
+Chromium) use the video decoder of an Apple silicon Mac instead of the CPU:
+HEVC and H.264, up to 4K. It talks to the V4L2 stateless decoder of Eclipse
+FreeBSD's kernel, apple_avd(4).
+
+It is Aurora Silicon's libva-v4l2_request, with a patch for FreeBSD.
