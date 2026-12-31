@@ -91,6 +91,8 @@ roleprobe
 dladdrprobe
 urlprobe
 wallprobe
+vidprobe
+lockprobe
 bmprobe
 dispuuidprobe
 spaceprobe

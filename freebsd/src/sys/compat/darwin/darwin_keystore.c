@@ -17,8 +17,21 @@
  * "oskgp" (a system key's public half: mobileactivationd's verify_oic
  * reads the OIK, system key 6 generation 2) and refuses every other
  * operation before it reaches the enclave. Selector 84
- * (aks_fv_sidp_status) answers kIOReturnUnsupportedMode. Every other
- * selector answers kIOReturnUnsupported, logged once each.
+ * (aks_fv_sidp_status) answers kIOReturnUnsupportedMode.
+ *
+ * Selectors 7 (aks_get_lock_state), 17 (aks_get_device_state) and 35
+ * (aks_get_extended_device_state, the same request and reply as 17), one
+ * scalar in (the keybag handle: -3 for the device, -uid for a user), ask
+ * whether files are readable: MobileKeyBag's MKBDeviceUnlockedSinceBoot
+ * and MKBUserUnlockedSinceBoot are bit 2 of 7's answer, and
+ * MKBGetDeviceLockState is the "sls" of 17's, or of 35's when its caller
+ * asks for the extended state (chronod). No file here is locked by a key
+ * class, so every keybag is unlocked and has been. With them
+ * refused, macOS holds that no one has unlocked it since boot (7) or that
+ * its state is unknown (35), and chronod keeps the widgets at their
+ * placeholders.
+ *
+ * Every other selector answers kIOReturnUnsupported, logged once each.
  */
 
 #include <sys/param.h>
@@ -51,8 +64,24 @@
 #define	kIOReturnUnsupportedMode ((int)0xe00002e6)
 
 #define	AKS_SEL_PROBE		0
+#define	AKS_SEL_GET_LOCK_STATE	7
+#define	AKS_SEL_GET_DEVICE_STATE 17
+#define	AKS_SEL_GET_EXT_DEVICE_STATE 35
 #define	AKS_SEL_REF_KEY_OP	43
 #define	AKS_SEL_FV_SIDP_STATUS	84
+
+/* The state's flags: 1 is locked, 2 no passcode, 4 unlocked since boot. */
+#define	AKS_STATE_BEEN_UNLOCKED	0x4
+
+/*
+ * aks_get_device_state's reply: a DER set of (name, integer) sequences.
+ * libaks reads a name that is missing as 0.
+ */
+static const uint8_t darwin_aks_device_state[] = {
+	0x31, 19,
+	0x30, 7, 0x0c, 2, 's', 's', 0x02, 1, AKS_STATE_BEEN_UNLOCKED,
+	0x30, 8, 0x0c, 3, 's', 'l', 's', 0x02, 1, 0,	/* 0: unlocked */
+};
 
 static darwin_seen_t darwin_aks_seen;
 static u_int darwin_aks_logged;
@@ -171,6 +200,30 @@ darwin_aks_method(void *priv __unused, struct iokit_call *c)
 		c->scalar_out_cnt = 0;
 		c->struct_out_size = 0;
 		c->ool_out_size = 0;
+		return (kIOReturnSuccess);
+	case AKS_SEL_GET_LOCK_STATE:
+		c->struct_out_size = 0;
+		c->ool_out_size = 0;
+		if (c->scalar_in_cnt != 1 || c->scalar_out_cnt < 1) {
+			c->scalar_out_cnt = 0;
+			return (kIOReturnBadArgument);
+		}
+		c->scalar_out[0] = AKS_STATE_BEEN_UNLOCKED;
+		c->scalar_out_cnt = 1;
+		return (kIOReturnSuccess);
+	case AKS_SEL_GET_DEVICE_STATE:
+	case AKS_SEL_GET_EXT_DEVICE_STATE:
+		/* libaks gives 4096 bytes of room, so never out of line. */
+		c->scalar_out_cnt = 0;
+		c->ool_out_size = 0;
+		if (c->scalar_in_cnt != 1 ||
+		    c->struct_out_size < sizeof(darwin_aks_device_state)) {
+			c->struct_out_size = 0;
+			return (kIOReturnBadArgument);
+		}
+		memcpy(c->struct_out, darwin_aks_device_state,
+		    sizeof(darwin_aks_device_state));
+		c->struct_out_size = sizeof(darwin_aks_device_state);
 		return (kIOReturnSuccess);
 	case AKS_SEL_REF_KEY_OP:
 		return (darwin_aks_ref_key_op(c));
