@@ -32,6 +32,7 @@ headers base clang lacks.
 | `tools/build/drmkbuild.sh` | drm-kmod: the DRM core, `appledrm` (display), `agxdrm` (GPU) | `obj/drm-kmod/` |
 | `tools/build/world.sh` | FreeBSD's userland, installed unprivileged with a METALOG | `obj/world/` |
 | `tools/build/install-kernel.sh` | Installs the kernel, its modules and drm-kmod's (as root) | `/boot/kernel.N` (the next number, which then starts by default) or `/boot/$INSTKERNNAME` |
+| `tools/build/reload-darwin.sh` | Loads the built `darwin.ko` (and `mach.ko`, if it changed) without a restart (as root, with every macOS program closed) | The running kernel, until the next restart |
 | `tools/pkg/base.sh` | The base system's packages: `eclipse-kernel`, `eclipse-system`, `speakersafetyd`, and FreeBSD's `FreeBSD-powerd` and `FreeBSD-bluetooth` with this tree's `powerd` and `hccontrol` | `obj/pkg/base/` |
 | `tools/pkg/darling.sh` | The Darwin layer's packages, from `darwin/build.sh`'s build: `eclipse-darling` and `eclipse-apple-desktop` | `obj/pkg/darling/` |
 | `tools/pkg/build.sh` | The package repository installed systems use: the packages of `base.sh` and `darling.sh`, and the patched ports and Mesa (`freebsd/ports`, `graphics/mesa`), built by poudriere against FreeBSD's quarterly packages, signed with `~/.config/eclipse-freebsd/pkg.key` | `obj/pkg/repo/` |
