@@ -510,7 +510,11 @@ act_set_state(thread_act_t act, int flavor, thread_state_t state,
 
 #define	D_THREAD_BASIC_INFO		3
 #define	D_THREAD_IDENTIFIER_INFO	4
+#define	D_THREAD_PRECEDENCE_POLICY	3	/* thread_policy.h's */
+#define	D_THREAD_SCHED_TIMESHARE_INFO	10
 #define	D_POLICY_TIMESHARE		1
+#define	D_BASEPRI_DEFAULT		31
+#define	D_MAXPRI_USER			63
 #define	D_TH_USAGE_SCALE		1000
 #define	D_TH_STATE_RUNNING		1
 #define	D_TH_STATE_STOPPED		2
@@ -536,12 +540,22 @@ struct d_thread_identifier_info {
 };
 CTASSERT(sizeof(struct d_thread_identifier_info) == 24);	/* count 6 */
 
+struct d_policy_timeshare_info {
+	int32_t		max_priority;
+	int32_t		base_priority;
+	int32_t		cur_priority;
+	int32_t		depressed;
+	int32_t		depress_priority;
+};
+CTASSERT(sizeof(struct d_policy_timeshare_info) == 20);	/* count 5 */
+
 kern_return_t
 thread_info(thread_act_t act, thread_flavor_t flavor, thread_info_t out,
     mach_msg_type_number_t *countp)
 {
 	struct d_thread_basic_info bi;
 	struct d_thread_identifier_info ii;
+	struct d_policy_timeshare_info ti;
 	struct thread *td;
 	struct rusage ru;
 	struct proc *p;
@@ -555,12 +569,38 @@ thread_info(thread_act_t act, thread_flavor_t flavor, thread_info_t out,
 		if (*countp < D_COUNT(ii))
 			return (KERN_INVALID_ARGUMENT);
 		break;
+	case D_THREAD_SCHED_TIMESHARE_INFO:
+		if (*countp < D_COUNT(ti))
+			return (KERN_INVALID_ARGUMENT);
+		break;
 	default:
 		return (KERN_INVALID_ARGUMENT);
 	}
 	if ((td = mach_act_td(act)) == NULL)
 		return (KERN_INVALID_ARGUMENT);
 	p = td->td_proc;
+
+	if (flavor == D_THREAD_SCHED_TIMESHARE_INFO) {
+		/*
+		 * xnu's default priority, plus the importance that
+		 * thread_policy_set keeps: FreeBSD's priorities have another
+		 * scale.  The H.264 decoder (AppleH264SW) asks this of each
+		 * thread it makes, and crashes when it gets no answer.
+		 */
+		PROC_UNLOCK(p);
+		memset(&ti, 0, sizeof(ti));
+		mtx_lock(&mach_susp_mtx);
+		ti.base_priority = D_BASEPRI_DEFAULT +
+		    MAX(MIN(act->ith_policy[D_THREAD_PRECEDENCE_POLICY][0],
+		    D_MAXPRI_USER - D_BASEPRI_DEFAULT), -D_BASEPRI_DEFAULT);
+		mtx_unlock(&mach_susp_mtx);
+		ti.max_priority = D_MAXPRI_USER;
+		ti.cur_priority = ti.base_priority;
+		ti.depress_priority = -1;
+		memcpy(out, &ti, sizeof(ti));
+		*countp = D_COUNT(ti);
+		return (KERN_SUCCESS);
+	}
 
 	if (flavor == D_THREAD_IDENTIFIER_INFO) {
 		/* xnu: thread_id, cthread_self (the TSD base), its queue */
@@ -622,7 +662,6 @@ thread_info(thread_act_t act, thread_flavor_t flavor, thread_info_t out,
 
 #define	D_THREAD_EXTENDED_POLICY		1
 #define	D_THREAD_TIME_CONSTRAINT_POLICY		2
-#define	D_THREAD_PRECEDENCE_POLICY		3
 #define	D_THREAD_AFFINITY_POLICY		4
 #define	D_THREAD_BACKGROUND_POLICY		5
 #define	D_THREAD_LATENCY_QOS_POLICY		7
@@ -805,6 +844,19 @@ mach_exc_check(exception_mask_t mask, ipc_port_t port,
 		case EXCEPTION_STATE:
 		case EXCEPTION_STATE_IDENTITY:
 			break;
+		case EXCEPTION_IDENTITY_PROTECTED:
+		case EXCEPTION_STATE_IDENTITY_PROTECTED:
+			/*
+			 * As task_set_exception_ports: with 64-bit codes only,
+			 * and taken but not delivered yet
+			 * (mach_exception_deliver fails it, and the next
+			 * handler gets the exception).  SpotlightIndex sets
+			 * the first on its threads and aborts if it can't
+			 * (corespotlightd).
+			 */
+			if (behavior & MACH_EXCEPTION_CODES)
+				break;
+			/* FALLTHROUGH */
 		default:
 			return (KERN_INVALID_ARGUMENT);
 		}
