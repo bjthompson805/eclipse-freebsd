@@ -1828,6 +1828,395 @@ fetchColor1(id<MTLDevice> dev)
 	}
 }
 
+/*
+ * RenderBox's shapes (text drawn as outlines): target 0 is the picture,
+ * target 1 an RG16Float scratch whose green channel gathers a shape's mask.
+ * For each shape a draw blends the mask in (max, green alone, target 0
+ * masked off), and one of another pipeline reads it by framebuffer fetch,
+ * adds to the picture and sets the mask back to 0.  With a BGRA8 picture
+ * the calendar widget was right; with an RGBA16Float one (its glass look)
+ * digits had pieces missing, others at each drawing.  Each of 16 shapes
+ * covers the target and adds 8/255.
+ */
+static void
+fetchMask(id<MTLDevice> dev)
+{
+	NSString *src =
+	    @"#include <metal_stdlib>\n"
+	    "using namespace metal;\n"
+	    "struct V { float4 p [[position]]; };\n"
+	    "vertex V fm_vs(uint vid [[vertex_id]])\n"
+	    "{ float2 q = float2((vid << 1) & 2, vid & 2);\n"
+	    "  V o; o.p = float4(q * 2.0 - 1.0, 0, 1); return o; }\n"
+	    "struct M { half4 c1 [[color(1)]]; };\n"
+	    "fragment M fm_mask(V i [[stage_in]]) { M m; m.c1 = half4(0, 1, 0, 0); return m; }\n"
+	    "struct R { half4 c0 [[color(0)]]; half4 c1 [[color(1)]]; };\n"
+	    "fragment R fm_draw(V i [[stage_in]], half4 d1 [[color(1)]])\n"
+	    "{ R r; r.c0 = half4(d1.g * (8.0h / 255.0h)); r.c1 = half4(0); return r; }\n";
+	static const struct { MTLPixelFormat c0, c1; unsigned w, h; bool stencil; } t[] = {
+		{ MTLPixelFormatBGRA8Unorm, MTLPixelFormatRG16Float, 352, 352, false },
+		{ MTLPixelFormatRGBA16Float, MTLPixelFormatRG16Float, 352, 352, false },
+		{ MTLPixelFormatRGBA16Float, MTLPixelFormatRG16Float, 2880, 60, false },
+		{ MTLPixelFormatRGBA16Float, MTLPixelFormatRGBA16Float, 352, 352, false },
+		{ MTLPixelFormatBGRA8Unorm, MTLPixelFormatRG16Float, 352, 352, true },
+		{ MTLPixelFormatRGBA16Float, MTLPixelFormatRG16Float, 352, 352, true },
+		{ MTLPixelFormatRGBA16Float, MTLPixelFormatRG16Float, 2880, 60, true },
+	};
+	/* RenderBox's: the mask draw marks its pixels, the other draws where
+	 * there is a mark and takes it away */
+	id<MTLDepthStencilState> dss[2];
+	for (unsigned k = 0; k < 2; k++) {
+		MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+		MTLStencilDescriptor *sd = [MTLStencilDescriptor new];
+		sd.stencilCompareFunction = k ? MTLCompareFunctionNotEqual : MTLCompareFunctionAlways;
+		sd.depthStencilPassOperation = k ? MTLStencilOperationZero : MTLStencilOperationReplace;
+		dd.frontFaceStencil = dd.backFaceStencil = sd;
+		dss[k] = [dev newDepthStencilStateWithDescriptor: dd];
+	}
+	NSError *err = nil;
+	id<MTLLibrary> lib = [dev newLibraryWithSource: src options: nil error: &err];
+	expect(lib != nil, [NSString stringWithFormat: @"fetch mask: newLibraryWithSource (%@)",
+	    err ? err.localizedDescription : @"no error"]);
+	if (!lib)
+		return;
+	for (unsigned z = 0; z < sizeof(t) / sizeof(t[0]); z++) {
+		const unsigned W = t[z].w, H = t[z].h;
+		id<MTLRenderPipelineState> pso[2];
+		for (unsigned k = 0; k < 2; k++) {
+			MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+			MTLRenderPipelineColorAttachmentDescriptor *a = d.colorAttachments[k == 0];
+			d.vertexFunction = [lib newFunctionWithName: @"fm_vs"];
+			d.fragmentFunction = [lib newFunctionWithName: k ? @"fm_draw" : @"fm_mask"];
+			d.colorAttachments[0].pixelFormat = t[z].c0;
+			d.colorAttachments[1].pixelFormat = t[z].c1;
+			d.colorAttachments[0].writeMask = k ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
+			d.colorAttachments[1].writeMask = MTLColorWriteMaskGreen;
+			a.blendingEnabled = YES;
+			a.sourceRGBBlendFactor = a.destinationRGBBlendFactor = MTLBlendFactorOne;
+			a.sourceAlphaBlendFactor = a.destinationAlphaBlendFactor = MTLBlendFactorOne;
+			a.rgbBlendOperation = a.alphaBlendOperation =
+			    k ? MTLBlendOperationAdd : MTLBlendOperationMax;
+			d.stencilAttachmentPixelFormat = t[z].stencil ? MTLPixelFormatStencil8 :
+			    MTLPixelFormatInvalid;
+			err = nil;
+			pso[k] = [dev newRenderPipelineStateWithDescriptor: d error: &err];
+			expect(pso[k] != nil, [NSString stringWithFormat:
+			    @"fetch mask: formats %u %u, pipeline %u (%@)", (unsigned)t[z].c0,
+			    (unsigned)t[z].c1, k, err ? err.localizedDescription : @"no error"]);
+			if (!pso[k])
+				return;
+		}
+		MTLTextureDescriptor *td = [MTLTextureDescriptor
+		    texture2DDescriptorWithPixelFormat: t[z].c0 width: W height: H mipmapped: NO];
+		td.usage = MTLTextureUsageRenderTarget;
+		td.storageMode = MTLStorageModeShared;
+		id<MTLTexture> c0 = [dev newTextureWithDescriptor: td];
+		td.pixelFormat = t[z].c1;
+		td.storageMode = MTLStorageModePrivate;
+		id<MTLTexture> c1 = [dev newTextureWithDescriptor: td];
+		td.pixelFormat = MTLPixelFormatStencil8;
+		id<MTLTexture> st = t[z].stencil ? [dev newTextureWithDescriptor: td] : nil;
+		id<MTLCommandQueue> queue = [dev newCommandQueue];
+		const bool half =t[z].c0 == MTLPixelFormatRGBA16Float;
+		const unsigned bpp = half ? 8 : 4;
+		uint8_t *got = malloc((size_t)W * H * bpp);
+		unsigned bad = 0, badruns = 0;
+		bool done = true;
+		for (unsigned rep = 0; rep < 16; rep++) {
+			const unsigned before = bad;
+			id<MTLCommandBuffer> cb = [queue commandBuffer];
+			MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+			rp.colorAttachments[0].texture = c0;
+			rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+			rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+			rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+			rp.colorAttachments[1].texture = c1;
+			rp.colorAttachments[1].loadAction = MTLLoadActionClear;
+			rp.colorAttachments[1].storeAction = MTLStoreActionDontCare;
+			rp.colorAttachments[1].clearColor = MTLClearColorMake(0, 0, 0, 0);
+			if (st) {
+				rp.stencilAttachment.texture = st;
+				rp.stencilAttachment.loadAction = MTLLoadActionClear;
+				rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+				rp.stencilAttachment.clearStencil = 0;
+			}
+			id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor: rp];
+			for (unsigned k = 0; k < 32; k++) {
+				if (st) {
+					[enc setDepthStencilState: dss[k & 1]];
+					[enc setStencilReferenceValue: k & 1 ? 0 : 1];
+				}
+				[enc setRenderPipelineState: pso[k & 1]];
+				[enc drawPrimitives: MTLPrimitiveTypeTriangle vertexStart: 0
+				    vertexCount: 3 instanceCount: k & 1 ? 1 : 3];
+			}
+			[enc endEncoding];
+			[cb commit];
+			[cb waitUntilCompleted];
+			done = done && cb.status == MTLCommandBufferStatusCompleted;
+			[c0 getBytes: got bytesPerRow: W * bpp
+			    fromRegion: MTLRegionMake2D(0, 0, W, H) mipmapLevel: 0];
+			for (unsigned i = 0; i < W * H; i++) {
+				const float v = half ? ((const __fp16 *)(got + i * 8))[0] * 255 :
+				    got[i * 4 + 2];
+				if (fabsf(v - 128) > 2 && bad++ < 3)
+					printf("  pixel %u,%u: %.1f of 128\n", i % W, i / W, v);
+			}
+			badruns += bad != before;
+		}
+		free(got);
+		expect(done && bad == 0, [NSString stringWithFormat:
+		    @"fetch mask: formats %u %u, %ux%u%s: %u of 16 runs wrong, %u pixels",
+		    (unsigned)t[z].c0, (unsigned)t[z].c1, W, H, st ? ", stencil" : "",
+		    badruns, bad]);
+	}
+}
+
+/*
+ * fetchMask's pattern as a page of text: a small shape in each 24x22 cell,
+ * its mask from two rectangles side by side by a shader that takes a while
+ * (RenderBox's walks the outline), then one rectangle over both that draws
+ * it (source over) where the stencil is marked.  Between shapes, every
+ * third cell is drawn in one draw that doesn't touch target 1 (a glyph
+ * alone, RenderBox's mask_color).
+ */
+static void
+fetchGlyphs(id<MTLDevice> dev)
+{
+	NSString *src =
+	    @"#include <metal_stdlib>\n"
+	    "using namespace metal;\n"
+	    "struct V { float4 p [[position]]; float mask_offset [[center_no_perspective]];\n"
+	    "  float mask_size [[center_no_perspective]]; float mask_position [[center_no_perspective]]; };\n"
+	    "struct U { uint cell, parts, cols; float w, h; uint over; };\n"
+	    "vertex V fg_vs(uint vid [[vertex_id]], uint n [[instance_id]], constant U &u [[buffer(0)]])\n"
+	    "{ float2 q = float2(vid & 1, vid >> 1);\n"
+	    "  float2 o = float2(u.cell % u.cols, u.cell / u.cols) * float2(24, 22) + float2(1);\n"
+	    "  float w = 22.0 / u.parts; if (u.over) w = 22; else o.x += w * n; o += q * float2(w, 20);\n"
+	    "  if (u.parts == 0) o = q * float2(u.w, u.h);\n"
+	    "  V v; v.mask_offset = (u.over ? 512 + u.cell * 2 + n : ((u.cell * 131 + n * 17) & 511)) * 16384;\n"
+	    "  v.mask_size = 440; v.mask_position = q.x * w + 22 * (20 * q.y - 0.5);\n"
+	    "  v.p = float4(o.x / u.w * 2 - 1, 1 - o.y / u.h * 2, u.parts ? (200 - u.cell) * 0x1p-32 : 0, 1);\n"
+	    "  return v; }\n"
+	    "static float slow(float2 p, constant uint &n) {\n"
+	    "  float a = 0; for (uint i = 0; i < n; i++) a += sin(p.x * i) * cos(p.y + a);\n"
+	    "  return a > 1e9 ? 0.0 : 1.0; }\n"
+	    "struct M { float2 c1 [[color(1)]]; };\n"
+	    "[[early_fragment_tests]] fragment M fg_mask(V i [[stage_in]], constant uint &n [[buffer(0)]],\n"
+	    "    const device uchar *bytes [[buffer(1)]])\n"
+	    "{ M m; float v = 0; float at = floor(i.mask_position);\n"
+	    "  if (at >= 0 && at < i.mask_size)\n"
+	    "    v = bytes[int(at) + int(i.mask_offset)] / 255.0 * slow(i.p.xy, n);\n"
+	    "  m.c1 = float2(0, v); return m; }\n"
+	    "struct R { half4 c0 [[color(0)]]; float2 c1 [[color(1)]]; };\n"
+	    "fragment R fg_draw(V i [[stage_in]], float2 d1 [[color(1)]])\n"
+	    "{ R r; r.c0 = half4(d1.y); r.c1 = float2(0); return r; }\n"
+	    "struct O { half4 c0 [[color(0)]]; };\n"
+	    "fragment O fg_one(V i [[stage_in]], constant uint &n [[buffer(0)]])\n"
+	    "{ O o; o.c0 = half4(slow(i.p.xy, n)); return o; }\n"
+	    /* writes target 1 too, which its pipeline masks off */
+	    "fragment R fg_plane(V i [[stage_in]]) { R r; r.c0 = half4(0); r.c1 = float2(0); return r; }\n";
+	/* load: target 0 is loaded, not cleared; plane: a solid draw that
+	 * writes only target 0 covers all of it after the masks and before
+	 * the draws that read them (RenderBox's order for a widget's text);
+	 * parts: the rectangles of a mask; over: they all cover
+	 * the whole cell, each with its own half of the shape */
+	static const struct { MTLPixelFormat c0; uint32_t n; bool load, plane; uint32_t parts;
+	    bool over; } t[] = {
+		{ MTLPixelFormatBGRA8Unorm, 2000, false, true, 2 },
+		{ MTLPixelFormatRGBA16Float, 2000, false, false, 2 },
+		{ MTLPixelFormatRGBA16Float, 2000, false, true, 2 },
+		{ MTLPixelFormatRGBA16Float, 200, true, true, 2 },
+		{ MTLPixelFormatRGBA16Float, 1, false, false, 2, true },
+		{ MTLPixelFormatRGBA16Float, 1, true, true, 2, true },
+		{ MTLPixelFormatBGRA8Unorm, 1, false, false, 2, true },
+		{ MTLPixelFormatBGRA8Unorm, 1, true, true, 2, true },
+		{ MTLPixelFormatBGRA8Unorm, 40, false, false, 2 },
+		{ MTLPixelFormatRGBA16Float, 1, false, false, 2 },
+		{ MTLPixelFormatRGBA16Float, 40, false, false, 2 },
+		{ MTLPixelFormatRGBA16Float, 200, false, false, 2 },
+		{ MTLPixelFormatRGBA16Float, 1, false, false, 11 },
+		{ MTLPixelFormatRGBA16Float, 1, true, false, 2 },
+		{ MTLPixelFormatRGBA16Float, 1, false, true, 2 },
+		{ MTLPixelFormatRGBA16Float, 1, true, true, 11 },
+		{ MTLPixelFormatRGBA16Float, 40, true, true, 11 },
+		{ MTLPixelFormatBGRA8Unorm, 1, true, true, 11 },
+	};
+	static NSString *const fs[4] = { @"fg_mask", @"fg_draw", @"fg_one", @"fg_plane" };
+	const unsigned W = 288, H = 224, cols = W / 24, cells = cols * (H / 22);
+	NSError *err = nil;
+	id<MTLLibrary> lib = [dev newLibraryWithSource: src options: nil error: &err];
+	expect(lib != nil, [NSString stringWithFormat: @"fetch glyphs: newLibraryWithSource (%@)",
+	    err ? err.localizedDescription : @"no error"]);
+	if (!lib)
+		return;
+	/* a mask marks its pixels; the draw takes the marks; a lone glyph: no test */
+	id<MTLDepthStencilState> dss[3];
+	for (unsigned k = 0; k < 3; k++) {
+		MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+		MTLStencilDescriptor *sd = [MTLStencilDescriptor new];
+		sd.stencilCompareFunction = k == 1 ? MTLCompareFunctionNotEqual : MTLCompareFunctionAlways;
+		sd.depthStencilPassOperation = k == 0 ? MTLStencilOperationReplace :
+		    k == 1 ? MTLStencilOperationZero : MTLStencilOperationKeep;
+		dd.frontFaceStencil = dd.backFaceStencil = sd;
+		dss[k] = [dev newDepthStencilStateWithDescriptor: dd];
+	}
+	/* the masks' bytes, each run's and each mask's far from the others:
+	 * they come from memory, not from a cache */
+	static const uint16_t ix[4] = { 0, 1, 2, 3 };
+	id<MTLBuffer> strip = [dev newBufferWithBytes: ix length: sizeof(ix)
+	    options: MTLResourceStorageModeShared];
+	const size_t run = 1024 * 16384;
+	id<MTLBuffer> bytes = [dev newBufferWithLength: 16 * run options: MTLResourceStorageModeShared];
+	memset(bytes.contents, 255, 16 * run);
+	for (unsigned r = 0; r < 16; r++)	/* the upper halves: over's */
+		for (unsigned e = 0; e < 512; e++) {
+			uint8_t *b = (uint8_t *)bytes.contents + r * run + (512 + e) * 16384;
+			for (unsigned i = 0; i < 440; i++)
+				b[i] = (i % 22 >= 11) == (e & 1) ? 255 : 0;
+		}
+	for (unsigned z = 0; z < sizeof(t) / sizeof(t[0]); z++) {
+		id<MTLRenderPipelineState> pso[4];
+		for (unsigned k = 0; k < 4; k++) {
+			MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+			MTLRenderPipelineColorAttachmentDescriptor *a = d.colorAttachments[k == 0];
+			d.vertexFunction = [lib newFunctionWithName: @"fg_vs"];
+			d.fragmentFunction = [lib newFunctionWithName: fs[k]];
+			/* MTLTEST_RB: a directory with RenderBox's own
+			 * mask_accumulate and accumulator_color, as pvgpuhost's
+			 * watch saves them */
+			if (k <= 1 && getenv("MTLTEST_RB") != NULL &&
+			    strchr(getenv("MTLTEST_RB_PARTS") ?: "md", "md"[k])) {
+				NSString *name = [NSString stringWithFormat: @"%s%s",
+				    k ? "fcba10ca" : "fja11pa",
+				    t[z].c0 == MTLPixelFormatRGBA16Float ? "3dheja4" : "4feja4"];
+				id<MTLLibrary> rb = [dev newLibraryWithURL: [NSURL fileURLWithPath:
+				    [NSString stringWithFormat: @"%s/%@.metallib",
+				    getenv("MTLTEST_RB"), name]] error: &err];
+				d.fragmentFunction = [rb newFunctionWithName: name];
+				printf("  %s: %s\n", name.UTF8String,
+				    d.fragmentFunction ? "RenderBox's" : "not found");
+			}
+			d.colorAttachments[0].pixelFormat = t[z].c0;
+			d.colorAttachments[1].pixelFormat = MTLPixelFormatRG16Float;
+			d.colorAttachments[0].writeMask = k ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
+			d.colorAttachments[1].writeMask = k >= 2 ? MTLColorWriteMaskNone :
+			    MTLColorWriteMaskGreen;
+			d.stencilAttachmentPixelFormat = MTLPixelFormatStencil8;
+			a.blendingEnabled = k != 3;
+			a.sourceRGBBlendFactor = a.sourceAlphaBlendFactor = MTLBlendFactorOne;
+			a.destinationRGBBlendFactor = a.destinationAlphaBlendFactor =
+			    k ? MTLBlendFactorOneMinusSourceAlpha : MTLBlendFactorOne;
+			a.rgbBlendOperation = a.alphaBlendOperation =
+			    k ? MTLBlendOperationAdd : MTLBlendOperationMax;
+			err = nil;
+			pso[k] = [dev newRenderPipelineStateWithDescriptor: d error: &err];
+			if (!pso[k]) {
+				expect(false, [NSString stringWithFormat: @"fetch glyphs: %@ (%@)",
+				    fs[k], err.localizedDescription]);
+				return;
+			}
+		}
+		MTLTextureDescriptor *td = [MTLTextureDescriptor
+		    texture2DDescriptorWithPixelFormat: t[z].c0 width: W height: H mipmapped: NO];
+		td.usage = MTLTextureUsageRenderTarget;
+		td.storageMode = MTLStorageModeShared;
+		id<MTLTexture> c0 = [dev newTextureWithDescriptor: td];
+		td.storageMode = MTLStorageModePrivate;
+		td.pixelFormat = MTLPixelFormatRG16Float;
+		id<MTLTexture> c1 = [dev newTextureWithDescriptor: td];
+		td.pixelFormat = MTLPixelFormatStencil8;
+		id<MTLTexture> st = [dev newTextureWithDescriptor: td];
+		id<MTLCommandQueue> queue = [dev newCommandQueue];
+		const bool half = t[z].c0 == MTLPixelFormatRGBA16Float;
+		const unsigned bpp = half ? 8 : 4;
+		uint8_t *got = malloc((size_t)W * H * bpp);
+		unsigned bad = 0, badruns = 0;
+		bool done = true;
+		for (unsigned rep = 0; rep < 16; rep++) {
+			const unsigned before = bad;
+			id<MTLCommandBuffer> cb = [queue commandBuffer];
+			MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+			memset(got, 0, (size_t)W * H * bpp);
+			[c0 replaceRegion: MTLRegionMake2D(0, 0, W, H) mipmapLevel: 0
+			    withBytes: got bytesPerRow: W * bpp];
+			rp.colorAttachments[0].texture = c0;
+			rp.colorAttachments[0].loadAction = t[z].load ? MTLLoadActionLoad :
+			    MTLLoadActionClear;
+			rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+			rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+			rp.colorAttachments[1].texture = c1;
+			rp.colorAttachments[1].loadAction = MTLLoadActionClear;
+			rp.colorAttachments[1].storeAction = MTLStoreActionDontCare;
+			rp.colorAttachments[1].clearColor = MTLClearColorMake(0, 0, 0, 0);
+			rp.stencilAttachment.texture = st;
+			rp.stencilAttachment.loadAction = MTLLoadActionClear;
+			rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+			id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor: rp];
+			/* n, and at 0x24 RenderBox's color */
+			struct { uint32_t n, pad[8]; __fp16 color[4]; } fb =
+			    { t[z].n, { 0 }, { 1, 1, 1, 1 } };
+			[enc setFragmentBytes: &fb length: sizeof(fb) atIndex: 0];
+			[enc setFragmentBuffer: bytes offset: rep * run atIndex: 1];
+			[enc setFragmentBuffer: bytes offset: rep * run atIndex: 2];
+			/* with a plane: all masks, the plane, the draws */
+			for (unsigned i = 0; i < cells * (t[z].plane ? 2 : 1); i++) {
+				const unsigned c = i % cells, last = c % 3 == 2 ? 2 : 1;
+				unsigned first = c % 3 == 2 ? 2 : 0, end = last + 1;
+				if (t[z].plane && i < cells)
+					end = 1;
+				else if (t[z].plane)
+					first = last;
+				if (t[z].plane && i == cells) {
+					struct { uint32_t cell, parts, cols; float w, h; uint32_t over; } u =
+					    { 0, 0, cols, W, H, 0 };
+					[enc setRenderPipelineState: pso[3]];
+					[enc setDepthStencilState: dss[2]];
+					[enc setVertexBytes: &u length: sizeof(u) atIndex: 0];
+					[enc drawPrimitives: MTLPrimitiveTypeTriangleStrip
+					    vertexStart: 0 vertexCount: 4 instanceCount: 1];
+				}
+				for (unsigned k = first; k < end; k++) {
+					struct { uint32_t cell, parts, cols; float w, h; uint32_t over; } u =
+					    { c, k == 0 ? t[z].parts : 1, cols, W, H, t[z].over };
+					[enc setRenderPipelineState: pso[k]];
+					[enc setDepthStencilState: dss[k]];
+					[enc setStencilReferenceValue: k == 0];
+					[enc setVertexBytes: &u length: sizeof(u) atIndex: 0];
+					[enc drawIndexedPrimitives: MTLPrimitiveTypeTriangleStrip
+					    indexCount: 4 indexType: MTLIndexTypeUInt16
+					    indexBuffer: strip indexBufferOffset: 0
+					    instanceCount: u.parts];
+				}
+			}
+			[enc endEncoding];
+			[cb commit];
+			[cb waitUntilCompleted];
+			done = done && cb.status == MTLCommandBufferStatusCompleted;
+			[c0 getBytes: got bytesPerRow: W * bpp
+			    fromRegion: MTLRegionMake2D(0, 0, W, H) mipmapLevel: 0];
+			for (unsigned y = 0; y < H; y++)
+				for (unsigned x = 0; x < W; x++) {
+					const unsigned i = y * W + x, cx = x % 24, cy = y % 22;
+					const bool in = y / 22 < H / 22 && cx >= 1 && cx < 23 &&
+					    cy >= 1 && cy < 21;
+					const float v = half ? ((const __fp16 *)(got + i * 8))[0] :
+					    got[i * 4 + 2] / 255.0f;
+					if (fabsf(v - in) > 0.01f && bad++ < 3)
+						printf("  pixel %u,%u (cell %u): %.2f, not %d\n",
+						    x, y, y / 22 * cols + x / 24, v, in);
+				}
+			badruns += bad != before;
+		}
+		free(got);
+		expect(done && bad == 0, [NSString stringWithFormat:
+		    @"fetch glyphs: format %u, %u steps a pixel%s%s, masks of %u%s: %u of 16 runs wrong, %u pixels",
+		    (unsigned)t[z].c0, t[z].n, t[z].load ? ", loaded" : "",
+		    t[z].plane ? ", a plane between" : "", t[z].parts,
+		    t[z].over ? " overlapping" : "", badruns, bad]);
+	}
+}
+
 static void blurChainAt(id<MTLDevice>, id<MTLLibrary>, __strong id<MTLRenderPipelineState> *,
     unsigned, unsigned);
 
@@ -2467,6 +2856,14 @@ main(int argc, char **argv)
 		if (!dev)
 			return 1;
 		printf("device: %s\n", dev.name.UTF8String);
+		/* MTLTEST_FETCH=1: the framebuffer fetch tests alone */
+		if (getenv("MTLTEST_FETCH") != NULL) {
+			fetchColor1(dev);
+			fetchMask(dev);
+			fetchGlyphs(dev);
+			printf("mtltest: %d/%d passed\n", passed, passed + failed);
+			return failed != 0;
+		}
 
 		NSError *err = nil;
 		id<MTLLibrary> lib = [dev newLibraryWithURL: [NSURL fileURLWithPath: path] error: &err];
@@ -2488,6 +2885,8 @@ main(int argc, char **argv)
 		samplerSlots(dev);
 		manyPasses(dev);
 		fetchColor1(dev);
+		fetchMask(dev);
+		fetchGlyphs(dev);
 
 		id<MTLLibrary> tri = [dev newLibraryWithURL: [NSURL fileURLWithPath: triPath] error: &err];
 		expect(tri != nil, [NSString stringWithFormat: @"newLibraryWithURL tritest (%@)",

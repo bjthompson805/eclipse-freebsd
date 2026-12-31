@@ -28,12 +28,55 @@ struct ctx {
    uint8_t outputs_written;
    nir_def *write_samples;
    bool preserve_zero_mask;
+   /* The shader always stores some target whose write mask isn't empty */
+   bool stores_colour;
    bool lower_srgb;
    bool lower_r11g11b10;
    bool ms_whole_sample;
    bool lower_g17p_formats;
    bool x_alpha_one;
 };
+
+/*
+ * Whether a single-sample, straight-line shader stores a resident target with
+ * a write mask that isn't empty, for every sample it covers.
+ */
+static bool
+stores_colour(nir_shader *shader, const struct agx_tilebuffer_layout *tib,
+              const uint8_t *colormasks, const nir_def *write_samples)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   nir_block *block = nir_start_block(impl);
+
+   if (tib->nr_samples > 1 || write_samples != NULL ||
+       block != nir_impl_last_block(impl))
+      return false;
+
+   nir_foreach_instr(instr, block) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic != nir_intrinsic_store_output)
+         continue;
+      nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+      if (sem.location < FRAG_RESULT_DATA0)
+         continue;
+      const unsigned rt = sem.location - FRAG_RESULT_DATA0;
+      if (rt >= ARRAY_SIZE(tib->logical_format) ||
+          tib->logical_format[rt] == PIPE_FORMAT_NONE || tib->spilled[rt])
+         continue;
+      const unsigned comps =
+         util_format_get_nr_components(tib->logical_format[rt]);
+      unsigned mask = BITFIELD_MASK(comps);
+      if (colormasks)
+         mask &= colormasks[rt];
+      if (agx_tilebuffer_supports_mask((struct agx_tilebuffer_layout *)tib, rt))
+         mask &= nir_intrinsic_write_mask(intr);
+      if (mask)
+         return true;
+   }
+   return false;
+}
 
 static void
 store_tilebuffer(nir_builder *b, struct agx_tilebuffer_layout *tib,
@@ -445,9 +488,18 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
       /* On G17P, a covered fragment with no tile store still dirties the tile
        * and loses the background clear at EOT. Preserve the destination with
-       * a real load/store pair so fragment and query side effects still run. */
+       * a real load/store pair so fragment and query side effects still run.
+       *
+       * Not when the fragment stores another target: that store is enough,
+       * as for a target the shader doesn't write at all (below), and the pair
+       * isn't harmless.  With RGBA16F + RG16F targets, RenderBox draws text
+       * masks into target 1, a plane into target 0 alone (its shader writes
+       * both, target 1 is masked off), then color through the masks: the
+       * plane's pair put back what target 1 held before the masks, in 8x4
+       * blocks (mtltest's fetchGlyphs). */
       if (!write_mask) {
-         if (ctx->preserve_zero_mask && !tib->spilled[rt]) {
+         if (ctx->preserve_zero_mask && !ctx->stores_colour &&
+             !tib->spilled[rt]) {
             /* Keep pure half-float tile preservation at 16-bit so the roundtrip
              * stays a raw W16 load/store without F16->F32->F16 NaN
              * canonicalization. */
@@ -599,6 +651,8 @@ agx_nir_lower_tilebuffer_with_conversions_info(
       .translucent = translucent,
       .write_samples = write_samples,
       .preserve_zero_mask = preserve_zero_mask,
+      .stores_colour = preserve_zero_mask &&
+                       stores_colour(shader, tib, colormasks, write_samples),
       .lower_srgb = lower_srgb,
       .lower_r11g11b10 = lower_r11g11b10,
       .ms_whole_sample = ms_whole_sample,
