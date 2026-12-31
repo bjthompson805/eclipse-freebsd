@@ -974,9 +974,10 @@ darwin_mmap_hinted(struct thread *td, struct mmap_req *mr)
 		return (kern_mmap(td, mr));
 	start = MAX(round_page(mr->mr_hint), vm_map_min(map));
 	for (int tries = 0; tries < 8; tries++) {
-		vm_map_lock_read(map);
+		/* Not the read lock: the search rearranges the map's tree. */
+		vm_map_lock(map);
 		addr = vm_map_findspace(map, start, size);
-		vm_map_unlock_read(map);
+		vm_map_unlock(map);
 		if (addr < start || addr + size > vm_map_max(map) ||
 		    addr + size < addr) {
 			if (bottom || (mr->mr_flags & MAP_ANON) == 0)
