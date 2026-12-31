@@ -861,6 +861,8 @@ of_dma_configure(struct device *dev, struct device_node *np, bool force_dma)
 
 		/* The DART binds on demand; probing may defer. */
 		ipdev = of_find_device_by_node(args.np);
+		if (ipdev != NULL)
+			put_device(&ipdev->dev);	/* it is never freed */
 		if (ipdev == NULL || !device_is_bound(&ipdev->dev) ||
 		    (iommu = iommu_from_fwnode(&args.np->fwnode)) == NULL) {
 			appledrm_iommu_forget(dev);

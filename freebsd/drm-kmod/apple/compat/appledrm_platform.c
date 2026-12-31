@@ -459,6 +459,7 @@ appledrm_defer_kick(void)
 	taskqueue_enqueue_timeout(taskqueue_thread, &appledrm_defer_task, hz);
 }
 
+/* As on Linux, the caller gets a reference, to drop with put_device(). */
 struct platform_device *
 of_find_device_by_node(struct device_node *np)
 {
@@ -468,14 +469,15 @@ of_find_device_by_node(struct device_node *np)
 	if (np == NULL)
 		return (NULL);
 	pdev = appledrm_pdev_lookup(np);
-	if (pdev != NULL)
-		return (pdev);
-	/* On demand: a provider (DART, mailbox, ...) nobody created yet. */
-	if (appledrm_match_driver(np, &match) == NULL)
-		return (NULL);
-	pdev = appledrm_pdev_create(np, NULL);
-	if (appledrm_pdev_probe(pdev) == -EPROBE_DEFER)
-		appledrm_defer_kick();
+	if (pdev == NULL) {
+		/* On demand: a provider (DART, mailbox, ...) nobody created yet. */
+		if (appledrm_match_driver(np, &match) == NULL)
+			return (NULL);
+		pdev = appledrm_pdev_create(np, NULL);
+		if (appledrm_pdev_probe(pdev) == -EPROBE_DEFER)
+			appledrm_defer_kick();
+	}
+	get_device(&pdev->dev);
 	return (pdev);
 }
 
