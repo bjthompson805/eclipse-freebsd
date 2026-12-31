@@ -110,7 +110,8 @@ build. A patch that no longer applies stops the build and has to be
 rewritten for the new version.
 
 **libva-v4l2_request**, the video decoder's VA-API driver, is a port of our
-own (`freebsd/ports/multimedia`). To take a new version, set `GH_TAGNAME` to
+own (`freebsd/ports/multimedia`). `mesa-dri` depends on it, so that every
+desktop has it. To take a new version, set `GH_TAGNAME` to
 Aurora's commit and `PORTVERSION` to its version and date, and write the
 archive's hash and size into `distinfo`. `tools/avd/build-vadriver.sh`
 builds the same commit without poudriere, and `tools/avd/vatest.sh` tests
