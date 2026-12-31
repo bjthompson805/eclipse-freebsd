@@ -153,6 +153,7 @@ enum {
 #define	AVD_IOVA_SIZE		0xfe000000ul
 #define	AVD_PAGE_SIZE		16384
 #define	AVD_MEM_MAX		(256ul << 20)
+#define	AVD_RECLAIM		512	/* blocks (8 MB) a scan of memory */
 
 /* The DART's (T8110) last error */
 #define	AVD_DART_ERROR		0x100
@@ -403,6 +404,11 @@ avd_power_off(void *arg, int pending __unused)
 /*
  * n pages into m->obj and ma, zeroed, in blocks of the DART's pages, each
  * aligned and contiguous.  Write-combining, for a program's mappings too.
+ *
+ * With no such block free the kernel makes some, by a scan of all memory:
+ * each is for as many as are still missing (up to AVD_RECLAIM).  By
+ * vm_page_reclaim_contig(), two blocks a scan, a video's first frame took
+ * five seconds once memory was fragmented.
  */
 static int
 avd_mem_pages(struct avd_mem *m, vm_page_t *ma, u_int n)
@@ -420,8 +426,11 @@ avd_mem_pages(struct avd_mem *m, vm_page_t *ma, u_int n)
 			VM_OBJECT_WUNLOCK(m->obj);
 			if (tries++ >= 3)
 				return (ENOMEM);
-			if (vm_page_reclaim_contig(VM_ALLOC_NORMAL, block, 0,
-			    (1ul << 42) - 1, AVD_PAGE_SIZE, 0) == ENOMEM)
+			/* (a Mac's memory is one domain) */
+			if (vm_page_reclaim_contig_domain_ext(0,
+			    VM_ALLOC_NORMAL, block, 0, (1ul << 42) - 1,
+			    AVD_PAGE_SIZE, 0, min((n - i) / block,
+			    AVD_RECLAIM)) == ENOMEM)
 				vm_wait(NULL);
 			VM_OBJECT_WLOCK(m->obj);
 		}
