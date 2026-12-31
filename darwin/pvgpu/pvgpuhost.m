@@ -756,6 +756,10 @@ state_object(uint32_t gid, const uint8_t *p, uint32_t len)
 		return;
 	}
 	pipelines[@[@(gid), @(ref)]] = ps;
+	/* (always: a single pass may be traced later) */
+	if (pstrides == nil)
+		pstrides = [NSMutableDictionary dictionary];
+	pstrides[@[@(gid), @(ref)]] = @(rp.vertexDescriptor.layouts[1].stride);
 	if (trace) {
 		MTLVertexDescriptor *vd = rp.vertexDescriptor;
 
@@ -765,9 +769,6 @@ state_object(uint32_t gid, const uint8_t *p, uint32_t len)
 		    (unsigned long)rp.stencilAttachmentPixelFormat,
 		    (unsigned long)rp.colorAttachments[1].pixelFormat,
 		    (unsigned long)rp.colorAttachments[0].writeMask);
-		if (pstrides == nil)
-			pstrides = [NSMutableDictionary dictionary];
-		pstrides[@[@(gid), @(ref)]] = @(vd.layouts[1].stride);
 		for (unsigned i = 0; i < 31; i++)
 			if (vd.attributes[i].format != MTLVertexFormatInvalid)
 				printf("pvgpuhost:   attribute %u: format %lu, "
@@ -3604,6 +3605,40 @@ rr_capture(uint32_t type, uint32_t itype, uint32_t ref, uint64_t count,
 	    skipped ? "the first draw left out" : "the last draw", rpref);
 }
 
+/* a traced pass: a small mesh's vertices, their first 12 floats */
+static void
+trace_vertices(uint64_t start, uint64_t count)
+{
+	PVBuffer *vb = lookup(buffers, rgid, rvb1);
+	const uint64_t n = MIN(rstride, 48);
+	float v[12];
+
+	if (!trace_pass || vb == nil || rstride < 16)
+		return;
+	for (uint64_t i = start; i < start + MIN(count, 256); i++) {
+		if (rvb1_off + i * rstride + n > vb.length)
+			break;
+		memcpy(v, (const uint8_t *)vb.bytes + rvb1_off + i * rstride, n);
+		printf("  v%llu:", (unsigned long long)i);
+		for (unsigned k = 0; k < n / 4; k++)
+			printf(" %.9g", v[k]);
+		printf("\n");
+	}
+}
+
+/* and a draw without indices */
+static void
+trace_plain(uint64_t type, uint64_t start, uint64_t count)
+{
+
+	if (!trace_pass)
+		return;
+	printf("pvgpuhost: watch: %s: type %llu, vertices %llu + %llu\n",
+	    rpname.UTF8String, (unsigned long long)type,
+	    (unsigned long long)start, (unsigned long long)count);
+	trace_vertices(start, count);
+}
+
 static void
 draw_indexed(uint32_t type, uint32_t itype, uint32_t ref, uint64_t count,
     uint64_t off, uint64_t instances)
@@ -3650,17 +3685,20 @@ draw_indexed(uint32_t type, uint32_t itype, uint32_t ref, uint64_t count,
 	if (trace_pass) {
 		PVBuffer *ib = lookup(buffers, rgid, ref);
 		const unsigned isz = itype == MTLIndexTypeUInt16 ? 2 : 4;
+		uint32_t top = 0;
 
-		printf("pvgpuhost: watch: indices (%u bytes) at %#llx:", isz,
-		    (unsigned long long)off);
-		for (uint64_t i = 0; ib != nil && i < MIN(count, 16) &&
+		printf("pvgpuhost: watch: %s: indices (%u bytes) at %#llx:",
+		    rpname.UTF8String, isz, (unsigned long long)off);
+		for (uint64_t i = 0; ib != nil && i < MIN(count, 512) &&
 		    off + isz * (i + 1) <= ib.length; i++) {
 			uint32_t ix = 0;
 
 			memcpy(&ix, (const uint8_t *)ib.bytes + off + isz * i, isz);
 			printf(" %u", ix);
+			top = MAX(top, ix);
 		}
 		printf("\n");
+		trace_vertices(0, (uint64_t)top + 1);
 		if (rlimited && rpass_draws == first_draws && instances == 1) {
 			rr_capture(type, itype, ref, count, off, false);
 			/* "rebind": what the replay sets, set again here */
@@ -4110,6 +4148,7 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 			const uint16_t *h = (const uint16_t *)p;
 
 			watch_call("inst", h[3], h[0], h[1], h[2]);
+			trace_plain(h[3], h[0], h[1]);
 			[renc drawPrimitives:h[3] vertexStart:h[0]
 			    vertexCount:h[1] instanceCount:h[2]];
 			ndraws++;
@@ -4132,6 +4171,8 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 			watch_call("plain", *(const uint32_t *)p,
 			    *(const uint16_t *)(p + 4), *(const uint16_t *)(p + 6),
 			    1);
+			trace_plain(*(const uint32_t *)p,
+			    *(const uint16_t *)(p + 4), *(const uint16_t *)(p + 6));
 			[renc drawPrimitives:*(const uint32_t *)p
 			    vertexStart:*(const uint16_t *)(p + 4)
 			    vertexCount:*(const uint16_t *)(p + 6)];
