@@ -329,12 +329,25 @@ iosurface(mach_port_t main_port)
 	    seed2 == seed + 1,
 	    "traps 2, 3: lock, and an unlock that bumps the seed");
 
-	/* three holds: create, lookup, lookup from the port */
-	expect(connect_trap(conn, 5, id, 0, 0) == KERN_SUCCESS &&
-	    connect_trap(conn, 5, id, 0, 0) == KERN_SUCCESS &&
+	/*
+	 * One client object, however often it was looked up.  It goes (trap 4),
+	 * and another is made before the first one's trap 5.
+	 */
+	kr = connect_trap(conn, 4, id, 0, 0);
+	in[0] = id;
+	soutcnt = 3176;
+	scnt = 0;
+	expect(kr == KERN_SUCCESS && io_connect_method(conn, 4, in, 1, NULL, 0,
+	    0, 0, sout, &soutcnt, out, &scnt, 0, &oolsize) == KERN_SUCCESS &&
+	    *(uint64_t *)sout == base && *(uint64_t *)(sout + 16) != 0,
+	    "trap 4: the next lookup has the addresses again");
+	expect(connect_trap(conn, 5, id, 0, 0) != KERN_SUCCESS &&
+	    px[0] == 0x11223344,
+	    "trap 5: for the first object, the second keeps the mapping");
+	expect(connect_trap(conn, 4, id, 0, 0) == KERN_SUCCESS &&
 	    connect_trap(conn, 5, id, 0, 0) == KERN_SUCCESS &&
 	    connect_trap(conn, 5, id, 0, 0) != KERN_SUCCESS,
-	    "trap 5: released as often as held, then not found");
+	    "traps 4, 5: released, then not found");
 	/* the port's hold goes on a kernel taskqueue: wait a little for it */
 	for (cnt = 0; cnt < 100; cnt++) {
 		in[0] = id;

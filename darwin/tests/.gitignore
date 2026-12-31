@@ -94,6 +94,7 @@ wallprobe
 vidprobe
 lockprobe
 sbextprobe
+iosholdprobe
 bmprobe
 dispuuidprobe
 spaceprobe

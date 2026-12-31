@@ -16,10 +16,22 @@
  * whole pages) and one more page for the state the framework reads
  * through pointers in the reply (registry ID, seed, flags; timestamps
  * and the detach mode code from STATE_TS on).  Each connection keeps the
- * surfaces it holds, a count and where each is mapped (shared, not
- * inherited); one hold maps it, the last release unmaps it, if the
- * mapping is still the surface's.  Holding one already held gives -1 as
- * the address (the framework then uses the client object it has).
+ * surfaces it holds and where each is mapped (shared, not inherited); the
+ * first hold maps it, the last release unmaps it, if the mapping is still
+ * the surface's.
+ *
+ * The framework has at most one client object for a surface, with its own
+ * count of references, and finds it by the surface's ID.  A lookup when it
+ * has one gives -1 as the address (it then uses that object); it is no
+ * hold of its own, as no release follows for it.  When the object's last
+ * reference goes, the framework calls trap 4, still under its lock, and
+ * trap 5 out of it (IOSurfaceClientRelease).  From trap 4 on the next
+ * lookup makes a new object, and must have the addresses, maybe before the
+ * old object's trap 5, which must not take the mapping from the new one.
+ * (Each lookup was counted, and either trap took one off: a surface looked
+ * up from its port twice while held was "held already" for ever, the next
+ * object had no address for its timestamps, and WindowServer crashed on
+ * it.)  Trap 5 alone gives a reply back that no object was made from.
  *
  * The reply (methods 0, 4, 34; 3176 bytes) is the framework's client
  * object without its 112-byte header (IOSurfaceClientCreate copies it in
@@ -34,8 +46,9 @@
  * settings accepted and not kept (5, 17, 20, 27, 33, 57) and an empty
  * transaction list (61), named below.
  * Traps (IOConnectTrap, Mach trap 100): 0/1 use count (accepted), 2/3
- * lock/unlock (an unlock that may have written bumps the seed), 4/5
- * release.  The rest are logged the first time and kIOReturnUnsupported.
+ * lock/unlock (an unlock that may have written bumps the seed), 4 the
+ * client object goes, 5 release.  The rest are logged the first time and
+ * kIOReturnUnsupported.
  *
  * darwin.ko's own surfaces (darwin_iosurface_create_kernel: a
  * framebuffer's) are held by their owner until darwin_iosurface_release.
@@ -79,6 +92,7 @@ static MALLOC_DEFINE(M_DARWIN_IOSURFACE, "darwin_iosurface",
 #define	kIOReturnNoMemory	0xe00002bd
 #define	kIOReturnBadArgument	0xe00002c2
 #define	kIOReturnUnsupported	0xe00002c7
+#define	kIOReturnBusy		0xe00002d5
 #define	kIOReturnNotFound	0xe00002f0
 
 /* methods and traps */
@@ -110,8 +124,8 @@ static MALLOC_DEFINE(M_DARWIN_IOSURFACE, "darwin_iosurface",
 #define	IOS_T_USE_DEC		1
 #define	IOS_T_LOCK		2
 #define	IOS_T_UNLOCK		3
-#define	IOS_T_RELEASE		4
-#define	IOS_T_RELEASE2		5
+#define	IOS_T_CLIENT_GONE	4
+#define	IOS_T_RELEASE		5
 #define	IOS_T_SIGNAL_EVENT	10
 #define	IOSEV_T_SET_VALUE	7	/* darwin_iosevent.c's */
 
@@ -209,11 +223,12 @@ struct darwin_surface {
 	void		*port;		/* mach_dobj port, or NULL */
 };
 
-/* a surface a connection holds */
+/* a surface a connection holds, mapped once for all its client objects */
 struct darwin_surface_hold {
 	LIST_ENTRY(darwin_surface_hold) link;
 	struct darwin_surface *s;
-	u_int		count;
+	bool		client;		/* the framework has its object */
+	u_int		going;		/* objects freed, trap 5 to come */
 	vm_offset_t	addr;		/* where it is mapped, or 0 */
 	uint32_t	uses[2];	/* its use counts, by category */
 };
@@ -476,8 +491,8 @@ darwin_ios_hold_find(struct darwin_ios_conn *ic, struct darwin_surface *s)
 }
 
 /*
- * The connection holds s once more; *basep: where it is mapped in the
- * caller, or -1 if it held it already.
+ * The connection holds s for a client object; *basep: where it is mapped in
+ * the caller, or -1 if the framework has the object already.
  */
 static int
 darwin_ios_hold(struct darwin_ios_conn *ic, struct darwin_surface *s,
@@ -491,8 +506,9 @@ darwin_ios_hold(struct darwin_ios_conn *ic, struct darwin_surface *s,
 
 	sx_assert(&darwin_ios_sx, SA_XLOCKED);
 	if ((h = darwin_ios_hold_find(ic, s)) != NULL) {
-		h->count++;
-		*basep = (uint64_t)-1;
+		/* still mapped for an object that is going: the new one's */
+		*basep = h->client ? (uint64_t)-1 : h->addr;
+		h->client = true;
 		return (kIOReturnSuccess);
 	}
 	if (curproc->p_vmspace != ic->vm)
@@ -512,7 +528,7 @@ darwin_ios_hold(struct darwin_ios_conn *ic, struct darwin_surface *s,
 	(void)vm_map_inherit(map, addr, addr + size, VM_INHERIT_NONE);
 	h = malloc(sizeof(*h), M_DARWIN_IOSURFACE, M_WAITOK | M_ZERO);
 	h->s = s;
-	h->count = 1;
+	h->client = true;
 	h->addr = addr;
 	LIST_INSERT_HEAD(&ic->holds, h, link);
 	s->refs++;
@@ -544,6 +560,18 @@ darwin_ios_unmap(struct darwin_ios_conn *ic, struct darwin_surface_hold *h)
 	h->addr = 0;
 }
 
+/* A client that goes while using the surface uses it no more. */
+static void
+darwin_ios_end_uses(struct darwin_surface_hold *h)
+{
+	u_int i;
+
+	for (i = 0; i < nitems(h->uses); i++) {
+		darwin_ios_use(h->s, i, -(int)h->uses[i]);
+		h->uses[i] = 0;
+	}
+}
+
 static void
 darwin_ios_drop_hold(struct darwin_ios_conn *ic, struct darwin_surface_hold *h,
     bool unmap)
@@ -552,9 +580,7 @@ darwin_ios_drop_hold(struct darwin_ios_conn *ic, struct darwin_surface_hold *h,
 	sx_assert(&darwin_ios_sx, SA_XLOCKED);
 	if (unmap)
 		darwin_ios_unmap(ic, h);
-	/* a client that goes while using it uses it no more */
-	darwin_ios_use(h->s, 0, -(int)h->uses[0]);
-	darwin_ios_use(h->s, 1, -(int)h->uses[1]);
+	darwin_ios_end_uses(h);
 	LIST_REMOVE(h, link);
 	darwin_ios_rele(h->s);
 	free(h, M_DARWIN_IOSURFACE);
@@ -990,15 +1016,30 @@ darwin_ios_trap(void *priv, uint32_t index, const uint64_t *args)
 		    copyout(&seed, (void *)(uintptr_t)args[2], sizeof(seed)))
 			return (kIOReturnBadArgument);
 		return (kIOReturnSuccess);
+	case IOS_T_CLIENT_GONE:
 	case IOS_T_RELEASE:
-	case IOS_T_RELEASE2:
+		/* (surface ID): one after the other, see the top */
 		sx_xlock(&darwin_ios_sx);
 		kr = kIOReturnNotFound;
 		if ((s = darwin_ios_find((uint32_t)args[0])) != NULL &&
 		    (h = darwin_ios_hold_find(ic, s)) != NULL) {
-			if (--h->count == 0)
-				darwin_ios_drop_hold(ic, h, true);
 			kr = kIOReturnSuccess;
+			if (index == IOS_T_CLIENT_GONE) {
+				if (h->client) {
+					h->client = false;
+					h->going++;
+					darwin_ios_end_uses(h);
+				}
+			} else {
+				if (h->going > 0)
+					h->going--;
+				else
+					h->client = false;
+				if (!h->client && h->going == 0)
+					darwin_ios_drop_hold(ic, h, true);
+				else	/* it stays, for another object */
+					kr = kIOReturnBusy;
+			}
 		}
 		sx_xunlock(&darwin_ios_sx);
 		return (kr);
