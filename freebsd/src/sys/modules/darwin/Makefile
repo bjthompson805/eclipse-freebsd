@@ -22,6 +22,7 @@ SRCS=	darwin_adt.c \
 	darwin_smc.c \
 	darwin_watchdog.c \
 	darwin_pvgpu.c \
+	darwin_pvvideo.c \
 	darwin_iosurface.c \
 	darwin_iosevent.c \
 	darwin_ioctl.c \

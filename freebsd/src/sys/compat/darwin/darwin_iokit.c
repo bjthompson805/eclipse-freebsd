@@ -660,6 +660,7 @@ darwin_iokit_init(void)
 	darwin_lifs_init(res);
 	darwin_apfs_init(res);
 	darwin_smc_init(res);
+	darwin_pvvideo_init(res);
 	darwin_watchdog_init(res);
 
 	/*
@@ -692,6 +693,7 @@ darwin_iokit_fini(void)
 {
 
 	darwin_netif_fini();
+	darwin_pvvideo_fini();
 	iokit_registry_reset();
 	darwin_hid_fini();
 	darwin_hidevent_fini();

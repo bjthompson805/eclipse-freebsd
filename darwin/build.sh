@@ -82,6 +82,9 @@ for stage; do
 		cc -O2 -Wall -o "$ROOT/darwin/apple/apple-open" \
 		    "$ROOT/darwin/apple/apple-open.c" -ljail \
 		    >> "$LOGS/pvgpu.txt" 2>&1 || { tail -30 "$LOGS/pvgpu.txt"; exit 1; }
+		# pvvideohost, macOS's video decoder (FreeBSD's too)
+		sh "$ROOT/darwin/pvvideo/build.sh" \
+		    >> "$LOGS/pvgpu.txt" 2>&1 || { tail -30 "$LOGS/pvgpu.txt"; exit 1; }
 		# sepctl, with which the service starts the Secure Enclave's driver
 		cc -O2 -Wall -idirafter "$SRC/sys" -o "$ROOT/tools/sep/sepctl" \
 		    "$ROOT/tools/sep/sepctl.c" -lgeom \

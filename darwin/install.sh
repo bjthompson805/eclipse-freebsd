@@ -56,6 +56,12 @@ install_pvgpu() {
 		install -m 555 "$DARWIN_DIR/pvgpu/$p" "$d/$p"
 		echo "== $d/$p"
 	done
+	# pvvideohost: apple-open runs it from there
+	if [ -x "$DARWIN_DIR/pvvideo/pvvideohost" ]; then
+		mkdir -p "$d"
+		install -m 555 "$DARWIN_DIR/pvvideo/pvvideohost" "$d/pvvideohost"
+		echo "== $d/pvvideohost"
+	fi
 	# sepctl: the service starts the Secure Enclave's driver with it
 	if [ -x "$ROOT/tools/sep/sepctl" ]; then
 		mkdir -p "$d"

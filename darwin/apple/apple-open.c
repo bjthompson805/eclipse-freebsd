@@ -15,11 +15,12 @@
  * - The daemon (-d), root's, which the darwin service runs.  It listens on
  *   SOCKET and serves USER alone (the peer's credentials).  For a request
  *   it starts pvgpuhost, if it isn't running, on the Wayland connection
- *   the request brought; then the jail, if it isn't running (SCRIPT
- *   oneapple_start), and waits for USER's login session in it; then it
- *   opens APP there (Apple's open -a).  When the session has stayed idle
+ *   the request brought; then pvvideohost, the video decoder for macOS (as
+ *   USER; without it macOS decodes on the CPU); then the jail, if it isn't
+ *   running (SCRIPT oneapple_start), and waits for USER's login session in
+ *   it; then it opens APP there (Apple's open -a).  When the session has stayed idle
  *   (the session's agent, pvgpuagent, says so with a file in ROOT) it
- *   stops the jail and pvgpuhost.  pvgpuhost ends when its compositor
+ *   stops the jail and both hosts.  pvgpuhost ends when its compositor
  *   does; the jail is then stopped too.
  * - The command, anyone's, which connects to the compositor as any Wayland
  *   client does (WAYLAND_DISPLAY in XDG_RUNTIME_DIR) and hands that
@@ -68,6 +69,10 @@
 
 #define	SOCKET		"/var/run/apple-open.sock"
 #define	HOST_LOG	"/var/log/pvgpuhost.log"
+#define	VIDEO_LOG	"/var/log/pvvideohost.log"
+#define	VIDEO_DEVICE	"/dev/darwin_pvvideo"
+#define	VIDEO_SECS	5	/* pvvideohost attaches within this */
+#define	VIDEO_AGAIN	60	/* and is started again after this */
 #define	IDLE_FILE	"/private/tmp/darwin.displays.idle"
 /* pvgpuagent's too: the desktop asked for, and the applications opened */
 #define	DESKTOP_FILE	"/private/tmp/darwin.displays.desktop"
@@ -92,6 +97,8 @@ static pid_t host = -1;
 static int host_status;	/* how the last one ended (wait(2)) */
 static bool hosting;	/* host started, and the session not stopped since */
 static time_t opened;
+static pid_t video = -1;	/* pvvideohost */
+static time_t video_started;
 static volatile sig_atomic_t stop;
 
 static void
@@ -264,15 +271,15 @@ host_up(void)
 	return (host > 0);
 }
 
-/* Whether pvgpuhost's log has the line it prints once it is attached. */
+/* Whether a host's log has the line it prints once it is attached. */
 static bool
-host_attached(void)
+log_attached(const char *path)
 {
 	char buf[4096];
 	ssize_t n;
 	int fd;
 
-	if ((fd = open(HOST_LOG, O_RDONLY)) < 0)
+	if ((fd = open(path, O_RDONLY)) < 0)
 		return (false);
 	n = read(fd, buf, sizeof(buf) - 1);
 	close(fd);
@@ -329,7 +336,7 @@ host_start(int c, int wl)
 			say(c, "error: pvgpuhost ended (%s)", HOST_LOG);
 			return (false);
 		}
-		if (host_attached())
+		if (log_attached(HOST_LOG))
 			return (true);
 		usleep(200000);
 	}
@@ -354,6 +361,77 @@ host_stop(void)
 	}
 }
 
+static bool
+video_up(void)
+{
+
+	if (video > 0 && waitpid(video, NULL, WNOHANG) == video)
+		video = -1;
+	return (video > 0);
+}
+
+/*
+ * pvvideohost, the Mac's video decoder for macOS, if it isn't running.
+ * macOS's programs ask once whether there is one, so this comes before the
+ * jail.  Without it they decode on the CPU: nothing here is an error.
+ */
+static void
+video_start(void)
+{
+	char path[MAXPATHLEN], line[400];
+	int fd, i;
+
+	snprintf(path, sizeof(path), "%s/pvvideohost", libexec);
+	if (video_up() || access(path, X_OK) != 0 ||
+	    access(VIDEO_DEVICE, F_OK) != 0)
+		return;
+	video_started = time(NULL);
+	(void)unlink(VIDEO_LOG);
+	if ((video = fork()) < 0)
+		return;
+	if (video == 0) {
+		if ((fd = open(VIDEO_LOG, O_WRONLY | O_CREAT | O_TRUNC,
+		    0644)) >= 0) {
+			dup2(fd, 1);
+			dup2(fd, 2);
+		}
+		if ((fd = open("/dev/null", O_RDONLY)) >= 0)
+			dup2(fd, 0);
+		closefrom(3);
+		(void)chdir("/");
+		execl(path, path, "-u", user, (char *)NULL);
+		fprintf(stderr, "apple-open: %s: %s\n", path, strerror(errno));
+		_exit(127);
+	}
+	for (i = 0; i < VIDEO_SECS * 10 && !stop && video_up(); i++) {
+		if (log_attached(VIDEO_LOG))
+			return;
+		usleep(100000);
+	}
+	if (!last_line(VIDEO_LOG, line, sizeof(line)))
+		line[0] = '\0';
+	video_started = 0;	/* no use in trying again (idle_check) */
+	syslog(LOG_WARNING, "macOS decodes videos on the CPU: pvvideohost "
+	    "didn't attach: %s", line);
+}
+
+static void
+video_stop(void)
+{
+	int i;
+
+	if (!video_up())
+		return;
+	kill(video, SIGTERM);
+	for (i = 0; i < 20 && video_up(); i++)
+		usleep(100000);
+	if (video_up()) {
+		kill(video, SIGKILL);
+		(void)waitpid(video, NULL, 0);
+		video = -1;
+	}
+}
+
 static void
 session_stop(const char *why)
 {
@@ -364,6 +442,7 @@ session_stop(const char *why)
 	syslog(LOG_NOTICE, "stopping the Apple session: %s", why);
 	if (jail_up())
 		(void)run(stop_argv);
+	video_stop();
 	host_stop();
 	hosting = false;
 	snprintf(path, sizeof(path), "%s%s", root, IDLE_FILE);
@@ -497,6 +576,7 @@ session_ready(int c, int wl, char *uid, size_t uidsize)
 	opened = time(NULL);
 	if (!host_start(c, wl))
 		return (false);
+	video_start();
 	if (!jail_up()) {
 		say(c, "starting the Apple session");
 		snprintf(path, sizeof(path), "%s%s", root, IDLE_FILE);
@@ -504,6 +584,7 @@ session_ready(int c, int wl, char *uid, size_t uidsize)
 		if (run_say(c, start_argv, false) != 0 || !jail_up()) {
 			say(c, "error: the Apple jail didn't start (%s "
 			    "oneapple_start)", script);
+			video_stop();
 			host_stop();
 			return (false);
 		}
@@ -737,6 +818,10 @@ idle_check(void)
 			session_stop("the Apple jail is gone");
 		return;
 	}
+	/* it crashed: programs opened from now on have a decoder again */
+	if (video_started != 0 && !video_up() &&
+	    now - video_started > VIDEO_AGAIN)
+		video_start();
 	if (!host_up() || now - opened <= OPEN_GRACE)
 		return;
 	snprintf(path, sizeof(path), "%s%s", root, IDLE_FILE);

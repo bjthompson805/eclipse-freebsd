@@ -439,6 +439,9 @@ bool	darwin_is_diskimage_fd(struct thread *td, int fd);
 void	darwin_lifs_init(struct iokit_object *res);
 /* darwin_smc.c: AppleSMC with no keys (libSMC's key lists end) */
 void	darwin_smc_init(struct iokit_object *res);
+/* darwin_pvvideo.c: VideoToolbox's paravirtual decoder, /dev/darwin_pvvideo */
+void	darwin_pvvideo_init(struct iokit_object *res);
+void	darwin_pvvideo_fini(void);
 /* darwin_watchdog.c: IOWatchdog, never armed (watchdogd checks in) */
 void	darwin_watchdog_init(struct iokit_object *res);
 /* darwin_adt.c: /chosen and /defaults from this boot's ADT (libimage4) */
