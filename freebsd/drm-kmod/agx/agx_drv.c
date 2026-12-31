@@ -432,20 +432,43 @@ agx_bo_free(struct drm_gem_object *obj)
  * linux_cdev_pager_populate calls us with the VM object unlocked, and the
  * _locked insert needs it write-locked (it drops and retakes it): without
  * the lock, concurrent faults corrupted the object and its lock word.
+ *
+ * A fault puts in the pages after its own too, AGX_FAULT_PAGES at most (as
+ * TTM's TTM_BO_VM_NUM_PREFAULT): a buffer is mostly filled from its start on,
+ * and at 4 KB a fault a screen-sized one took 10000 of them, 150 ms.  They
+ * have to be one run from the fault's own page on (vm_fault_populate), so the
+ * first that doesn't go in ends it.
  */
+#define	AGX_FAULT_PAGES	16
+
 static vm_fault_t
 agx_bo_fault(struct vm_fault *vmf)
 {
 	struct vm_area_struct *vma = vmf->vma;
 	struct agx_bo *bo = to_bo((struct drm_gem_object *)vma->vm_private_data);
 	unsigned long off = vmf->address - vma->vm_start;
+	unsigned long end, next;
+	vm_pindex_t count;
 	vm_fault_t ret;
 
 	if (off >= bo->size)
 		return (VM_FAULT_SIGBUS);
+	end = MIN(bo->size, vma->vm_end - vma->vm_start);
+	end = MIN(end, off + AGX_FAULT_PAGES * PAGE_SIZE);
 	VM_OBJECT_WLOCK(vma->vm_obj);
 	ret = lkpi_vmf_insert_pfn_prot_locked(vma, vmf->address,
 	    agx_bo_pa(bo, off) >> PAGE_SHIFT, vma->vm_page_prot);
+	if (ret == VM_FAULT_NOPAGE && vma->vm_pfn_count == 1) {
+		for (next = off + PAGE_SIZE; next < end; next += PAGE_SIZE) {
+			count = vma->vm_pfn_count;
+			if (lkpi_vmf_insert_pfn_prot_locked(vma,
+			    vma->vm_start + next,
+			    agx_bo_pa(bo, next) >> PAGE_SHIFT,
+			    vma->vm_page_prot) != VM_FAULT_NOPAGE ||
+			    vma->vm_pfn_count == count)
+				break;
+		}
+	}
 	VM_OBJECT_WUNLOCK(vma->vm_obj);
 	return (ret);
 }
