@@ -97,6 +97,8 @@ wallprobe
 vidprobe
 lockprobe
 sbextprobe
+sbcheckprobe
+stackprobe
 iosholdprobe
 bmprobe
 dispuuidprobe

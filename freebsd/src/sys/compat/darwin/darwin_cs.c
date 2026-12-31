@@ -1146,8 +1146,12 @@ darwin_csops_audittoken(struct thread *td, void *argp)
 #define	SANDBOX_ROOTLESS_CHECK_DIR	264
 #define	SANDBOX_PRIVACY_ENABLE		75
 #define	SANDBOX_PRIVACY_DISABLE		76
+/*
+ * As the kernel gets them: libsystem_sandbox's sandbox_check_common()
+ * translates sandbox_check()'s own numbers (there a global name is 2).
+ */
 #define	SANDBOX_FILTER_PATH		1	/* a path string */
-#define	SANDBOX_FILTER_GLOBAL_NAME	2	/* a Mach service's name */
+#define	SANDBOX_FILTER_GLOBAL_NAME	6	/* a Mach service's name */
 #define	SANDBOX_FILTER_VNODE		0xf0	/* a descriptor or a path */
 #define	SANDBOX_PROFILE_MAX		(64 * 1024 * 1024)
 #define	QTN_PROC_GET_SELF		84
