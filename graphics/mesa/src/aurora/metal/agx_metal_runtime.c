@@ -301,8 +301,16 @@ metal_stage(unsigned stage)
  * missing or bad entry is compiled and written again; writes go through a
  * temporary file and rename(2). INDIUM_AGX_SHADER_CACHE=0 turns it off. My
  * design: Mesa's disk_cache needs a compression library the Darwin build
- * does not have. */
+ * does not have.
+ *
+ * A refusal is kept too, as the header (the stage in shader_size, the
+ * reason's length in binary_size) and the reason: a fragment function that
+ * reads its colour attachment is compiled once without a pipeline, which
+ * can only say that it needs the formats, and for CoreAnimation's glass
+ * shaders that took 0.5 to 1 s each at every start. */
 #define SHADER_CACHE_MAGIC   0x58474149u /* "IAGX" */
+#define SHADER_CACHE_REFUSED 0x52474149u /* "IAGR" */
+#define SHADER_CACHE_WHY_MAX 4096u
 #define SHADER_CACHE_VERSION 2u /* 2: the shader's constexpr samplers */
 
 struct shader_cache_header {
@@ -435,10 +443,60 @@ shader_cache_store(const char *path, const struct agx_metal_shader *sh)
       unlink(tmp);
 }
 
+/* The refusal kept at path: its reason (malloc'd) and stage, or NULL. */
+static char *
+refusal_cache_load(const char *path, enum agx_metal_stage *stage)
+{
+   FILE *f = fopen(path, "rb");
+   if (!f)
+      return NULL;
+   struct shader_cache_header h;
+   char *why = NULL;
+   if (fread(&h, sizeof(h), 1, f) == 1 && h.magic == SHADER_CACHE_REFUSED &&
+       h.version == SHADER_CACHE_VERSION && h.binary_size > 0 &&
+       h.binary_size <= SHADER_CACHE_WHY_MAX &&
+       h.shader_size <= AGX_METAL_STAGE_KERNEL &&
+       (why = calloc(1, h.binary_size + 1)) != NULL) {
+      if (fread(why, h.binary_size, 1, f) == 1) {
+         *stage = (enum agx_metal_stage)h.shader_size;
+      } else {
+         free(why);
+         why = NULL;
+      }
+   }
+   fclose(f);
+   return why;
+}
+
+static void
+refusal_cache_store(const char *path, enum agx_metal_stage stage, const char *why)
+{
+   char tmp[1100];
+   static unsigned counter;
+   const struct shader_cache_header h = {
+      .magic = SHADER_CACHE_REFUSED,
+      .version = SHADER_CACHE_VERSION,
+      .shader_size = stage,
+      .binary_size = MIN2(strlen(why), SHADER_CACHE_WHY_MAX),
+   };
+   if (!h.binary_size)
+      return;
+   snprintf(tmp, sizeof(tmp), "%s.%d.r%u.tmp", path, (int)getpid(),
+            __atomic_fetch_add(&counter, 1, __ATOMIC_RELAXED));
+   FILE *f = fopen(tmp, "wb");
+   if (!f)
+      return;
+   bool ok = fwrite(&h, sizeof(h), 1, f) == 1 && fwrite(why, h.binary_size, 1, f) == 1;
+   ok &= fclose(f) == 0;
+   if (!ok || rename(tmp, path) != 0)
+      unlink(tmp);
+}
+
+/* *refused: the compiler said no (not a failed allocation) */
 static struct agx_metal_shader *
 shader_compile_uncached(const void *bitcode, size_t size, bool no_cprog, unsigned samples,
                         const unsigned *colour_formats, enum agx_metal_stage *stage,
-                        char **why);
+                        char **why, bool *refused);
 
 static struct agx_metal_shader *
 shader_compile(const void *bitcode, size_t size, bool no_cprog, unsigned samples,
@@ -502,20 +560,26 @@ shader_compile(const void *bitcode, size_t size, bool no_cprog, unsigned samples
          *stage = metal_stage(sh->stage);
          return sh;
       }
+      if ((*why = refusal_cache_load(path, stage)) != NULL)
+         return NULL;
    }
-   struct agx_metal_shader *sh =
-      shader_compile_uncached(bitcode, size, no_cprog, samples, colour_formats, stage, why);
+   bool refused = false;
+   struct agx_metal_shader *sh = shader_compile_uncached(
+      bitcode, size, no_cprog, samples, colour_formats, stage, why, &refused);
    if (sh && dir)
       shader_cache_store(path, sh);
+   else if (refused && dir && *why)
+      refusal_cache_store(path, *stage, *why);
    return sh;
 }
 
 static struct agx_metal_shader *
 shader_compile_uncached(const void *bitcode, size_t size, bool no_cprog, unsigned samples,
                         const unsigned *colour_formats, enum agx_metal_stage *stage,
-                        char **why)
+                        char **why, bool *refused)
 {
    *why = NULL;
+   *refused = false;
    *stage = AGX_METAL_STAGE_OTHER;
    struct agx_metal_shader *sh = calloc(1, sizeof(*sh));
    void *ctx = ralloc_context(NULL);
@@ -539,6 +603,7 @@ shader_compile_uncached(const void *bitcode, size_t size, bool no_cprog, unsigne
    glsl_type_singleton_decref();
    *stage = metal_stage(sh->stage);
    if (status != AGX_METAL_OK) {
+      *refused = err != NULL;
       *why = strdup(err ? err : "compile failed");
       ralloc_free(ctx);
       agx_metal_shader_free(sh);
