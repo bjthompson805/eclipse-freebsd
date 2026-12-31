@@ -841,14 +841,22 @@ apple_isp_setup_video(struct apple_isp *isp)
 			return (-ENOMEM);
 	}
 
-	make_dev_args_init(&args);
-	args.mda_devsw = &isp_cdevsw;
-	args.mda_uid = UID_ROOT;
-	args.mda_gid = GID_VIDEO;
-	args.mda_mode = 0660;
-	args.mda_si_drv1 = isp;
-	err = make_dev_s(&args, &isp->cdev, "video%d",
-	    device_get_unit(isp->dev));
+	/*
+	 * The first /dev/videoN that is free: another driver or a program
+	 * (cuse) may have one, and without MAKEDEV_CHECKNAME a name that is
+	 * taken is a panic.
+	 */
+	err = EEXIST;
+	for (int n = 0; n < 64 && err == EEXIST; n++) {
+		make_dev_args_init(&args);
+		args.mda_flags = MAKEDEV_CHECKNAME | MAKEDEV_WAITOK;
+		args.mda_devsw = &isp_cdevsw;
+		args.mda_uid = UID_ROOT;
+		args.mda_gid = GID_VIDEO;
+		args.mda_mode = 0660;
+		args.mda_si_drv1 = isp;
+		err = make_dev_s(&args, &isp->cdev, "video%d", n);
+	}
 	if (err)
 		return (-err);
 	device_printf(isp->dev, "/dev/%s: %s\n", devtoname(isp->cdev),

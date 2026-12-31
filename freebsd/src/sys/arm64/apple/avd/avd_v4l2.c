@@ -1795,15 +1795,23 @@ static struct cdevsw media_cdevsw = {
 	.d_ioctl =	media_ioctl,
 };
 
-/* The first /dev/<name>N that is free. */
+/*
+ * The decoder's first /dev/videoN.  Programs take video0 for the camera,
+ * whose driver (apple_isp) loads after this one at boot.  The tunable
+ * hw.apple_avd.video_first changes it: 0 tests the camera's driver with
+ * its name taken.
+ */
+#define	AVD_VIDEO_FIRST		10
+
+/* The first /dev/<name>N that is free, from first on. */
 static int
 make_numbered(struct avd_v4l2 *v, struct cdevsw *sw, const char *name,
-    struct cdev **devp)
+    int first, struct cdev **devp)
 {
 	struct make_dev_args args;
 	int error, n;
 
-	for (n = 0; n < 64; n++) {
+	for (n = first; n < 64; n++) {
 		make_dev_args_init(&args);
 		args.mda_flags = MAKEDEV_CHECKNAME | MAKEDEV_WAITOK;
 		args.mda_devsw = sw;
@@ -1823,8 +1831,11 @@ avd_v4l2_attach(device_t dev, void *sc, struct avd_dev *avd,
     struct avd_v4l2 **vp)
 {
 	struct avd_v4l2 *v;
-	int error;
+	int error, first = AVD_VIDEO_FIRST;
 
+	TUNABLE_INT_FETCH("hw.apple_avd.video_first", &first);
+	if (first < 0)
+		first = 0;
 	v = malloc(sizeof(*v), M_APPLEAVD, M_WAITOK | M_ZERO);
 	v->dev = dev;
 	v->sc = sc;
@@ -1833,9 +1844,10 @@ avd_v4l2_attach(device_t dev, void *sc, struct avd_dev *avd,
 	TAILQ_INIT(&v->requests);
 	error = kthread_add(decode_thread, v, NULL, &v->td, 0, 0, "avd");
 	if (error == 0)
-		error = make_numbered(v, &video_cdevsw, "video", &v->video);
+		error = make_numbered(v, &video_cdevsw, "video", first,
+		    &v->video);
 	if (error == 0)
-		error = make_numbered(v, &media_cdevsw, "media", &v->media);
+		error = make_numbered(v, &media_cdevsw, "media", 0, &v->media);
 	if (error != 0) {
 		(void)avd_v4l2_detach(v);
 		return (error);
