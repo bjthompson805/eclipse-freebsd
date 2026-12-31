@@ -252,14 +252,20 @@ std::shared_ptr<Texture> Device::createTexture(const Indium::TextureDescriptor &
       return nullptr;
 
    /* the memory as a buffer's (newBuffer): write-back unless write-combining
-    * is asked for, mapped whatever the storage mode. Shareable memory (a
+    * is asked for, mapped unless the texture is private or memoryless, which
+    * only the GPU uses. Shareable memory (a
     * layer's images, which another process reads as dma-bufs) is
     * write-combined: no CPU cache between the processes (my choice) */
+   const Indium::StorageMode storage = storageModeOf(descriptor.resourceOptions);
+   const bool gpuOnly = !shareable && (storage == Indium::StorageMode::Private ||
+                                       storage == Indium::StorageMode::Memoryless);
    const bool writeCombined =
       shareable || (static_cast<size_t>(descriptor.resourceOptions) &
                     static_cast<size_t>(Indium::ResourceOptions::CPUCacheModeWriteCombined)) != 0;
    const uint64_t size = agx_metal_image_size(image);
-   const unsigned flags = (writeCombined ? 0 : AGX_METAL_BO_CACHED) | (shareable ? AGX_METAL_BO_SHAREABLE : 0);
+   const unsigned flags = (writeCombined ? 0 : AGX_METAL_BO_CACHED) |
+                          (shareable ? AGX_METAL_BO_SHAREABLE : 0) |
+                          (gpuOnly ? AGX_METAL_BO_GPU_ONLY : 0);
    auto memory = std::make_unique<GpuMemory>(shared_from_this(), size_t(size),
                                              agx_metal_image_alignment(), flags,
                                              shareable ? "Metal drawable" : "Metal texture");

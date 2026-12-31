@@ -353,6 +353,33 @@ bool CommandBuffer::upload(const void *data, size_t size, uint64_t *va) {
    return true;
 }
 
+uint64_t CommandBuffer::alloc(enum agx_metal_mem_kind kind, size_t size, unsigned align, void **cpu) {
+   /* blocks per kind, 64 KiB, then 256 KiB, then 1 MiB (my choices), shared
+    * by the encoders: blocks for each pass were 180 BOs for one of
+    * WindowServer's frames (up to 70 passes), and the first frame after a
+    * pause, with Mesa's BO cache empty, spent 100 ms making them. Zeroed as
+    * they are handed out, for only that much of a block to be touched */
+   auto &blocks = _blocks[kind];
+   size_t &used = _blockUsed[kind];
+   const size_t blockSize = size_t(64 * 1024) << (2 * std::min<size_t>(blocks.size(), 2));
+   align = std::max(align, 1u);
+   if (blocks.empty() || ((used + align - 1) & ~size_t(align - 1)) + size > blocks.back()->size()) {
+      const unsigned flags = AGX_METAL_BO_NO_CLEAR | (kind == AGX_METAL_MEM_DATA ? 0 : AGX_METAL_BO_USC);
+      auto memory = std::make_unique<GpuMemory>(_device, std::max(blockSize, size + align), 4096, flags,
+                                                "Metal encoders");
+      if (!memory->valid() || !memory->map())
+         return 0;
+      blocks.push_back(std::move(memory));
+      used = 0;
+   }
+   GpuMemory &m = *blocks.back();
+   const size_t at = (used + align - 1) & ~size_t(align - 1);
+   used = at + size;
+   *cpu = static_cast<uint8_t *>(m.map()) + at;
+   std::memset(*cpu, 0, size);
+   return m.va() + at;
+}
+
 bool CommandBuffer::markEnqueued() {
    return !_enqueued.exchange(true);
 }
@@ -479,6 +506,8 @@ void CommandBuffer::complete() {
    /* the GPU is done with the memory and the resources */
    _streams.clear();
    _uploads.clear();
+   for (auto &blocks : _blocks)
+      blocks.clear();
 }
 
 void CommandBuffer::runHandlers(std::vector<Handler> &handlers) {

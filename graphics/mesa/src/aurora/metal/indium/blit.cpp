@@ -49,26 +49,8 @@ bool BlitCommandEncoder::init() {
    return _blit != nullptr;
 }
 
-/* blocks of 64 KiB per kind (my choice), as a render pass's */
 uint64_t BlitCommandEncoder::alloc(enum agx_metal_mem_kind kind, size_t size, unsigned align, void **cpu) {
-   const size_t blockSize = 64 * 1024;
-   auto &blocks = _blocks[kind];
-   align = std::max(align, 1u);
-   size_t &used = _used[kind];
-   if (blocks.empty() || ((used + align - 1) & ~size_t(align - 1)) + size > blocks.back()->size()) {
-      const unsigned flags = kind == AGX_METAL_MEM_DATA ? 0 : AGX_METAL_BO_USC;
-      auto memory = std::make_unique<GpuMemory>(_device, std::max(blockSize, size + align), 4096, flags,
-                                                "Metal blit");
-      if (!memory->valid())
-         return 0;
-      blocks.push_back(std::move(memory));
-      used = 0;
-   }
-   GpuMemory &m = *blocks.back();
-   const size_t at = (used + align - 1) & ~size_t(align - 1);
-   used = at + size;
-   *cpu = static_cast<uint8_t *>(m.map()) + at;
-   return m.va() + at;
+   return _commandBuffer->alloc(kind, size, align, cpu);
 }
 
 void BlitCommandEncoder::check(bool ok, const char *method, const char *why) {
@@ -424,11 +406,6 @@ void BlitCommandEncoder::finish() {
    }
    stream->resources.assign(resources, resources + nr);
    free(resources);
-   for (auto &blocks : _blocks) {
-      for (auto &b : blocks)
-         stream->memory.push_back(std::move(b));
-      blocks.clear();
-   }
    stream->retained = std::move(_retained);
    _commandBuffer->encoderEnded(this, std::move(stream));
 }

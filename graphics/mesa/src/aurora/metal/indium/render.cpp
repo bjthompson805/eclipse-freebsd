@@ -270,25 +270,7 @@ RenderCommandEncoder::~RenderCommandEncoder() {
 }
 
 uint64_t RenderCommandEncoder::alloc(enum agx_metal_mem_kind kind, size_t size, unsigned align, void **cpu) {
-   /* blocks of 256 KiB per kind (my choice), grown as needed */
-   const size_t blockSize = 256 * 1024;
-   auto &blocks = _blocks[kind];
-   align = std::max(align, 1u);
-   if (blocks.empty() || ((blocks.back().used + align - 1) & ~size_t(align - 1)) + size >
-                            blocks.back().memory->size()) {
-      const unsigned flags = kind == AGX_METAL_MEM_DATA ? 0 : AGX_METAL_BO_USC;
-      Block block;
-      block.memory = std::make_unique<GpuMemory>(_device, std::max(blockSize, size + align), 4096, flags,
-                                                 "Metal render pass");
-      if (!block.memory->valid())
-         return 0;
-      blocks.push_back(std::move(block));
-   }
-   Block &b = blocks.back();
-   const size_t at = (b.used + align - 1) & ~size_t(align - 1);
-   b.used = at + size;
-   *cpu = static_cast<uint8_t *>(b.memory->map()) + at;
-   return b.memory->va() + at;
+   return _commandBuffer->alloc(kind, size, align, cpu);
 }
 
 /* the attachments (agx_metal_render.h: colour targets, optional depth and
@@ -505,11 +487,6 @@ void RenderCommandEncoder::finish() {
       return;
    }
    stream->render = true;
-   for (auto &blocks : _blocks) {
-      for (auto &b : blocks)
-         stream->memory.push_back(std::move(b.memory));
-      blocks.clear();
-   }
    stream->retained = std::move(_retained);
    _commandBuffer->encoderEnded(this, std::move(stream));
 }

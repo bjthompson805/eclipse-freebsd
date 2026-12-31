@@ -103,7 +103,8 @@ namespace IndiumAgx {
       GpuMemory &operator=(const GpuMemory &) = delete;
 
       bool valid() const { return _bo.bo != nullptr; }
-      void *map() const { return _bo.map; }
+      /* (made at the first call for AGX_METAL_BO_NO_CLEAR and _GPU_ONLY) */
+      void *map() const { return _bo.map ? _bo.map : agx_metal_bo_map(&_bo); }
       uint64_t va() const { return _bo.va; }
       size_t size() const { return _bo.size; }
       int exportFd() const;
@@ -116,7 +117,7 @@ namespace IndiumAgx {
 
    private:
       std::shared_ptr<Device> _device;
-      struct agx_metal_bo _bo;
+      mutable struct agx_metal_bo _bo;
       std::shared_ptr<Heap> _heap;
       std::shared_ptr<void> _owner; /* a borrowed range's: not freed here */
       size_t _offset = 0;
@@ -630,11 +631,10 @@ namespace IndiumAgx {
       std::unique_ptr<GpuMemory> cdm, tables, programs;
       uint64_t base_va = 0, end_va = 0;
       std::vector<struct agx_metal_compute_resources> resources;
-      /* a render pass: the command (agx_metal_pass_end) and the memory its
-       * state lives in */
+      /* a render pass: the command (agx_metal_pass_end); its state lives in
+       * the command buffer's memory (CommandBuffer::alloc) */
       bool render = false;
       struct agx_metal_command command {};
-      std::vector<std::unique_ptr<GpuMemory>> memory;
       /* buffers, pipelines and setBytes memory the dispatches use */
       std::vector<std::shared_ptr<void>> retained;
       ~EncodedStream() { agx_metal_command_fini(&command); }
@@ -733,6 +733,9 @@ namespace IndiumAgx {
       void encoderEnded(ActiveEncoder *encoder, std::unique_ptr<EncodedStream> stream);
       /* setBytes memory: SIZE bytes at 64, alive until completion */
       bool upload(const void *data, size_t size, uint64_t *va);
+      /* zeroed memory for the render and blit encoders' state, alive until
+       * completion (agx_metal_allocator's alloc); 0 when there is none */
+      uint64_t alloc(enum agx_metal_mem_kind kind, size_t size, unsigned align, void **cpu);
 
       /* from the queue */
       bool markEnqueued();
@@ -768,6 +771,8 @@ namespace IndiumAgx {
       std::vector<std::unique_ptr<EncodedStream>> _streams;
       std::vector<std::unique_ptr<GpuMemory>> _uploads;
       size_t _uploadUsed = 0;
+      std::vector<std::unique_ptr<GpuMemory>> _blocks[3]; /* alloc's, by kind */
+      size_t _blockUsed[3] = {};                          /* of the last one */
 
       std::atomic<bool> _enqueued {false};
       std::atomic<bool> _committed {false};
@@ -946,8 +951,6 @@ namespace IndiumAgx {
       struct agx_metal_blit *_blit = nullptr;
       bool _ended = false;
       bool _failed = false;
-      std::vector<std::unique_ptr<GpuMemory>> _blocks[3];
-      size_t _used[3] = {};
       struct agx_metal_allocator _allocator {};
       std::vector<std::shared_ptr<void>> _retained;
    };
@@ -1062,12 +1065,6 @@ namespace IndiumAgx {
       bool _ended = false;
       bool _failed = false;
 
-      struct Block {
-         std::unique_ptr<GpuMemory> memory;
-         size_t used = 0;
-      };
-      std::vector<Block> _blocks[3];
-      std::vector<std::unique_ptr<GpuMemory>> _allMemory;
       struct agx_metal_allocator _allocator {};
       struct agx_metal_pass *_pass = nullptr;
       std::vector<std::shared_ptr<void>> _retained;

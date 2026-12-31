@@ -52,6 +52,16 @@ enum agx_metal_bo_flags {
    AGX_METAL_BO_CACHED = 1 << 1,
    /* exportable as a dma-buf (agx_metal_bo_export): not VM-private */
    AGX_METAL_BO_SHAREABLE = 1 << 2,
+   /* neither zeroed nor mapped (map is NULL until agx_metal_bo_map): blocks
+    * cleared as they are handed out */
+   AGX_METAL_BO_NO_CLEAR = 1 << 3,
+   /* zeroed but not mapped: a private texture. The kernel's memory is zero
+    * already, so only a BO from Mesa's cache is cleared: a display-sized
+    * RGBA16Float texture is 41 MB, and zeroing each through a new mapping
+    * took 100-300 ms, nearly all of it page faults. Metal leaves a private
+    * texture's first contents undefined, but macOS counts on zeros: with a
+    * used BO's contents the Dock's glass lost its middle for good */
+   AGX_METAL_BO_GPU_ONLY = 1 << 4,
 };
 
 struct agx_metal_bo {
@@ -61,9 +71,12 @@ struct agx_metal_bo {
    size_t size;
 };
 
-/* A zeroed, mapped BO of SIZE bytes (at least 1). */
+/* A zeroed, mapped BO of SIZE bytes (at least 1), but for
+ * AGX_METAL_BO_NO_CLEAR and AGX_METAL_BO_GPU_ONLY. */
 bool agx_metal_bo_alloc(struct agx_device *dev, size_t size, unsigned align,
                         unsigned flags, const char *label, struct agx_metal_bo *out);
+/* BO's CPU mapping, made now if it has none; NULL if it can't be. */
+void *agx_metal_bo_map(struct agx_metal_bo *bo);
 void agx_metal_bo_free(struct agx_device *dev, struct agx_metal_bo *bo);
 /* A new dma-buf fd of a BO made with AGX_METAL_BO_SHAREABLE, or -1. */
 int agx_metal_bo_export(struct agx_device *dev, const struct agx_metal_bo *bo);

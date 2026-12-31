@@ -128,17 +128,29 @@ agx_metal_bo_alloc(struct agx_device *dev, size_t size, unsigned align, unsigned
       bo_flags |= AGX_BO_WRITEBACK;
    if (flags & AGX_METAL_BO_SHAREABLE)
       bo_flags |= AGX_BO_SHAREABLE;
+   if (flags & AGX_METAL_BO_GPU_ONLY)
+      bo_flags |= AGX_BO_ZERO_ON_REUSE;
    struct agx_bo *bo = agx_bo_create(dev, size, align, bo_flags, label);
    if (!bo)
       return false;
-   void *map = agx_bo_map(bo);
-   if (!map || !bo->va) {
+   const bool no_map = flags & (AGX_METAL_BO_NO_CLEAR | AGX_METAL_BO_GPU_ONLY);
+   void *map = no_map ? NULL : agx_bo_map(bo);
+   if ((!map && !no_map) || !bo->va) {
       agx_bo_unreference(dev, bo);
       return false;
    }
-   memset(map, 0, size);
+   if (map)
+      memset(map, 0, size);
    *out = (struct agx_metal_bo){ .bo = bo, .map = map, .va = bo->va->addr, .size = size };
    return true;
+}
+
+void *
+agx_metal_bo_map(struct agx_metal_bo *bo)
+{
+   if (!bo->map && bo->bo)
+      bo->map = agx_bo_map(bo->bo);
+   return bo->map;
 }
 
 void
