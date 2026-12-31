@@ -96,6 +96,7 @@ struct agx_drm {
 	struct apple_agx_params	params;
 	struct mutex		lock;		/* VM binding and queue state */
 	bool			gpu_failed;
+	wait_queue_head_t	render_wq;	/* jobs' renders_done */
 	/* GPU load, for the busy_ns sysctls: any command, renders, compute. */
 	spinlock_t		busy_lock;
 	struct agx_busy {
@@ -1302,7 +1303,6 @@ struct agx_job {
 	u8			 compute_cmds[AGX_MAX_COMMANDS];
 	atomic_t		 renders_done;
 	int			 render_error;	/* first error of those */
-	wait_queue_head_t	 render_wq;
 };
 
 struct agx_output {
@@ -1367,16 +1367,18 @@ static void
 agx_job_render_step_done(void *arg, int error)
 {
 	struct agx_job *job = arg;
+	struct agx_drm *agx = job->agx;
 	u32 n = atomic_read(&job->renders_done);
 
-	agx_busy_end(job->agx, true);
+	agx_busy_end(agx, true);
 	if (error == 0)
 		agx_publish_stamps(&job->commands[job->render_cmds[n]],
 		    agx_now());
 	else if (job->render_error == 0)
 		job->render_error = error == ECANCELED ? -EIO : -error;
+	/* From here on agx_run_job may free the job. */
 	atomic_inc(&job->renders_done);
-	wake_up_all(&job->render_wq);
+	wake_up_all(&agx->render_wq);
 }
 
 /*
@@ -1542,7 +1544,7 @@ agx_run_job(struct work_struct *work)
 		if (ret == 0)
 			ret = cret;
 	}
-	wait_event(job->render_wq,
+	wait_event(agx->render_wq,
 	    (u32)atomic_read(&job->renders_done) >= job->renders_submitted);
 	if (ret == 0)
 		ret = job->render_error;
@@ -2060,7 +2062,6 @@ agx_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	job->agx = agx;
 	job->vm = vm;
 	INIT_WORK(&job->work, agx_run_job);
-	init_waitqueue_head(&job->render_wq);
 
 	n = args->in_sync_count + args->out_sync_count;
 	if (n != 0) {
@@ -2244,6 +2245,7 @@ agxdrm_init(void)
 	agx->gpu = gpu;
 	apple_agx_get_params(gpu, &agx->params);
 	mutex_init(&agx->lock);
+	init_waitqueue_head(&agx->render_wq);
 	spin_lock_init(&agx->busy_lock);
 	ret = drm_dev_register(&agx->drm, 0);
 	if (ret != 0)

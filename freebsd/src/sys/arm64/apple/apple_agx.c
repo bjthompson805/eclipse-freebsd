@@ -392,6 +392,13 @@ struct agx_render_slot {
 	void		*arg;
 };
 
+/* A retired render's completion. */
+struct agx_render_done {
+	void		(*done)(void *, int);
+	void		*arg;
+	int		error;
+};
+
 /*
  * One render pair: a TA and a fragment queue. Each client root renders on
  * pair (root index % AGX_RENDER_PAIRS), as Aurora gives each owner its own
@@ -423,6 +430,14 @@ struct agx_render {
 	struct agx_render_slot slots[AGX_RENDER_SLOTS];
 	u_int		oldest;		/* slot of the oldest render in flight */
 	u_int		in_flight;
+	/*
+	 * Retired renders whose completions have not run yet, oldest first
+	 * (agx_render_complete); with those in flight, at most the slots.
+	 */
+	struct agx_render_done done[AGX_RENDER_SLOTS];
+	u_int		done_first;
+	u_int		ndone;
+	bool		completing;	/* a thread is running them */
 	u_int		peak_in_flight;
 	uint32_t	retired;
 	uint64_t	ts;		/* both queues' next kick timestamp */
@@ -3145,19 +3160,14 @@ agx_render_retired(struct agx_render *r, struct agx_render_slot *slot)
 	    node[AGX_Q_NODE_COMPLETED / 4] >= 2);
 }
 
-struct agx_render_done {
-	void		(*done)(void *, int);
-	void		*arg;
-	int		error;
-};
-
 /*
  * Retire renders oldest first. A render past its deadline, or a crashed
- * firmware, fails the pair and every render in flight. Completions are
- * collected for the caller to run without the mutex.
+ * firmware, fails the pair and every render in flight. Their completions
+ * are for agx_render_complete, which every caller calls next. Returns how
+ * many retired.
  */
 static u_int
-agx_render_reap(struct agx_render *r, struct agx_render_done *out)
+agx_render_reap(struct agx_render *r)
 {
 	struct apple_agx_softc *sc = r->sc;
 	struct agx_render_slot *slot;
@@ -3197,8 +3207,10 @@ agx_render_reap(struct agx_render *r, struct agx_render_done *out)
 			r->retired++;
 			r->last_good = *slot;
 		}
-		out[n++] = (struct agx_render_done){ slot->done, slot->arg,
-		    error };
+		KASSERT(r->ndone < AGX_RENDER_SLOTS, ("agx: completions"));
+		r->done[(r->done_first + r->ndone++) % AGX_RENDER_SLOTS] =
+		    (struct agx_render_done){ slot->done, slot->arg, error };
+		n++;
 		slot->used = false;
 		r->oldest = (r->oldest + 1) % AGX_RENDER_SLOTS;
 		r->in_flight--;
@@ -3213,27 +3225,47 @@ agx_render_reap(struct agx_render *r, struct agx_render_done *out)
 	return (n);
 }
 
+/*
+ * Run the completions, without the mutex, which the caller holds. One
+ * thread at a time runs a pair's, so that they run in the order the renders
+ * retired: a job's last one frees the job, and the earlier ones still used
+ * it when two threads each ran what they had retired (a panic in
+ * agx_job_render_step_done, 2026-12-30). A second thread leaves its
+ * completions to the first.
+ */
 static void
-agx_render_complete(struct agx_render_done *done, u_int n)
+agx_render_complete(struct agx_render *r)
 {
-	u_int i;
+	struct agx_render_done d;
 
-	for (i = 0; i < n; i++)
-		if (done[i].done != NULL)
-			done[i].done(done[i].arg, done[i].error);
+	mtx_assert(&r->sc->mtx, MA_OWNED);
+	if (r->completing)
+		return;
+	r->completing = true;
+	while (r->ndone != 0) {
+		d = r->done[r->done_first];
+		r->done_first = (r->done_first + 1) % AGX_RENDER_SLOTS;
+		r->ndone--;
+		/* a submitter may wait for the place */
+		wakeup(&r->in_flight);
+		if (d.done == NULL)
+			continue;
+		mtx_unlock(&r->sc->mtx);
+		d.done(d.arg, d.error);
+		mtx_lock(&r->sc->mtx);
+	}
+	r->completing = false;
 }
 
 static void
 agx_render_reap_task(void *arg, int pending)
 {
 	struct agx_render *r = arg;
-	struct agx_render_done done[AGX_RENDER_SLOTS];
-	u_int n;
 
 	mtx_lock(&r->sc->mtx);
-	n = agx_render_reap(r, done);
+	agx_render_reap(r);
+	agx_render_complete(r);
 	mtx_unlock(&r->sc->mtx);
-	agx_render_complete(done, n);
 }
 
 /* Every 10 ms while renders run: stamps can land without an event. */
@@ -3270,13 +3302,13 @@ apple_agx_submit_render_deps(device_t dev, u_int context,
 {
 	struct apple_agx_softc *sc = device_get_softc(dev);
 	struct agx_render *r;
-	struct agx_render_done finished[AGX_RENDER_SLOTS];
 	struct agx_client_root *root;
 	struct agx_render_pass p = *pass;
 	struct agx_stage_plan stages[2];
 	struct agx_render_slot *slot;
-	u_int i, index, n = 0;
+	u_int i, index, n;
 	uint8_t mesh_class = 0;
+	bool drain, full;
 	int error;
 
 	if (ndeps > APPLE_AGX_MAX_DEPS)
@@ -3305,41 +3337,34 @@ apple_agx_submit_render_deps(device_t dev, u_int context,
 		return (ENOENT);
 	}
 	r = agx_root_pair(sc, root);
-	while (r->installed && !r->failed && r->in_flight == AGX_RENDER_SLOTS) {
-		n = agx_render_reap(r, finished);
-		if (n != 0)
-			break;
-		mtx_sleep(&r->in_flight, &sc->mtx, 0, "agxslot", hz / 100 + 1);
-	}
 	/*
+	 * Wait for a slot, whose last completion has been taken, too.
+	 *
 	 * A task render for another context than the last one waits for the
 	 * GPU to drain: task tiling switching among three or more clients
 	 * hung the tiler with in-flight work behind it (J815, no reference).
 	 * Every render does on a shared pair (see agx_ctx_drain).
+	 *
+	 * Other clients submit and retire renders whenever the mutex is let
+	 * go, so both are looked at again after it was.
 	 */
-	while (((mesh_class == 2 && context != r->task_context) ||
-	    (context != r->context && (agx_ctx_drain ||
-	    agx_pair_shared(sc, r)))) && r->installed &&
-	    !r->failed && r->in_flight != 0) {
-		n += agx_render_reap(r, finished + n);
-		if (r->in_flight == 0)
+	while (r->installed && !r->failed) {
+		full = r->in_flight + r->ndone >= AGX_RENDER_SLOTS;
+		drain = r->in_flight != 0 &&
+		    ((mesh_class == 2 && context != r->task_context) ||
+		    (context != r->context && (agx_ctx_drain ||
+		    agx_pair_shared(sc, r))));
+		if (!full && !drain)
 			break;
-		/*
-		 * Other clients go on submitting and retiring renders while
-		 * this one sleeps, and each reap here appends up to
-		 * AGX_RENDER_SLOTS of them: hand back what was collected
-		 * before sleeping, or finished[] overflows the stack (a panic
-		 * calling a garbage completion while browsing in Nautilus,
-		 * 2026-12-04). The loop condition is checked again after.
-		 */
-		if (n != 0) {
-			mtx_unlock(&sc->mtx);
-			agx_render_complete(finished, n);
-			n = 0;
-			mtx_lock(&sc->mtx);
+		n = agx_render_reap(r);
+		if (r->ndone != 0 && !r->completing) {
+			agx_render_complete(r);
 			continue;
 		}
-		mtx_sleep(&r->in_flight, &sc->mtx, 0, "agxtask", hz / 100 + 1);
+		if (n != 0 && !full)
+			continue;
+		mtx_sleep(&r->in_flight, &sc->mtx, 0,
+		    full ? "agxslot" : "agxtask", hz / 100 + 1);
 	}
 	if (!r->installed || r->failed || !root->live) {
 		error = !r->installed ? ENODEV : r->failed ? EIO : ENOENT;
@@ -3380,7 +3405,6 @@ apple_agx_submit_render_deps(device_t dev, u_int context,
 		r->failed = true;
 out:
 	mtx_unlock(&sc->mtx);
-	agx_render_complete(finished, n);
 	if (error != 0)
 		device_printf(sc->dev, "submit: render %ux%u: %d\n", pass->width,
 		    pass->height, error);
@@ -3875,12 +3899,11 @@ agx_recovery_task(void *arg, int pending)
 {
 	struct apple_agx_softc *sc = arg;
 	struct agx_render *r;
-	struct agx_render_done done[AGX_RENDER_SLOTS];
 	volatile uint32_t *info;
 	uint64_t gen;
 	uint32_t flags, host, guilty[4];
 	uint8_t guilty_qid[4];
-	u_int i, k, listed = 0, n, nguilty = 0, nfailed = 0;
+	u_int i, k, listed = 0, nguilty = 0, nfailed = 0;
 	int blamed, error;
 
 	gen = sc->recovery_request;
@@ -3956,9 +3979,9 @@ agx_recovery_task(void *arg, int pending)
 		if (!r->installed)
 			continue;
 		mtx_lock(&sc->mtx);
-		n = agx_render_reap(r, done);
+		agx_render_reap(r);
+		agx_render_complete(r);
 		mtx_unlock(&sc->mtx);
-		agx_render_complete(done, n);
 	}
 }
 
