@@ -656,11 +656,14 @@ layout(struct pvd_window *w)
 
 /*
  * The window's surfaces committed for a new layout (a configure, or the
- * display resized); pvd_mtx held.  first: nothing is on the surfaces yet,
- * and the frame pvd_show was given before the configure goes on now.
+ * display resized); pvd_mtx held.  The last frame goes on again, all of it
+ * damaged: the first time it is one pvd_show was given before the
+ * configure; later, the guest draws nothing new for a window that was
+ * resized or moved to another workspace, and Hyprland, given only the
+ * surface's new size, went on drawing it wrong until the guest did.
  */
 static void
-relayout(struct pvd_window *w, bool first)
+relayout(struct pvd_window *w)
 {
 	struct pvd_buffer *b;
 
@@ -669,7 +672,7 @@ relayout(struct pvd_window *w, bool first)
 		cursor_place(w);
 		wl_surface_commit(w->cursor);
 	}
-	if (first && w->shown != 0 && (b = buffer_of(w->shown)) != NULL) {
+	if (w->shown != 0 && (b = buffer_of(w->shown)) != NULL) {
 		wl_surface_attach(w->screen, b->buffer, 0, 0);
 		wl_surface_damage_buffer(w->screen, 0, 0, INT32_MAX, INT32_MAX);
 	}
@@ -696,7 +699,7 @@ xsurface_configure(void *data, struct xdg_surface *s, uint32_t serial)
 	pthread_mutex_lock(&pvd_mtx);
 	if (w->open && w->xsurface == s) {
 		xdg_surface_ack_configure(s, serial);
-		relayout(w, !w->configured);
+		relayout(w);
 		w->configured = true;
 		wl_display_flush(display);
 		ww = w->win_w;
@@ -1157,7 +1160,7 @@ pvd_open(uint32_t index, uint32_t width, uint32_t height)
 			w->disp_w = width;
 			w->disp_h = height;
 			if (w->configured)
-				relayout(w, false);
+				relayout(w);
 			wl_display_flush(display);
 		}
 		pthread_mutex_unlock(&pvd_mtx);
@@ -1272,7 +1275,7 @@ pvd_adopt(uint32_t index, uint32_t from, uint32_t width, uint32_t height)
 		wl_surface_commit(w->cursor);
 	}
 	if (w->configured) {
-		relayout(w, false);
+		relayout(w);
 		ww = w->win_w;
 		wh = w->win_h;
 	} else
@@ -1341,7 +1344,7 @@ pvd_crop(uint32_t index, uint32_t width, uint32_t height, uint32_t x,
 		if ((w = window_shows(index)) != NULL) {
 			fixed_size(w);
 			if (w->configured)
-				relayout(w, false);
+				relayout(w);
 			else
 				wl_surface_commit(w->surface);
 			wl_display_flush(display);

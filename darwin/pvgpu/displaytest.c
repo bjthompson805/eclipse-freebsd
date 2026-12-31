@@ -10,7 +10,11 @@
  * scrolling, keys as HID usages) is printed.
  *
  * Run it against a nested compositor first (a failure there takes down
- * only that one): WAYLAND_DISPLAY=... ./displaytest [seconds]
+ * only that one): WAYLAND_DISPLAY=... ./displaytest [seconds [still]]
+ *
+ * With "still" one frame is shown and nothing after it, as macOS does when
+ * nothing on its display changes: what the window shows when it is resized
+ * or moved then is this side's to get right.
  */
 
 #include <sys/mman.h>
@@ -19,6 +23,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -83,7 +88,7 @@ largepage(size_t len)
 
 /* The window's input, as pvgpuhost would send it to the guest. */
 static void
-print_input(uint32_t kind, int64_t a, int64_t b, int64_t c)
+print_input(uint32_t disp, uint32_t kind, int64_t a, int64_t b, int64_t c)
 {
 	static int64_t lastx = -1, lasty = -1;
 
@@ -106,6 +111,10 @@ print_input(uint32_t kind, int64_t a, int64_t b, int64_t c)
 		printf("displaytest: key usage %jd/0x%02jx %s\n", (intmax_t)a,
 		    (intmax_t)b, c ? "down" : "up");
 		break;
+	case PVD_INPUT_SIZE:
+		printf("displaytest: display %u: size %jdx%jd\n", disp,
+		    (intmax_t)a, (intmax_t)b);
+		break;
 	}
 }
 
@@ -117,7 +126,7 @@ main(int argc, char **argv)
 	int frames = seconds * 60;
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
-	if (pvd_open(W, H, print_input) != 0) {
+	if (pvd_init(print_input) != 0 || pvd_open(0, W, H) != 0) {
 		fprintf(stderr, "displaytest: pvd_open failed\n");
 		return (1);
 	}
@@ -142,6 +151,13 @@ main(int argc, char **argv)
 		fprintf(stderr, "displaytest: pointer surface failed\n");
 		return (1);
 	}
+	if (argc > 2 && strcmp(argv[2], "still") == 0) {
+		pvd_show(0, 0x61);
+		pvd_pointer(0, 0x25, W / 2, H / 2, PW, PW);
+		printf("displaytest: one frame, %d s\n", seconds);
+		sleep(seconds);
+		return (pvd_shown() == 1 ? 0 : 1);
+	}
 	printf("displaytest: three buffers made; showing %d frames\n", frames);
 	for (int f = 0; f < frames; f++) {
 		int i = f & 1;
@@ -152,8 +168,8 @@ main(int argc, char **argv)
 
 		/* draw into the one not on screen, as WindowServer does */
 		fill(mem[i], f * 4, i);
-		pvd_show(0x61 + i);
-		pvd_pointer(f / 60 % 4 == 3 ? 0 : 0x25,	/* hidden 1 s in 4 */
+		pvd_show(0, 0x61 + i);
+		pvd_pointer(0, f / 60 % 4 == 3 ? 0 : 0x25, /* hidden 1 s in 4 */
 		    W / 2 - PW / 2 + cs[k] * 4, H / 2 - PW / 2 +
 		    cs[(k + 4) % 16] * 4, PW, PW);
 		nanosleep(&(struct timespec){ 0, 16666667 }, NULL);
