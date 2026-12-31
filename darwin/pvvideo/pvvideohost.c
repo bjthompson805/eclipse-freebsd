@@ -129,6 +129,7 @@ struct session {
 	uint32_t	format;		/* the pixel buffers' */
 	int		nal_length;
 	bool		full_range;
+	bool		shown;		/* FFmpeg's order is the samples' */
 	struct mapping	maps[MAPS];
 	uint64_t	clock;
 	uint64_t	frames, software;
@@ -578,6 +579,10 @@ codec_id(uint32_t type)
 	case 'hvc1':
 	case 'hev1':
 		return (AV_CODEC_ID_HEVC);
+	case 'vp09':
+		return (AV_CODEC_ID_VP9);
+	case 'av01':
+		return (AV_CODEC_ID_AV1);
 	}
 	return (AV_CODEC_ID_NONE);
 }
@@ -604,12 +609,61 @@ box_search(struct span s, uint32_t name, int depth, struct span *v)
 
 struct config {
 	uint32_t	codec;
-	struct span	data;		/* avcC, hvcC */
+	struct span	data;		/* avcC, hvcC, vpcC, av1C */
 	uint32_t	width, height;
 	int		nal_length;
 	int		depth;
 	bool		full_range;
+	bool		software;	/* not for the hardware */
 };
+
+/*
+ * Whether an AV1 stream may have film grain, noise that a decoder adds to
+ * each picture it shows: the hardware doesn't, dav1d does.  It is the last
+ * bit of the sequence header (film_grain_params_present), before the
+ * trailing one bit and its zeros.  obus: the 'av1C' box's.
+ */
+static bool
+av1_film_grain(struct span obus)
+{
+	size_t n, size;
+	uint8_t head;
+	int bit, shift;
+
+	while (obus.n > 0) {
+		head = obus.p[0];
+		n = (head & 4) != 0 ? 2 : 1;	/* an extension */
+		if (n > obus.n)
+			return (false);
+		size = obus.n - n;
+		if ((head & 2) != 0) {		/* a size, LEB128 */
+			for (size = 0, shift = 0; ; shift += 7) {
+				if (n >= obus.n || shift > 28)
+					return (false);
+				size |= (size_t)(obus.p[n] & 0x7f) << shift;
+				if ((obus.p[n++] & 0x80) == 0)
+					break;
+			}
+		}
+		if (size > obus.n - n)
+			return (false);
+		obus.p += n;
+		obus.n -= n;
+		if ((head >> 3 & 15) == 1) {	/* the sequence header */
+			while (size > 0 && obus.p[size - 1] == 0)
+				size--;
+			if (size == 0)
+				return (false);
+			bit = ffs(obus.p[size - 1]);	/* 1: the lowest */
+			if (bit < 8)
+				return ((obus.p[size - 1] >> bit & 1) != 0);
+			return (size > 1 && (obus.p[size - 2] & 1) != 0);
+		}
+		obus.p += size;
+		obus.n -= size;
+	}
+	return (false);
+}
 
 /*
  * A format this decodes, or VideoToolbox's error.  fds is a QuickTime image
@@ -619,7 +673,7 @@ struct config {
  *	4	u32	the codec
  *	32	u16	width
  *	34	u16	height
- *	86		boxes: 'hvcC', 'avcC', 'colr', 'pasp', ...
+ *	86		boxes: 'hvcC', 'avcC', 'vpcC', 'av1C', 'colr', ...
  */
 static int32_t
 config_read(struct span fds, struct config *cf)
@@ -667,6 +721,30 @@ config_read(struct span fds, struct config *cf)
 		    (cf->depth != 8 && cf->depth != 10))
 			return (ERR_UNSUPPORTED);
 		return (0);
+	case AV_CODEC_ID_VP9:
+		/* version and flags, profile, level, depth and the rest */
+		if (!box_find(boxes, 'vpcC', &cf->data) ||
+		    cf->data.n < 7)
+			return (ERR_UNSUPPORTED);
+		cf->depth = cf->data.p[6] >> 4;
+		cf->full_range |= (cf->data.p[6] & 1) != 0;
+		if (cf->data.p[4] != (cf->depth == 10 ? 2 : 0) ||
+		    (cf->depth != 8 && cf->depth != 10) ||
+		    (cf->data.p[6] >> 1 & 7) > 1)	/* 4:2:0 */
+			return (ERR_UNSUPPORTED);
+		return (0);
+	case AV_CODEC_ID_AV1:
+		if (!box_find(boxes, 'av1C', &cf->data) ||
+		    cf->data.n < 4)
+			return (ERR_UNSUPPORTED);
+		cf->depth = (cf->data.p[2] & 0x40) != 0 ? 10 : 8;
+		if (cf->data.p[1] >> 5 != 0 ||		/* Main */
+		    (cf->data.p[2] & 0x3c) != 0x0c)	/* 4:2:0, 10 bits */
+			return (ERR_UNSUPPORTED);
+		v.p = cf->data.p + 4;
+		v.n = cf->data.n - 4;
+		cf->software = av1_film_grain(v);
+		return (0);
 	default:
 		return (ERR_UNSUPPORTED);
 	}
@@ -697,6 +775,9 @@ get_format(AVCodecContext *c, const enum AVPixelFormat *list)
  * decoded; VideoToolbox wants each as soon as it is.  The decoder asks for
  * a buffer when it starts a picture, and has given the hardware all of it
  * when it returns: so this remembers the buffer.
+ *
+ * VP9 and AV1 have no such order: a sample has one picture to show, besides
+ * hidden ones, or says to show an earlier one, and FFmpeg gives it at once.
  */
 static int
 get_buffer(AVCodecContext *c, AVFrame *f, int flags)
@@ -734,10 +815,17 @@ decoder_close(struct session *ss)
 static int32_t
 decoder_open(struct session *ss, const struct config *cf)
 {
-	const AVCodec *codec = avcodec_find_decoder(codec_id(cf->codec));
+	enum AVCodecID id = codec_id(cf->codec);
+	const AVCodec *codec;
 	AVCodecContext *c;
 
 	decoder_close(ss);
+	/* (of AV1's decoders only "av1" is for hardware, and for nothing else) */
+	if (id == AV_CODEC_ID_AV1)
+		codec = avcodec_find_decoder_by_name(cf->software ?
+		    "libdav1d" : "av1");
+	else
+		codec = avcodec_find_decoder(id);
 	if (codec == NULL || (c = avcodec_alloc_context3(codec)) == NULL)
 		return (ERR_NO_DECODER);
 	ss->avctx = c;
@@ -751,11 +839,18 @@ decoder_open(struct session *ss, const struct config *cf)
 	memcpy(c->extradata, cf->data.p, cf->data.n);
 	c->extradata_size = cf->data.n;
 	c->opaque = ss;
-	c->get_buffer2 = get_buffer;
-	c->get_format = get_format;
-	c->hw_device_ctx = av_buffer_ref(hw);
+	ss->shown = id == AV_CODEC_ID_VP9 || id == AV_CODEC_ID_AV1;
+	if (!ss->shown)
+		c->get_buffer2 = get_buffer;
 	/* a picture in, a picture out: no threads that hold some back */
-	c->thread_count = 1;
+	if (cf->software) {
+		c->flags |= AV_CODEC_FLAG_LOW_DELAY;
+		c->thread_count = 0;	/* within a picture */
+	} else {
+		c->get_format = get_format;
+		c->hw_device_ctx = av_buffer_ref(hw);
+		c->thread_count = 1;
+	}
 	/* those shown last, held for reordering, and the guest's */
 	c->extra_hw_frames = 4;
 	if (avcodec_open2(c, codec, NULL) < 0)
@@ -784,7 +879,10 @@ decode(struct session *ss, struct span s)
 	av_packet_free(&pkt);
 	while (error == 0) {
 		error = avcodec_receive_frame(ss->avctx, ss->out);
-		if (error == 0)
+		if (error == 0 && ss->shown) {
+			av_frame_unref(ss->target);
+			av_frame_move_ref(ss->target, ss->out);
+		} else if (error == 0)
 			av_frame_unref(ss->out);
 	}
 	if (error == AVERROR(EAGAIN))
@@ -812,6 +910,8 @@ decoders_send(struct session *ss, const struct message *m)
 	} list[] = {
 		{ 'avc1', "H.264" },
 		{ 'hvc1', "HEVC" },
+		{ 'vp09', "VP9" },
+		{ 'av01', "AV1" },
 	};
 	struct out o;
 	char xml[4096];
@@ -840,6 +940,10 @@ decoders_send(struct session *ss, const struct message *m)
  * of its own; QuickTime Player goes by it.  It asks for HEVC and Dolby
  * Vision.  Profiles 3 and 4 are for its decoder on the CPU, which still has
  * them.  Levels are HEVC's, times 30: 5.1 is 4K at 60 Hz.
+ *
+ * VP9's and AV1's have more in a profile, and other numbers for the same
+ * level: 51, and AV1's seq_level_idx 13.  Chroma formats are AV1's bits for
+ * 4:2:0, with either place of the samples.
  */
 static void
 capabilities_send(struct session *ss, const struct message *m)
@@ -857,13 +961,51 @@ capabilities_send(struct session *ss, const struct message *m)
 #undef PROFILE
 	    "<key>3</key><dict/><key>4</key><dict/>"
 	    "</dict></dict>" PLIST_END;
+#define	PROFILE(n, level, depths)					\
+	    "<key>" n "</key><dict>"					\
+	    "<key>VTIsHardwareAccelerated</key><true/>"			\
+	    "<key>VTMaxDecodeLevel</key><integer>" level "</integer>"	\
+	    "<key>VTMaxPlaybackLevel</key><integer>" level "</integer>"	\
+	    "<key>VTMaxHDRPlaybackLevel</key><integer>" level "</integer>" \
+	    "<key>VTChromaSubsampling</key><array><string>110</string>"	\
+	    "<string>111</string></array>"				\
+	    "<key>VTColorDepth</key><array>" depths "</array></dict>"
+#define	EIGHT	"<string>08</string>"
+#define	TEN	"<string>10</string>"
+	static const char vp9[] = PLIST_START "<dict>"
+	    "<key>VTIsHDRAllowedOnDevice</key><true/>"
+	    "<key>VTSupportedProfiles</key><array><integer>0</integer>"
+	    "<integer>2</integer></array><key>VTPerProfileSupport</key><dict>"
+	    PROFILE("0", "51", EIGHT) PROFILE("2", "51", TEN)
+	    "</dict></dict>" PLIST_END;
+	static const char av1[] = PLIST_START "<dict>"
+	    "<key>VTIsHDRAllowedOnDevice</key><true/>"
+	    "<key>VTSupportedProfiles</key><array><integer>0</integer>"
+	    "</array><key>VTPerProfileSupport</key><dict>"
+	    PROFILE("0", "13", EIGHT TEN)
+	    "</dict></dict>" PLIST_END;
+#undef PROFILE
+#undef EIGHT
+#undef TEN
 	struct out o;
 	uint32_t codec;
 
 	out_start(&o, ss, 'dcap', FLAG_REPLY, msg_number(m));
-	if (param_u32(m, ',cod', &codec) &&
-	    codec_id(codec) == AV_CODEC_ID_HEVC)
+	if (!param_u32(m, ',cod', &codec))
+		codec = 0;
+	switch (codec_id(codec)) {
+	case AV_CODEC_ID_HEVC:
 		out_param(&o, ',dca', '=pls', hevc, sizeof(hevc) - 1);
+		break;
+	case AV_CODEC_ID_VP9:
+		out_param(&o, ',dca', '=pls', vp9, sizeof(vp9) - 1);
+		break;
+	case AV_CODEC_ID_AV1:
+		out_param(&o, ',dca', '=pls', av1, sizeof(av1) - 1);
+		break;
+	default:
+		break;
+	}
 	out_32(&o, ',ver', '=u32', 6);
 	(void)out_send(&o);
 }

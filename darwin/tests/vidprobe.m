@@ -5,7 +5,9 @@
  * decodes them (AVAssetReader): how many, their size and pixel format, the
  * time taken, and the first one's average brightness (0: nothing drawn).
  * -s: a checksum of each picture too, "sum N X".  Two decoders of a video
- * have to agree on all of them.
+ * have to agree on all of them.  (Of 10-bit pictures, whoever decoded them,
+ * AVFoundation gives the values above 0x8000 less one, of 16 bits: FFmpeg's
+ * P010 isn't the same to the bit.)
  *
  * The frameworks are loaded at run time (Darling's aren't the Apple
  * root's).  Build: sh foundtest.sh vidprobe; run in the Apple jail as the
@@ -227,6 +229,12 @@ main(int argc, char **argv)
 		av = load(FW "AVFoundation.framework/AVFoundation");
 		if (vt == NULL || cm == NULL || cv == NULL || av == NULL)
 			return (1);
+		/* as browsers do: without it a process gets no VP9 */
+		void (*reg)(uint32_t) = dlsym(vt,
+		    "VTRegisterSupplementalVideoDecoderIfAvailable");
+
+		if (reg != NULL)
+			reg('vp09');
 		decoders(vt);
 		for (i = 1; i < argc; i++) {
 			if (strcmp(argv[i], "-s") == 0)

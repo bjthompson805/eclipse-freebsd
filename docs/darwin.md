@@ -130,12 +130,16 @@ in a notification when there is no terminal. The details are in
 `/var/log/messages`, `/var/log/apple-user.log` (making the user),
 `/var/log/apple-launchd.log` (macOS) and `/var/log/pvgpuhost.log` (the display).
 
-macOS's programs play HEVC and H.264 videos with the Mac's video decoder:
+macOS's programs play HEVC, H.264, VP9 and AV1 videos with the Mac's video decoder:
 VideoToolbox takes itself for a virtual machine's and sends the frames to its
 host, which is `pvvideohost`, a FreeBSD program that decodes them with FFmpeg
 and VA-API (`darwin/pvvideo`; `darwin.ko` passes the messages). `apple-open`
 starts it before macOS, as your user; its log is `/var/log/pvvideohost.log`.
-Without it, and for other formats, macOS decodes on the CPU.
+Without it, and for other formats, macOS decodes on the CPU. AV1 with film
+grain is decoded by `pvvideohost`, on the CPU: the decoder doesn't add the
+grain. macOS gives VP9 only to programs that ask for it
+(`VTRegisterSupplementalVideoDecoderIfAvailable`), which QuickTime Player
+doesn't. `darwin/pvvideo/decodetest.sh` tries the decoding without macOS.
 
 If the transfer partition doesn't have what a command needs, it copies
 `fetch-firmware-macos-metal.sh` onto the partition and says what to run in
