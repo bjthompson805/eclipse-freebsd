@@ -7,7 +7,8 @@
 #
 # -n only checks whether it could. It stops the darwin service (Darling's
 # launchd, the Apple jail), swaps the modules and starts the service again.
-# When the new module doesn't load, the old one is loaded back.
+# When the new module doesn't load, the old one is loaded back. The modules
+# are loaded from copies in obj/reload/, as the next build overwrites its own.
 #
 # The change lasts until the next restart, which loads the modules of
 # /boot/kernel.N again: install-kernel.sh is what makes it stay.
@@ -24,8 +25,14 @@ dry=
 [ "$(id -u)" = 0 ] || die "run it as root: sudo sh $0"
 
 built() { echo "$KOBJ/modules$SRC/sys/modules/$1/$1.ko"; }
-# the file a loaded module came from
-loaded() { kldstat -v -n "$1.ko" 2>/dev/null | sed -n "s/.*$1\.ko (\(.*\))\$/\1/p" | head -1; }
+# the file a loaded module came from; the running kernel's own if that was
+# the build's, which may be a newer one by now
+loaded()
+{
+	f=$(kldstat -v -n "$1.ko" 2>/dev/null | sed -n "s/.*$1\.ko (\(.*\))\$/\1/p" | head -1)
+	[ "$f" != "$(built "$1")" ] || f=$(dirname "$(sysctl -n kern.bootfile)")/$1.ko
+	echo "$f"
+}
 # Darwin programs running outside the Apple jail: "pid ppid name".  (Their
 # emul is two words, "Darwin Mach-O64".)
 darwin_procs()
@@ -74,6 +81,10 @@ if jls -j apple > /dev/null 2>&1; then
 	case $a in [yY]*) ;; *) echo "Nothing was changed."; exit 1 ;; esac
 fi
 
+new=$ROOT/obj/reload/$(date +%Y%m%d-%H%M%S)
+mkdir -p "$new" && cp "$(built mach)" "$(built darwin)" "$new/" ||
+	die "can't copy the modules to $new"
+
 say "stopping the darwin service"
 service darwin stop
 pkill -x pbhost 2>/dev/null
@@ -100,12 +111,12 @@ if [ -n "$mach" ]; then
 		kldload "$old_darwin"
 		die "mach.ko is still in use (see dmesg); the old darwin.ko is back"
 	fi
-	if ! kldload "$(built mach)"; then
+	if ! kldload "$new/mach.ko"; then
 		kldload "$old_mach" && kldload "$old_darwin"
 		die "the new mach.ko doesn't load (see dmesg); the old modules are back"
 	fi
 fi
-if ! kldload "$(built darwin)"; then
+if ! kldload "$new/darwin.ko"; then
 	if [ -n "$mach" ]; then
 		kldunload mach && kldload "$old_mach"
 	fi
