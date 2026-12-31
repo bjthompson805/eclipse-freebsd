@@ -44,6 +44,9 @@ DARLING_SDK=$DARLING/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.s
 KERNCONF=${KERNCONF:-GENERIC-MACH}
 KOBJ=$OBJ$SRC/arm64.aarch64/sys/$KERNCONF
 KERNEL_FILE=$KOBJ/kernel
+# drm-kmod's modules for that kernel.
+DRMOBJ=$OBJ/drm-kmod
+[ "$KERNCONF" = GENERIC-MACH ] || DRMOBJ=$OBJ/drm-kmod-$KERNCONF
 
 # The hypervisor and proxy workflow (tools/hv): the FAT boot tree, the RAM
 # root and FreeBSD's distribution files live in $HV.

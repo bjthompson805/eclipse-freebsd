@@ -1403,6 +1403,9 @@ _sx_sunlock(struct sx *sx, const char *file, int line)
  * *some* thread owns an slock, but it cannot guarantee that *this*
  * thread owns an slock.
  */
+#ifdef KASSERT_PANIC_OPTIONAL
+#define	panic	kassert_panic	/* or only logged: debug.kassert.warn_only */
+#endif
 void
 _sx_assert(const struct sx *sx, int what, const char *file, int line)
 {
@@ -1483,6 +1486,7 @@ _sx_assert(const struct sx *sx, int what, const char *file, int line)
 		    line);
 	}
 }
+#undef panic
 #endif	/* INVARIANT_SUPPORT */
 
 #ifdef DDB

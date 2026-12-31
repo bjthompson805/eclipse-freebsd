@@ -60,6 +60,11 @@ SYSTEM_LD= \
 CFLAGS += -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer
 .endif
 
+# With KASSERT_PANIC_OPTIONAL: files whose failed KASSERTs panic all the same.
+.for f in ${KASSERT_PANIC_FILES}
+CFLAGS.${f}+= -Dkassert_panic=panic
+.endfor
+
 %BEFORE_DEPEND
 
 %OBJS

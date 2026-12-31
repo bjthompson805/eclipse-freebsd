@@ -48,11 +48,9 @@
 static __inline void
 _refcount_update_saturated(volatile u_int *count)
 {
-#ifdef INVARIANTS
-	panic("refcount %p wraparound", count);
-#else
+	/* A panic, or only logged with debug.kassert.warn_only. */
+	KASSERT(0, ("refcount %p wraparound", count));
 	atomic_store_int(count, REFCOUNT_SATURATION_VALUE);
-#endif
 }
 
 static __inline void

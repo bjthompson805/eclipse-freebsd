@@ -54,6 +54,14 @@ struct pin_cookie {
 #define	lockdep_assert(cond) do { WARN_ON(!(cond)); } while (0)
 #define	lockdep_assert_once(cond) do { WARN_ON_ONCE(!(cond)); } while (0)
 
+#ifdef KASSERT_PANIC_OPTIONAL
+/* lc_assert always panics: leave it to debug.kassert.warn_only instead. */
+#define	lockdep_assert_not_held(m)					\
+	KASSERT(!lockdep_is_held(m), ("%s: lock held", __func__))
+#define	lockdep_assert_held(m)						\
+	KASSERT(lockdep_is_held(m), ("%s: lock not held", __func__))
+#define	lockdep_assert_held_once(m)	lockdep_assert_held(m)
+#else
 #define	lockdep_assert_not_held(m) do {					\
 	struct lock_object *__lock = (struct lock_object *)(m);		\
 	LOCK_CLASS(__lock)->lc_assert(__lock, LA_UNLOCKED);		\
@@ -68,6 +76,7 @@ struct pin_cookie {
 	struct lock_object *__lock = (struct lock_object *)(m);		\
 	LOCK_CLASS(__lock)->lc_assert(__lock, LA_LOCKED | LA_NOTRECURSED); \
 } while (0)
+#endif
 
 #define	lockdep_assert_none_held_once() do { } while (0)
 

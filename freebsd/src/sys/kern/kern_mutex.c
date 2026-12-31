@@ -1095,6 +1095,9 @@ __mtx_unlock_sleep(volatile uintptr_t *c, uintptr_t v)
  * The backing function for the INVARIANTS-enabled mtx_assert()
  */
 #ifdef INVARIANT_SUPPORT
+#ifdef KASSERT_PANIC_OPTIONAL
+#define	panic	kassert_panic	/* or only logged: debug.kassert.warn_only */
+#endif
 void
 __mtx_assert(const volatile uintptr_t *c, int what, const char *file, int line)
 {
@@ -1130,6 +1133,7 @@ __mtx_assert(const volatile uintptr_t *c, int what, const char *file, int line)
 		panic("unknown mtx_assert at %s:%d", file, line);
 	}
 }
+#undef panic
 #endif
 
 /*

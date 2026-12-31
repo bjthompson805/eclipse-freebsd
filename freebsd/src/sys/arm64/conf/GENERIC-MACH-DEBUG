@@ -1,0 +1,20 @@
+#
+# GENERIC-MACH-DEBUG -- GENERIC-MACH with the kernel's consistency checks, for
+# testing changes to pmap.c and other memory code. Not WITNESS, which slows
+# macOS down too much; its modules must be built with it (MODULES=1).
+#
+# Started with debug.kassert.warn_only=1, a failed check is only logged
+# ("KASSERT failed"), as this Mac's drivers may have some, except in the memory
+# code below, where it always panics.
+#
+include		GENERIC-MACH
+ident		GENERIC-MACH-DEBUG
+
+options 	INVARIANTS		# Extra sanity checks
+options 	INVARIANT_SUPPORT	# Needed by INVARIANTS
+options 	KASSERT_PANIC_OPTIONAL	# debug.kassert.warn_only
+options 	DDB			# The debugger, for a stack trace
+options 	KDB_UNATTENDED		# but reboot on a panic
+
+# The files whose failed checks always panic (conf/Makefile.arm64).
+makeoptions	KASSERT_PANIC_FILES="pmap.c vm_map.c vm_fault.c vm_object.c vm_page.c"

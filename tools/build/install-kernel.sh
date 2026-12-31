@@ -40,7 +40,7 @@ env MAKEOBJDIRPREFIX=$OBJ make TARGET=arm64 TARGET_ARCH=aarch64 KERNCONF=$KERNCO
 	installkernel INSTKERNNAME=$name DESTDIR=$DESTDIR > $LOGS/installkernel.txt 2>&1 ||
 	{ tail -20 $LOGS/installkernel.txt; exit 1; }
 moddir=$DESTDIR/boot/$name
-find "$OBJ/drm-kmod" -name '*.ko' -exec install -m 555 {} "$moddir/" \;
+find "$DRMOBJ" -name '*.ko' -exec install -m 555 {} "$moddir/" \;
 kldxref "$moddir" 2>/dev/null || :
 for f in kernel linker.hints dmabuf.ko drm.ko appledrm.ko agxdrm.ko; do
 	[ -s "$moddir/$f" ] || { echo "$moddir/$f is missing: the default kernel is unchanged" >&2; exit 1; }

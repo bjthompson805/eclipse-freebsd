@@ -1459,6 +1459,9 @@ __rw_downgrade(volatile uintptr_t *c, const char *file, int line)
  * *some* thread owns an rlock, but it cannot guarantee that *this*
  * thread owns an rlock.
  */
+#ifdef KASSERT_PANIC_OPTIONAL
+#define	panic	kassert_panic	/* or only logged: debug.kassert.warn_only */
+#endif
 void
 __rw_assert(const volatile uintptr_t *c, int what, const char *file, int line)
 {
@@ -1535,6 +1538,7 @@ __rw_assert(const volatile uintptr_t *c, int what, const char *file, int line)
 		    line);
 	}
 }
+#undef panic
 #endif /* INVARIANT_SUPPORT */
 
 #ifdef DDB
