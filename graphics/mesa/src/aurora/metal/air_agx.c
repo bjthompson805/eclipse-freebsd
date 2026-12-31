@@ -11,8 +11,9 @@
  *   NAME <tab> STAGE <tab> skip <tab> why                 not attempted yet
  *
  * AIR_AGX_SAMPLES (1, 2, 4 or 8; default 1): the fragments' sample count.
- * AIR_AGX_COLOUR (an MTLPixelFormat number, such as 80 for BGRA8Unorm): colour
- * attachment 0's format, which a fragment that reads it needs to compile.
+ * AIR_AGX_COLOUR (MTLPixelFormat numbers, such as 80 for BGRA8Unorm or 80,115):
+ * the colour attachments' formats, from attachment 0 (0: none there), which a
+ * fragment that reads one needs to compile.
  * usage: air_agx FILE [FUNCTION]
  */
 
@@ -110,13 +111,18 @@ main(int argc, char **argv)
          return 2;
       }
    }
-   static enum pipe_format colours[8]; /* NONE after the first */
+   static enum pipe_format colours[8]; /* NONE after the last given */
    s = getenv("AIR_AGX_COLOUR");
    if (s) {
-      colours[0] = (enum pipe_format)agx_metal_pixel_format_to_pipe(atoi(s));
-      if (colours[0] == PIPE_FORMAT_NONE) {
-         fprintf(stderr, "air_agx: AIR_AGX_COLOUR: no such colour format\n");
-         return 2;
+      for (unsigned i = 0; i < 8 && *s; i++) {
+         char *end;
+         const unsigned f = strtoul(s, &end, 10);
+         colours[i] = (enum pipe_format)agx_metal_pixel_format_to_pipe(f);
+         if (end == s || (f != 0 && colours[i] == PIPE_FORMAT_NONE)) {
+            fprintf(stderr, "air_agx: AIR_AGX_COLOUR: no such colour format\n");
+            return 2;
+         }
+         s = *end == ',' ? end + 1 : end;
       }
       options.colour_formats = colours;
    }

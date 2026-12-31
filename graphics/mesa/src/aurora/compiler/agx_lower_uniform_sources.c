@@ -761,8 +761,12 @@ agx3_lower_m5_live_scalar_lods(agx_context *ctx)
 
    /* A single static use inside a uniform loop whose LOD is defined outside
     * the loop is still live across the back-edge, so agx_opt_register_cache()
-    * cannot mark it discard. Compute SSA liveness so only a killed single-use
-    * scalar in uniform control flow retains the direct unpacked path. */
+    * cannot mark it discard. Nor can it inside an if, a uniform one included:
+    * post-RA liveness runs from the then side through the else side, so a
+    * register the then side leaves live is live across an else-side sample
+    * that kills its LOD there. Compute SSA liveness so only a killed
+    * single-use scalar outside all control flow (blk->divergent is any
+    * nesting) retains the direct unpacked path. */
    agx_compute_liveness(ctx);
 
    const unsigned alloc = ctx->alloc;
@@ -793,7 +797,7 @@ agx3_lower_m5_live_scalar_lods(agx_context *ctx)
       const agx_index lod = I->src[1];
       if (lod.type != AGX_INDEX_NORMAL || lod.size != AGX_SIZE_16 ||
           agx_channels(lod) != 1 ||
-          (!v_block->cf_divergent && !ctx->any_quad_divergent_shuffle &&
+          (!v_block->divergent && !ctx->any_quad_divergent_shuffle &&
            uses[lod.value] == 1 && lod.kill))
          continue;
 

@@ -331,6 +331,42 @@ TEST(M5PackedLOD, PostCseMergedScalarLodPacks)
    ralloc_free(mem);
 }
 
+/* A single-use LOD that dies at its sample is packed inside an if, a uniform
+ * one too: register liveness runs through the else side, so the sample's LOD
+ * register may not be discardable there, and the unpacked form needs that.
+ * Outside control flow it stays unpacked. */
+TEST(M5PackedLOD, SingleUseScalarLodPacksInsideUniformIf)
+{
+   for (bool nested : {false, true}) {
+      SCOPED_TRACE(nested);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G17C;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      agx_start_block(b->shader)->divergent = nested;
+
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_preload_to(b, coords, agx_register(8, AGX_SIZE_32));
+      agx_index lod = agx_mov(b, agx_uniform(14, AGX_SIZE_16));
+      agx_index result = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *sample = agx_texture_sample_to(
+         b, result, coords, lod, agx_zero(), agx_immediate(0), agx_zero(),
+         agx_null(), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD_BIAS, 0, false, false,
+         false, AGX_GATHER_NONE, false);
+      sample->mask = 15;
+      agx_unit_test(b, result);
+
+      agx3_lower_m5_live_scalar_lods(b->shader);
+
+      EXPECT_EQ(sample->memory_is_packed, nested);
+      EXPECT_EQ(sample->src[1].size, nested ? AGX_SIZE_32 : AGX_SIZE_16);
+      ralloc_free(mem);
+   }
+}
+
 /* Instruction selection keeps a txl at level zero explicit wherever the native
  * form is the immediate level. In AGX3 fragment shaders that is level(0.0):
  * the implicit form would take the level from the derivatives. */
