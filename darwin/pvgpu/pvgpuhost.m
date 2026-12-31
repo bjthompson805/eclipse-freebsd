@@ -24,6 +24,7 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <execinfo.h>
 #include <signal.h>
 #include <unistd.h>
@@ -1826,10 +1827,42 @@ static unsigned nswaps, nswapsurfaces, nswapfail;
 static unsigned ninput, ninputfail;
 
 /*
+ * The built-in display's window was asked to close, which is the guest's
+ * agent's to do (pvgpuagent).  The agent is the login session's: at macOS's
+ * login window, and while macOS starts, there is none, and the window could
+ * not be closed.  So when the window is still there after CLOSE_SECS and
+ * darwin.ko still has the request, which nobody took, this ends, and with
+ * it the session (apple-open's idle_check).
+ *
+ * compat.darwin.pvgpu_cursor is what the agent waits on: a read gives, sixth,
+ * the displays asked to close since the last one.
+ */
+#define	CLOSE_SECS	2
+
+static void *
+close_unheard(void *arg)
+{
+	char buf[512];
+	size_t len = sizeof(buf) - 1;
+	unsigned mask;
+
+	(void)arg;
+	sleep(CLOSE_SECS);
+	if (!pvd_is_open(0) ||
+	    sysctlbyname("compat.darwin.pvgpu_cursor", buf, &len, NULL, 0) != 0)
+		return (NULL);
+	buf[len] = '\0';
+	if (sscanf(buf, "%*u %*u %*d %*d %*u %x", &mask) == 1 &&
+	    (mask & 1) != 0) {
+		printf("pvgpuhost: closed with no agent in macOS: ending\n");
+		stop = 1;
+	}
+	return (NULL);
+}
+
+/*
  * A window's input, to the guest's pointer and keyboard (darwin.ko): the
- * kind, its three values and the window's display.  A window given the
- * keyboard or asked to close is only said for now (PVGPU_TRACE): the
- * guest's side of both isn't there yet.
+ * kind, its three values and the window's display.
  */
 static void
 display_input(uint32_t disp, uint32_t kind, int64_t a, int64_t b, int64_t c)
@@ -1848,6 +1881,12 @@ display_input(uint32_t disp, uint32_t kind, int64_t a, int64_t b, int64_t c)
 	if (kr != KERN_SUCCESS && ninputfail++ == 0)
 		fprintf(stderr, "pvgpuhost: display: input to the guest: 0x%x "
 		    "(an older darwin.ko?)\n", kr);
+	if (kind == PVD_INPUT_CLOSE && disp == 0) {
+		pthread_t t;
+
+		if (pthread_create(&t, NULL, close_unheard, NULL) == 0)
+			pthread_detach(t);
+	}
 }
 
 /*

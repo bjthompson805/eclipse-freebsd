@@ -1228,6 +1228,17 @@ pvd_close(uint32_t index)
 	pthread_mutex_unlock(&pvd_mtx);
 }
 
+bool
+pvd_is_open(uint32_t index)
+{
+	bool open;
+
+	pthread_mutex_lock(&pvd_mtx);
+	open = window_shows(index) != NULL;
+	pthread_mutex_unlock(&pvd_mtx);
+	return (open);
+}
+
 int
 pvd_adopt(uint32_t index, uint32_t from, uint32_t width, uint32_t height)
 {
