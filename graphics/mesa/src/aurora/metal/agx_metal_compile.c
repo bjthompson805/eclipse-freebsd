@@ -282,6 +282,7 @@ compile_nir(void *memctx, void *ctx, nir_shader *nir, struct air_shader_info *in
          policy.nr_samples = samples;
          agx_fs_epilog_apply_device_policy(CHIP, &policy);
          bool translucent = false;
+         NIR_PASS(_, nir, agx_metal_sink_fb_fetch);
          NIR_PASS(_, nir, agx_nir_lower_tilebuffer_with_conversions, &tib, NULL, NULL,
                   NULL, &translucent, false, policy.lower_srgb, policy.lower_r11g11b10,
                   policy.ms_whole_sample, policy.g17p_tile_formats,

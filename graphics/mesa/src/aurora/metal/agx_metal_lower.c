@@ -510,3 +510,105 @@ agx_metal_lower_pbe_records(nir_shader *nir)
    return nir_shader_intrinsics_pass(nir, lower_pbe_record, nir_metadata_control_flow,
                                      NULL);
 }
+
+static bool
+takes_derivative(const nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_tex)
+      return nir_tex_instr_has_implicit_derivative(nir_instr_as_tex((nir_instr *)instr));
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   switch (nir_instr_as_intrinsic((nir_instr *)instr)->intrinsic) {
+   case nir_intrinsic_ddx:
+   case nir_intrinsic_ddy:
+   case nir_intrinsic_ddx_coarse:
+   case nir_intrinsic_ddy_coarse:
+   case nir_intrinsic_ddx_fine:
+   case nir_intrinsic_ddy_fine:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+src_is_marked(nir_src *src, void *data)
+{
+   if (nir_def_instr(src->ssa)->pass_flags)
+      *(bool *)data = true;
+   return true;
+}
+
+/* The block's framebuffer reads, and what is computed from them, after its
+ * last derivative; false if they can't be. */
+static bool
+sink_fb_fetch_block(nir_block *block)
+{
+   nir_instr *last = NULL;
+   nir_foreach_instr(instr, block) {
+      if (takes_derivative(instr))
+         last = instr;
+   }
+   if (!last)
+      return false;
+
+   bool any = false;
+   nir_foreach_instr(instr, block) {
+      bool move = false;
+      if (instr->type == nir_instr_type_intrinsic &&
+          nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_output)
+         move = true;
+      else if (instr->type != nir_instr_type_phi)
+         nir_foreach_src(instr, src_is_marked, &move);
+      if (move) {
+         /* a derivative of what was read, or something with an effect */
+         if (instr == last ||
+             (instr->type != nir_instr_type_alu &&
+              !(instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_output)))
+            return false;
+         instr->pass_flags = 1;
+         any = true;
+      }
+      if (instr == last)
+         break;
+   }
+   if (!any)
+      return false;
+
+   nir_instr *after = last;
+   nir_foreach_instr_safe(instr, block) {
+      if (instr == last)
+         break;
+      if (instr->pass_flags) {
+         nir_instr_move(nir_after_instr(after), instr);
+         after = instr;
+      }
+   }
+   return true;
+}
+
+/* A framebuffer read waits for the pixel, and M5 doesn't keep the quad's
+ * helper lanes past that: a derivative taken later finds 0 in them, so it is
+ * far too large along a triangle's edges. (CoreAnimation's rounded corners,
+ * TbdsA2Xhf_Isup_Isrc: air_to_nir reads the target at the function's start,
+ * and the mask's fwidth came after it. Each corner of a window had a thin
+ * line across it, the slanted edge of the corner's triangle.) So the reads go
+ * after the derivatives, block by block; run before
+ * agx_nir_lower_tilebuffer. */
+bool
+agx_metal_sink_fb_fetch(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      bool moved = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block)
+            instr->pass_flags = 0;
+      }
+      nir_foreach_block(block, impl)
+         moved |= sink_fb_fetch_block(block);
+      progress |= nir_progress(moved, impl, nir_metadata_control_flow);
+   }
+   return progress;
+}

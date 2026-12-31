@@ -240,6 +240,11 @@ bool agx_metal_lower_pbe_records(struct nir_shader *nir);
  */
 bool agx_metal_widen_16bit_tex(struct nir_shader *nir);
 
+/* A fragment shader's framebuffer reads (load_output) go after its
+ * derivatives, which need the quad's helper lanes: those are gone once the
+ * shader has waited for the pixel. Run before agx_nir_lower_tilebuffer. */
+bool agx_metal_sink_fb_fetch(struct nir_shader *nir);
+
 /* the table's uniform for a stage (a mesa_shader_stage); NR_VBOS: the
  * vertex prolog's vertex buffer count */
 unsigned agx_metal_table_uniform(unsigned stage, unsigned nr_vbos);
