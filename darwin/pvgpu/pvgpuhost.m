@@ -120,6 +120,21 @@ ct_add(int kind, uint64_t t0, const char *what)
 		    (unsigned long long)(ns / 1000000));
 }
 
+/*
+ * Where the time of each frame goes: with a file /var/run/pvgpu-times when
+ * the host starts, a line in /var/tmp/pvgpu-times for each submission, once
+ * the GPU is done with it, and for each display swap, once it is shown
+ * (times in ms, the first the host's clock):
+ *	S start guest seq ahead encode gpu draws passes upload-ms upload-KB
+ *	    compile-ms pending
+ *	W start display surface pointer-surface shown
+ * ahead is look_ahead's, before start; gpu from the commit until done; swaps
+ * shown is from start until handed to the compositor.
+ */
+static FILE *times;
+static uint64_t tm_ahead, tm_upload, tm_upload_bytes;	/* the submission's */
+static unsigned tm_passes;
+
 static void
 on_signal(int sig)
 {
@@ -1236,12 +1251,17 @@ static volatile unsigned big_dropped, big_gone;
 	if (self.copied && ![self writing]) {
 		uint64_t offs[16], bpr[16];
 		const unsigned n = [self levels:offs rows:bpr max:16];
+		const uint64_t t0 = times != NULL ? ct_now() : 0;
 
 		for (unsigned l = 0; l < n; l++)
 			[self.texture replaceRegion:MTLRegionMake2D(0, 0,
 			    MAX(self.texture.width >> l, 1),
 			    MAX(self.texture.height >> l, 1)) mipmapLevel:l
 			    withBytes:self.bytes + offs[l] bytesPerRow:bpr[l]];
+		if (times != NULL) {
+			tm_upload += ct_now() - t0;
+			tm_upload_bytes += self.memSize;
+		}
 		/* PVGPU_TRACE: whether the guest's memory holds anything */
 		if (trace && self.texture.width >= 256) {
 			uint64_t n = 0, i, total = self.bytesPerRow *
@@ -2036,6 +2056,7 @@ display_swap(const uint8_t *p, uint32_t len)
 		}
 	}
 	cb = [queue commandBuffer];
+	const uint64_t t0 = times != NULL ? ct_now() : 0;
 	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
 		bool blank = false;
 
@@ -2051,6 +2072,9 @@ display_swap(const uint8_t *p, uint32_t len)
 		if (ptr)
 			pvd_pointer(disp, psid, px, py, (uint32_t)pw,
 			    (uint32_t)ph);
+		if (times != NULL)
+			fprintf(times, "W %.3f %u %u %u %.3f\n", t0 / 1e6, disp,
+			    sid, ptr ? psid : 0, (ct_now() - t0) / 1e6);
 	}];
 	[cb commit];
 }
@@ -3288,6 +3312,7 @@ render_pass(const uint8_t *p, uint32_t len)
 
 	end_encoder();
 	rpass_draws = 0;
+	tm_passes++;
 	if (len < 0x248)
 		return;
 	rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -4472,6 +4497,11 @@ replay(uint32_t gid, uint32_t kcid, uint32_t slid, uint64_t seq)
 	const uint8_t *kc;
 	uint32_t off, type, csize, count, i, end = 0;
 	uint64_t t0 = now_ns();
+	const uint64_t ct0 = ct_ns[CT_LIB] + ct_ns[CT_RENDER] + ct_ns[CT_COMPUTE];
+	const unsigned nd0 = ndraws;
+
+	tm_upload = tm_upload_bytes = 0;
+	tm_passes = 0;
 
 	if (host_call(HOST_SELECT, in, 2, &size, 1, NULL, NULL) !=
 	    KERN_SUCCESS || io_connect_map_memory_into_task(host, 0,
@@ -4590,8 +4620,22 @@ replay(uint32_t gid, uint32_t kcid, uint32_t slid, uint64_t seq)
 		__sync_fetch_and_add(&rpending, 1);
 		for (PVTexture *t in written)
 			[t writes:1];
+		const double ahead_ms = tm_ahead / 1e6, up_ms = tm_upload / 1e6;
+		const double ct_ms = (ct_ns[CT_LIB] + ct_ns[CT_RENDER] +
+		    ct_ns[CT_COMPUTE] - ct0) / 1e6;
+		const uint64_t up_kb = tm_upload_bytes >> 10;
+		const unsigned nd = ndraws - nd0, np = tm_passes;
+		const uint64_t tc = now_ns();
 		[rcb addCompletedHandler:^(id<MTLCommandBuffer> cb) {
 			uint64_t done[2] = { seq, 0 };
+
+			if (times != NULL)
+				fprintf(times, "S %.3f %u %llu %.3f %.3f %.3f %u "
+				    "%u %.3f %llu %.3f %u\n", t0 / 1e6, gid,
+				    (unsigned long long)seq, ahead_ms,
+				    (tc - t0) / 1e6, (now_ns() - tc) / 1e6, nd,
+				    np, up_ms, (unsigned long long)up_kb, ct_ms,
+				    rpending);
 
 			if (cb.error != nil) {
 				printf("pvgpuhost: command buffer failed: %s\n",
@@ -4755,7 +4799,9 @@ handle_message(const uint8_t *rec, bool early)
 		uint64_t seq = MSG_SEQ(rec);
 
 		nsubmits++;
+		tm_ahead = ct_now();
 		look_ahead(gid);
+		tm_ahead = ct_now() - tm_ahead;
 		/* the replay completes it when the GPU is done */
 		if (plen < 4 || !replay(gid, kcid, slid, seq)) {
 			in[0] = seq;
@@ -4870,6 +4916,9 @@ main(int argc, char **argv)
 			fclose(f);
 		}
 	}
+	if (access("/var/run/pvgpu-times", F_OK) == 0 &&
+	    (times = fopen("/var/tmp/pvgpu-times", "w")) != NULL)
+		setvbuf(times, NULL, _IOLBF, 0);
 	signal(SIGUSR1, on_usr1);
 	first_env = first_draws = getenv("PVGPU_FIRST") != NULL ?
 	    (unsigned)atoi(getenv("PVGPU_FIRST")) : 0;
