@@ -311,6 +311,12 @@ n1_find_stream(struct n1_softc *sc)
 
 	node = -1;
 	for (d = device_get_parent(sc->dev); d != NULL; d = device_get_parent(d)) {
+		/*
+		 * Bridges have nodes, the buses between them don't: the host
+		 * bridge looks for a node by slot, which pci0 doesn't have.
+		 */
+		if (device_get_devclass(d) == devclass_find("pci"))
+			continue;
 		node = ofw_bus_get_node(d);
 		if (node > 0 && OF_hasprop(node, "iommu-map"))
 			break;
@@ -4265,7 +4271,10 @@ n1_boot_task(void *arg, int pending __unused)
 		device_t *kids;
 		int i, n;
 
+		/* A task has no bus lock, as attach has. */
+		bus_topo_lock();
 		BUS_RESCAN(device_get_parent(sc->dev));
+		bus_topo_unlock();
 		n1_start_ipc(sc);
 		if (device_get_children(device_get_parent(sc->dev), &kids,
 		    &n) == 0) {
