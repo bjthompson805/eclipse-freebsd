@@ -12,9 +12,11 @@
  * where the entry starts, the size and the protections it allows:
  *
  *  - MAP_MEM_NAMED_CREATE: a new anonymous (swap-backed) object of the size.
- *  - MAP_MEM_VM_COPY: a new anonymous object holding a copy of the range,
- *    made now (xnu makes a copy-on-write vm_map_copy; the contents seen are
- *    the same).
+ *  - MAP_MEM_VM_COPY: the range's own object, held copy-on-write on both
+ *    sides, when the range can't be written in place (mach_vm_cow_source);
+ *    each mapping of the entry is then a copy, as all of xnu's are.  Else a
+ *    new anonymous object holding a copy of the range, made now (xnu makes a
+ *    copy-on-write vm_map_copy; the contents seen are the same).
  *  - MAP_MEM_VM_SHARE, or no flag: the object behind the range, shared.
  *    The range has to lie in one map entry (xnu builds a submap or a copy
  *    for a range over several); a pending copy-on-write is resolved first
@@ -85,6 +87,7 @@ struct mach_mem_entry {
 	vm_size_t	data_offset;	/* MAP_MEM_USE_DATA_ADDR's in-page offset */
 	vm_prot_t	prot;
 	bool		is_copy;	/* MAP_MEM_VM_COPY: no parent of others */
+	bool		cow;		/* obj is the source's: never written */
 	ipc_port_t	port;
 	u_int		refs;
 };
@@ -119,7 +122,8 @@ mementry_release(struct mach_mem_entry *me)
  */
 static void
 mementry_make(vm_object_t obj, vm_ooffset_t offset, vm_size_t size,
-    vm_size_t data_offset, vm_prot_t prot, bool is_copy, ipc_port_t *handlep)
+    vm_size_t data_offset, vm_prot_t prot, bool is_copy, bool cow,
+    ipc_port_t *handlep)
 {
 	struct mach_mem_entry *me;
 	ipc_port_t port, notify, previous;
@@ -131,6 +135,7 @@ mementry_make(vm_object_t obj, vm_ooffset_t offset, vm_size_t size,
 	me->data_offset = data_offset;
 	me->prot = prot;
 	me->is_copy = is_copy;
+	me->cow = cow;
 	me->refs = 1;
 	port = ipc_port_alloc_kernel();
 	ipc_kobject_set(port, (ipc_kobject_t)me, IKOT_NAMED_ENTRY);
@@ -319,7 +324,7 @@ mach_memory_entry_make(vm_map_t map, memory_object_size_t *sizep,
 			return (KERN_INVALID_ARGUMENT);
 		if ((obj = mementry_anon_object(end)) == NULL)
 			return (KERN_RESOURCE_SHORTAGE);
-		mementry_make(obj, 0, end, 0, prot, false, handlep);
+		mementry_make(obj, 0, end, 0, prot, false, false, handlep);
 		*sizep = end;
 		return (KERN_SUCCESS);
 	}
@@ -337,7 +342,12 @@ mach_memory_entry_make(vm_map_t map, memory_object_size_t *sizep,
 			return (KERN_INVALID_ARGUMENT);
 		data_offset = (permission & MAP_MEM_USE_DATA_ADDR) ?
 		    offset - start : 0;
-		if (permission & MAP_MEM_VM_COPY) {
+		if ((permission & MAP_MEM_VM_COPY) != 0 &&
+		    mach_vm_cow_source(map, start, end - start, &obj,
+		    &objoff)) {
+			mementry_make(obj, objoff, end - start, data_offset,
+			    prot, true, true, handlep);
+		} else if (permission & MAP_MEM_VM_COPY) {
 			if ((obj = mementry_anon_object(end - start)) == NULL)
 				return (KERN_RESOURCE_SHORTAGE);
 			kr = mementry_copy_range(map, start, end - start, obj);
@@ -346,14 +356,14 @@ mach_memory_entry_make(vm_map_t map, memory_object_size_t *sizep,
 				return (kr);
 			}
 			mementry_make(obj, 0, end - start, data_offset, prot,
-			    true, handlep);
+			    true, false, handlep);
 		} else {
 			kr = mementry_share_range(map, start, end - start,
 			    &prot, mask, &obj, &objoff);
 			if (kr != KERN_SUCCESS)
 				return (kr);
 			mementry_make(obj, objoff, end - start, data_offset,
-			    prot, false, handlep);
+			    prot, false, false, handlep);
 		}
 		*sizep = end - start - data_offset;
 		return (KERN_SUCCESS);
@@ -377,7 +387,7 @@ mach_memory_entry_make(vm_map_t map, memory_object_size_t *sizep,
 	data_offset = (permission & MAP_MEM_USE_DATA_ADDR) ? offset - start : 0;
 	vm_object_reference(parent->obj);
 	mementry_make(parent->obj, parent->offset + start, end - start,
-	    data_offset, prot, false, handlep);
+	    data_offset, prot, false, false, handlep);
 	mementry_release(parent);
 	*sizep = end - start - data_offset;
 	return (KERN_SUCCESS);
@@ -461,7 +471,7 @@ mach_memory_entry_map(vm_map_t map, mach_vm_address_t *address,
 	vm_object_reference(obj);	/* the mapping's, on success */
 	error = mach_vm_map_object(map, address, round_page(dstart + size) -
 	    trunc_page(dstart), mask, flags, obj, objoff,
-	    copy ? MAP_COPY_ON_WRITE : 0, cur, max, inh);
+	    copy || me->cow ? MAP_COPY_ON_WRITE : 0, cur, max, inh);
 	if (error != 0)
 		vm_object_deallocate(obj);
 	else if (flags & VM_FLAGS_RETURN_DATA_ADDR)

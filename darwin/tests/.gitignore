@@ -84,6 +84,8 @@ ordertest
 fetchtest
 readtest
 vmreadtest
+vmcopytest
+callprobe
 fileidtest
 lsextprobe
 cdprobe

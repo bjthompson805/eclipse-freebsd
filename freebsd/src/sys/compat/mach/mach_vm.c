@@ -37,6 +37,7 @@ __FBSDID("$FreeBSD$");
 #include <sys/limits.h>
 #include <sys/mount.h>
 #include <sys/proc.h>
+#include <sys/rwlock.h>
 #include <sys/mman.h>
 #include <sys/malloc.h>
 #include <sys/file.h>
@@ -53,6 +54,8 @@ __FBSDID("$FreeBSD$");
 #include <vm/pmap.h>
 #include <vm/vm_map.h>
 #include <vm/vm_object.h>
+#include <vm/vm_page.h>
+#include <vm/vm_pager.h>
 #include <vm/vm_extern.h>
 #include <vm/vm_kern.h>
 
@@ -342,22 +345,131 @@ mach_vm_msync(vm_map_t target_task, mach_vm_address_t addr, mach_vm_size_t size,
 }
 
 /*
+ * The object behind [start, start + size) of map, referenced, and start's
+ * offset in it, for a copy-on-write mapping that stands for a copy; false
+ * when the bytes have to be copied instead.
+ *
+ * Only anonymous memory in one map entry that can't be written in place:
+ *  - held copy-on-write already (a write there gets a new object first), or
+ *  - read-only, and mapped nowhere else.  The entry becomes copy-on-write
+ *    here, as fork(2) makes it (vm_map_copy_entry), so a write after a later
+ *    vm_protect() doesn't reach the copy.
+ * Writable memory is left to the byte copy: its pages may be mapped by the
+ * GPU (pvgpuhost), which wouldn't follow the source to its new pages.
+ */
+bool
+mach_vm_cow_source(vm_map_t map, vm_offset_t start, vm_size_t size,
+    vm_object_t *objp, vm_ooffset_t *offp)
+{
+	vm_map_entry_t entry;
+	vm_object_t obj;
+	bool ok = false;
+
+	vm_map_lock(map);
+	if (!vm_map_lookup_entry(map, start, &entry) ||
+	    size > entry->end - start ||
+	    (entry->eflags & (MAP_ENTRY_IS_SUB_MAP | MAP_ENTRY_GUARD)) != 0 ||
+	    (entry->protection & VM_PROT_READ) == 0 ||
+	    entry->wired_count != 0 ||
+	    (obj = entry->object.vm_object) == NULL ||
+	    (obj->flags & OBJ_ANON) == 0)
+		goto out;
+	if ((entry->eflags & MAP_ENTRY_NEEDS_COPY) == 0) {
+		if ((entry->protection & VM_PROT_WRITE) != 0)
+			goto out;
+		VM_OBJECT_WLOCK(obj);
+		if ((obj->flags & OBJ_ONEMAPPING) != 0) {
+			/* entries beside this one keep their own pages */
+			vm_object_split(entry);
+			obj = entry->object.vm_object;
+		} else if (obj->ref_count != 1) {
+			VM_OBJECT_WUNLOCK(obj);
+			goto out;
+		}
+		VM_OBJECT_WUNLOCK(obj);
+		entry->eflags |= MAP_ENTRY_COW | MAP_ENTRY_NEEDS_COPY;
+	}
+	VM_OBJECT_WLOCK(obj);
+	vm_object_reference_locked(obj);
+	vm_object_clear_flag(obj, OBJ_ONEMAPPING);
+	VM_OBJECT_WUNLOCK(obj);
+	*objp = obj;
+	*offp = entry->offset + (start - entry->start);
+	ok = true;
+out:
+	vm_map_unlock(map);
+	return (ok);
+}
+
+/*
+ * Whether [start, start + size) of map is plain read-write memory that
+ * nothing has touched yet (vm_allocate's), so that a new mapping can take
+ * its place unseen.
+ */
+static bool
+mach_vm_untouched(vm_map_t map, vm_offset_t start, vm_size_t size)
+{
+	vm_map_entry_t entry;
+	vm_object_t obj;
+	vm_pindex_t pi, end;
+	bool ok = false;
+
+	vm_map_lock_read(map);
+	if (!vm_map_lookup_entry(map, start, &entry) ||
+	    size > entry->end - start || entry->eflags != 0 ||
+	    entry->protection != (VM_PROT_READ | VM_PROT_WRITE) ||
+	    entry->max_protection != VM_PROT_ALL ||
+	    entry->inheritance != VM_INHERIT_DEFAULT ||
+	    entry->wired_count != 0)
+		goto out;
+	if ((obj = entry->object.vm_object) == NULL) {
+		ok = true;
+		goto out;
+	}
+	VM_OBJECT_WLOCK(obj);
+	if ((obj->flags & OBJ_ANON) != 0 && obj->backing_object == NULL &&
+	    ((obj->flags & OBJ_ONEMAPPING) != 0 || obj->ref_count == 1)) {
+		pi = OFF_TO_IDX(entry->offset + (start - entry->start));
+		end = pi + atop(size);
+		while (pi < end && vm_page_lookup(obj, pi) == NULL &&
+		    !vm_pager_has_page(obj, pi, NULL, NULL))
+			pi++;
+		ok = pi == end;
+	}
+	VM_OBJECT_WUNLOCK(obj);
+out:
+	vm_map_unlock_read(map);
+	return (ok);
+}
+
+/*
  * mach_vm_copy (xnu's vm_copy): size bytes at src copied to dst, in the
  * calling task's map (XXX a remote task's isn't done), any alignment, as
  * xnu's (vm_map_copyin, then overwrite: the source as it was, so
- * overlapping ranges copy right).  This refused anything not on page
+ * overlapping ranges copy right).
+ *
+ * Whole pages from memory that can't change in place to memory just
+ * allocated are shared copy-on-write, as xnu's are.  LaunchServices copies
+ * its database (10 MB) this way in every process that asks lsd for it:
+ * with the bytes copied, 70 processes of a macOS session held 700 MB of
+ * the same pages (2026-12-30).
+ *
+ * This refused anything not on page
  * boundaries with KERN_INVALID_ARGUMENT; CoreGraphics' bitmap copies
  * don't check, and the Dock's icons, copied out of its icon cache file at
  * offsets within pages, were left zero: every start with the cache there
  * had a blank Dock.
  */
 #define	MACH_VM_COPY_CHUNK	(16 * PAGE_SIZE)
+#define	MACH_VM_COPY_COW_MIN	(16 * PAGE_SIZE)	/* less: just copied */
 
 int
 mach_vm_copy(vm_map_t target_task, mach_vm_address_t src, mach_vm_size_t size,
 		mach_vm_address_t dst)
 {
 	mach_vm_size_t done, n, off;
+	vm_object_t obj;
+	vm_ooffset_t objoff;
 	char *tmpbuf;
 	bool backward;
 
@@ -368,6 +480,19 @@ mach_vm_copy(vm_map_t target_task, mach_vm_address_t src, mach_vm_size_t size,
 		return (KERN_SUCCESS);
 	if (src + size < src || dst + size < dst)
 		return (KERN_INVALID_ADDRESS);
+	if (size >= MACH_VM_COPY_COW_MIN &&
+	    ((src | dst | size) & PAGE_MASK) == 0 &&
+	    (dst >= src + size || src >= dst + size) &&
+	    target_task == &curproc->p_vmspace->vm_map &&
+	    mach_vm_untouched(target_task, dst, size) &&
+	    mach_vm_cow_source(target_task, src, size, &obj, &objoff)) {
+		if (vm_map_fixed(target_task, obj, objoff, dst, size,
+		    VM_PROT_READ | VM_PROT_WRITE, VM_PROT_ALL,
+		    MAP_COPY_ON_WRITE) == KERN_SUCCESS)
+			return (KERN_SUCCESS);
+		vm_object_deallocate(obj);
+		return (KERN_RESOURCE_SHORTAGE);
+	}
 	/* a destination over the source's tail: from the end */
 	backward = dst > src && dst < src + size;
 	tmpbuf = malloc(MACH_VM_COPY_CHUNK, M_TEMP, M_WAITOK);

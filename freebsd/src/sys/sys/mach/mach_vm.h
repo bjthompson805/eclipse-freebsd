@@ -119,6 +119,8 @@ int	mach_vm_map_object(vm_map_t map, mach_vm_address_t *address,
 	    struct vm_object *obj, vm_ooffset_t objoff, int cow,
 	    vm_prot_t cur_protection, vm_prot_t max_protection,
 	    vm_inherit_t inh);
+bool	mach_vm_cow_source(vm_map_t map, vm_offset_t start, vm_size_t size,
+	    struct vm_object **objp, vm_ooffset_t *offp);
 
 /* mach_memory_entry.c: named memory entries */
 kern_return_t mach_memory_entry_make(vm_map_t map,
