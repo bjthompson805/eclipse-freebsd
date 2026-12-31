@@ -3,8 +3,8 @@
 # v4l2_request driver, against its software decoding, by each picture's MD5.
 # Usage: vatest.sh DRIVER-DIRECTORY [FILE ...]
 #   DRIVER-DIRECTORY has v4l2_request_drv_video.so
-#   FILE: H.265 or H.264 in anything FFmpeg reads (default: the clips of
-#   test.sh and h264clips.sh)
+#   FILE: H.265, H.264, VP9 or AV1 in anything FFmpeg reads (default: the
+#   clips of test.sh, h264clips.sh, vp9clips.sh and av1clips.sh)
 #   VATEST_DAMAGE=1: every FILE with bytes changed, too; those only have to
 #   leave the decoder working, whatever the pictures look like
 # As a user of the group video. The render node only names the GPU, which
@@ -17,14 +17,20 @@ export LIBVA_DRIVERS_PATH=$1 LIBVA_DRIVER_NAME=v4l2_request
 # (it offers 10-bit H.264 only when asked to)
 export LIBVA_V4L2_H264_HIGH10=ffmpeg
 shift
-out=$OBJ/avdtest
-[ $# -gt 0 ] || set -- $(ls "$out"/*.h26[45] | grep -v damaged)
+[ $# -gt 0 ] || set -- $(ls "$OBJ"/avdtest/*.h26[45] "$OBJ"/avdtest/*.ivf |
+    grep -v 'damaged\|tmp')
 frames=${VATEST_FRAMES:-60}
+# (its own, so that two can run at once)
+out=$(mktemp -d "$OBJ/avdtest/run.XXXXXX")
+trap 'rm -rf "$out"' EXIT
+trap 'exit 1' INT TERM
 
+# (One thread: FFmpeg's VP9 threads wait for each other forever in some
+# damaged streams.)
 md5()		# FILE SOFTWARE-FORMAT [hardware]
 {
 	if [ $# = 3 ]; then
-		timeout 60 ffmpeg -v error -hwaccel vaapi \
+		timeout -k 5 60 ffmpeg -v error -threads 1 -hwaccel vaapi \
 		    -hwaccel_device /dev/dri/renderD128 \
 		    -hwaccel_output_format vaapi -i "$1" -map 0:v:0 \
 		    -frames:v "$frames" -vf "hwdownload,format=$2" \

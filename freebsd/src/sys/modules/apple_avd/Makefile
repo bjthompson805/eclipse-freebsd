@@ -2,6 +2,7 @@
 
 KMOD=	apple_avd
 SRCS=	apple_avd.c avd-hevc.c avd-h264.c avd-h264-parse.c v4l2-h264.c avd_v4l2.c
+SRCS+=	avd-vp9.c v4l2-vp9.c avd-av1.c avd-av1-entropymode.c
 SRCS+=	bus_if.h device_if.h ofw_bus_if.h opt_platform.h vnode_if.h
 
 # drm-kmod's avddmabuf.ko uses them

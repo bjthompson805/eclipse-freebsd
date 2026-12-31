@@ -21,8 +21,8 @@
  * which that thread doesn't hold while the decoder works: a buffer that is
  * BUF_ACTIVE and a stream that is running are left alone meanwhile.
  *
- * HEVC and H.264, a whole picture a request; one plane a buffer; memory of
- * our own (MMAP, and DMABUF of a buffer exported here).
+ * HEVC, H.264, VP9 and AV1, a whole picture a request; one plane a buffer;
+ * memory of our own (MMAP, and DMABUF of a buffer exported here).
  */
 
 #include <sys/param.h>
@@ -66,6 +66,7 @@
 #define	MIN_SIZE	64
 #define	MAX_SIZE	8192
 #define	MAX_SIZE_H264	4096
+#define	MAX_SIZE_VP9	4096
 #define	MAX_CODED	(64u << 20)
 /* mmap offsets, 32 bits: a page for each buffer, which only names it */
 #define	CAP_OFFSET	(1u << 30)
@@ -130,6 +131,13 @@ enum req_state { REQ_IDLE, REQ_QUEUED, REQ_DONE };
 #define	HAS_H264_PPS	0x80
 #define	HAS_H264_DECODE	0x100
 #define	HAS_H264_SCALING 0x200
+#define	HAS_VP9_FRAME	0x400
+#define	HAS_VP9_HDR	0x800
+#define	HAS_AV1_SEQ	0x1000
+#define	HAS_AV1_FRAME	0x2000
+#define	HAS_AV1_TILES	0x4000
+/* the ones that say a stream's depth */
+#define	HAS_SEQUENCE	(HAS_SPS | HAS_H264_SPS | HAS_VP9_FRAME | HAS_AV1_SEQ)
 
 struct request {
 	struct avd_v4l2	*v;
@@ -584,6 +592,25 @@ static const struct control controls[] = {
 	    V4L2_CTRL_TYPE_H264_DECODE_PARAMS, 0,
 	    sizeof(struct v4l2_ctrl_h264_decode_params), 1, HAS_H264_DECODE,
 	    0, AT(h264.decode), "H264 Decode Parameters" },
+	{ V4L2_CID_STATELESS_VP9_FRAME, V4L2_CTRL_TYPE_VP9_FRAME, 0,
+	    sizeof(struct v4l2_ctrl_vp9_frame), 1, HAS_VP9_FRAME, 0,
+	    AT(vp9.frame), "VP9 Frame Decode Parameters" },
+	{ V4L2_CID_STATELESS_VP9_COMPRESSED_HDR,
+	    V4L2_CTRL_TYPE_VP9_COMPRESSED_HDR, 0,
+	    sizeof(struct v4l2_ctrl_vp9_compressed_hdr), 1, HAS_VP9_HDR, 0,
+	    AT(vp9.hdr), "VP9 Probabilities Updates" },
+	/* (film grain isn't the decoder's: a program without it is told so) */
+	{ V4L2_CID_STATELESS_AV1_SEQUENCE, V4L2_CTRL_TYPE_AV1_SEQUENCE, 0,
+	    sizeof(struct v4l2_ctrl_av1_sequence), 1, HAS_AV1_SEQ, 0,
+	    AT(av1.seq), "AV1 Sequence Parameters" },
+	{ V4L2_CID_STATELESS_AV1_TILE_GROUP_ENTRY,
+	    V4L2_CTRL_TYPE_AV1_TILE_GROUP_ENTRY, V4L2_CTRL_FLAG_DYNAMIC_ARRAY,
+	    sizeof(struct v4l2_ctrl_av1_tile_group_entry),
+	    V4L2_AV1_MAX_TILE_COUNT, HAS_AV1_TILES, 0, 0,
+	    "AV1 Tile Group Entry" },
+	{ V4L2_CID_STATELESS_AV1_FRAME, V4L2_CTRL_TYPE_AV1_FRAME, 0,
+	    sizeof(struct v4l2_ctrl_av1_frame), 1, HAS_AV1_FRAME, 0,
+	    AT(av1.frame), "AV1 Frame Parameters" },
 };
 #undef AT
 
@@ -636,18 +663,34 @@ control_query(struct v4l2_query_ext_ctrl *q)
 
 static void	stream_format(struct stream *s, uint32_t w, uint32_t h);
 
-/* An SPS of either codec; c->has says which. */
+/* An SPS or, in VP9, a frame (HAS_SEQUENCE); c->has says which. */
 union sps {
 	struct v4l2_ctrl_hevc_sps	hevc;
 	struct v4l2_ctrl_h264_sps	h264;
+	struct v4l2_ctrl_vp9_frame	vp9;
+	struct v4l2_ctrl_av1_sequence	av1;
 };
 
 static int
 sps_check(struct stream *s, const struct control *c, const union sps *sps)
 {
+	int error;
 
-	return ((c->has == HAS_SPS ? avd_hevc_check_sps(&s->ctx, &sps->hevc) :
-	    avd_h264_check_sps(&s->ctx, &sps->h264)) != 0 ? EINVAL : 0);
+	switch (c->has) {
+	case HAS_SPS:
+		error = avd_hevc_check_sps(&s->ctx, &sps->hevc);
+		break;
+	case HAS_H264_SPS:
+		error = avd_h264_check_sps(&s->ctx, &sps->h264);
+		break;
+	case HAS_AV1_SEQ:
+		error = avd_av1_check_sequence(&s->ctx, &sps->av1);
+		break;
+	default:
+		error = avd_vp9_check_frame(&s->ctx, &sps->vp9);
+		break;
+	}
+	return (error != 0 ? EINVAL : 0);
 }
 
 /* CAPTURE's depth is the SPS's; it can't change under buffers. */
@@ -655,24 +698,43 @@ static int
 control_sps(struct stream *s, const struct control *c, const union sps *sps)
 {
 	uint32_t chroma, depth;
+	enum avd_codec codec;
 	bool sized;
 
 	if (sps_check(s, c, sps) != 0)
 		return (EINVAL);
-	if (c->has == HAS_SPS) {
+	switch (c->has) {
+	case HAS_SPS:
+		codec = AVD_CODEC_HEVC;
 		depth = 8 + sps->hevc.bit_depth_luma_minus8;
 		chroma = sps->hevc.chroma_format_idc;
 		sized = sps->hevc.pic_width_in_luma_samples != 0;
-	} else {
+		break;
+	case HAS_H264_SPS:
+		codec = AVD_CODEC_H264;
 		depth = 8 + sps->h264.bit_depth_luma_minus8;
 		chroma = sps->h264.chroma_format_idc;
 		sized = sps->h264.pic_width_in_mbs_minus1 != 0;
+		break;
+	case HAS_AV1_SEQ:
+		/* (its check takes 4:2:0 only, as VP9's) */
+		codec = AVD_CODEC_AV1;
+		depth = sps->av1.bit_depth;
+		chroma = 1;
+		sized = true;
+		break;
+	default:
+		codec = AVD_CODEC_VP9;
+		depth = sps->vp9.bit_depth;
+		chroma = 1;
+		sized = true;
+		break;
 	}
 	/* (4:2:0 only: NV12 and P010) */
 	if (sized && chroma != 1)
 		return (EINVAL);
-	/* the other codec's says nothing about this stream */
-	if ((c->has == HAS_SPS) != (s->ctx.codec == AVD_CODEC_HEVC))
+	/* another codec's says nothing about this stream */
+	if (codec != s->ctx.codec)
 		return (0);
 	if (depth != s->depth) {
 		if (s->cap.nbufs != 0)
@@ -716,6 +778,10 @@ control_set(struct avd_picture *pic, u_int *has, const struct control *c,
 		free(p->slices, M_APPLEAVD);
 		p->slices = data;
 		p->num_slices = n;
+	} else if (c->has == HAS_AV1_TILES) {
+		free(pic->av1.tiles, M_APPLEAVD);
+		pic->av1.tiles = data;
+		pic->av1.num_tiles = n;
 	} else {
 		free(p->entry_points, M_APPLEAVD);
 		p->entry_points = data;
@@ -770,7 +836,7 @@ controls_ioctl(struct stream *s, u_long cmd, struct v4l2_ext_controls *a,
 				return (error);
 			continue;
 		}
-		if (c->has == HAS_SPS || c->has == HAS_H264_SPS) {
+		if (c->has & HAS_SEQUENCE) {
 			if (x.size < c->elem)
 				return (ENOSPC);
 			if ((error = copyin(x.ptr, &sps, c->elem)) != 0)
@@ -822,6 +888,12 @@ controls_apply(struct stream *s, struct request *r)
 		cur->num_slices = p->num_slices;
 		p->slices = NULL;
 	}
+	if (r->has & HAS_AV1_TILES) {
+		free(s->cur->av1.tiles, M_APPLEAVD);
+		s->cur->av1.tiles = r->p->av1.tiles;
+		s->cur->av1.num_tiles = r->p->av1.num_tiles;
+		r->p->av1.tiles = NULL;
+	}
 	/* (entry points of another picture would be wrong for this one) */
 	free(cur->entry_points, M_APPLEAVD);
 	cur->entry_points = p->entry_points;
@@ -870,8 +942,22 @@ find_references(struct stream *s)
 {
 	struct v4l2_ctrl_h264_decode_params *h264 = &s->cur->h264.decode;
 	struct v4l2_ctrl_hevc_decode_params *hevc = &s->cur->hevc.decode;
+	struct v4l2_ctrl_vp9_frame *vp9 = &s->cur->vp9.frame;
+	struct v4l2_ctrl_av1_frame *av1 = &s->cur->av1.frame;
 	u_int i;
 
+	if (s->ctx.codec == AVD_CODEC_AV1) {
+		for (i = 0; i < nitems(av1->reference_frame_ts); i++)
+			av1->reference_frame_ts[i] = find_reference(s,
+			    av1->reference_frame_ts[i]);
+		return;
+	}
+	if (s->ctx.codec == AVD_CODEC_VP9) {
+		vp9->last_frame_ts = find_reference(s, vp9->last_frame_ts);
+		vp9->golden_frame_ts = find_reference(s, vp9->golden_frame_ts);
+		vp9->alt_frame_ts = find_reference(s, vp9->alt_frame_ts);
+		return;
+	}
 	if (s->ctx.codec == AVD_CODEC_H264) {
 		for (i = 0; i < V4L2_H264_NUM_DPB_ENTRIES; i++)
 			if (h264->dpb[i].flags & V4L2_H264_DPB_ENTRY_FLAG_VALID)
@@ -909,6 +995,7 @@ decode_one(struct avd_v4l2 *v, struct request *r)
 	controls_apply(s, r);
 	find_references(s);
 	s->cur->hevc.payload = s->cur->h264.payload = o->used;
+	s->cur->vp9.payload = s->cur->av1.payload = o->used;
 	s->ctx.coded.cpu = o->mem->va;
 	s->ctx.coded.addr = o->mem->iova;
 	s->ctx.coded.size = o->size;
@@ -977,6 +1064,8 @@ static const struct {
 	    "HEVC Parsed Slice Data" },
 	{ V4L2_PIX_FMT_H264_SLICE, MAX_SIZE_H264, AVD_CODEC_H264,
 	    "H.264 Parsed Slice Data" },
+	{ V4L2_PIX_FMT_VP9_FRAME, MAX_SIZE_VP9, AVD_CODEC_VP9, "VP9 Frame" },
+	{ V4L2_PIX_FMT_AV1_FRAME, MAX_SIZE, AVD_CODEC_AV1, "AV1 Frame" },
 };
 
 /* A codec's index there, and a format's (without one like it: the first). */
@@ -984,7 +1073,12 @@ static u_int
 coded_now(const struct stream *s)
 {
 
-	return (s->ctx.codec == AVD_CODEC_H264 ? 1 : 0);
+	u_int i;
+
+	for (i = 0; i < nitems(coded); i++)
+		if (coded[i].codec == s->ctx.codec)
+			return (i);
+	return (0);
 }
 
 static u_int
@@ -1108,8 +1202,13 @@ set_format(struct stream *s, struct v4l2_format *f, bool try)
 	if (!s->depth_known)
 		depth = p->pixelformat == V4L2_PIX_FMT_P010 ? 10 : 8;
 	decoded_size(s, &w, &h);
-	if (!try && s->cap.nbufs != 0) {
-		if (w != s->dec_w || h != s->dec_h || depth != s->depth)
+	if (s->cap.nbufs != 0) {
+		/*
+		 * It stays as it is until they are gone.  (Trying another one
+		 * below ends the codec's memory, which VP9 decodes on with.)
+		 */
+		if (!try &&
+		    (w != s->dec_w || h != s->dec_h || depth != s->depth))
 			return (EBUSY);
 	} else {
 		old_w = s->dec_w;

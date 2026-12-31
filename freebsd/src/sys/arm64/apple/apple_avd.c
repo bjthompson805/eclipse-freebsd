@@ -19,9 +19,9 @@
  *   tag in mailbox 1 and an interrupt.  avd_queue_test() sends jobs with a
  *   codec that doesn't exist, which the firmware refuses before it touches
  *   the decoder;
- * - pictures: a codec file (avd/avd-hevc.c or avd/avd-h264.c, aurora's)
- *   turns the parameters of one into the decoder's program, which goes through a ring in the
- *   SRAM.  One picture at a time;
+ * - pictures: a codec file (avd/avd-hevc.c, avd-h264.c, avd-vp9.c or
+ *   avd-av1.c, aurora's) turns the parameters of one into the decoder's
+ *   program, which goes through a ring in the SRAM.  One picture at a time;
  * - programs: V4L2's stateless decoder interface (avd/avd_v4l2.c), and
  *   /dev/avd_test for tools/avd's test.
  * After a job that fails or doesn't end (a damaged stream), the firmware is
@@ -1072,7 +1072,7 @@ void
 avd_ctx_format(struct avd_ctx *ctx, uint32_t cw, uint32_t ch, uint32_t dw,
     uint32_t dh, uint32_t depth)
 {
-	size_t plain;
+	size_t plain, tail;
 
 	ctx->coded_fmt.fmt.pix_mp.width = cw;
 	ctx->coded_fmt.fmt.pix_mp.height = ch;
@@ -1087,9 +1087,21 @@ avd_ctx_format(struct avd_ctx *ctx, uint32_t cw, uint32_t ch, uint32_t dw,
 	/* the plain picture, the compressed one, the codec's */
 	avd_fill_comp(&ctx->comp, dw, dh, depth);
 	ctx->comp.start_offset = plain;
-	ctx->picture_size = roundup2(plain + ctx->comp.size, AVD_ALIGN) +
-	    (ctx->codec == AVD_CODEC_H264 ? avd_h264_picture_tail(ctx, dw, dh) :
-	    avd_hevc_picture_tail(dw, dh));
+	switch (ctx->codec) {
+	case AVD_CODEC_HEVC:
+		tail = avd_hevc_picture_tail(dw, dh);
+		break;
+	case AVD_CODEC_H264:
+		tail = avd_h264_picture_tail(ctx, dw, dh);
+		break;
+	case AVD_CODEC_AV1:
+		tail = avd_av1_picture_tail(dw, dh);
+		break;
+	default:
+		tail = 0;
+		break;
+	}
+	ctx->picture_size = roundup2(plain + ctx->comp.size, AVD_ALIGN) + tail;
 	ctx->fifo_size = avd_fifo_size(cw, ch);
 }
 
@@ -1108,24 +1120,48 @@ avd_build(struct avd_ctx *ctx, struct avd_picture *p,
 {
 	int error;
 
-	if (ctx->codec == AVD_CODEC_H264) {
+	switch (ctx->codec) {
+	case AVD_CODEC_HEVC:
+		if (ctx->priv == NULL && avd_hevc_open(ctx) != 0)
+			return (ENOMEM);
+		return (-avd_hevc_build(ctx, &p->hevc, dst, fifo, kicks));
+	case AVD_CODEC_H264:
 		if (ctx->priv == NULL && (error = avd_h264_open(ctx)) != 0)
 			return (-error);
 		return (-avd_h264_build(ctx, &p->h264, dst, fifo, kicks));
+	case AVD_CODEC_VP9:
+		if (ctx->priv == NULL && (error = avd_vp9_open(ctx)) != 0)
+			return (-error);
+		return (-avd_vp9_build(ctx, &p->vp9, dst, fifo, kicks));
+	case AVD_CODEC_AV1:
+		if (ctx->priv == NULL && (error = avd_av1_open(ctx)) != 0)
+			return (-error);
+		return (-avd_av1_build(ctx, &p->av1, dst, fifo, kicks));
+	default:
+		return (EINVAL);
 	}
-	if (ctx->priv == NULL && avd_hevc_open(ctx) != 0)
-		return (ENOMEM);
-	return (-avd_hevc_build(ctx, &p->hevc, dst, fifo, kicks));
 }
 
 void
 avd_codec_close(struct avd_ctx *ctx)
 {
 
-	if (ctx->codec == AVD_CODEC_H264)
-		avd_h264_close(ctx);
-	else
+	switch (ctx->codec) {
+	case AVD_CODEC_HEVC:
 		avd_hevc_close(ctx);
+		break;
+	case AVD_CODEC_H264:
+		avd_h264_close(ctx);
+		break;
+	case AVD_CODEC_VP9:
+		avd_vp9_close(ctx);
+		break;
+	case AVD_CODEC_AV1:
+		avd_av1_close(ctx);
+		break;
+	default:
+		break;
+	}
 }
 
 int
@@ -1158,6 +1194,10 @@ avd_decode(void *arg, struct avd_ctx *ctx, struct avd_picture *p,
 		}
 		if (ctx->codec == AVD_CODEC_HEVC)
 			avd_hevc_finish(ctx, dst);
+		else if (ctx->codec == AVD_CODEC_VP9)
+			avd_vp9_finish(ctx, dst, error == 0);
+		else if (ctx->codec == AVD_CODEC_AV1)
+			avd_av1_finish(ctx, dst, error == 0);
 	}
 	if (error == 0) {
 		sc->pictures++;
@@ -1176,6 +1216,7 @@ avd_picture_free(struct avd_picture *p)
 		return;
 	free(p->hevc.slices, M_APPLEAVD);
 	free(p->hevc.entry_points, M_APPLEAVD);
+	free(p->av1.tiles, M_APPLEAVD);
 	free(p, M_APPLEAVD);
 }
 
@@ -1381,6 +1422,7 @@ avd_release(struct apple_avd_softc *sc)
 	if (sc->dart_regs != 0)
 		pmap_unmapdev((void *)sc->dart_regs, PAGE_SIZE);
 	taskqueue_drain_timeout(taskqueue_thread, &sc->power_task);
+	sx_destroy(&sc->dart_lock);
 	sx_destroy(&sc->power_lock);
 	sx_destroy(&sc->lock);
 	mtx_destroy(&sc->mtx);
@@ -1422,8 +1464,8 @@ apple_avd_attach(device_t dev)
 	}
 	mtx_init(&sc->mtx, "apple_avd", NULL, MTX_DEF);
 	sx_init(&sc->lock, "apple_avd pictures");
-	sx_destroy(&sc->dart_lock);
 	sx_init(&sc->power_lock, "apple_avd power");
+	sx_init(&sc->dart_lock, "apple_avd DART");
 	TIMEOUT_TASK_INIT(taskqueue_thread, &sc->power_task, 0,
 	    avd_power_off, sc);
 	/* on, and used by us until the end of this */
@@ -1465,7 +1507,6 @@ apple_avd_attach(device_t dev)
 		    &sc->dart[i])) != 0) {
 			device_printf(dev, "DART stream %d: %d\n", i, error);
 			goto fail;
-	sx_init(&sc->dart_lock, "apple_avd DART");
 		}
 	avd_map_dart(sc);
 	sc->iovas = vmem_create("apple_avd", AVD_IOVA_BASE, AVD_IOVA_SIZE,
@@ -1523,6 +1564,12 @@ apple_avd_detach(device_t dev)
 		sx_xunlock(&sc->lock);
 		return (EBUSY);
 	}
+	/* (attaching again would read its registers) */
+	if (sc->dead) {
+		sx_xunlock(&sc->lock);
+		device_printf(dev, "not reset: here until a restart\n");
+		return (EBUSY);
+	}
 	sc->going = true;
 	sx_xunlock(&sc->lock);
 	if (sc->v4l2 != NULL && (error = avd_v4l2_detach(sc->v4l2)) != 0) {
@@ -1556,9 +1603,3 @@ static driver_t apple_avd_driver = {
 DRIVER_MODULE(apple_avd, simplebus, apple_avd_driver, 0, 0);
 MODULE_DEPEND(apple_avd, firmware, 1, 1, 1);
 MODULE_VERSION(apple_avd, 1);
-	/* (attaching again would read its registers) */
-	if (sc->dead) {
-		sx_xunlock(&sc->lock);
-		device_printf(dev, "not reset: here until a restart\n");
-		return (EBUSY);
-	}

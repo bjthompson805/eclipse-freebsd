@@ -50,6 +50,16 @@ typedef uint64_t dma_addr_t;
 #define	IS_ENABLED(option)	0
 #define	VISIBLE_IF_KUNIT	static
 #define	EXPORT_SYMBOL_IF_KUNIT(f) struct __hack
+#define	static_assert(cond)	CTASSERT(cond)
+#define	noinline_for_stack	__noinline
+#define	round_up(x, a)		roundup2(x, a)
+/* (one picture at a time, under the decoder's lock) */
+#define	WRITE_ONCE(x, v)	((x) = (v))
+
+/* The firmware is the open one. */
+#define	avd_backend_is_open(avd)	true
+#define	avd_backend_is_qfw(avd)		false
+#define	avd_qfw_has_vp_done(avd)	false
 
 MALLOC_DECLARE(M_APPLEAVD);
 #define	GFP_KERNEL		(M_WAITOK | M_ZERO)
@@ -114,6 +124,7 @@ struct avd_hevc_tile_scratch {
 struct vb2_buffer {
 	dma_addr_t	addr;
 	size_t		size;
+	u64		timestamp;	/* (not set) */
 };
 struct vb2_v4l2_buffer {
 	struct vb2_buffer vb2_buf;
@@ -133,6 +144,26 @@ struct avd_decoded_buffer {
 		bool	is_intra;
 	} hevc;
 	bool		h264_intra;
+	struct {
+		unsigned short	width;
+		unsigned short	height;
+		unsigned int	bit_depth : 4;
+	} vp9;
+	struct {
+		unsigned short	width;		/* less one, as height */
+		unsigned short	height;
+		unsigned short	upscaled_width;
+		unsigned int	bit_depth : 4;
+		enum v4l2_av1_frame_type frame_type;
+		u32		order_hints[V4L2_AV1_TOTAL_REFS_PER_FRAME];
+		u8		ref_frame_idx[V4L2_AV1_REFS_PER_FRAME];
+		bool		intrabc;
+		size_t		color_size;
+		size_t		seg_size;
+	} av1;
+	/* (freed by avd_av1_close()) */
+	struct avd_av1_cdfs *av1_cdfs;
+	struct avd_buf	av1_seg;
 	struct avd_buf	mem;
 };
 #define	vb2_to_avd_decoded_buf(b)					\
@@ -257,6 +288,14 @@ avd_find_ref_gen(struct avd_ctx *ctx, u64 number, u32 *gen)
 	return (NULL);
 }
 
+static inline struct vb2_buffer *
+avd_find_ref(struct avd_ctx *ctx, u64 number)
+{
+	u32 gen;
+
+	return (avd_find_ref_gen(ctx, number, &gen));
+}
+
 /* One picture at a time so far, so one bank of a codec's scratch memory. */
 static inline unsigned int
 avd_qfw_picture_banks(const struct avd_dev *avd __unused,
@@ -291,10 +330,25 @@ struct avd_h264_picture {
 	struct v4l2_ctrl_h264_scaling_matrix scaling;
 	u32	payload;
 };
+/* (a frame with its headers, whose sizes frame has) */
+struct avd_vp9_picture {
+	struct v4l2_ctrl_vp9_frame	frame;
+	struct v4l2_ctrl_vp9_compressed_hdr hdr;
+	u32	payload;
+};
+struct avd_av1_picture {
+	struct v4l2_ctrl_av1_sequence	seq;
+	struct v4l2_ctrl_av1_frame	frame;
+	struct v4l2_ctrl_av1_tile_group_entry *tiles;
+	u32	num_tiles;
+	u32	payload;
+};
 /* The one of ctx->codec counts. */
 struct avd_picture {
+	struct avd_av1_picture	av1;
 	struct avd_hevc_picture	hevc;
 	struct avd_h264_picture	h264;
+	struct avd_vp9_picture	vp9;
 };
 
 /*
@@ -322,5 +376,29 @@ void	avd_h264_close(struct avd_ctx *ctx);
 size_t	avd_h264_picture_tail(struct avd_ctx *ctx, u32 width, u32 height);
 int	avd_h264_build(struct avd_ctx *ctx, struct avd_h264_picture *p,
 	    struct avd_decoded_buffer *dst, dma_addr_t *fifo, u32 *kicks);
+
+/*
+ * avd-vp9.c, likewise.  avd_vp9_finish() after each picture built, whether
+ * it was decoded or not: the next one's probabilities follow from it.
+ */
+int	avd_vp9_check_frame(struct avd_ctx *ctx,
+	    const struct v4l2_ctrl_vp9_frame *frame);
+int	avd_vp9_open(struct avd_ctx *ctx);
+void	avd_vp9_close(struct avd_ctx *ctx);
+int	avd_vp9_build(struct avd_ctx *ctx, const struct avd_vp9_picture *p,
+	    struct avd_decoded_buffer *dst, dma_addr_t *fifo, u32 *kicks);
+void	avd_vp9_finish(struct avd_ctx *ctx, struct avd_decoded_buffer *dst,
+	    bool done);
+
+/* avd-av1.c, likewise. */
+int	avd_av1_check_sequence(struct avd_ctx *ctx,
+	    const struct v4l2_ctrl_av1_sequence *seq);
+int	avd_av1_open(struct avd_ctx *ctx);
+void	avd_av1_close(struct avd_ctx *ctx);
+size_t	avd_av1_picture_tail(u32 width, u32 height);
+int	avd_av1_build(struct avd_ctx *ctx, struct avd_av1_picture *p,
+	    struct avd_decoded_buffer *dst, dma_addr_t *fifo, u32 *kicks);
+void	avd_av1_finish(struct avd_ctx *ctx, struct avd_decoded_buffer *dst,
+	    bool done);
 
 #endif /* _ARM64_APPLE_AVD_AVD_H_ */
