@@ -707,6 +707,7 @@ darwin_sysctl_procargs(struct thread *td, int pid, bool argc_yes,
 	if ((p = pfind(pid)) == NULL)
 		return (EINVAL);
 	if (p_cansee(td, p) != 0 || p->p_sysent != &darwin_sysvec ||
+	    (p->p_flag & P_WEXIT) != 0 ||
 	    (p->p_ucred->cr_uid != td->td_ucred->cr_uid &&
 	    td->td_ucred->cr_uid != 0) ||
 	    darwin_pdata_strings(p, &addr, &strlen_, &argc) != 0) {

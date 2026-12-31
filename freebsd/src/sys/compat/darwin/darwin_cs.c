@@ -777,7 +777,8 @@ darwin_csops_internal(struct thread *td, pid_t pid, int ops, void *uaddr,
 		if (!forself && td->td_ucred->cr_uid != 0)
 			return (EPERM);
 	}
-	if (pget(pid, PGET_HOLD, &p) != 0)
+	/* an exiting process can't be held, and its record is going */
+	if (pget(pid, PGET_HOLD | PGET_NOTWEXIT, &p) != 0)
 		return (ESRCH);
 	if (utoken != NULL) {
 		if ((error = copyin(utoken, token, sizeof(token))) != 0)
@@ -1635,7 +1636,9 @@ darwin_resp_proc(struct thread *td, pid_t pid)
 		PROC_LOCK(td->td_proc);
 		return (td->td_proc);
 	}
-	if (pget(darwin_apple_pid_in(td, pid), PGET_CANSEE, &p) != 0)
+	/* callers hold it, which an exiting process no longer waits for */
+	if (pget(darwin_apple_pid_in(td, pid), PGET_CANSEE | PGET_NOTWEXIT,
+	    &p) != 0)
 		return (NULL);
 	return (p);
 }

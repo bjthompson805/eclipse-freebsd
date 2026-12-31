@@ -456,9 +456,11 @@ darwin_pidinfo(struct thread *td, int pid, int flavor, uint64_t arg,
 			vref(vp);
 	} else
 		darwin_pinfo_fill(p, &pi);
-	_PHOLD(p);
+	/*
+	 * Not held: it may be exiting, which no longer waits for a hold.
+	 * proctree_lock keeps p from being reaped and used again.
+	 */
 	PROC_UNLOCK(p);
-	sx_sunlock(&proctree_lock);
 	/* the process control bits (PROC_FLAG_PC_*), kept by darwin.ko */
 	pcf = (uint32_t)darwin_pdata_pcontrol(p, 0, 0) << D_PROC_FLAG_PC_SHIFT;
 	/* and the executable's LC_UUID, kept from exec */
@@ -469,13 +471,13 @@ darwin_pidinfo(struct thread *td, int pid, int flavor, uint64_t arg,
 
 		memset(&pci, 0, sizeof(pci));
 		darwin_coal_ids(p, pci.coalition_id);
-		PRELE(p);
+		sx_sunlock(&proctree_lock);
 		error = copyout(&pci, ubuf, sizeof(pci));
 		if (error == 0)
 			td->td_retval[0] = sizeof(pci);
 		return (error);
 	}
-	PRELE(p);
+	sx_sunlock(&proctree_lock);
 
 	switch (flavor) {
 	case D_PROC_PIDPATHINFO:
@@ -649,10 +651,18 @@ darwin_dirtycontrol(struct thread *td, int pid, int flavor, uint32_t pcontrol)
 	struct proc *p;
 	uint32_t d, set;
 	int self, child, error = 0;
+	bool held;
 
+	/*
+	 * p isn't held, as it may be exiting: proctree_lock keeps it from
+	 * being reaped and used again.
+	 */
+	sx_slock(&proctree_lock);
 	p = flavor == D_PROC_DIRTYCONTROL_GET ? pfind_any(pid) : pfind(pid);
-	if (p == NULL)
+	if (p == NULL) {
+		sx_sunlock(&proctree_lock);
 		return (ESRCH);
+	}
 	self = p == td->td_proc;
 	child = p->p_pptr == td->td_proc;
 	switch (flavor) {
@@ -670,7 +680,15 @@ darwin_dirtycontrol(struct thread *td, int pid, int flavor, uint32_t pcontrol)
 		error = EINVAL;
 		break;
 	}
-	_PHOLD(p);
+	/*
+	 * A change makes a record for p, which must not come after its exit
+	 * has cleared it: held, a process that isn't exiting yet waits.
+	 */
+	held = (p->p_flag & P_WEXIT) == 0;
+	if (held)
+		_PHOLD(p);
+	else if (error == 0 && flavor != D_PROC_DIRTYCONTROL_GET)
+		error = ESRCH;
 	PROC_UNLOCK(p);
 	if (error != 0)
 		goto out;
@@ -735,7 +753,9 @@ darwin_dirtycontrol(struct thread *td, int pid, int flavor, uint32_t pcontrol)
 		break;
 	}
 out:
-	PRELE(p);
+	if (held)
+		PRELE(p);
+	sx_sunlock(&proctree_lock);
 	return (error);
 }
 
@@ -795,6 +815,7 @@ darwin_pid_rusage(struct thread *td, int pid, int flavor, void *ubuf)
 	struct proc *p;
 	uint64_t freq, cnt;
 	int error, zombie;
+	bool held;
 
 	if (flavor < 0 || flavor >= (int)nitems(darwin_rusage_size))
 		return (EINVAL);
@@ -817,7 +838,10 @@ darwin_pid_rusage(struct thread *td, int pid, int flavor, void *ubuf)
 	cru = p->p_stats->p_cru;
 	calccru(p, &cut, &cst);
 	start = p->p_stats->p_start;
-	_PHOLD(p);
+	/* an exiting process can't be held, and its memory is going */
+	held = (p->p_flag & P_WEXIT) == 0;
+	if (held)
+		_PHOLD(p);
 	PROC_UNLOCK(p);
 
 	ri = malloc(sizeof(*ri), M_TEMP, M_WAITOK | M_ZERO);
@@ -836,14 +860,15 @@ darwin_pid_rusage(struct thread *td, int pid, int flavor, void *ubuf)
 	ri->ri_child_system_time = darwin_tv_abs(&cst, freq);
 	ri->ri_child_pageins = cru.ru_majflt;
 	ri->ri_lifetime_max_phys_footprint = (uint64_t)ru.ru_maxrss * 1024;
-	if (!zombie && (vm = vmspace_acquire_ref(p)) != NULL) {
+	if (held && (vm = vmspace_acquire_ref(p)) != NULL) {
 		ri->ri_resident_size = ptoa((uint64_t)vmspace_resident_count(vm));
 		ri->ri_phys_footprint = ri->ri_resident_size;
 		ri->ri_wired_size =
 		    ptoa((uint64_t)pmap_wired_count(vmspace_pmap(vm)));
 		vmspace_free(vm);
 	}
-	PRELE(p);
+	if (held)
+		PRELE(p);
 	error = copyout(ri, ubuf, darwin_rusage_size[flavor]);
 	free(ri, M_TEMP);
 	return (error);
