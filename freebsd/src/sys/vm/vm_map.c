@@ -4474,6 +4474,11 @@ vmspace_fork(struct vmspace *vm1, vm_ooffset_t *fork_charge)
 				    true);
 				old_entry->eflags &= ~MAP_ENTRY_NEEDS_COPY;
 				old_entry->cred = NULL;
+#ifdef PMAP_HAS_SHARED_TABLES
+				/* The child can put pages into the shadow. */
+				pmap_shared_depart(old_map->pmap,
+				    old_entry->start, old_entry->end);
+#endif
 
 				/*
 				 * As in vm_map_merged_neighbor_dispose(),
@@ -5175,6 +5180,14 @@ RetryLookupLocked:
 			}
 			entry->cred = NULL;
 			entry->eflags &= ~MAP_ENTRY_NEEDS_COPY;
+#ifdef PMAP_HAS_SHARED_TABLES
+			/*
+			 * Others may come to map the shadow and put pages
+			 * into it, which pmap wouldn't hear of.
+			 */
+			pmap_shared_depart(map->pmap, entry->start,
+			    entry->end);
+#endif
 
 			vm_map_lock_downgrade(map);
 		} else {

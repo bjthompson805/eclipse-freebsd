@@ -120,6 +120,7 @@
 #include <sys/physmem.h>
 #include <sys/proc.h>
 #include <sys/rangeset.h>
+#include <sys/refcount.h>
 #include <sys/rwlock.h>
 #include <sys/sbuf.h>
 #include <sys/sx.h>
@@ -530,6 +531,24 @@ static void pmap_update_entry(pmap_t pmap, pd_entry_t *pte, pd_entry_t newpte,
     vm_offset_t va, vm_size_t size, bool final_only);
 static __inline vm_page_t pmap_remove_pt_page(pmap_t pmap, vm_offset_t va);
 
+/* Shared tables; see pmap_shared_create(). */
+static void pmap_shared_cut(pmap_t pmap, vm_offset_t sva, vm_offset_t eva);
+static void pmap_shared_detach(pmap_t pmap);
+static bool pmap_shared_enter(pmap_t pmap, vm_offset_t va, vm_page_t m,
+    vm_prot_t prot, u_int flags, int8_t psind, int *rvp);
+static bool pmap_shared_enter_object(pmap_t pmap, vm_offset_t start,
+    vm_offset_t end, vm_page_t m_start, vm_prot_t prot);
+static bool pmap_shared_enter_quick(pmap_t pmap, vm_offset_t va, vm_page_t m,
+    vm_prot_t prot);
+static pmap_t pmap_shared_lock(pmap_t pmap, vm_offset_t va);
+static void pmap_shared_protect(pmap_t pmap, vm_offset_t sva, vm_offset_t eva,
+    vm_prot_t prot);
+
+/* Whether an L2 entry is a link to a shared pmap's L3 table. */
+#define	PMAP_L2_IS_LINK(l2e)						\
+	(((l2e) & (ATTR_DESCR_MASK | TATTR_SW_LINK)) ==			\
+	    (L2_TABLE | TATTR_SW_LINK))
+
 static uma_zone_t pmap_bti_ranges_zone;
 static bool pmap_bti_same(pmap_t pmap, vm_offset_t sva, vm_offset_t eva,
     pt_entry_t *pte);
@@ -788,6 +807,13 @@ pmap_ps_enabled(pmap_t pmap)
 	 * pmaps for now.
 	 */
 	if (pmap->pm_stage != PM_STAGE1)
+		return (false);
+
+	/*
+	 * Other pmaps' links point to a shared pmap's L3 tables, which a
+	 * promotion would replace.
+	 */
+	if ((pmap->pm_flags & PMAP_SHARED_TABLES) != 0)
 		return (false);
 
 #ifdef KMSAN
@@ -1985,7 +2011,9 @@ pmap_s1_invalidate_page(pmap_t pmap, vm_offset_t va, bool final_only)
 
 	dsb(ishst);
 	r = TLBI_VA(va);
-	if (pmap == kernel_pmap) {
+	if (pmap == kernel_pmap ||
+	    (pmap->pm_flags & PMAP_SHARED_TABLES) != 0) {
+		/* of every ASID: a shared pmap's users have their own */
 		pmap_s1_invalidate_kernel(r, final_only);
 	} else {
 		r |= ASID_TO_OPERAND(COOKIE_TO_ASID(pmap->pm_cookie));
@@ -2014,7 +2042,8 @@ pmap_s1_invalidate_page_local(pmap_t pmap, vm_offset_t va)
 	PMAP_ASSERT_STAGE1(pmap);
 	dsb(nshst);
 	r = TLBI_VA(va);
-	if (pmap == kernel_pmap) {
+	if (pmap == kernel_pmap ||
+	    (pmap->pm_flags & PMAP_SHARED_TABLES) != 0) {
 		__asm __volatile("tlbi vaale1, %0" : : "r" (r));
 	} else {
 		r |= ASID_TO_OPERAND(COOKIE_TO_ASID(pmap->pm_cookie));
@@ -2055,7 +2084,8 @@ pmap_s1_invalidate_strided(pmap_t pmap, vm_offset_t sva, vm_offset_t eva,
 	PMAP_ASSERT_STAGE1(pmap);
 
 	dsb(ishst);
-	if (pmap == kernel_pmap) {
+	if (pmap == kernel_pmap ||
+	    (pmap->pm_flags & PMAP_SHARED_TABLES) != 0) {
 		start = TLBI_VA(sva);
 		end = TLBI_VA(eva);
 		for (r = start; r < end; r += TLBI_VA(stride))
@@ -2130,7 +2160,8 @@ pmap_s1_invalidate_all(pmap_t pmap)
 	PMAP_ASSERT_STAGE1(pmap);
 
 	dsb(ishst);
-	if (pmap == kernel_pmap) {
+	if (pmap == kernel_pmap ||
+	    (pmap->pm_flags & PMAP_SHARED_TABLES) != 0) {
 		__asm __volatile("tlbi vmalle1is");
 	} else {
 		r = ASID_TO_OPERAND(COOKIE_TO_ASID(pmap->pm_cookie));
@@ -2175,7 +2206,7 @@ pmap_extract(pmap_t pmap, vm_offset_t va)
 	int lvl;
 
 	pa = 0;
-	PMAP_LOCK(pmap);
+	pmap = pmap_shared_lock(pmap, va);
 	/*
 	 * Find the block or page map for this virtual address. pmap_pte
 	 * will return either a valid block/page entry, or NULL.
@@ -2227,7 +2258,7 @@ pmap_extract_and_hold(pmap_t pmap, vm_offset_t va, vm_prot_t prot)
 	bool use;
 
 	m = NULL;
-	PMAP_LOCK(pmap);
+	pmap = pmap_shared_lock(pmap, va);
 	pte = pmap_pte(pmap, va, &lvl);
 	if (pte != NULL) {
 		tpte = pmap_load(pte);
@@ -2838,6 +2869,8 @@ pmap_pinit0(pmap_t pmap)
 	pmap->pm_ttbr = pmap->pm_l0_paddr;
 	pmap->pm_asid_set = &asids;
 	pmap->pm_bti = NULL;
+	pmap->pm_shared = NULL;
+	pmap->pm_flags = 0;
 
 	PCPU_SET(curpmap, pmap);
 }
@@ -2864,6 +2897,8 @@ pmap_pinit_stage(pmap_t pmap, enum pmap_stage stage, int levels)
 	pmap->pm_levels = levels;
 	pmap->pm_stage = stage;
 	pmap->pm_bti = NULL;
+	pmap->pm_shared = NULL;
+	pmap->pm_flags = 0;
 	switch (stage) {
 	case PM_STAGE1:
 		pmap->pm_asid_set = &asids;
@@ -3181,6 +3216,9 @@ pmap_release(pmap_t pmap)
 	struct asid_set *set;
 	vm_page_t m;
 	int asid;
+
+	if (pmap->pm_shared != NULL)
+		pmap_shared_detach(pmap);
 
 	if (pmap->pm_levels != 4) {
 		PMAP_ASSERT_STAGE2(pmap);
@@ -4321,6 +4359,10 @@ pmap_remove1(pmap_t pmap, vm_offset_t sva, vm_offset_t eva, bool map_delete)
 	pt_entry_t l3_paddr;
 	struct spglist free;
 
+	/* Even with nothing mapped: the range departs from what is shared. */
+	if (pmap->pm_shared != NULL)
+		pmap_shared_cut(pmap, sva, eva);
+
 	/*
 	 * Perform an unsynchronized read.  This is, however, safe.
 	 */
@@ -4332,6 +4374,7 @@ pmap_remove1(pmap_t pmap, vm_offset_t sva, vm_offset_t eva, bool map_delete)
 	PMAP_LOCK(pmap);
 	if (map_delete)
 		pmap_bti_on_remove(pmap, sva, eva);
+	/* pmap_shared_cut() above left no link in the range */
 
 	lock = NULL;
 	for (; sva < eva; sva = va_next) {
@@ -4679,7 +4722,7 @@ pmap_mask_set_locked(pmap_t pmap, vm_offset_t sva, vm_offset_t eva, pt_entry_t m
 			va_next = eva;
 
 		l2 = pmap_l1_to_l2(l1, sva);
-		if (pmap_load(l2) == 0)
+		if (pmap_load(l2) == 0 || PMAP_L2_IS_LINK(pmap_load(l2)))
 			continue;
 
 		if ((pmap_load(l2) & ATTR_DESCR_MASK) == L2_BLOCK) {
@@ -4805,6 +4848,8 @@ pmap_protect(pmap_t pmap, vm_offset_t sva, vm_offset_t eva, vm_prot_t prot)
 		pmap_remove(pmap, sva, eva);
 		return;
 	}
+	if (pmap->pm_shared != NULL)
+		pmap_shared_protect(pmap, sva, eva, prot);
 
 	mask = nbits = 0;
 	if ((prot & VM_PROT_WRITE) == 0) {
@@ -5448,6 +5493,9 @@ pmap_enter(pmap_t pmap, vm_offset_t va, vm_page_t m, vm_prot_t prot,
 	va = trunc_page(va);
 	if ((m->oflags & VPO_UNMANAGED) == 0)
 		VM_PAGE_OBJECT_BUSY_ASSERT(m);
+	if (__predict_false(pmap->pm_shared != NULL) &&
+	    pmap_shared_enter(pmap, va, m, prot, flags, psind, &rv))
+		return (rv);
 	pa = VM_PAGE_TO_PHYS(m);
 	new_l3 = (pt_entry_t)(PHYS_TO_PTE(pa) | ATTR_AF | pmap_sh_attr |
 	    L3_PAGE);
@@ -6291,6 +6339,10 @@ pmap_enter_object(pmap_t pmap, vm_offset_t start, vm_offset_t end,
 
 	VM_OBJECT_ASSERT_LOCKED(m_start->object);
 
+	if (__predict_false(pmap->pm_shared != NULL) &&
+	    pmap_shared_enter_object(pmap, start, end, m_start, prot))
+		return;
+
 	mpte = NULL;
 	vm_page_iter_limit_init(&pages, m_start->object,
 	    m_start->pindex + atop(end - start));
@@ -6342,6 +6394,10 @@ void
 pmap_enter_quick(pmap_t pmap, vm_offset_t va, vm_page_t m, vm_prot_t prot)
 {
 	struct rwlock *lock;
+
+	if (__predict_false(pmap->pm_shared != NULL) &&
+	    pmap_shared_enter_quick(pmap, va, m, prot))
+		return;
 
 	lock = NULL;
 	PMAP_LOCK(pmap);
@@ -6580,7 +6636,8 @@ pmap_unwire(pmap_t pmap, vm_offset_t sva, vm_offset_t eva)
 			va_next = eva;
 
 		l2 = pmap_l1_to_l2(l1, sva);
-		if (pmap_load(l2) == 0)
+		/* Nothing is wired through a link. */
+		if (pmap_load(l2) == 0 || PMAP_L2_IS_LINK(pmap_load(l2)))
 			continue;
 
 		if ((pmap_load(l2) & ATTR_DESCR_MASK) == L2_BLOCK) {
@@ -6717,6 +6774,9 @@ pmap_copy(pmap_t dst_pmap, pmap_t src_pmap, vm_offset_t dst_addr, vm_size_t len,
 
 	if (dst_addr != src_addr)
 		return;
+	/* Not into tables that may be shared; copying is only a shortcut. */
+	if (dst_pmap->pm_shared != NULL)
+		return;
 	end_addr = src_addr + len;
 	lock = NULL;
 	if (dst_pmap < src_pmap) {
@@ -6773,7 +6833,11 @@ pmap_copy(pmap_t dst_pmap, pmap_t src_pmap, vm_offset_t dst_addr, vm_size_t len,
 			va_next = end_addr;
 		l2 = pmap_l1_to_l2(l1, addr);
 		srcptepaddr = pmap_load(l2);
-		if (srcptepaddr == 0)
+		/*
+		 * A child gets no links: its map can depart from the shared
+		 * tables without a call to pmap (minherit).
+		 */
+		if (srcptepaddr == 0 || PMAP_L2_IS_LINK(srcptepaddr))
 			continue;
 		if ((srcptepaddr & ATTR_DESCR_MASK) == L2_BLOCK) {
 			/*
@@ -7476,7 +7540,7 @@ pmap_is_prefaultable(pmap_t pmap, vm_offset_t addr)
 	 * address is allocated but invalid.
 	 */
 	rv = false;
-	PMAP_LOCK(pmap);
+	pmap = pmap_shared_lock(pmap, addr);
 	pde = pmap_pde(pmap, addr, &lvl);
 	if (pde != NULL && lvl == 2) {
 		pte = pmap_l2_to_l3(pde, addr);
@@ -7808,7 +7872,7 @@ pmap_advise(pmap_t pmap, vm_offset_t sva, vm_offset_t eva, int advice)
 			va_next = eva;
 		l2 = pmap_l1_to_l2(l1, sva);
 		oldl2 = pmap_load(l2);
-		if (oldl2 == 0)
+		if (oldl2 == 0 || PMAP_L2_IS_LINK(oldl2))
 			continue;
 		if ((oldl2 & ATTR_DESCR_MASK) == L2_BLOCK) {
 			if ((oldl2 & ATTR_SW_MANAGED) == 0)
@@ -9023,7 +9087,7 @@ pmap_mincore(pmap_t pmap, vm_offset_t addr, vm_paddr_t *pap)
 	bool managed;
 
 	PMAP_ASSERT_STAGE1(pmap);
-	PMAP_LOCK(pmap);
+	pmap = pmap_shared_lock(pmap, addr);
 	pte = pmap_pte(pmap, addr, &lvl);
 	if (pte != NULL) {
 		tpte = pmap_load(pte);
@@ -9410,6 +9474,625 @@ pmap_sync_icache(pmap_t pmap, vm_offset_t va, vm_size_t sz)
 	}
 }
 
+/*
+ * Page tables shared by several address spaces (docs/shared-page-tables.md in
+ * Eclipse FreeBSD).
+ *
+ * A struct pmap_shared has a pmap of its own, S, never active on a CPU, whose
+ * L3 tables map the pages of read-only ranges.  A pmap P attached to it has
+ * links in its L2 tables: entries, marked TATTR_SW_LINK, that point to S's L3
+ * tables.  Only 2 MB slots whose ranges are all read-only are shared.
+ *
+ *  - S gets only the pages its ranges name (pmap_shared_match()).  When P is
+ *    to map anything else in a slot, or unmaps some of it, P's link is cut and
+ *    the slot marked private in P for good; P's own tables serve it then.
+ *  - Functions on P never change S's tables.  Those that read them do so with
+ *    S locked instead of P (pmap_shared_lock()).
+ *  - P's and S's locks are never held together: with S locked,
+ *    reclaim_pv_chunk() may lock any other pmap.
+ *  - S's L3 tables have an extra reference and stay until S goes, and every
+ *    attached pmap holds S.
+ *  - Programs' TLB entries for S's pages have their own ASIDs, so S's
+ *    invalidations are for all ASIDs (PMAP_SHARED_TABLES).
+ */
+struct pmap_shared_map {
+	struct pmap_shared_range r;
+	vm_object_t	backing;	/* what r.object shadows, or NULL */
+	vm_ooffset_t	backing_off;
+};
+
+struct pmap_shared {
+	struct pmap	pmap;		/* S; type stable, as in a vmspace */
+	u_int		refs;
+	vm_offset_t	start;		/* L2_SIZE aligned */
+	vm_offset_t	end;
+	int		nslots;
+	bitstr_t	*ok;		/* the slots that can be shared */
+	vm_paddr_t	*tables;	/* S's L3 tables, by slot; 0: none */
+	int		nmaps;
+	struct pmap_shared_map *maps;	/* by address */
+};
+
+struct pmap_shared_user {
+	struct pmap_shared *shared;
+	bitstr_t	*private;	/* slots not to link; P's lock */
+};
+
+static MALLOC_DEFINE(M_PMAPSHARED, "pmap_shared", "Shared page tables");
+static uma_zone_t pmap_shared_zone;
+
+static int pmap_shared_tables = 1;
+SYSCTL_INT(_vm_pmap, OID_AUTO, shared_tables, CTLFLAG_RDTUN,
+    &pmap_shared_tables, 0,
+    "Share page tables of read-only mappings where the ABI asks for it");
+
+static SYSCTL_NODE(_vm_pmap, OID_AUTO, shared, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
+    "Shared page tables");
+static COUNTER_U64_DEFINE_EARLY(pmap_shared_links);
+SYSCTL_COUNTER_U64(_vm_pmap_shared, OID_AUTO, links, CTLFLAG_RD,
+    &pmap_shared_links, "Links made to shared tables");
+static COUNTER_U64_DEFINE_EARLY(pmap_shared_cuts);
+SYSCTL_COUNTER_U64(_vm_pmap_shared, OID_AUTO, cuts, CTLFLAG_RD,
+    &pmap_shared_cuts, "Links cut");
+static COUNTER_U64_DEFINE_EARLY(pmap_shared_refused);
+SYSCTL_COUNTER_U64(_vm_pmap_shared, OID_AUTO, refused, CTLFLAG_RD,
+    &pmap_shared_refused, "Mappings that made a slot private");
+static u_int pmap_shared_ntables;
+SYSCTL_UINT(_vm_pmap_shared, OID_AUTO, ntables, CTLFLAG_RD,
+    &pmap_shared_ntables, 0, "Shared tables there are");
+
+static int
+pmap_shared_zinit(void *mem, int size, int flags)
+{
+	struct pmap_shared *sh = mem;
+
+	memset(sh, 0, sizeof(*sh));
+	PMAP_LOCK_INIT(&sh->pmap);
+	return (0);
+}
+
+static void
+pmap_shared_init(void *arg __unused)
+{
+	/*
+	 * NOFREE: pmap_remove_all() and others wait for the lock of a pmap
+	 * that they found through a pv entry and that may be gone by then.
+	 */
+	pmap_shared_zone = uma_zcreate("pmap_shared",
+	    sizeof(struct pmap_shared), NULL, NULL, pmap_shared_zinit, NULL,
+	    UMA_ALIGN_PTR, UMA_ZONE_NOFREE);
+}
+SYSINIT(pmap_shared, SI_SUB_KMEM, SI_ORDER_ANY, pmap_shared_init, NULL);
+
+static int
+pmap_shared_cmp(const void *a, const void *b)
+{
+	const struct pmap_shared_map *ma = a, *mb = b;
+
+	return (ma->r.start < mb->r.start ? -1 : ma->r.start > mb->r.start);
+}
+
+/*
+ * Makes shared tables for the given ranges, held by the caller, or returns
+ * NULL: turned off, or ranges that can't be.  The objects get a reference
+ * each, which also keeps a program that is an object's only user from writing
+ * to it rather than to a shadow (vm_object_shadow()).
+ */
+struct pmap_shared *
+pmap_shared_create(const struct pmap_shared_range *ranges, int n)
+{
+	struct pmap_shared *sh;
+	struct pmap_shared_map *maps, *sm;
+	bitstr_t *bad;
+	vm_offset_t end;
+	int first, i, last;
+
+	if (pmap_shared_tables == 0 || n <= 0)
+		return (NULL);
+	maps = malloc(sizeof(*maps) * n, M_PMAPSHARED, M_WAITOK | M_ZERO);
+	for (i = 0; i < n; i++)
+		maps[i].r = ranges[i];
+	qsort(maps, n, sizeof(*maps), pmap_shared_cmp);
+	for (i = 0, end = 0; i < n; i++) {
+		sm = &maps[i];
+		if (sm->r.start < end || sm->r.end <= sm->r.start ||
+		    ((sm->r.start | sm->r.end | sm->r.offset) & PAGE_MASK) !=
+		    0 || sm->r.end > VM_MAXUSER_ADDRESS ||
+		    sm->r.object == NULL) {
+			free(maps, M_PMAPSHARED);
+			return (NULL);
+		}
+		end = sm->r.end;
+	}
+
+	sh = uma_zalloc(pmap_shared_zone, M_WAITOK);
+	if (pmap_pinit(&sh->pmap) == 0) {
+		uma_zfree(pmap_shared_zone, sh);
+		free(maps, M_PMAPSHARED);
+		return (NULL);
+	}
+	sh->pmap.pm_flags = PMAP_SHARED_TABLES;
+	refcount_init(&sh->refs, 1);
+	sh->maps = maps;
+	sh->nmaps = n;
+	sh->start = rounddown2(maps[0].r.start, L2_SIZE);
+	sh->end = roundup2(end, L2_SIZE);
+	sh->nslots = (sh->end - sh->start) >> L2_SHIFT;
+	sh->ok = bit_alloc(sh->nslots, M_PMAPSHARED, M_WAITOK);
+	sh->tables = malloc(sizeof(*sh->tables) * sh->nslots, M_PMAPSHARED,
+	    M_WAITOK | M_ZERO);
+	bad = bit_alloc(sh->nslots, M_PMAPSHARED, M_WAITOK);
+	for (i = 0; i < n; i++) {
+		sm = &maps[i];
+		vm_object_reference(sm->r.object);
+		VM_OBJECT_RLOCK(sm->r.object);
+		sm->backing = sm->r.object->backing_object;
+		sm->backing_off = sm->r.object->backing_object_offset;
+		VM_OBJECT_RUNLOCK(sm->r.object);
+		first = (sm->r.start - sh->start) >> L2_SHIFT;
+		last = (sm->r.end - 1 - sh->start) >> L2_SHIFT;
+		bit_nset(sh->ok, first, last);
+		if ((sm->r.prot & VM_PROT_WRITE) != 0 ||
+		    (sm->r.prot & VM_PROT_READ) == 0)
+			bit_nset(bad, first, last);
+	}
+	for (i = 0; i < sh->nslots; i++)
+		if (bit_test(bad, i))
+			bit_clear(sh->ok, i);
+	free(bad, M_PMAPSHARED);
+	return (sh);
+}
+
+void
+pmap_shared_rele(struct pmap_shared *sh)
+{
+	struct spglist free_pages;
+	pmap_t pmap;
+	bool last __diagused;
+	int i;
+
+	if (sh == NULL || !refcount_release(&sh->refs))
+		return;
+
+	/* No links are left: cutting them flushed their users' TLB entries. */
+	pmap = &sh->pmap;
+	pmap_remove_pages(pmap);
+	SLIST_INIT(&free_pages);
+	PMAP_LOCK(pmap);
+	for (i = 0; i < sh->nslots; i++) {
+		if (sh->tables[i] == 0)
+			continue;
+		last = pmap_unwire_l3(pmap, sh->start + ((vm_offset_t)i <<
+		    L2_SHIFT), PHYS_TO_VM_PAGE(sh->tables[i]), &free_pages);
+		KASSERT(last, ("%s: table %d of %p still in use", __func__, i,
+		    sh));
+		atomic_subtract_int(&pmap_shared_ntables, 1);
+	}
+	PMAP_UNLOCK(pmap);
+	vm_page_free_pages_toq(&free_pages, true);
+	pmap_release(pmap);
+
+	for (i = 0; i < sh->nmaps; i++)
+		vm_object_deallocate(sh->maps[i].r.object);
+	free(sh->maps, M_PMAPSHARED);
+	free(sh->tables, M_PMAPSHARED);
+	free(sh->ok, M_PMAPSHARED);
+	uma_zfree(pmap_shared_zone, sh);
+}
+
+/*
+ * Lets pmap use sh's tables.  To be called just before all the ranges are
+ * mapped in pmap's map, over what was there: what is unmapped from now on
+ * makes slots private.  A pmap stays with the first tables it gets, until
+ * pmap_release(); after an exec that kept the pmap, attaching it again to the
+ * same ones makes the slots shared again.
+ */
+int
+pmap_shared_attach(pmap_t pmap, struct pmap_shared *sh)
+{
+	struct pmap_shared_user *u;
+	int error;
+
+	PMAP_ASSERT_STAGE1(pmap);
+	u = malloc(sizeof(*u), M_PMAPSHARED, M_WAITOK | M_ZERO);
+	u->shared = sh;
+	u->private = bit_alloc(sh->nslots, M_PMAPSHARED, M_WAITOK);
+	refcount_acquire(&sh->refs);
+	PMAP_LOCK(pmap);
+	if (pmap->pm_shared == NULL) {
+		/* The functions that test it do so without the lock. */
+		atomic_store_rel_ptr((uintptr_t *)&pmap->pm_shared,
+		    (uintptr_t)u);
+		PMAP_UNLOCK(pmap);
+		return (0);
+	}
+	if (pmap->pm_shared->shared == sh) {
+		bit_nclear(pmap->pm_shared->private, 0, sh->nslots - 1);
+		error = 0;
+	} else
+		error = EBUSY;
+	PMAP_UNLOCK(pmap);
+	free(u->private, M_PMAPSHARED);
+	free(u, M_PMAPSHARED);
+	pmap_shared_rele(sh);
+	return (error);
+}
+
+/*
+ * From now on [sva, eva) can differ from the shared tables without a call to
+ * pmap: its map entry gets an object of its own, where a write through another
+ * mapping of that object can put a page.  Or, at exec, it isn't mapped yet.
+ */
+void
+pmap_shared_depart(pmap_t pmap, vm_offset_t sva, vm_offset_t eva)
+{
+
+	if (pmap->pm_shared != NULL)
+		pmap_shared_cut(pmap, sva, eva);
+}
+
+/* The pmap is being released: nothing else uses it. */
+static void
+pmap_shared_detach(pmap_t pmap)
+{
+	struct pmap_shared_user *u = pmap->pm_shared;
+
+	pmap_shared_cut(pmap, u->shared->start, u->shared->end);
+	pmap->pm_shared = NULL;
+	pmap_shared_rele(u->shared);
+	free(u->private, M_PMAPSHARED);
+	free(u, M_PMAPSHARED);
+}
+
+/* The slot of va if it is one that can be shared, or -1. */
+static __inline int
+pmap_shared_slot(struct pmap_shared *sh, vm_offset_t va)
+{
+	int slot;
+
+	if (va < sh->start || va >= sh->end)
+		return (-1);
+	slot = (va - sh->start) >> L2_SHIFT;
+	return (bit_test(sh->ok, slot) ? slot : -1);
+}
+
+/* Makes the slots of [sva, eva) private in pmap. */
+static void
+pmap_shared_cut(pmap_t pmap, vm_offset_t sva, vm_offset_t eva)
+{
+	struct pmap_shared_user *u = pmap->pm_shared;
+	struct pmap_shared *sh = u->shared;
+	struct spglist free_pages;
+	pd_entry_t *l1, *l2;
+	vm_offset_t va;
+	int cut, last, slot;
+
+	sva = MAX(sva, sh->start);
+	eva = MIN(eva, sh->end);
+	if (sva >= eva)
+		return;
+	SLIST_INIT(&free_pages);
+	cut = 0;
+	last = (eva - 1 - sh->start) >> L2_SHIFT;
+	PMAP_LOCK(pmap);
+	for (slot = (sva - sh->start) >> L2_SHIFT; slot <= last; slot++) {
+		if (!bit_test(sh->ok, slot) || bit_test(u->private, slot))
+			continue;
+		bit_set(u->private, slot);
+		va = sh->start + ((vm_offset_t)slot << L2_SHIFT);
+		l1 = pmap_l1(pmap, va);
+		if (l1 == NULL || (pmap_load(l1) & ATTR_DESCR_MASK) != L1_TABLE)
+			continue;
+		l2 = pmap_l1_to_l2(l1, va);
+		if (!PMAP_L2_IS_LINK(pmap_load(l2)))
+			continue;
+		KASSERT(PTE_TO_PHYS(pmap_load(l2)) == sh->tables[slot],
+		    ("%s: link %#lx in pmap %p isn't to %#lx", __func__,
+		    pmap_load(l2), pmap, sh->tables[slot]));
+		pmap_clear(l2);
+		cut++;
+		/* the link's reference to the L2 table */
+		pmap_unwire_l3(pmap, va, PTE_TO_VM_PAGE(pmap_load(l1)),
+		    &free_pages);
+	}
+	if (cut != 0)
+		pmap_s1_invalidate_all(pmap);
+	PMAP_UNLOCK(pmap);
+	vm_page_free_pages_toq(&free_pages, true);
+	counter_u64_add(pmap_shared_cuts, cut);
+}
+
+/* pmap_protect(): cuts where prot takes rights away that S's pages give. */
+static void
+pmap_shared_protect(pmap_t pmap, vm_offset_t sva, vm_offset_t eva,
+    vm_prot_t prot)
+{
+	struct pmap_shared *sh = pmap->pm_shared->shared;
+	struct pmap_shared_range *r;
+	int i;
+
+	if (sva >= sh->end || eva <= sh->start)
+		return;
+	for (i = 0; i < sh->nmaps; i++) {
+		r = &sh->maps[i].r;
+		if (r->start < eva && r->end > sva && (r->prot & ~prot) != 0)
+			pmap_shared_cut(pmap, MAX(sva, r->start),
+			    MIN(eva, r->end));
+	}
+}
+
+/*
+ * Locks the pmap whose L3 table has va's entry, and returns it: pmap, or S if
+ * pmap has a link there.
+ */
+static pmap_t
+pmap_shared_lock(pmap_t pmap, vm_offset_t va)
+{
+	pd_entry_t *pde;
+	pmap_t spmap;
+	int lvl;
+
+	PMAP_LOCK(pmap);
+	if (__predict_true(pmap->pm_shared == NULL))
+		return (pmap);
+	pde = pmap_pde(pmap, va, &lvl);
+	if (pde == NULL || lvl != 2 || !PMAP_L2_IS_LINK(pmap_load(pde)))
+		return (pmap);
+	/* pmap holds S, and S its tables, whatever happens to the link. */
+	spmap = &pmap->pm_shared->shared->pmap;
+	PMAP_UNLOCK(pmap);
+	PMAP_LOCK(spmap);
+	return (spmap);
+}
+
+/*
+ * Whether [va, va + size), to be mapped to the pages from m on with prot, is
+ * what the ranges say.
+ */
+static bool
+pmap_shared_match(struct pmap_shared *sh, vm_offset_t va, vm_size_t size,
+    vm_page_t m, vm_prot_t prot)
+{
+	struct pmap_shared_map *sm;
+	vm_ooffset_t off;
+	int hi, lo, mid;
+
+	lo = 0;
+	hi = sh->nmaps;
+	while (lo < hi) {		/* the first range that ends after va */
+		mid = (lo + hi) / 2;
+		if (sh->maps[mid].r.end <= va)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	if (lo == sh->nmaps)
+		return (false);
+	sm = &sh->maps[lo];
+	if (va < sm->r.start || va + size > sm->r.end ||
+	    (prot & VM_PROT_ALL) != sm->r.prot ||
+	    (m->oflags & VPO_UNMANAGED) != 0 ||
+	    (m->flags & PG_FICTITIOUS) != 0 ||
+	    m->md.pv_memattr != VM_MEMATTR_WRITE_BACK)
+		return (false);
+	off = sm->r.offset + (va - sm->r.start);
+	if (m->object == sm->r.object)
+		return (m->pindex == OFF_TO_IDX(off));
+	return (sm->backing != NULL && m->object == sm->backing &&
+	    m->pindex == OFF_TO_IDX(off + sm->backing_off));
+}
+
+/*
+ * Makes sure that S, locked, has an L3 table for the slot, with a reference of
+ * its own.  May drop the lock to wait for memory, unless nosleep; false: no
+ * memory.
+ */
+static bool
+pmap_shared_pin(struct pmap_shared *sh, int slot, bool nosleep)
+{
+	pmap_t pmap = &sh->pmap;
+	struct rwlock *lock;
+	vm_page_t mpte;
+
+	PMAP_LOCK_ASSERT(pmap, MA_OWNED);
+	if (sh->tables[slot] != 0)
+		return (true);
+	lock = NULL;
+	mpte = pmap_alloc_l3(pmap, sh->start + ((vm_offset_t)slot << L2_SHIFT),
+	    nosleep ? NULL : &lock);
+	if (lock != NULL)
+		rw_wunlock(lock);
+	if (mpte == NULL)
+		return (false);
+	if (sh->tables[slot] != 0) {
+		/* Another thread's work while this one waited. */
+		mpte->ref_count--;
+		return (true);
+	}
+	atomic_store_64(&sh->tables[slot], VM_PAGE_TO_PHYS(mpte));
+	atomic_add_int(&pmap_shared_ntables, 1);
+	return (true);
+}
+
+/*
+ * Links pmap to S's table of the slot, which there is.  KERN_SUCCESS,
+ * KERN_RESOURCE_SHORTAGE (nosleep) or, if the slot is private,
+ * KERN_PROTECTION_FAILURE.
+ */
+static int
+pmap_shared_link(pmap_t pmap, int slot, bool nosleep)
+{
+	struct pmap_shared_user *u = pmap->pm_shared;
+	struct pmap_shared *sh = u->shared;
+	struct rwlock *lock;
+	pd_entry_t *l2, old;
+	vm_offset_t va;
+	vm_page_t l2pg;
+	int rv;
+
+	va = sh->start + ((vm_offset_t)slot << L2_SHIFT);
+	lock = NULL;
+	PMAP_LOCK(pmap);
+	if (bit_test(u->private, slot)) {
+		PMAP_UNLOCK(pmap);
+		return (KERN_PROTECTION_FAILURE);
+	}
+	/* This may drop the lock to wait for memory. */
+	l2 = pmap_alloc_l2(pmap, va, &l2pg, nosleep ? NULL : &lock);
+	if (l2 == NULL) {
+		PMAP_UNLOCK(pmap);
+		return (KERN_RESOURCE_SHORTAGE);
+	}
+	old = pmap_load(l2);
+	if (old == 0 && !bit_test(u->private, slot)) {
+		pmap_store(l2, PHYS_TO_PTE(sh->tables[slot]) | L2_TABLE |
+		    TATTR_AP_TABLE_RO | TATTR_PXN_TABLE | TATTR_SW_LINK);
+		dsb(ishst);
+		counter_u64_add(pmap_shared_links, 1);
+		rv = KERN_SUCCESS;	/* keeps the reference to the L2 */
+	} else {
+		if (PMAP_L2_IS_LINK(old)) {
+			KASSERT(PTE_TO_PHYS(old) == sh->tables[slot],
+			    ("%s: link %#lx in pmap %p isn't to %#lx",
+			    __func__, old, pmap, sh->tables[slot]));
+			rv = KERN_SUCCESS;
+		} else {
+			/* A table of pmap's own, from before it attached. */
+			bit_set(u->private, slot);
+			rv = KERN_PROTECTION_FAILURE;
+		}
+		pmap_abort_ptp(pmap, va, l2pg);
+	}
+	if (lock != NULL)
+		rw_wunlock(lock);
+	PMAP_UNLOCK(pmap);
+	return (rv);
+}
+
+/*
+ * pmap_enter() for an attached pmap.  False: the slot isn't shared, or no
+ * longer, and pmap_enter() is to go on; else *rvp is what it returns.
+ */
+static bool
+pmap_shared_enter(pmap_t pmap, vm_offset_t va, vm_page_t m, vm_prot_t prot,
+    u_int flags, int8_t psind, int *rvp)
+{
+	struct pmap_shared_user *u = pmap->pm_shared;
+	struct pmap_shared *sh = u->shared;
+	vm_size_t size;
+	pt_entry_t *l3, pte;
+	pmap_t spmap;
+	int i, rv, slot;
+	bool match, nosleep, there;
+
+	if ((slot = pmap_shared_slot(sh, va)) == -1)
+		return (false);
+	size = pagesizes[psind];
+	match = (flags & (PMAP_ENTER_WIRED | PMAP_ENTER_LARGEPAGE)) == 0 &&
+	    pmap_shared_match(sh, va, size, m, prot);
+	PMAP_LOCK(pmap);
+	if (bit_test(u->private, slot)) {
+		PMAP_UNLOCK(pmap);
+		return (false);
+	}
+	if (pmap_pte_bti(pmap, va) != 0)
+		match = false;
+	PMAP_UNLOCK(pmap);
+	if (!match) {
+		counter_u64_add(pmap_shared_refused, 1);
+		pmap_shared_cut(pmap, va, va + size);
+		return (false);
+	}
+
+	nosleep = (flags & PMAP_ENTER_NOSLEEP) != 0;
+	spmap = &sh->pmap;
+	for (i = 0; i < atop(size); i++) {
+		PMAP_LOCK(spmap);
+		if (!pmap_shared_pin(sh, slot, nosleep)) {
+			PMAP_UNLOCK(spmap);
+			*rvp = KERN_RESOURCE_SHORTAGE;
+			return (true);
+		}
+		l3 = (pt_entry_t *)PHYS_TO_DMAP(sh->tables[slot]);
+		pte = pmap_load(&l3[pmap_l3_index(va + ptoa(i))]);
+		there = pmap_l3_valid(pte) && (pte & ATTR_AF) != 0 &&
+		    PTE_TO_PHYS(pte) == VM_PAGE_TO_PHYS(m + i);
+		PMAP_UNLOCK(spmap);
+		if (there)
+			continue;
+		rv = pmap_enter(spmap, va + ptoa(i), m + i, prot & VM_PROT_ALL,
+		    VM_PROT_READ | (flags & PMAP_ENTER_NOSLEEP), 0);
+		if (rv != KERN_SUCCESS) {
+			*rvp = rv;
+			return (true);
+		}
+	}
+	*rvp = pmap_shared_link(pmap, slot, nosleep);
+	return (*rvp != KERN_PROTECTION_FAILURE);
+}
+
+/*
+ * pmap_enter_quick() for an attached pmap; false as above.  A page that isn't
+ * the shared one is left out: it can wait for its fault.
+ */
+static bool
+pmap_shared_enter_quick(pmap_t pmap, vm_offset_t va, vm_page_t m,
+    vm_prot_t prot)
+{
+	struct pmap_shared_user *u = pmap->pm_shared;
+	struct pmap_shared *sh = u->shared;
+	struct rwlock *lock;
+	pmap_t spmap;
+	int slot;
+	bool pinned, skip;
+
+	if ((slot = pmap_shared_slot(sh, va)) == -1)
+		return (false);
+	PMAP_LOCK(pmap);
+	if (bit_test(u->private, slot)) {
+		PMAP_UNLOCK(pmap);
+		return (false);
+	}
+	skip = pmap_pte_bti(pmap, va) != 0;
+	PMAP_UNLOCK(pmap);
+	if (skip || !pmap_shared_match(sh, va, PAGE_SIZE, m, prot))
+		return (true);
+
+	spmap = &sh->pmap;
+	lock = NULL;
+	PMAP_LOCK(spmap);
+	pinned = pmap_shared_pin(sh, slot, true);
+	if (pinned)
+		(void)pmap_enter_quick_locked(spmap, va, m,
+		    (prot & VM_PROT_ALL) | VM_PROT_NO_PROMOTE, NULL, &lock);
+	if (lock != NULL)
+		rw_wunlock(lock);
+	PMAP_UNLOCK(spmap);
+	if (pinned)
+		(void)pmap_shared_link(pmap, slot, true);
+	return (true);
+}
+
+/* pmap_enter_object() for an attached pmap; false: not near shared ranges. */
+static bool
+pmap_shared_enter_object(pmap_t pmap, vm_offset_t start, vm_offset_t end,
+    vm_page_t m_start, vm_prot_t prot)
+{
+	struct pmap_shared *sh = pmap->pm_shared->shared;
+	struct pctrie_iter pages;
+	vm_page_t m;
+
+	if (start >= sh->end || end <= sh->start)
+		return (false);
+	vm_page_iter_limit_init(&pages, m_start->object,
+	    m_start->pindex + atop(end - start));
+	for (m = vm_radix_iter_lookup(&pages, m_start->pindex); m != NULL;
+	    m = vm_radix_iter_step(&pages))
+		pmap_enter_quick(pmap, start + ptoa(m->pindex -
+		    m_start->pindex), m, prot | VM_PROT_NO_PROMOTE);
+	return (true);
+}
+
 static int
 pmap_stage2_fault(pmap_t pmap, uint64_t esr, uint64_t far)
 {
@@ -9506,7 +10189,7 @@ pmap_fault(pmap_t pmap, uint64_t esr, uint64_t far)
 	case ISS_DATA_DFSC_AFF_L1:
 	case ISS_DATA_DFSC_AFF_L2:
 	case ISS_DATA_DFSC_AFF_L3:
-		PMAP_LOCK(pmap);
+		pmap = pmap_shared_lock(pmap, far);
 		ptep = pmap_pte(pmap, far, &lvl);
 		if (ptep != NULL) {
 			pmap_set_bits(ptep, ATTR_AF);
@@ -9524,7 +10207,7 @@ pmap_fault(pmap_t pmap, uint64_t esr, uint64_t far)
 		if ((ec != EXCP_DATA_ABORT_L && ec != EXCP_DATA_ABORT) ||
 		    (esr & ISS_DATA_WnR) == 0)
 			return (rv);
-		PMAP_LOCK(pmap);
+		pmap = pmap_shared_lock(pmap, far);
 		ptep = pmap_pte(pmap, far, &lvl);
 		if (ptep != NULL &&
 		    ((pte = pmap_load(ptep)) & ATTR_SW_DBM) != 0) {
@@ -9868,6 +10551,9 @@ pmap_bti_set(pmap_t pmap, vm_offset_t sva, vm_offset_t eva)
 
 	sva = trunc_page(sva);
 	eva = round_page(eva);
+	/* Shared tables have no guarded pages. */
+	if (pmap->pm_shared != NULL)
+		pmap_shared_cut(pmap, sva, eva);
 	for (;;) {
 		PMAP_LOCK(pmap);
 		error = pmap_bti_assign(pmap, sva, eva);

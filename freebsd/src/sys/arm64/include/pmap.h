@@ -91,9 +91,28 @@ struct pmap {
 	enum pmap_stage		pm_stage;
 	int			pm_levels;
 	struct rangeset		*pm_bti;
-	uint64_t		pm_reserved[3];
+	struct pmap_shared_user	*pm_shared;	/* links to shared tables */
+	uint64_t		pm_flags;
+#define	PMAP_SHARED_TABLES	0x1	/* others' links point to its L3s */
+	uint64_t		pm_reserved[1];
 };
 typedef struct pmap *pmap_t;
+
+/*
+ * Page tables several address spaces share (docs/shared-page-tables.md in
+ * Eclipse FreeBSD).  What each of them maps, at the same addresses: the
+ * object's pages from offset on, or those of the object it shadows.
+ */
+struct vm_object;
+struct pmap_shared;
+
+struct pmap_shared_range {
+	vm_offset_t		start;
+	vm_offset_t		end;
+	struct vm_object	*object;
+	uint64_t		offset;
+	u_char			prot;		/* VM_PROT_* */
+};
 
 struct thread;
 
@@ -184,6 +203,12 @@ extern void (*pmap_stage2_invalidate_range)(uint64_t, vm_offset_t, vm_offset_t,
 extern void (*pmap_stage2_invalidate_all)(uint64_t);
 
 int pmap_vmspace_copy(pmap_t, pmap_t);
+
+struct pmap_shared *pmap_shared_create(const struct pmap_shared_range *, int);
+int	pmap_shared_attach(pmap_t, struct pmap_shared *);
+void	pmap_shared_rele(struct pmap_shared *);
+#define	PMAP_HAS_SHARED_TABLES
+void	pmap_shared_depart(pmap_t, vm_offset_t, vm_offset_t);
 
 int pmap_bti_set(pmap_t, vm_offset_t, vm_offset_t);
 int pmap_bti_clear(pmap_t, vm_offset_t, vm_offset_t);

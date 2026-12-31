@@ -24,7 +24,9 @@
  *    a slid copy of each page that has pointers to rebase (auth pointers
  *    signed with the region's keys), the other pages coming from the file;
  *    the dynamic config data (sf_fd -1) is copied from the caller.  Every
- *    process maps them copy-on-write: what it writes stays its own.
+ *    process maps them copy-on-write: what it writes stays its own.  With
+ *    vm.pmap.shared_tables=1 (loader.conf) the processes also share the page
+ *    tables of the read-only parts (docs/shared-page-tables.md).
  *  - shared_region_check_np (294): maps the region into the caller, if it
  *    isn't yet, and returns its address (its first mapping, the cache's
  *    header); ENOMEM while it is empty, EINVAL for a process without one.
@@ -133,6 +135,7 @@ struct darwin_sr {
 	vm_offset_t	start;		/* the first mapping: the header */
 	int		nmaps;
 	struct darwin_sr_map *maps;
+	struct pmap_shared *tables;	/* shared page tables, or NULL */
 };
 
 static LIST_HEAD(, darwin_sr) darwin_srs = LIST_HEAD_INITIALIZER(darwin_srs);
@@ -154,6 +157,7 @@ darwin_sr_rele(struct darwin_sr *sr)
 
 	if (sr == NULL || !refcount_release(&sr->refs))
 		return;
+	pmap_shared_rele(sr->tables);
 	for (i = 0; i < sr->nmaps; i++)
 		vm_object_deallocate(sr->maps[i].object);
 	free(sr->maps, M_DARWIN_SR);
@@ -204,6 +208,8 @@ darwin_sr_exec(struct thread *td, struct proc *p, vm_map_t map)
 	sr = darwin_sr_lookup(pwd->pwd_rdir != NULL ? pwd->pwd_rdir :
 	    rootvnode);
 	pwd_drop(pwd);
+	/* No shared tables, if exec kept the pmap, until darwin_sr_enter(). */
+	pmap_shared_depart(vm_map_pmap(map), D_SR_BASE, D_SR_BASE + D_SR_SIZE);
 	(void)vm_map_fixed(map, NULL, 0, D_SR_BASE, D_SR_SIZE, VM_PROT_NONE,
 	    VM_PROT_NONE, MAP_CREATE_GUARD | MAP_CHECK_EXCL);
 	darwin_pdata_set_sr(p, sr, false);	/* takes the reference */
@@ -231,6 +237,13 @@ darwin_sr_enter(struct thread *td, struct darwin_sr *sr)
 	int i, rv;
 
 	sx_assert(&sr->lock, SA_LOCKED);
+	/*
+	 * Before the mappings, so that no later change to them is missed.  A
+	 * pmap with another region's tables keeps those, and shares nothing
+	 * of this one.
+	 */
+	if (sr->tables != NULL)
+		(void)pmap_shared_attach(vm_map_pmap(map), sr->tables);
 	for (i = 0; i < sr->nmaps; i++) {
 		m = &sr->maps[i];
 		vm_object_reference(m->object);
@@ -239,6 +252,9 @@ darwin_sr_enter(struct thread *td, struct darwin_sr *sr)
 		    m->prot, m->maxprot, MAP_COPY_ON_WRITE);
 		if (rv != KERN_SUCCESS) {
 			vm_object_deallocate(m->object);
+			/* no shared tables where mappings are missing */
+			pmap_remove(vm_map_pmap(map), D_SR_BASE,
+			    D_SR_BASE + D_SR_SIZE);
 			return (vm_mmap_to_errno(rv));
 		}
 	}
@@ -556,6 +572,27 @@ darwin_sr_file(struct thread *td, int fd, struct vnode **vpp, off_t *sizep)
 	return (0);
 }
 
+/* Page tables for sr's read-only parts that its processes share. */
+static struct pmap_shared *
+darwin_sr_tables(const struct darwin_sr_map *maps, int n)
+{
+	struct pmap_shared_range *r;
+	struct pmap_shared *sh;
+	int i;
+
+	r = malloc(sizeof(*r) * n, M_DARWIN_SR, M_WAITOK | M_ZERO);
+	for (i = 0; i < n; i++) {
+		r[i].start = maps[i].start;
+		r[i].end = maps[i].start + maps[i].size;
+		r[i].object = maps[i].object;
+		r[i].offset = maps[i].offset;
+		r[i].prot = maps[i].prot;
+	}
+	sh = pmap_shared_create(r, n);
+	free(r, M_DARWIN_SR);
+	return (sh);
+}
+
 /* Builds sr from the caller's files and mappings (slid); sr->lock held. */
 static int
 darwin_sr_build(struct thread *td, struct darwin_sr *sr,
@@ -636,6 +673,7 @@ darwin_sr_build(struct thread *td, struct darwin_sr *sr,
 	}
 	sr->maps = maps;
 	sr->nmaps = n;
+	sr->tables = darwin_sr_tables(maps, n);
 	sr->start = maps[0].start;
 	sr->built = true;
 	darwin_log("darwin: shared region at %#jx (slide %#x): %d mappings, "

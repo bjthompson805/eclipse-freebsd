@@ -48,6 +48,7 @@ typedef	uint64_t	pt_entry_t;		/* page table entry */
 #define	TATTR_UXN_TABLE		(1UL << 60)
 #define	TATTR_PXN_TABLE		(1UL << 59)
 /* Bits 58:51 are ignored */
+#define	TATTR_SW_LINK		(1UL << 58)	/* L2: a shared pmap's table */
 
 /* Block and Page attributes */
 #define	ATTR_MASK_H		UINT64_C(0xfffc000000000000)
