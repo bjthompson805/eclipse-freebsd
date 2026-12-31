@@ -93,6 +93,7 @@ urlprobe
 wallprobe
 vidprobe
 lockprobe
+sbextprobe
 bmprobe
 dispuuidprobe
 spaceprobe

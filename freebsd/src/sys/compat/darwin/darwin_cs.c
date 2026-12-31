@@ -1012,6 +1012,17 @@ darwin_csops_audittoken(struct thread *td, void *argp)
  * check -1, "denied": launchd refused its services' lookups (error 159,
  * "Sandbox restriction") and their plists weren't trusted.
  *
+ * One lookup is denied to a sandboxed process, as no profile is enforced
+ * but dasd depends on its own: "mach-lookup" of the global name
+ * com.apple.OSIntelligence.charging.  ospredictiond's plist has that
+ * service, but nothing in the program opens it (macOS 27.2), and no profile
+ * in /System/Library/Sandbox/Profiles allows it.  dasd asks it, waiting for
+ * the reply, when the Mac is on its charger (-[_OSChargingPredictor
+ * chargePredictionOutputOfScheme:withError:]): a Mac's launchd refuses the
+ * lookup and dasd goes on; allowed, it waited forever, dasd took no more
+ * clients, cloudd never started its service, and what waits for CloudKit
+ * (the Stocks widget) got nothing.
+ *
  * Sandbox's call 0 applies a compiled profile (sandbox_apply_bytecode(),
  * behind sandbox_init*()): arg points at { profile bytes; size; container
  * path or NULL; its length + 1 }, nothing comes back.  It is accepted and
@@ -1135,6 +1146,7 @@ darwin_csops_audittoken(struct thread *td, void *argp)
 #define	SANDBOX_PRIVACY_ENABLE		75
 #define	SANDBOX_PRIVACY_DISABLE		76
 #define	SANDBOX_FILTER_PATH		1	/* a path string */
+#define	SANDBOX_FILTER_GLOBAL_NAME	2	/* a Mach service's name */
 #define	SANDBOX_FILTER_VNODE		0xf0	/* a descriptor or a path */
 #define	SANDBOX_PROFILE_MAX		(64 * 1024 * 1024)
 #define	QTN_PROC_GET_SELF		84
@@ -1281,7 +1293,7 @@ darwin_sandbox_check(struct thread *td, void *uarg)
 {
 	struct proc *p;
 	uint64_t a[8], denied = 0;
-	char op[64];
+	char name[64], op[64];
 	int error;
 
 	if ((error = copyin(uarg, a, sizeof(a))) != 0)
@@ -1296,8 +1308,21 @@ darwin_sandbox_check(struct thread *td, void *uarg)
 		return (copyout(&denied, (void *)(uintptr_t)a[0],
 		    sizeof(denied)));
 	}
-	if (copyinstr((void *)(uintptr_t)a[2], op, sizeof(op),
-	    NULL) == 0 && strncmp(op, "file-write", 10) == 0 &&
+	if (copyinstr((void *)(uintptr_t)a[2], op, sizeof(op), NULL) != 0)
+		op[0] = '\0';
+	if (strcmp(op, "mach-lookup") == 0 &&
+	    a[3] == SANDBOX_FILTER_GLOBAL_NAME && a[4] != 0) {
+		/* launchd, for a sandboxed client: see above */
+		if (copyinstr((void *)(uintptr_t)a[4], name, sizeof(name),
+		    NULL) == 0 && strcmp(name,
+		    "com.apple.OSIntelligence.charging") == 0 &&
+		    (p = darwin_resp_proc(td, (pid_t)a[1])) != NULL) {
+			_PHOLD(p);
+			PROC_UNLOCK(p);
+			denied = darwin_pdata_sandboxed(p, 0) ? 1 : 0;
+			PRELE(p);
+		}
+	} else if (strncmp(op, "file-write", 10) == 0 &&
 	    (a[3] == SANDBOX_FILTER_VNODE || a[3] == SANDBOX_FILTER_PATH)) {
 		/* for the process asked about: its storage entitlements */
 		if ((p = darwin_resp_proc(td, (pid_t)a[1])) != NULL) {
@@ -1438,7 +1463,10 @@ darwin_sandbox_builtin(struct thread *td, int call, void *uarg)
  * xnu's form (semicolon-separated: an HMAC, flags, the class with its
  * length, the file's device and inode, the type, the value), here with
  * a random HMAC and no file identity: nothing checks it, as nothing
- * enforces a profile.
+ * enforces a profile.  Only a file's extension must have a value: a
+ * generic one (sandbox_extension_issue_generic(class, flags)) has none, and
+ * with EINVAL for it tccd refused Contacts and Photos to every program
+ * ("Failed to issue Sandbox Extension for kTCCServicePhotos").
  */
 static int
 darwin_sandbox_ext_issue(struct thread *td __unused, void *uarg)
@@ -1451,14 +1479,17 @@ darwin_sandbox_ext_issue(struct thread *td __unused, void *uarg)
 
 	if ((error = copyin(uarg, a, sizeof(a))) != 0)
 		return (error);
-	if (a[0] == 0 || a[2] == 0 || a[4] == 0)
+	if (a[0] == 0 || a[4] == 0 || (a[2] == 0 && (a[1] & 0xff) == 0))
 		return (EINVAL);
 	error = copyinstr((void *)(uintptr_t)a[0], class, sizeof(class), NULL);
 	if (error != 0)
 		return (error == ENAMETOOLONG ? EINVAL : error);
 	value = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
 	tok = malloc(MAXPATHLEN + 256, M_TEMP, M_WAITOK);
-	error = copyinstr((void *)(uintptr_t)a[2], value, MAXPATHLEN, NULL);
+	value[0] = '\0';
+	if (a[2] != 0)
+		error = copyinstr((void *)(uintptr_t)a[2], value, MAXPATHLEN,
+		    NULL);
 	if (error == 0) {
 		arc4random_buf(mac, sizeof(mac));
 		p = tok;
