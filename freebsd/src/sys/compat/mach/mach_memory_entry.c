@@ -224,6 +224,8 @@ mementry_copy_range(vm_map_t map, vm_offset_t start, vm_size_t size,
 			pmap_copy_page(src[i], dst);
 			vm_page_valid(dst);
 			vm_page_dirty(dst);
+			/* On a queue, or it could never be paged out. */
+			vm_page_activate(dst);
 			vm_page_xunbusy(dst);
 		}
 		VM_OBJECT_WUNLOCK(obj);

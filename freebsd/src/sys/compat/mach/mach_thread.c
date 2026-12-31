@@ -181,7 +181,10 @@ thread_block(void)
 #ifdef INVARIANTS
 	if (thread->timeout == 0) {
 		if(rc == 0)
-			MPASS(thread->ith_state == MACH_MSG_SUCCESS);
+			/* or the port died, or its message is too large */
+			MPASS(thread->ith_state != MACH_SEND_IN_PROGRESS &&
+			    thread->ith_state != MACH_RCV_IN_PROGRESS &&
+			    thread->ith_state != MACH_RCV_IN_PROGRESS_TIMED);
 		else
 			MPASS(rc == EINTR || rc == ERESTART);
 	}
