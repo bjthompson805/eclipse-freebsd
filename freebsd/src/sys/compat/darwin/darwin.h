@@ -226,6 +226,8 @@ int	darwin_pdata_pcontrol(struct proc *p, int set, int value);
 void	darwin_pdata_container(struct proc *p, int set, char *path,
 	    size_t size);
 bool	darwin_pdata_sandboxed(struct proc *p, int set);
+bool	darwin_pdata_vault(struct proc *p, int set, uint64_t *devp,
+	    uint64_t *inop);
 void	darwin_pdata_responsible(struct proc *p, int set, pid_t *pidp,
 	    uint64_t *uidp);
 struct darwin_csblob;

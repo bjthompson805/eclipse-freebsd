@@ -105,6 +105,14 @@ struct darwin_pdata {
 	 * and exec with the container
 	 */
 	bool		sandboxed;
+	/*
+	 * The directory this process keeps its compiled Sandbox profile in
+	 * (darwin_cs.c, call 261), closed to it once sandboxed; not kept
+	 * across fork and exec (my choice: only its maker looks)
+	 */
+	bool		vault;
+	uint64_t	vault_dev;
+	uint64_t	vault_ino;
 	/* the unimplemented calls logged for this image (darwin_nosys) */
 	uint64_t	nosys_seen[howmany(DARWIN_SYS_SIZE, 64)];
 	/* threads with any of xnu's uthread flags below set */
@@ -362,6 +370,35 @@ darwin_pdata_sandboxed(struct proc *p, int set)
 	}
 	pd = darwin_pdata_get(p);
 	pd->sandboxed = true;
+	mtx_unlock(&darwin_pmtx);
+	return (true);
+}
+
+/*
+ * The directory of p's own Sandbox profile (see struct darwin_pdata): set,
+ * or get; false when p has none or isn't sandboxed yet.
+ */
+bool
+darwin_pdata_vault(struct proc *p, int set, uint64_t *devp, uint64_t *inop)
+{
+	struct darwin_pdata *pd;
+	bool closed = false;
+
+	if (!set) {
+		mtx_lock(&darwin_pmtx);
+		if ((pd = darwin_pdata_find(p)) != NULL && pd->vault &&
+		    pd->sandboxed) {
+			*devp = pd->vault_dev;
+			*inop = pd->vault_ino;
+			closed = true;
+		}
+		mtx_unlock(&darwin_pmtx);
+		return (closed);
+	}
+	pd = darwin_pdata_get(p);
+	pd->vault = true;
+	pd->vault_dev = *devp;
+	pd->vault_ino = *inop;
 	mtx_unlock(&darwin_pmtx);
 	return (true);
 }

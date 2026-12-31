@@ -1056,7 +1056,14 @@ darwin_csops_audittoken(struct thread *td, void *argp)
  * /var/folders/zz this way, and without it no per-user folder exists and
  * confstr(_CS_DARWIN_USER_DIR) waits forever (tccd's "confstr failed").
  * Here a directory descriptor is protected, and checks as protected, with
- * nothing enforced; anything else is EBADF or ENOTDIR.
+ * nothing enforced; anything else is EBADF or ENOTDIR.  One exception:
+ * the class "shortcuts_sandbox_profile" is where Shortcuts' daemons keep
+ * their own compiled profile.  Once sandboxed they open that directory to
+ * see that they can't, and exit when they can ("sandbox not properly
+ * applied"): siriactionsd never ran, chronod waited forever for it to
+ * resolve the widgets' default intents, and the Weather widget was empty.
+ * So the process that protected it can't open it after its profile is
+ * applied (darwin_kern_openat()).
  *
  * Calls 75 and 76 enable and disable a container's privacy protection:
  * arg points at { descriptor } (libsystem_sandbox's wrappers, which return
@@ -1499,18 +1506,35 @@ darwin_sandbox_ext_consume(struct thread *td __unused, void *uarg)
  * first word is a directory descriptor (all 75 and 76 have).
  */
 static int
-darwin_sandbox_dir(struct thread *td, void *uarg)
+darwin_sandbox_dir(struct thread *td, int call, void *uarg)
 {
 	struct file *fp;
-	uint64_t fd;
+	struct vattr va;
+	struct vnode *vp;
+	uint64_t a[2], dev, fd, ino;
+	char class[64];
 	int error;
 
 	if ((error = copyin(uarg, &fd, sizeof(fd))) != 0)
 		return (error);
 	if ((error = getvnode(td, (int)fd, &cap_no_rights, &fp)) != 0)
 		return (error);
-	if (fp->f_vnode->v_type != VDIR)
+	vp = fp->f_vnode;
+	if (vp->v_type != VDIR)
 		error = ENOTDIR;
+	else if (call == SANDBOX_ROOTLESS_PROTECT_DIR &&
+	    copyin(uarg, a, sizeof(a)) == 0 && a[1] != 0 &&
+	    copyinstr((void *)(uintptr_t)a[1], class, sizeof(class),
+	    NULL) == 0 && strcmp(class, "shortcuts_sandbox_profile") == 0) {
+		vn_lock(vp, LK_SHARED | LK_RETRY);
+		error = VOP_GETATTR(vp, &va, td->td_ucred);
+		VOP_UNLOCK(vp);
+		if (error == 0) {
+			dev = va.va_fsid;
+			ino = va.va_fileid;
+			darwin_pdata_vault(td->td_proc, 1, &dev, &ino);
+		}
+	}
 	fdrop(fp, td);
 	return (error);
 }
@@ -1794,7 +1818,7 @@ darwin_mac_syscall(struct thread *td, void *argp)
 	if (strcmp(policy, "Sandbox") == 0 && (call ==
 	    SANDBOX_ROOTLESS_PROTECT_DIR || call == SANDBOX_ROOTLESS_CHECK_DIR ||
 	    call == SANDBOX_PRIVACY_ENABLE || call == SANDBOX_PRIVACY_DISABLE))
-		return (darwin_sandbox_dir(td, (void *)a[2]));
+		return (darwin_sandbox_dir(td, call, (void *)a[2]));
 	if (strcmp(policy, "Quarantine") == 0 && call == QTN_PROC_APPLY)
 		return (darwin_qtn_proc_apply(td, (void *)a[2]));
 	if (strcmp(policy, "Quarantine") == 0 && (call == QTN_PROC_GET_SELF ||

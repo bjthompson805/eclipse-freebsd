@@ -91,6 +91,36 @@ darwin_oflags(int f)
 }
 
 /*
+ * Whether descriptor fd is the directory of the process's own Sandbox
+ * profile, closed to it now that the profile is applied (darwin_cs.c,
+ * call 261).
+ */
+static bool
+darwin_vault_closed(struct thread *td, int fd)
+{
+	struct file *fp;
+	struct vattr va;
+	struct vnode *vp;
+	uint64_t dev, ino;
+	bool closed;
+
+	if (!darwin_pdata_vault(td->td_proc, 0, &dev, &ino))
+		return (false);
+	if (getvnode(td, fd, &cap_no_rights, &fp) != 0)
+		return (false);
+	vp = fp->f_vnode;
+	closed = false;
+	if (vp->v_type == VDIR) {
+		vn_lock(vp, LK_SHARED | LK_RETRY);
+		closed = VOP_GETATTR(vp, &va, td->td_ucred) == 0 &&
+		    va.va_fsid == dev && va.va_fileid == ino;
+		VOP_UNLOCK(vp);
+	}
+	fdrop(fp, td);
+	return (closed);
+}
+
+/*
  * An open with Darwin's flags.  O_SYMLINK opens a symbolic link itself,
  * and anything else as without it (xnu): FreeBSD's O_NOFOLLOW fails on a
  * link (EMLINK), and then the link is opened with O_PATH.  O_PATH for
@@ -110,6 +140,11 @@ darwin_kern_openat(struct thread *td, int fd, const char *path,
 		error = kern_openat(td, fd, path, seg,
 		    (flags & ~(O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC)) |
 		    O_PATH, mode);
+	if (error == 0 && darwin_vault_closed(td, (int)td->td_retval[0])) {
+		(void)kern_close(td, (int)td->td_retval[0]);
+		td->td_retval[0] = 0;
+		error = EPERM;
+	}
 	return (error);
 }
 
