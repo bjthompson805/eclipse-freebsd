@@ -270,6 +270,44 @@ iosurface(mach_port_t main_port)
 	    *(uint16_t *)(sout + 34) == 1 && *(uint32_t *)(sout + 4) == 64,
 	    "method 13: the limits, version 1, rows aligned to 64");
 
+	/*
+	 * Rows as the client sized them, when Metal takes them (multiples of
+	 * 16 bytes): macOS unpacks images into surfaces with the length it
+	 * asked for (1056 for 260 pixels), not the one it got.
+	 */
+	{
+		static const char *const rkeys[] = { "IOSurfaceWidth",
+		    "IOSurfaceHeight", "IOSurfaceBytesPerElement",
+		    "IOSurfacePixelFormat", "IOSurfaceBytesPerRow" };
+		static const uint32_t rows[][3] = {	/* width, asked, got */
+			{ 260, 1056, 1056 }, { 500, 2016, 2016 },
+			{ 260, 1040, 1040 }, { 260, 1088, 1088 },
+			{ 34, 136, 192 },
+		};
+		char what[96];
+
+		for (uint32_t i = 0; i < 5; i++) {
+			const uint32_t rvals[] = { rows[i][0], 32, 4,
+			    0x42475241, rows[i][1] };
+
+			nin = numdict(sin, rkeys, rvals, 5);
+			in[0] = 0;
+			soutcnt = 3176;
+			scnt = 0;
+			kr = io_connect_method(conn, 0, in, 1, sin, nin, 0, 0,
+			    sout, &soutcnt, out, &scnt, 0, &oolsize);
+			snprintf(what, sizeof(what), "method 0: rows of %u "
+			    "bytes asked for: %u", rows[i][1], rows[i][2]);
+			expect(kr == KERN_SUCCESS &&
+			    *(uint64_t *)(sout + 56) == rows[i][2], what);
+			if (kr == KERN_SUCCESS) {
+				id = *(uint32_t *)(sout + 24);
+				(void)connect_trap(conn, 4, id, 0, 0);
+				(void)connect_trap(conn, 5, id, 0, 0);
+			}
+		}
+	}
+
 	nin = numdict(sin, keys, vals, 4);
 	in[0] = 0;
 	soutcnt = 3176;

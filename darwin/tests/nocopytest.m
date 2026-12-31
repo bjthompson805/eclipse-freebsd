@@ -504,6 +504,120 @@ main(void)
 			    err.localizedDescription.UTF8String);
 		free(o32);
 	}
+	/*
+	 * Rows of other lengths than a power of two, and a start inside the
+	 * memory: CoreAnimation makes such textures on images the CPU
+	 * unpacked (Safari's Start Page pictures, 500 and 260 pixels wide,
+	 * were slanted strips).  Each pixel is its own index in the memory;
+	 * a kernel reads and samples them, and a blit copies them.
+	 */
+	{
+		static const struct { uint32_t w, bpr, off; } rows[] = {
+			{ 256, 1024, 0 }, { 256, 1024, 256 }, { 260, 1040, 0 },
+			{ 260, 1040, 256 }, { 264, 1056, 0 }, { 272, 1088, 0 },
+			{ 260, 1088, 0 }, { 288, 1152, 0 }, { 500, 2000, 0 },
+			{ 114, 456, 0 }, { 114, 464, 0 }, { 36, 144, 0 },
+		};
+		static const char *const how[] = { "read", "sampled",
+		    "blitted" };
+		NSError *err = nil;
+		id<MTLLibrary> lib = [dev newLibraryWithSource:
+		    @"#include <metal_stdlib>\nusing namespace metal;\n"
+		    "kernel void rdrows(texture2d<float> s [[texture(0)]],\n"
+		    "    device uint *o [[buffer(0)]],\n"
+		    "    constant uint2 &n [[buffer(1)]],\n"
+		    "    uint2 p [[thread_position_in_grid]]) {\n"
+		    "  constexpr sampler c(coord::pixel, filter::nearest);\n"
+		    "  uint i = p.y * n.x + p.x;\n"
+		    "  o[i] = pack_float_to_unorm4x8(s.read(p));\n"
+		    "  o[n.x * n.y + i] = pack_float_to_unorm4x8(\n"
+		    "      s.sample(c, float2(p) + 0.5, level(0)));\n"
+		    "}\n" options:nil error:&err];
+		id<MTLComputePipelineState> cp = lib == nil ? nil :
+		    [dev newComputePipelineStateWithFunction:
+		    [lib newFunctionWithName:@"rdrows"] error:&err];
+		id<MTLBuffer> out = [dev newBufferWithLength:3 * SIZE
+		    options:MTLResourceStorageModeShared];
+		const uint32_t *o = out.contents;
+		uint32_t t, k, x, y, h, w, first;
+		char what[96];
+
+		if (cp == nil)
+			printf("  no kernel: %s\n",
+			    err.localizedDescription.UTF8String);
+		for (i = 0; i < SIZE / 4; i++)
+			px[i] = i;
+		for (t = 0; cp != nil && t < sizeof(rows) / sizeof(rows[0]);
+		    t++) {
+			MTLTextureDescriptor *rd;
+			id<MTLTexture> rt;
+
+			w = rows[t].w;
+			h = (SIZE - rows[t].off) / rows[t].bpr;
+			rd = [MTLTextureDescriptor
+			    texture2DDescriptorWithPixelFormat:
+			    MTLPixelFormatRGBA8Unorm width:w height:h
+			    mipmapped:NO];
+			rd.usage = MTLTextureUsageShaderRead;
+			rd.storageMode = MTLStorageModeShared;
+			rt = [buf newTextureWithDescriptor:rd
+			    offset:rows[t].off bytesPerRow:rows[t].bpr];
+			if (rt == nil) {
+				printf("  %u wide, rows %u bytes, at %u: "
+				    "refused\n", w, rows[t].bpr, rows[t].off);
+				/* AGX's rows are 16 bytes' multiples */
+				expect(rows[t].bpr % 16 != 0, "refused only "
+				    "when its rows aren't 16-byte multiples");
+				continue;
+			}
+			memset(out.contents, 0xff, 3 * SIZE);
+			run(q, ^(id<MTLCommandBuffer> cb) {
+				const uint32_t n[2] = { w, h };
+				id<MTLComputeCommandEncoder> e =
+				    [cb computeCommandEncoder];
+				id<MTLBlitCommandEncoder> b;
+
+				[e setComputePipelineState:cp];
+				[e setTexture:rt atIndex:0];
+				[e setBuffer:out offset:0 atIndex:0];
+				[e setBytes:n length:sizeof(n) atIndex:1];
+				[e dispatchThreadgroups:MTLSizeMake(w, h, 1)
+				    threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+				[e endEncoding];
+				b = [cb blitCommandEncoder];
+				[b copyFromTexture:rt sourceSlice:0
+				    sourceLevel:0
+				    sourceOrigin:MTLOriginMake(0, 0, 0)
+				    sourceSize:MTLSizeMake(w, h, 1)
+				    toBuffer:out destinationOffset:8 * w * h
+				    destinationBytesPerRow:4 * w
+				    destinationBytesPerImage:4 * w * h];
+				[b endEncoding];
+			});
+			for (k = 0; k < 3; k++) {
+				for (bad = first = 0, y = 0; y < h; y++)
+					for (x = 0; x < w; x++)
+						if (o[(k * h + y) * w + x] !=
+						    (rows[t].off + y *
+						    rows[t].bpr) / 4 + x &&
+						    bad++ == 0)
+							first = y * w + x;
+				snprintf(what, sizeof(what), "%u wide, rows %u "
+				    "bytes, at %u: %s right", w, rows[t].bpr,
+				    rows[t].off, how[k]);
+				expect(bad == 0, what);
+				if (bad)
+					printf("  %u of %u wrong, first (%u, "
+					    "%u): pixel %u; rows start at "
+					    "%u %u %u %u\n", bad, w * h,
+					    first % w, first / w,
+					    o[k * w * h + first],
+					    o[k * w * h], o[(k * h + 1) * w],
+					    o[(k * h + 2) * w],
+					    o[(k * h + 3) * w]);
+			}
+		}
+	}
 	tex = nil;
 	buf = nil;
 	copy = nil;

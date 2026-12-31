@@ -85,6 +85,7 @@ fetchtest
 readtest
 vmreadtest
 vmcopytest
+assetprobe
 callprobe
 fileidtest
 lsextprobe

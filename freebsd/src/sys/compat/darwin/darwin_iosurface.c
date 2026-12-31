@@ -197,7 +197,8 @@ struct iosurface_limits {
 _Static_assert(sizeof(struct iosurface_limits) == 40, "40 bytes");
 
 #define	IOS_MAX_DIM		16384
-#define	IOS_BPR_ALIGN		64
+#define	IOS_BPR_ALIGN		64	/* rows this file sizes, or resizes */
+#define	IOS_BPR_METAL		16	/* rows Metal takes as they are */
 #define	IOS_MAX_ALLOC		(1024UL * 1024 * 1024)
 
 /* one plane of a planar surface (IOSurfacePlaneInfo) */
@@ -768,18 +769,24 @@ darwin_ios_create(struct darwin_ios_conn *ic, struct iokit_call *c)
 			return (kIOReturnBadArgument);
 	} else {
 		/*
-		 * Rows the client sized itself are rounded up to the
-		 * alignment method 13 gives (clients read them back with
-		 * IOSurfaceGetBytesPerRow), and the allocation grows to
-		 * hold them.  Metal refuses a texture on an IOSurface whose
-		 * rows aren't 16-byte aligned, and the refusal aborts the
-		 * process: WebKit's GPU process died on one 136 bytes
-		 * across, seven times in a minute, and its pages flickered
-		 * and went blank as it restarted.
+		 * Rows the client sized itself are kept when Metal can take
+		 * them (16-byte aligned): not every client reads them back.
+		 * The code that unpacks an image into a surface asks for 32
+		 * bytes' multiples and writes with what it asked for; its
+		 * 1056 made 1088 here, Safari's Start Page pictures (and any
+		 * other image as wide) were slanted strips.
+		 *
+		 * Others are rounded up to the alignment method 13 gives,
+		 * and the allocation grows to hold them.  Metal refuses a
+		 * texture on such an IOSurface, and the refusal aborts the
+		 * process: WebKit's GPU process, which does read them back
+		 * (IOSurfaceGetBytesPerRow), died on one 136 bytes across,
+		 * seven times in a minute, and its pages flickered and went
+		 * blank as it restarted.
 		 */
 		bpr = dict_num(props, "IOSurfaceBytesPerRow",
 		    roundup2(howmany(width, elemw) * bpe, IOS_BPR_ALIGN));
-		if (bpr % IOS_BPR_ALIGN != 0) {
+		if (bpr % IOS_BPR_METAL != 0) {
 			if (darwin_first_seen(darwin_ios_bpr_seen, 0))
 				darwin_log("darwin: IOSurface: pid %d (%s): "
 				    "bytes per row %ju rounded up to %ju\n",
