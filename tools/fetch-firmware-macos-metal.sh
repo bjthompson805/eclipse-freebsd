@@ -5,8 +5,8 @@
 #   sudo sh /Volumes/<name>/fetch-firmware-macos-metal.sh [--firmware] [--macos] [--metal]
 #
 # Copies what Eclipse FreeBSD needs from this Mac onto that partition, and
-# nothing else. With no option it copies all three; see --help. It only
-# reads macOS: no partitions, no installs, no settings, no boot changes.
+# nothing else. With no option it asks about each of the three; see --help. It
+# only reads macOS: no partitions, no installs, no settings, no boot changes.
 #
 #   firmware/         Wi-Fi, Bluetooth, trackpad and camera firmware sources
 #                     (the installer's eclipse-firmware converts them)
@@ -20,6 +20,11 @@
 # Eclipse FreeBSD supports (SUPPORTED below, docs/install.md's list), the
 # one whose firmware iBoot starts, and the one darwin.ko reports. Its
 # volumes are mounted read-only, and unmounted again, to read them.
+#
+# The Metal compiler comes from Xcode in the running macOS, whose version
+# can be any: only the compiler of the Xcode that goes with the stub's macOS
+# (27.2 or 27.2.x for macOS 27.2.x) is copied. Without it, the script says
+# how to install it.
 #
 # The macOS and Metal copies are tarballs (FAT keeps no symlinks or
 # permissions) in 3.5 GB parts (FAT32's file size limit is 4 GB).
@@ -51,13 +56,15 @@ them again.
                minutes), for the Apple desktop in FreeBSD later
                (optional; needs FreeBSD on ZFS). Your own files are never
                copied.
-  --metal      Xcode's Metal shader compiler, if Xcode is installed
-               (optional), for macOS games and 3D apps in FreeBSD.
+  --metal      Xcode's Metal shader compiler (optional), for macOS games
+               and 3D apps in FreeBSD. It must come from the Xcode of the
+               stub's macOS version (Xcode 27.2 for macOS 27.2.1); if that
+               is not installed, this says how to install it.
   --stub NAME  the stub's volume name, if it is not "MacOS Stub".
   --help       this text.
 
-With no option, it copies all three. Run it again to refresh a copy; each
-copy replaces the earlier one. To undo it, delete the folders it made:
+With no option, it asks about each of the three. Run it again to refresh a
+copy; each copy replaces the earlier one. To undo it, delete the folders it made:
 firmware, macos-system, metal-toolchain.
 EOF
 }
@@ -77,14 +84,19 @@ while [ $# -gt 0 ]; do
 	esac
 	shift
 done
-[ -n "$want_fw$want_macos$want_metal" ] || want_fw=1 want_macos=1 want_metal=1
+# With no option: ask about each copy, or make all three if nobody can answer.
+ask=
+if [ -z "$want_fw$want_macos$want_metal" ]; then
+	want_fw=1 want_macos=1 want_metal=1
+	[ -t 0 ] && ask=1
+fi
 
 if [ -t 1 ]; then
 	B=$(tput bold 2>/dev/null) N=$(tput sgr0 2>/dev/null)
 else
 	B= N=
 fi
-say() { printf '%s\n' "$*"; }
+say() { printf '%s\n' "$@"; }
 title() { printf '\n%s%s%s\n' "$B" "$*" "$N"; }
 oops() { printf '\n%sStopped:%s %s\n' "$B" "$N" "$*" >&2; exit 1; }
 # The total size of the files or directories (du -c's last line), as 1.2G.
@@ -206,16 +218,27 @@ Install a supported one into it as README.txt's step 1 says." ;;
 which is the stub's."
 }
 
-if [ -n "$want_fw$want_macos" ]; then
-	find_stub
-	src_say="the stub, \"$stub_name\" (macOS $stub_ver)"
-else
-	stub_ver=
-	src_say="this macOS ($macos_ver)"
-fi
+find_stub	# for --metal too: its version decides the compiler's
+
+# Asks whether to copy $2 into folder $1; Return means yes.
+want() {
+	local a
+	say "" "$2"
+	[ -d "$V/$1" ] &&
+	    say "  $1/ is there already ($(size "$V/$1")); a new copy replaces it."
+	while :; do
+		printf '  Copy it? [Y/n] '
+		read -r a || { say ""; exit 1; }
+		case $a in
+		""|[Yy]|[Yy][Ee][Ss]) return 0 ;;
+		[Nn]|[Nn][Oo]) return 1 ;;
+		esac
+	done
+}
 
 title "Eclipse FreeBSD: copy firmware, macOS and Metal for FreeBSD"
-say "This copies files from $src_say to:"
+say "This copies firmware and macOS from the stub, \"$stub_name\" (macOS $stub_ver),"
+say "and the Metal compiler from Xcode in this macOS, to:"
 say ""
 say "    $V   (MS-DOS FAT, $free GB free)"
 say ""
@@ -224,6 +247,17 @@ say "change macOS, create or resize partitions, install anything, or change"
 say "how the Mac starts up. To undo it, delete the folders it makes."
 [ -n "$mounted" ] &&
     say "To read the stub it mounted its volumes read-only; it unmounts them at the end."
+if [ -n "$ask" ]; then
+	want firmware "Firmware (Wi-Fi, Bluetooth, trackpad, camera): about 50 MB, under a minute.
+  The FreeBSD installer needs it." || want_fw=
+	want macos-system "macOS's system (no user files): about 15 GB, 15 to 30 minutes.
+  Optional, for the Apple desktop in FreeBSD." || want_macos=
+	want metal-toolchain "Apple's Metal compiler: about 1 GB.
+  Optional, for macOS games and 3D apps in FreeBSD. It needs Xcode; without it,
+  this says how to install it." || want_metal=
+	[ -n "$want_fw$want_macos$want_metal" ] ||
+	    { say "" "Nothing to copy."; exit 0; }
+fi
 say ""
 say "It will copy:"
 [ -n "$want_fw" ] &&
@@ -231,11 +265,11 @@ say "It will copy:"
 [ -n "$want_macos" ] &&
     say "  - macos-system/     the stub's system (no user files)    about 15 GB, 15-30 min"
 [ -n "$want_metal" ] &&
-    say "  - metal-toolchain/  Xcode's Metal compiler (if present)  about 1 GB"
+    say "  - metal-toolchain/  Xcode's Metal compiler (if installed) about 1 GB"
 if [ -n "$want_macos" ] && [ "$free" -lt 16 ] && [ ! -d "$V/macos-system" ]; then
 	oops "the macOS copy needs about 16 GB free on $V; it has $free GB."
 fi
-if [ -t 0 ]; then
+if [ -t 0 ] && [ -z "$ask" ]; then
 	say ""
 	printf 'Press Return to start, or Control-C to stop. '
 	read -r _
@@ -432,29 +466,93 @@ fetch_macos() {
 }
 
 # ------------------------------------------------------------------- Metal
+# Runs a command with the Xcode at $dev (empty: the selected one).
+xc() { asuser env ${dev:+DEVELOPER_DIR="$dev"} "$@"; }
+
+# How to install Xcode $xcode, if $have (its developer directory) is empty,
+# and its Metal compiler.
+metal_howto() {
+	say ""
+	if [ -z "$have" ]; then
+		have=/Applications/Xcode-$xcode.app/Contents/Developer
+		cat <<EOF
+  To install it (in this macOS; other versions of Xcode can stay), open this
+  link in a browser and sign in with an Apple Account. It downloads
+  Xcode_$xcode.xip, about 2 GB:
+
+      https://developer.apple.com/services-account/download?path=/Developer_Tools/Xcode_$xcode/Xcode_$xcode.xip
+
+  If it says you are not authorized, sign in at
+  https://developer.apple.com/account and accept Apple's developer agreement
+  (free, only once), then open the link again. Don't use the App Store: it has
+  only the newest version.
+
+  Open the .xip file to unpack it, rename the Xcode app it makes to
+  Xcode-$xcode, and move it to Applications.
+
+EOF
+	fi
+	cat <<EOF
+  In Terminal, download its Metal compiler, then copy it:
+
+      cd "$have/usr/bin"
+      sudo ./xcodebuild -license accept
+      sudo ./xcodebuild -runFirstLaunch
+      ./xcodebuild -downloadComponent MetalToolchain
+      sudo sh "$V/$(basename "$0")" --metal$stub_opt
+
+  After that you can delete that Xcode.
+EOF
+}
+
 fetch_metal() {
-	local D=$V/metal-toolchain M TC
+	local D=$V/metal-toolchain M= TC dev d v other= have= stub_opt= xcode
 
 	title "Metal compiler -> metal-toolchain/"
 	say "Xcode's Metal shader compiler, which the Darling root runs for programs"
-	say "that compile shaders from source. Optional: it needs Xcode (or its Metal"
-	say "Toolchain download)."
-	M=$(asuser xcrun --find metal 2>/dev/null)
-	if [ -z "$M" ] || [ ! -x "$M" ]; then
-		say "  No Metal compiler found, so none was copied. If Xcode is installed,"
-		say "  the compiler may be a separate download:"
-		say "      xcodebuild -downloadComponent MetalToolchain"
-		say "  then run this again with --metal."
+	say "that compile shaders from source. Optional."
+	[ "$stub_name" = "MacOS Stub" ] || stub_opt=" --stub \"$stub_name\""
+	xcode=$(echo "$stub_v" | cut -d. -f1,2)
+
+	# The selected Xcode, then the others: the first of this version that
+	# has its compiler. Without the Metal Toolchain download, Xcode's
+	# "metal" is there but only fails.
+	for d in "" /Applications/Xcode*.app/Contents/Developer; do
+		[ -z "$d" ] || [ -d "$d" ] || continue
+		dev=$d
+		v=$(xc xcodebuild -version 2>/dev/null | sed -n 's/^Xcode //p')
+		case $v in
+		"") ;;
+		"$xcode"|"$xcode".*)
+			if xc xcrun metal --version > /dev/null 2>&1; then
+				M=$(xc xcrun --find metal 2>/dev/null)
+				[ -n "$M" ] && [ -x "$M" ] && break
+				M=
+			fi
+			have=${d:-$(asuser xcode-select -p)} ;;
+		*)
+			case " $other " in *" $v "*) ;; *) other="${other:+$other }$v" ;; esac ;;
+		esac
+	done
+	if [ -z "$M" ]; then
+		say "  The stub's macOS $stub_ver needs the Metal compiler of Xcode $xcode."
+		if [ -n "$have" ]; then
+			say "  That Xcode is installed, but not its compiler, a separate download, so"
+			say "  none was copied."
+		else
+			say "  That Xcode is not installed here${other:+ (found: $other)}, so none was copied."
+		fi
+		metal_howto
 		return 1
 	fi
 	mkdir -p "$D" || oops "could not create $D."
 	rm -f "$D"/toolchain.tar.gz.part-* "$D/tar-errors.txt"
 	sw_vers > "$D/sw_vers.txt" 2>&1
-	asuser xcode-select -p > "$D/xcode-select.txt" 2>&1
-	asuser xcodebuild -version > "$D/xcodebuild-version.txt" 2>&1
+	xc xcode-select -p > "$D/xcode-select.txt" 2>&1
+	xc xcodebuild -version > "$D/xcodebuild-version.txt" 2>&1
 	echo "$M" > "$D/metal-path.txt"
-	asuser xcrun --find metallib > "$D/metallib-path.txt" 2>&1
-	asuser xcrun metal --version > "$D/metal-version.txt" 2>&1
+	xc xcrun --find metallib > "$D/metallib-path.txt" 2>&1
+	xc xcrun metal --version > "$D/metal-version.txt" 2>&1
 	# The toolchain root (.../<name>.xctoolchain) is three levels above
 	# usr/bin/metal.
 	TC=$(cd "$(dirname "$M")/../.." && pwd -P)

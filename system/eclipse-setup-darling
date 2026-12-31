@@ -144,7 +144,7 @@ EOF
 if darling_metal; then
 	say "The Metal compiler is installed."
 elif [ -n "$later" ]; then
-	say "To add the Metal compiler (it needs Xcode, from the App Store, in macOS):" "" "$later"
+	say "To add the Metal compiler:" "" "$later"
 else
 	say "The Metal compiler is not installed. To add it later:" "" "    sudo $prog"
 fi

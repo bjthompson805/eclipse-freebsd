@@ -107,7 +107,7 @@ transfer_install_metal() {
 # The macOS-side script onto the transfer partition, so the Mac needs
 # nothing else.
 transfer_put_scripts() {
-	local dir=$TRANSFER rw= opts="${*:---macos --metal}" what name
+	local dir=$TRANSFER rw= opts="${*:---macos --metal}" what name metal yes
 	local script=$DARWIN_DIR/fetch-firmware-macos-metal.sh
 	[ -f "$script" ] || script=$DARWIN_DIR/../tools/fetch-firmware-macos-metal.sh
 	if [ -n "$_tr_mnt" ]; then
@@ -124,10 +124,21 @@ transfer_put_scripts() {
 	name=
 	[ -z "$_tr_dev" ] || name=$($_tr_su fstyp -l "$_tr_dev" 2>/dev/null | sed -n 's/^msdosfs //p')
 	case $opts in
-	*--macos*--metal*) what="a copy of this Mac's macOS (about 15 GB) and, if Xcode
-has it, Apple's Metal compiler" ;;
+	*--macos*--metal*) what="a copy of this Mac's macOS (about 15 GB) and, if you
+want it, Apple's Metal compiler, from Xcode" ;;
 	*--macos*) what="a copy of this Mac's macOS (about 15 GB)" ;;
 	*) what="Apple's Metal compiler, from Xcode" ;;
+	esac
+	case $opts in
+	*--macos*--metal*) yes="macOS's system and the Metal compiler" ;;
+	*--macos*) yes="macOS's system" ;;
+	*) yes="the Metal compiler" ;;
+	esac
+	case $opts in
+	*--metal*) metal="
+     It takes the Metal compiler from one version of Xcode; if you don't
+     have that one, it says how to install it." ;;
+	*) metal= ;;
 	esac
 	cat <<EOF
 The transfer partition needs $what.
@@ -137,7 +148,9 @@ The script that makes the copy is on the partition now:
      macOS.
   2. In macOS, open Terminal and run:
 
-       sudo sh /Volumes/${name:-<its name>}/fetch-firmware-macos-metal.sh $opts
+       sudo sh /Volumes/${name:-<its name>}/fetch-firmware-macos-metal.sh
+
+     It asks before each copy: say yes to $yes.$metal
 
   3. Restart into FreeBSD and run this again.
 EOF

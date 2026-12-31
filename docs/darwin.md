@@ -110,7 +110,9 @@ installs Darling (`eclipse-darling`, about 100 MB to download), turns on the
 `darwin` service for you, and offers to install Apple's Metal compiler from
 the transfer partition. That compiler is optional: only programs that compile
 Metal shaders while they run (mostly games and 3D programs) need it. It comes
-from Xcode in your own macOS, because it can't be redistributed.
+from Xcode in your own macOS, because it can't be redistributed. It must be the
+Xcode of the stub's macOS version (27.2 for 27.2.1); the script that copies the
+compiler says how to install it.
 
 ```sh
 sudo eclipse-setup-apple-desktop TRANSFER
@@ -160,8 +162,8 @@ both mount, labeled `TRANSFER` as [install.md](install.md) names it (the
 scripts take any label). It carries what only that Mac has: its stub's
 macOS, for the Apple root (a
 [supported version](install.md#supported-macos-versions), the one
-`darwin.ko` reports), and, if Xcode is
-installed there, Apple's Metal compiler, which the Darling root runs for
+`darwin.ko` reports), and, if the Xcode of that version is
+installed, Apple's Metal compiler, which the Darling root runs for
 `newLibraryWithSource:` (programs that ship compiled `.metallib` files
 don't need it). A fresh install is two steps:
 

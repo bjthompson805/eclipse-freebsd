@@ -27,7 +27,11 @@ step-by-step guide:
    only reads macOS and only writes to that partition: this Mac's firmware
    (`firmware/`, [tools/firmware/README.md](../tools/firmware/README.md)),
    and for running macOS apps later, a copy of macOS's system and Xcode's
-   Metal compiler (`--help` lists the options to copy one at a time).
+   Metal compiler (it asks about each copy; `--help` lists options that
+   choose instead). The compiler is optional, and comes from Xcode in the
+   macOS the script runs in, which must be the Xcode of the stub's version
+   (27.2 for macOS 27.2.1); if it isn't installed, the script says how to
+   install it.
 3. **Boot object**, in Recovery: Reduced Security for the stub, then
 
    ```sh

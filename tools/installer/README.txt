@@ -66,11 +66,17 @@ Your main macOS can be any version; only the stub's version matters.
 
    It copies from MacOS Stub, not from the macOS you run it in, and stops
    if the stub's version is not a supported one. It mounts the stub's
-   volumes read-only to read them, shows what it will copy and waits for
-   Return. It only reads macOS and only writes to TRANSFER: no
-   partitions, installs or settings are changed. The firmware is all the
-   installer needs (--firmware copies just that, in under a minute); --help
-   lists the options, and --stub NAME names a stub with another name.
+   volumes read-only to read them, and asks before each of its three
+   copies: firmware, macOS's system and the Metal compiler. It only reads
+   macOS and only writes to TRANSFER: no partitions, installs or settings
+   are changed. The firmware is all the installer needs (under a minute);
+   --help lists the options, and --stub NAME names a stub with another name.
+
+   Optional, for macOS games and 3D apps in FreeBSD: Apple's Metal
+   compiler, which Xcode downloads in your main macOS. It must be the
+   Xcode of the stub's macOS version (27.2, for 27.2.1). If it isn't
+   installed, the script says how to install it; you can do that at any
+   time and run the script again.
 
 3. Install the boot object (in Recovery)
 
