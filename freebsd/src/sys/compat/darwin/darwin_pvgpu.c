@@ -602,8 +602,7 @@ mode_timing(uint32_t id, uint32_t w, uint32_t hfp, uint32_t hsync,
  * the built-in display is one pixel a point (2880x1800 points), since the
  * panel has no size on glass that it knows (its "physical size" stayed 0
  * with DisplayAttributes too).  The session's agent sets two pixels a point
- * for good (pvgpuagent's builtin_mode), and WindowServer starts with that
- * from then on.
+ * when it starts (pvgpuagent's builtin_mode).
  */
 static void
 darwin_pvgpu_modes(struct iokit_object *fb, uint32_t width, uint32_t height)

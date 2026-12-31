@@ -111,8 +111,8 @@ list(const char *what, const char *fn)
 }
 
 /*
- * Mode m made the built-in display's for good: WindowServer keeps it in its
- * preferences and starts with it, the login window too.
+ * Mode m made the built-in display's and kept in WindowServer's preferences,
+ * which it starts with if it can (see builtin_mode).
  */
 static int
 builtin_setmode(uint32_t id, void *m)
@@ -210,9 +210,43 @@ display_mode(uint32_t id, size_t pw, size_t ph, int set, int list)
 }
 
 /*
+ * The same, set, by a process of its own ("pvgpuagent mode ID W H"): in the
+ * process that turned the display on (displays_power), CoreGraphics keeps
+ * the modes it had before, and the new size's are never among them.
+ */
+static int
+display_mode_fresh(uint32_t id, size_t pw, size_t ph)
+{
+	extern char **environ;
+	char path[1024], ids[16], ws[16], hs[16];
+	char *args[] = { path, "mode", ids, ws, hs, NULL };
+	pid_t pid;
+	int status;
+
+	if (proc_pidpath(getpid(), path, sizeof(path)) <= 0)
+		return (0);
+	snprintf(ids, sizeof(ids), "%#x", id);
+	snprintf(ws, sizeof(ws), "%zu", pw);
+	snprintf(hs, sizeof(hs), "%zu", ph);
+	if (posix_spawn(&pid, path, NULL, NULL, args, environ) != 0)
+		return (0);
+	while (waitpid(pid, &status, 0) < 0)
+		if (errno != EINTR)
+			return (0);
+	return (WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/*
  * The built-in display, if it is in the mode WindowServer takes when it has
- * none in its preferences (all of its pixels, one a point), in the one of
- * two pixels a point; another, chosen in System Settings, is left.
+ * none (all of its pixels, one a point), in the one of two pixels a point;
+ * another, chosen in System Settings, is left.  To be done at each start:
+ * WindowServer's preferences are for all of the displays at once, and it
+ * leaves them all aside when one has no such mode any more, as a display
+ * that had a window's size.
+ *
+ * In a process of its own: in the agent's, CoreGraphics went on having the
+ * displays displays_power turned off as active, and it tried again three
+ * times a second.
  */
 static void
 builtin_mode(void)
@@ -243,34 +277,7 @@ builtin_mode(void)
 	fresh = width(now) == w && (flags(now) & 0x4) != 0;
 	release(now);
 	if (fresh)
-		(void)display_mode(ids[i], w, h, 1, 0);
-}
-
-/*
- * display_mode, set, by a process of its own ("pvgpuagent mode ID W H"): in the
- * process that turned the display on (displays_power), CoreGraphics keeps
- * the modes it had before, and the new size's are never among them.
- */
-static int
-display_mode_fresh(uint32_t id, size_t pw, size_t ph)
-{
-	extern char **environ;
-	char path[1024], ids[16], ws[16], hs[16];
-	char *args[] = { path, "mode", ids, ws, hs, NULL };
-	pid_t pid;
-	int status;
-
-	if (proc_pidpath(getpid(), path, sizeof(path)) <= 0)
-		return (0);
-	snprintf(ids, sizeof(ids), "%#x", id);
-	snprintf(ws, sizeof(ws), "%zu", pw);
-	snprintf(hs, sizeof(hs), "%zu", ph);
-	if (posix_spawn(&pid, path, NULL, NULL, args, environ) != 0)
-		return (0);
-	while (waitpid(pid, &status, 0) < 0)
-		if (errno != EINTR)
-			return (0);
-	return (WIFEXITED(status) && WEXITSTATUS(status) == 0);
+		(void)display_mode_fresh(ids[i], w, h);
 }
 
 /*
