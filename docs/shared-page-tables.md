@@ -147,7 +147,6 @@ the memory code still panic.
 1. (written) `pmap.c`: S, links, cutting, invalidation.
 2. (written) `darwin_shared_region.c`: the template, attaching at map time.
 3. (written) The test programs (`darwin/tests/srtest.sh`).
-4. (done, but for unloading `darwin.ko`) Test kernel with `INVARIANTS`,
+4. (done; unloading `darwin.ko` on the normal kernel) Test kernel with `INVARIANTS`,
    tunable on; then the tests above.
-5. (done) A normal kernel, with 1 as the default. Unloading `darwin.ko` is
-   still to be tested.
+5. (done) A normal kernel, with 1 as the default.

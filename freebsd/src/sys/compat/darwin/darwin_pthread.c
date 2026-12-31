@@ -543,6 +543,7 @@ darwin_pdata_exit(void *arg __unused, struct proc *p)
 {
 
 	if (p->p_sysent == &darwin_sysvec) {
+		darwin_settid_leave(curthread);	/* exit() has no end */
 		darwin_apple_exit(p);
 		darwin_pdata_drop(p);
 	}
@@ -1430,10 +1431,9 @@ darwin_tdata_flags(struct proc *p, lwpid_t tid)
  *
  * The identity is in the thread's record, and in td_ucred, held, from
  * each system call's start to its end (darwin_settid_enter and _leave,
- * from the syscall hooks); FreeBSD's own credential (td_realucred) is not
- * touched.  Not kept as xnu does: a thread made by this one starts as the
- * process; a credential change inside a call (crcowsync) drops the
- * identity for the rest of that call and leaks its hold.
+ * from the syscall hooks), or to the exit or exec in it; FreeBSD's own
+ * credential (td_realucred) is not touched.  Not kept as xnu does: a thread
+ * made by this one starts as the process.
  */
 #define	D_KAUTH_UID_NONE	((uid_t)~0 - 100)
 
@@ -1575,6 +1575,7 @@ darwin_bsdthread_terminate(struct thread *td, void *argp)
 	mach_port_name_t sem = (mach_port_name_t)a[3];
 	bool main_thread = false;
 
+	darwin_settid_leave(td);	/* this call has no end */
 	mtx_lock(&darwin_pmtx);
 	if ((pd = darwin_pdata_find(p)) != NULL) {
 		main_thread = (pd->main_tid == td->td_tid);

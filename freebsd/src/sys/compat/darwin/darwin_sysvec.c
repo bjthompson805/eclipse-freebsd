@@ -554,6 +554,8 @@ darwin_onexec_old(struct thread *td)
 {
 
 	pwd_altroot(td, NULL);
+	/* the new image's ABI may not be ours, to do it at the call's end */
+	darwin_settid_leave(td);
 	darwin_pdata_exec(td->td_proc);
 }
 
