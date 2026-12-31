@@ -1052,7 +1052,17 @@ static volatile uint64_t maps_bytes;
  */
 @class PVPool;
 
-@interface PVTexture : NSObject
+@interface PVTexture : NSObject {
+	volatile int _writes;
+}
+/*
+ * Submissions not done that write a copied texture.  Until the last one's
+ * download the host's copy is the newer: an upload would put the guest's
+ * old memory over it, and the download then keep that (the Dock's icons,
+ * whose smaller levels the GPU makes, stayed blank).
+ */
+- (void)writes:(int)d;
+- (bool)writing;
 @property (strong) id<MTLTexture> texture;
 @property (strong) PVPool *pool;	/* memoryless: no texture of its own */
 @property (strong) id<MTLBuffer> memory; /* the no-copy buffer it's on */
@@ -1202,13 +1212,27 @@ static volatile unsigned big_dropped, big_gone;
 	return (n);
 }
 
+- (void)writes:(int)d
+{
+	if (self.parent != nil)
+		[self.parent writes:d];
+	else
+		__sync_fetch_and_add(&_writes, d);
+}
+
+- (bool)writing
+{
+	return (self.parent != nil ? [self.parent writing] :
+	    __sync_fetch_and_add(&_writes, 0) != 0);
+}
+
 - (void)upload
 {
 	if (self.parent != nil) {
 		[self.parent upload];
 		return;
 	}
-	if (self.copied) {
+	if (self.copied && ![self writing]) {
 		uint64_t offs[16], bpr[16];
 		const unsigned n = [self levels:offs rows:bpr max:16];
 
@@ -4525,6 +4549,8 @@ replay(uint32_t gid, uint32_t kcid, uint32_t slid, uint64_t seq)
 		if (rwatch != nil)
 			watch_readback(rcb);
 		__sync_fetch_and_add(&rpending, 1);
+		for (PVTexture *t in written)
+			[t writes:1];
 		[rcb addCompletedHandler:^(id<MTLCommandBuffer> cb) {
 			uint64_t done[2] = { seq, 0 };
 
@@ -4535,8 +4561,10 @@ replay(uint32_t gid, uint32_t kcid, uint32_t slid, uint64_t seq)
 			} else
 				__sync_fetch_and_add(&nreplayed, 1);
 			/* copied textures only; the rest are the memory */
-			for (PVTexture *t in written)
+			for (PVTexture *t in written) {
 				[t download];
+				[t writes:-1];
+			}
 			{
 				uint64_t d = now_ns() - t0, m;
 

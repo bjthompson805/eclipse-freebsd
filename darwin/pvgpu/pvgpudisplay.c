@@ -153,6 +153,13 @@ static void	fixed_size(struct pvd_window *);
 static int drm_fd = -1;
 static struct pvd_buffer buffers[PVD_BUFFERS];
 static uint64_t shows;
+/*
+ * The built-in display's last frame, shown or not.  Its window closes and
+ * opens again (the desktop) without the guest knowing, so the guest draws
+ * nothing for the new window: that one starts with this frame (it was
+ * black until something on the display changed).
+ */
+static uint32_t main_sid;
 
 /*
  * The part of w's display its window shows, in pixels: the crop (pvd_crop;
@@ -1189,8 +1196,11 @@ pvd_open(uint32_t index, uint32_t width, uint32_t height)
 	}
 	if (CROP(w)->w != 0)
 		fixed_size(w);
+	/* opened again: the last frame, put on by the first configure */
+	if (index == 0 && main_sid != 0 && buffer_of(main_sid) != NULL)
+		w->shown = main_sid;
 	/* (the start: something shows before WindowServer's first frame) */
-	if (index == 0)
+	else if (index == 0)
 		splash_start();
 	/* the first configure answers this; frames show from then on */
 	wl_surface_commit(w->surface);
@@ -1498,6 +1508,8 @@ pvd_show(uint32_t index, uint32_t sid)
 	if (index >= PVD_WINDOWS)
 		return;
 	pthread_mutex_lock(&pvd_mtx);
+	if (index == 0)
+		main_sid = sid;
 	if (!broken && (w = window_shows(index)) != NULL &&
 	    (b = buffer_of(sid)) != NULL) {
 		b->used = ++shows;
