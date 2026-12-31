@@ -111,11 +111,37 @@ list(const char *what, const char *fn)
 }
 
 /*
+ * Mode m made the built-in display's for good: WindowServer keeps it in its
+ * preferences and starts with it, the login window too.
+ */
+static int
+builtin_setmode(uint32_t id, void *m)
+{
+	int (*begin)(config_t *) = sym("CGBeginDisplayConfiguration");
+	int (*mode)(config_t, uint32_t, void *, void *) =
+	    sym("CGConfigureDisplayWithDisplayMode");
+	int (*complete)(config_t, int) = sym("CGCompleteDisplayConfiguration");
+	int (*cancel)(config_t) = sym("CGCancelDisplayConfiguration");
+	config_t config;
+	int error;
+
+	if ((error = begin(&config)) != 0)
+		return (error);
+	if ((error = mode(config, id, m, NULL)) != 0) {
+		(void)cancel(config);
+		return (error);
+	}
+	/* 2: kCGConfigurePermanently */
+	return (complete(config, 2));
+}
+
+/*
  * Display id's mode of pw x ph pixels at two pixels a point (the one a
  * display of darwin.ko's is to be in: WindowServer's own choice is the
- * mode of one pixel a point for a small display, and after a change of
- * size something else), made its mode if set; with list, all its modes
- * printed.  False if there is no such mode or it wasn't taken.
+ * mode of one pixel a point for a small display and for the built-in one,
+ * and after a change of size something else), made its mode if set; with
+ * list, all its modes printed.  False if there is no such mode or it wasn't
+ * taken.
  */
 static int
 display_mode(uint32_t id, size_t pw, size_t ph, int set, int list)
@@ -131,6 +157,7 @@ display_mode(uint32_t id, size_t pw, size_t ph, int set, int list)
 	void *(*current)(uint32_t) = sym("CGDisplayCopyDisplayMode");
 	int (*setmode)(uint32_t, void *, void *) =
 	    sym("CGDisplaySetDisplayMode");
+	int (*builtin)(uint32_t) = sym("CGDisplayIsBuiltin");
 	void *(*dict)(void *, const void **, const void **, long, const void *,
 	    const void *) = dlsym(RTLD_DEFAULT, "CFDictionaryCreate");
 	long (*count)(void *) = dlsym(RTLD_DEFAULT, "CFArrayGetCount");
@@ -168,7 +195,8 @@ display_mode(uint32_t id, size_t pw, size_t ph, int set, int list)
 			    pwidth(now) == pw && pheight(now) == ph))
 				error = 0;
 			else {
-				error = setmode(id, m, NULL);
+				error = builtin(id) ? builtin_setmode(id, m) :
+				    setmode(id, m, NULL);
 				printf("display %#x: mode %zux%zu points of "
 				    "%zux%zu pixels: %d\n", id, width(m),
 				    height(m), pw, ph, error);
@@ -182,7 +210,44 @@ display_mode(uint32_t id, size_t pw, size_t ph, int set, int list)
 }
 
 /*
- * The same, set, by a process of its own ("pvgpuagent mode ID W H"): in the
+ * The built-in display, if it is in the mode WindowServer takes when it has
+ * none in its preferences (all of its pixels, one a point), in the one of
+ * two pixels a point; another, chosen in System Settings, is left.
+ */
+static void
+builtin_mode(void)
+{
+	int (*get)(uint32_t, uint32_t *, uint32_t *) =
+	    sym("CGGetActiveDisplayList");
+	int (*builtin)(uint32_t) = sym("CGDisplayIsBuiltin");
+	void *(*current)(uint32_t) = sym("CGDisplayCopyDisplayMode");
+	size_t (*width)(void *) = sym("CGDisplayModeGetWidth");
+	size_t (*pwidth)(void *) = sym("CGDisplayModeGetPixelWidth");
+	size_t (*pheight)(void *) = sym("CGDisplayModeGetPixelHeight");
+	uint32_t (*flags)(void *) = sym("CGDisplayModeGetIOFlags");
+	void (*release)(void *) = dlsym(RTLD_DEFAULT, "CFRelease");
+	uint32_t ids[32], n = 0, i;
+	size_t w, h;
+	void *now;
+	int fresh;
+
+	if (get(32, ids, &n) != 0)
+		return;
+	for (i = 0; i < n && !builtin(ids[i]); i++)
+		;
+	if (i == n || (now = current(ids[i])) == NULL)
+		return;
+	w = pwidth(now);
+	h = pheight(now);
+	/* 0x4: kDisplayModeDefaultFlag */
+	fresh = width(now) == w && (flags(now) & 0x4) != 0;
+	release(now);
+	if (fresh)
+		(void)display_mode(ids[i], w, h, 1, 0);
+}
+
+/*
+ * display_mode, set, by a process of its own ("pvgpuagent mode ID W H"): in the
  * process that turned the display on (displays_power), CoreGraphics keeps
  * the modes it had before, and the new size's are never among them.
  */
@@ -1607,6 +1672,7 @@ agent(void)
 	(void)unlink(IDLE_FILE);
 	printf("agent: Accessibility %s\n", ax_trusted() ? "allowed" :
 	    "REFUSED (no windows moved)");
+	builtin_mode();
 	/* displays an agent before this one took */
 	for (i = 1; i < WINS; i++)
 		(void)display_set(i, 0, 0);

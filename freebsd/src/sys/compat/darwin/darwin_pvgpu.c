@@ -529,10 +529,11 @@ dict_num(struct iokit_value *d, const char *key, uint64_t v)
  * {Active, Total, FrontPorch, SyncWidth, BackPorch} of one direction, and
  * its rate (16.16 Hz; 0: none said).  The vertical one's is the mode's
  * refresh rate as QuartzCore reads it (as Asahi's DCP driver parses a
- * timing element): without it a mode is "0hz", which is nothing to the
- * built-in display but on an external one left WindowServer's update timer
- * with no period: it spun ("Timer delayed by ...", 180% CPU, a million log
- * lines a minute) and the display got three frames.
+ * timing element): without it a mode is "0hz", and WindowServer animated the
+ * built-in display at 30 frames a second, at every second vblank; on an
+ * external one its update timer had no period: it spun ("Timer delayed by
+ * ...", 180% CPU, a million log lines a minute) and the display got three
+ * frames.
  */
 static struct iokit_value *
 mode_attrs(uint32_t active, uint32_t front, uint32_t sync, uint32_t back,
@@ -565,7 +566,7 @@ mode_attrs(uint32_t active, uint32_t front, uint32_t sync, uint32_t back,
 static struct iokit_value *
 mode_timing(uint32_t id, uint32_t w, uint32_t hfp, uint32_t hsync,
     uint32_t hbp, uint32_t h, uint32_t vfp, uint32_t vsync, uint32_t vbp,
-    uint32_t pclk, bool preferred, uint32_t score, bool rated)
+    uint32_t pclk, bool preferred, uint32_t score)
 {
 	struct iokit_value *t, *cmodes, *cm;
 
@@ -580,7 +581,7 @@ mode_timing(uint32_t id, uint32_t w, uint32_t hfp, uint32_t hsync,
 	iokit_value_dict_set(t, "HorizontalAttributes",
 	    mode_attrs(w, hfp, hsync, hbp, 0));
 	iokit_value_dict_set(t, "VerticalAttributes",
-	    mode_attrs(h, vfp, vsync, vbp, rated ? PVGPU_RATE : 0));
+	    mode_attrs(h, vfp, vsync, vbp, PVGPU_RATE));
 	dict_num(t, "PreciseSyncRate", PVGPU_RATE);
 	dict_num(t, "SyncRate", PVGPU_RATE);
 	dict_num(t, "PixelClock", pclk);
@@ -597,17 +598,15 @@ mode_timing(uint32_t id, uint32_t w, uint32_t hfp, uint32_t hsync,
  * than one color element or at least two timings (its mode builder skips
  * the parse otherwise, and the display keeps no mode at all).
  *
- * rated: the modes say their refresh rate where QuartzCore reads it
- * (mode_attrs), which an external display's have to.  The built-in
- * display's don't: with a rate WindowServer takes its modes as real ones
- * and makes one pixel a point (2880x1800 points) its default, since the
+ * As they say their refresh rate (mode_attrs), WindowServer's default for
+ * the built-in display is one pixel a point (2880x1800 points), since the
  * panel has no size on glass that it knows (its "physical size" stayed 0
- * with DisplayAttributes too); without, it starts at two pixels a point
- * and stays there.
+ * with DisplayAttributes too).  The session's agent sets two pixels a point
+ * for good (pvgpuagent's builtin_mode), and WindowServer starts with that
+ * from then on.
  */
 static void
-darwin_pvgpu_modes(struct iokit_object *fb, uint32_t width, uint32_t height,
-    bool rated)
+darwin_pvgpu_modes(struct iokit_object *fb, uint32_t width, uint32_t height)
 {
 	struct iokit_value *timings, *colors, *col;
 
@@ -615,9 +614,9 @@ darwin_pvgpu_modes(struct iokit_object *fb, uint32_t width, uint32_t height,
 	iokit_value_array_add(timings, mode_timing(PVGPU_TIMING_ID,
 	    width, 48, 32, 80, height, 3, 6, 43,
 	    (width + 48 + 32 + 80) * (height + 3 + 6 + 43) * 60,
-	    true, 100, rated));
+	    true, 100));
 	iokit_value_array_add(timings, mode_timing(PVGPU_TIMING_ID + 1,
-	    1280, 110, 40, 220, 720, 5, 5, 20, 74250000, false, 50, rated));
+	    1280, 110, 40, 220, 720, 5, 5, 20, 74250000, false, 50));
 	iokit_entry_set_property(fb, "TimingElements", timings);
 
 	col = iokit_value_dict();
@@ -2211,7 +2210,7 @@ pvgpu_display_set(u_int index, uint32_t width, uint32_t height,
 	if (surface == NULL)
 		return (ENOMEM);
 	/* (the registry's lock isn't taken under pvgpu_fb_sx) */
-	darwin_pvgpu_modes(d->fb, width, height, true);
+	darwin_pvgpu_modes(d->fb, width, height);
 	darwin_pvgpu_attrs(d->fb, index, width, height);
 	sx_xlock(&pvgpu_fb_sx);
 	old = d->surface;
@@ -3141,7 +3140,7 @@ darwin_pvgpu_init(struct iokit_object *pe)
 		d->on = true;
 		d->width = i == 0 ? PVGPU_WIDTH : PVGPU_UNPLUGGED_WIDTH;
 		d->height = i == 0 ? PVGPU_HEIGHT : PVGPU_UNPLUGGED_HEIGHT;
-		darwin_pvgpu_modes(fb, d->width, d->height, i != 0);
+		darwin_pvgpu_modes(fb, d->width, d->height);
 		if (i != 0)
 			darwin_pvgpu_attrs(fb, i, d->width, d->height);
 		d->surface = darwin_iosurface_create_kernel(d->width,
