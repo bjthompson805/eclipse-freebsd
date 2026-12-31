@@ -213,6 +213,14 @@ struct apple_avd_softc {
 	bool		intr_ok;	/* under mtx */
 	struct timeout_task power_task;
 	u_int		power_ups;
+	/*
+	 * The DART's registers, which streams come and go with at any time:
+	 * not while the domain is reset (avd_restart()), which has them
+	 * answer nothing either, and one flush at a time, as the three
+	 * streams have one register for it.  The last lock taken.
+	 */
+	struct sx	dart_lock;
+	bool		dead;		/* not reset: no register any more */
 	struct avd_v4l2	*v4l2;
 };
 
@@ -380,7 +388,7 @@ avd_power_off(void *arg, int pending __unused)
 	int error, i;
 
 	sx_xlock(&sc->power_lock);
-	if (sc->power_users != 0 || !sc->powered) {
+	if (sc->power_users != 0 || !sc->powered || sc->dead) {
 		sx_xunlock(&sc->power_lock);
 		return;
 	}
@@ -454,6 +462,9 @@ avd_mem_map(struct apple_avd_softc *sc, struct avd_mem *m, vm_page_t *ma,
 
 	if ((error = avd_power_get(sc)) != 0)
 		return (error);
+	sx_xlock(&sc->dart_lock);
+	if (sc->dead)
+		error = ENXIO;
 	for (start = 0; start < n && error == 0; start += len) {
 		for (len = 1; start + len < n && len < atop(16 << 20) &&
 		    VM_PAGE_TO_PHYS(ma[start + len]) ==
@@ -464,6 +475,7 @@ avd_mem_map(struct apple_avd_softc *sc, struct avd_mem *m, vm_page_t *ma,
 			    ptoa(start), VM_PAGE_TO_PHYS(ma[start]),
 			    ptoa(len));
 	}
+	sx_xunlock(&sc->dart_lock);
 	avd_power_put(sc);
 	return (error);
 }
@@ -543,10 +555,14 @@ avd_mem_rele(struct avd_mem *m)
 	/* (ENOENT: a mapping that stopped half way) */
 	error = avd_power_get(sc);
 	if (error == 0) {
-		for (i = 0; i < AVD_STREAMS; i++)
+		sx_xlock(&sc->dart_lock);
+		if (sc->dead)
+			error = ENXIO;
+		for (i = 0; i < AVD_STREAMS && !sc->dead; i++)
 			if (apple_dart_fw_unmap(sc->dart[i], m->iova,
 			    m->size) == EIO)
 				error = EIO;
+		sx_xunlock(&sc->dart_lock);
 		avd_power_put(sc);
 	}
 	pmap_qremove((vm_offset_t)m->va, atop(m->size));
@@ -833,6 +849,11 @@ avd_queue_test(struct apple_avd_softc *sc)
  * had the picture stays stuck in it if only the firmware is started again.
  * Its memory is taken away first, so that nothing is being written then,
  * and given back after: the reset clears the DART too.
+ *
+ * A register of the decoder's or its DART's that is read or written during
+ * the reset stops the machine.  Our caller has the decoder (sc->lock);
+ * dart_lock keeps out the streams that map or unmap memory, and intr_ok an
+ * interrupt that is still on its way.
  */
 static void
 avd_restart(struct apple_avd_softc *sc, u_int vp, int error, uint32_t status)
@@ -866,7 +887,9 @@ restart:
 	for (i = 0; i < AVD_JOBS; i++)
 		sc->jobs[i].busy = false;
 	sc->failed = false;
+	sc->intr_ok = false;
 	mtx_unlock(&sc->mtx);
+	sx_xlock(&sc->dart_lock);
 	for (error = i = 0; i < AVD_STREAMS && error == 0; i++)
 		error = apple_dart_fw_block(sc->dart[i]);
 	if (error == 0) {
@@ -876,6 +899,14 @@ restart:
 	}
 	for (i = 0; i < AVD_STREAMS && error == 0; i++)
 		error = apple_dart_fw_restore(sc->dart[i]);
+	if (error != 0)
+		sc->dead = true;
+	sx_xunlock(&sc->dart_lock);
+	if (error == 0) {
+		mtx_lock(&sc->mtx);
+		sc->intr_ok = true;
+		mtx_unlock(&sc->mtx);
+	}
 	if (error == 0 && (error = avd_boot(sc)) == 0 &&
 	    (error = avd_queue_test(sc)) == 0)
 		return;
@@ -884,7 +915,8 @@ restart:
 	mtx_lock(&sc->mtx);
 	sc->failed = true;
 	mtx_unlock(&sc->mtx);
-	avd_stop(sc);
+	if (!sc->dead)
+		avd_stop(sc);
 }
 
 /*
@@ -1390,6 +1422,7 @@ apple_avd_attach(device_t dev)
 	}
 	mtx_init(&sc->mtx, "apple_avd", NULL, MTX_DEF);
 	sx_init(&sc->lock, "apple_avd pictures");
+	sx_destroy(&sc->dart_lock);
 	sx_init(&sc->power_lock, "apple_avd power");
 	TIMEOUT_TASK_INIT(taskqueue_thread, &sc->power_task, 0,
 	    avd_power_off, sc);
@@ -1432,6 +1465,7 @@ apple_avd_attach(device_t dev)
 		    &sc->dart[i])) != 0) {
 			device_printf(dev, "DART stream %d: %d\n", i, error);
 			goto fail;
+	sx_init(&sc->dart_lock, "apple_avd DART");
 		}
 	avd_map_dart(sc);
 	sc->iovas = vmem_create("apple_avd", AVD_IOVA_BASE, AVD_IOVA_SIZE,
@@ -1522,3 +1556,9 @@ static driver_t apple_avd_driver = {
 DRIVER_MODULE(apple_avd, simplebus, apple_avd_driver, 0, 0);
 MODULE_DEPEND(apple_avd, firmware, 1, 1, 1);
 MODULE_VERSION(apple_avd, 1);
+	/* (attaching again would read its registers) */
+	if (sc->dead) {
+		sx_xunlock(&sc->lock);
+		device_printf(dev, "not reset: here until a restart\n");
+		return (EBUSY);
+	}
