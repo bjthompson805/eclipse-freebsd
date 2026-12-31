@@ -114,6 +114,7 @@ sysmprobe
 cachedump
 espprobe
 mgprobe
+sleepprobe
 iokitXtraceMig.c
 *.core
 *.o

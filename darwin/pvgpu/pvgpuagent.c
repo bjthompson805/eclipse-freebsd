@@ -1502,9 +1502,14 @@ windows_thread(void *arg)
  * HID drivers tell the kernel's power management, which has none here:
  * without this a locked session's displays went to sleep after 30 seconds
  * and no input woke them (the desktop looked frozen).
+ *
+ * moved: the host's pointer has moved since the last call.  A key wakes the
+ * displays by itself; the pointer doesn't, and CoreGraphics' times of the
+ * last input can't be relied on for it: the HID system's stood still in a
+ * session after a logout.
  */
 static void
-user_active(void)
+user_active(int moved)
 {
 	static double (*since)(int, uint32_t);
 	static int (*asleep)(uint32_t), (*declare)(void *, int, uint32_t *);
@@ -1544,8 +1549,9 @@ user_active(void)
 	sleeping = asleep(mainid());
 	if (!sleeping && ms - last < 5000)
 		return;
-	/* kCGEventSourceStateHIDSystemState, kCGAnyInputEventType */
-	if (since(1, ~0u) > (sleeping ? 1.5 : 5))
+	/* of any kind, in the session (0) and in the HID system (1) */
+	if (!moved && fmin(since(0, ~0u), since(1, ~0u)) >
+	    (sleeping ? 1.5 : 5))
 		return;
 	last = ms;
 	/* kIOPMUserActiveLocal */
@@ -1618,11 +1624,11 @@ agent(void)
 			exit(1);
 		}
 		buf[len] = '\0';
-		user_active();
 		ev_at = 0;
 		if (sscanf(buf, "%u %u %d %d%n", &want, &on, &x, &y,
 		    &ev_at) != 4)
 			continue;
+		user_active(x != cursor_x || y != cursor_y);
 		/*
 		 * What a host window asks: to the windows thread at once,
 		 * without waiting for it (see evq; a full queue loses its
