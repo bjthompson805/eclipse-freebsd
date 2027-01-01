@@ -3832,6 +3832,13 @@ replay_compute(uint32_t op, const uint8_t *p, uint32_t len)
 			[cenc setBufferOffset:*(const uint64_t *)(p + 4)
 			    atIndex:*(const uint32_t *)p];
 		break;
+	/* setThreadgroupMemoryLength:atIndex:, {u64 length, u32 index} (not
+	 * 0xcf's order) */
+	case 0xd3:
+		if (len >= 12)
+			[cenc setThreadgroupMemoryLength:*(const uint64_t *)p
+			    atIndex:*(const uint32_t *)(p + 8)];
+		break;
 	case 0xce:
 	case 0xcc:
 		if (len < 8)
@@ -4826,6 +4833,30 @@ is_creation(uint32_t a)
 
 static void look_ahead(uint32_t gid);
 
+#define	OBJ_RELEASED		0x103	/* {u32 ref, 0, operation, 0xc, ref} */
+#define	OBJ_VIEW_RELEASED	0x106	/* {u32, u32 ref}, as 0x105 begins */
+#define	VIEW_REF(r)	(MSG_PLEN(r) >= 8 ? *(const uint32_t *)((r) + \
+			    HOST_HEADER + 4) : 0)
+
+/*
+ * 0x103: an object that is no texture let go.  The refs are shared, so it is
+ * in the one table that has it.  The operation says which kind (0x3ed most
+ * often, a function), which isn't needed.  Encoded commands keep what they
+ * use.
+ */
+static void
+object_released(uint32_t gid, uint32_t ref)
+{
+	NSArray *k = @[@(gid), @(ref)];
+
+	for (NSMutableDictionary *d in @[samplers, dsstates, pipelines,
+	    cpipelines, functions, pnames])
+		[d removeObjectForKey:k];
+	[pstrides removeObjectForKey:k];
+	[sdescs removeObjectForKey:k];
+	[sdescs removeObjectForKey:@[@(gid), @(ref), @"ds"]];
+}
+
 /* one message: an object made, or a submission replayed */
 static void
 handle_message(const uint8_t *rec, bool early)
@@ -4882,6 +4913,12 @@ handle_message(const uint8_t *rec, bool early)
 		texture_dropped(@[@(gid), @(MSG_REF(rec))]);
 		ntexreleased++;
 	}
+	else if (kind == MSG_METHOD && a == OBJ_VIEW_RELEASED && plen >= 8)
+		/* 0x106: a texture view (0x105's) let go, and its texture
+		 * with it if that was released before */
+		texture_dropped(@[@(gid), @(VIEW_REF(rec))]);
+	else if (kind == MSG_METHOD && a == OBJ_RELEASED && plen >= 4)
+		object_released(gid, MSG_REF(rec));
 	else if (kind == MSG_METHOD && a == 0x10a) {
 		if (trace)
 			hexdump("compute pipeline part", MSG_REF(rec),
@@ -4946,10 +4983,10 @@ handle_message(const uint8_t *rec, bool early)
  * to the guest's next submission, is taken; the creations in it of refs
  * the guest did not release first are made now, the rest wait their turn.
  *
- * All objects share the refs, but only a texture's own release (0x102)
- * makes a texture wait, and only another object's (0x103) a state object
- * or function: they are kept apart here, so the release of the one leaves
- * the other alone.  A texture that had waited for a pipeline's release was
+ * All objects share the refs, but only a texture's or a view's release
+ * (0x102, 0x106) makes a texture wait, and only another object's (0x103) a
+ * state object or function: they are kept apart here, so the release of the
+ * one leaves the other alone.  A texture that had waited for a pipeline's release was
  * missing from the submission's render pass, which was dropped.
  *
  * A pipeline names its functions by ref, so once a function waits, the
@@ -4992,7 +5029,9 @@ look_ahead(uint32_t gid)
 			continue;
 		if (MSG_A(r) == OBJ_TEXTURE_RELEASED)
 			[textures_released addObject:@(MSG_REF(r))];
-		else if (MSG_A(r) == 0x103)
+		else if (MSG_A(r) == OBJ_VIEW_RELEASED)
+			[textures_released addObject:@(VIEW_REF(r))];
+		else if (MSG_A(r) == OBJ_RELEASED)
 			[others_released addObject:@(MSG_REF(r))];
 		else if (!is_creation(MSG_A(r)))
 			continue;
@@ -5047,7 +5086,12 @@ late_texture(uint32_t gid, uint32_t ref)
 			continue;
 		if (MSG_KIND(r) == MSG_SUBMIT)
 			return;
-		if (MSG_KIND(r) != MSG_METHOD || MSG_REF(r) != ref)
+		if (MSG_KIND(r) != MSG_METHOD)
+			continue;
+		/* a view's release now would come after, and take the new one */
+		if (MSG_A(r) == OBJ_VIEW_RELEASED && VIEW_REF(r) == ref)
+			return;
+		if (MSG_REF(r) != ref)
 			continue;
 		if (MSG_A(r) == OBJ_TEXTURE_RELEASED)
 			return;
