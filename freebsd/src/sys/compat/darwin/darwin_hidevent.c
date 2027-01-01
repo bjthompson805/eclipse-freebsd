@@ -94,7 +94,8 @@
 #define	EV_KEYBOARD		(EV_HEADER + 16)
 #define	EV_SCROLL		(EV_HEADER + 12)	/* x, y, z */
 #define	EV_BUTTONS		3	/* left, right, middle */
-#define	EV_MAX			(QE_SIZE + EV_POINTER + EV_BUTTONS * EV_BUTTON)
+#define	EV_MAX			(QE_SIZE + EV_POINTER + \
+				    EV_BUTTONS * (QE_SIZE + EV_BUTTON))
 
 static MALLOC_DEFINE(M_DARWIN_HIDEV, "darwin_hidevent", "Darwin HID events");
 
@@ -272,7 +273,11 @@ ev_header(char *p, uint32_t size, uint32_t type, uint32_t options,
 	*(uint8_t *)(p + 12) = depth;
 }
 
-/* The queue element's header: count events, len bytes in all. */
+/*
+ * The queue element's header, of count events.  Each child event in a
+ * queue has one of its own in front too, unlike in IOHIDEventCreateData's
+ * form: without it the event system's reader drops the child.
+ */
 static void
 ev_element(char *p, uint32_t options, uint32_t count)
 {
@@ -329,7 +334,10 @@ hidev_post(struct hidev_svc *svc, const char *ev, uint32_t len)
 /*
  * The pointer at x, y (IOFixed, 0..1 across the display) with buttons
  * (bit 0 left, 1 right, 2 middle), as IOHIDEvent::absolutePointerEvent:
- * a button event child for each button that changed.
+ * a button event child for each button that changed.  SkyLight takes the
+ * press from the pointer event's mask, but counts clicks from the child;
+ * with a click count of 0 no click brings a window to the front and no
+ * title bar drags one.
  */
 void
 darwin_hidevent_pointer(int32_t x, int32_t y, uint32_t buttons)
@@ -353,6 +361,8 @@ darwin_hidevent_pointer(int32_t x, int32_t y, uint32_t buttons)
 	for (i = 0; i < EV_BUTTONS; i++) {
 		if ((changed & (1u << i)) == 0)
 			continue;
+		ev_element(p, kIOHIDEventOptionIsAbsolute, 1);
+		p += QE_SIZE;
 		/* mask, pressure, number, click count, state */
 		ev_header(p, EV_BUTTON, kIOHIDEventTypeButton,
 		    kIOHIDEventOptionIsAbsolute, 1);

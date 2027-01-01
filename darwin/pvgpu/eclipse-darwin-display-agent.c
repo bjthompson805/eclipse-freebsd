@@ -24,7 +24,8 @@
  * the session (launchctl asuser UID eclipse-darwin-display-agent VERB ...): "displays" (the
  * online and the active ones), "enable ID X Y" and "disable ID" (SkyLight's
  * SLSConfigureDisplayEnabled, the origin in the global coordinate space),
- * and modes, windows, spaces, ax, warp, post, dump, described at main.
+ * and modes, windows, spaces, ax, warp, post, mouse, dump, described at
+ * main.
  *
  * CoreGraphics is loaded at run time (the Darling SDK this is built with
  * needn't have it): build as darwin/pvgpu/build.sh builds a C program.
@@ -1900,6 +1901,61 @@ ax(int argc, char **argv)
 	}
 }
 
+/* An event mouse_watch sees: kCGMouseEvent*'s fields 0 to 3 and 7. */
+static void *
+mouse_event(void *proxy, uint32_t type, void *ev, void *arg)
+{
+	static int64_t (*field)(void *, uint32_t);
+	static struct pt (*evloc)(void *);
+	struct pt at;
+
+	if (field == NULL) {
+		field = sym("CGEventGetIntegerValueField");
+		evloc = sym("CGEventGetLocation");
+	}
+	at = evloc(ev);
+	printf("type %u at %.1f,%.1f: number %lld, click count %lld, "
+	    "button %lld, subtype %lld\n", type, at.x, at.y,
+	    (long long)field(ev, 0), (long long)field(ev, 1),
+	    (long long)field(ev, 3), (long long)field(ev, 7));
+	return (ev);
+}
+
+/*
+ * "mouse SECONDS": the presses, releases and drags of the mouse as
+ * WindowServer hands them out.  A press with a click count other than 1
+ * brings no window to the front and drags none (SkyLight begins its
+ * gestures at a count of 1).
+ */
+static void
+mouse_watch(double seconds)
+{
+	void *(*tap)(uint32_t, uint32_t, uint32_t, uint64_t, void *, void *) =
+	    sym("CGEventTapCreate");
+	void *(*source)(void *, void *, long) =
+	    dlsym(RTLD_DEFAULT, "CFMachPortCreateRunLoopSource");
+	void *(*current)(void) = dlsym(RTLD_DEFAULT, "CFRunLoopGetCurrent");
+	void (*add)(void *, void *, void *) =
+	    dlsym(RTLD_DEFAULT, "CFRunLoopAddSource");
+	int (*run)(void *, double, unsigned char) =
+	    dlsym(RTLD_DEFAULT, "CFRunLoopRunInMode");
+	void **mode = dlsym(RTLD_DEFAULT, "kCFRunLoopDefaultMode");
+	void *port;
+
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	/*
+	 * 1: kCGSessionEventTap; 0: kCGHeadInsertEventTap; 1: listen only;
+	 * left and right down, up (1 to 4) and dragged (6, 7)
+	 */
+	port = tap(1, 0, 1, 0xde, mouse_event, NULL);
+	if (port == NULL) {
+		printf("mouse: no event tap\n");
+		return;
+	}
+	add(current(), source(NULL, port, 0), *mode);
+	(void)run(*mode, seconds, 0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1927,6 +1983,10 @@ main(int argc, char **argv)
 		}
 		fprintf(stderr, "%s %p\n", argv[2], p);
 		fwrite(p, 1, strtoul(argv[3], NULL, 0), stdout);
+		return (0);
+	}
+	if (argc >= 3 && strcmp(argv[1], "mouse") == 0) {
+		mouse_watch(atof(argv[2]));
 		return (0);
 	}
 	if (argc >= 2 && strcmp(argv[1], "windows") == 0) {
