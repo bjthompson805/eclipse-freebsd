@@ -134,6 +134,8 @@ static const struct darwin_sysctl_ent darwin_sysctls[] = {
 	/* Set once by launchd in xnu; 0 (unset) until then, as here. */
 	K("osvariant_status",	0,  DS_QUAD, DV_CONST, 0, NULL),
 	K("secure_kernel",	0,  DS_INT,  DV_CONST, 0, NULL),
+	/* 1 in a virtual machine; FreeBSD runs on the Mac itself */
+	K("hv_vmm_present",	0,  DS_INT,  DV_CONST, 0, NULL),
 	/* no boot-args to report (my choice); launchd reads it for -v, -s */
 	K("bootargs",		0,  DS_STR,  DV_CONST, 0, ""),
 	/* FreeBSD's limits and state */
