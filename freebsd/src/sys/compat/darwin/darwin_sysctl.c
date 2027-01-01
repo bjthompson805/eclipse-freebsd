@@ -7,12 +7,13 @@
  * bsd/dev/arm/sysctl.c; sysctl.h in the SDK), and so is the size rule: a
  * 64-bit value read into a 4-byte buffer is returned as an int.
  *
- * The values are the macOS 27 stub's (the stub FreeBSD boots from) for the
- * OS identity, this Mac's (Apple M5, Mac17,4, J815) for the hardware, and
- * FreeBSD's where the answer describes what the running kernel provides:
- * CPU and memory counts, limits, page size, timebase, hostname, boot time.
- * Features FreeBSD doesn't support for user programs read as 0 (SME, MTE,
- * arm64e).  Sources: darwin/identity/README.md.
+ * The values are macOS's for the OS identity (the Apple root's own, which
+ * rc.d/darwin gives in compat.darwin.macos, for its jail), this Mac's (Apple
+ * M5, Mac17,4, J815) for the hardware, and FreeBSD's where the answer
+ * describes what the running kernel provides: CPU and memory counts,
+ * limits, page size, timebase, hostname, boot time.  Features
+ * FreeBSD doesn't support for user programs read as 0 (SME, MTE, arm64e).
+ * Sources: darwin/identity/README.md.
  *
  * Names not in the table are refused with ENOENT (logged with
  * compat.darwin.debug), not passed to FreeBSD's sysctl, whose answers have
@@ -37,6 +38,7 @@
 #include <sys/signalvar.h>
 #include <sys/smp.h>
 #include <sys/sx.h>
+#include <sys/sysctl.h>
 #include <sys/syslimits.h>
 #include <sys/sysproto.h>
 #include <sys/time.h>
@@ -91,7 +93,31 @@ enum {
 	DV_WQ_MAX_CONSTRAINED,	/* kern.wq_max_constrained_threads */
 	DV_SANDBOX_SENTINEL,	/* security.mac.sandbox.sentinel */
 	DV_PROC_CPUTYPE,	/* sysctl.proc_cputype, of a pid */
+	DV_MACOS,		/* compat.darwin.macos's val, or else str */
 };
+
+/*
+ * The version of the macOS in the Apple root, from its own files:
+ * rc.d/darwin (apple_version) sets these before each start of its jail.
+ * They are told in a jail only.  One that is empty, and programs outside
+ * (Darling's), get the table's: the macOS Darling stands for.
+ */
+enum { MACOS_RELEASE, MACOS_VERSION, MACOS_BUILD, MACOS_PRODUCT, MACOS_IOS,
+    MACOS_COUNT };
+#define	D_MACOS_LEN	256
+static char darwin_macos[MACOS_COUNT][D_MACOS_LEN];
+
+SYSCTL_DECL(_compat_darwin);
+static SYSCTL_NODE(_compat_darwin, OID_AUTO, macos,
+    CTLFLAG_RW | CTLFLAG_MPSAFE, 0, "The Apple root's macOS");
+#define	D_MACOS(n, i, descr)						\
+SYSCTL_STRING(_compat_darwin_macos, OID_AUTO, n, CTLFLAG_RW,		\
+    darwin_macos[i], D_MACOS_LEN, descr)
+D_MACOS(osrelease, MACOS_RELEASE, "kern.osrelease");
+D_MACOS(version, MACOS_VERSION, "kern.version");
+D_MACOS(osversion, MACOS_BUILD, "kern.osversion");
+D_MACOS(osproductversion, MACOS_PRODUCT, "kern.osproductversion");
+D_MACOS(iossupportversion, MACOS_IOS, "kern.iossupportversion");
 
 struct darwin_sysctl_ent {
 	const char	*name;
@@ -119,14 +145,15 @@ struct darwin_sysctl_ent {
 	"PDT 2026; root:xnu-13432.41.4~25/RELEASE_ARM64_T8142"
 
 static const struct darwin_sysctl_ent darwin_sysctls[] = {
-	/* OS: the macOS 27 stub (kernelcache, SystemVersion.plist) */
+	/* OS: a macOS 27 stub's (kernelcache, SystemVersion.plist) */
 	K("ostype",		1,  DS_STR,  DV_CONST, 0, "Darwin"),
-	K("osrelease",		2,  DS_STR,  DV_CONST, 0, "27.2.0"),
+	K("osrelease",		2,  DS_STR,  DV_MACOS, MACOS_RELEASE, "27.2.0"),
 	K("osrevision",		3,  DS_INT,  DV_CONST, 199506, NULL),
-	K("version",		4,  DS_STR,  DV_CONST, 0, D_STUB_VERSION),
-	K("osversion",		65, DS_STR,  DV_CONST, 0, "26B131"),
-	K("osproductversion",	0,  DS_STR,  DV_CONST, 0, "27.2.1"),
-	K("iossupportversion",	0,  DS_STR,  DV_CONST, 0, "27.2"),
+	K("version",		4,  DS_STR,  DV_MACOS, MACOS_VERSION,
+	    D_STUB_VERSION),
+	K("osversion",		65, DS_STR,  DV_MACOS, MACOS_BUILD, "26B131"),
+	K("osproductversion",	0,  DS_STR,  DV_MACOS, MACOS_PRODUCT, "27.2.1"),
+	K("iossupportversion",	0,  DS_STR,  DV_MACOS, MACOS_IOS, "27.2"),
 	K("osreleasetype",	0,  DS_STR,  DV_CONST, 0, "User"),
 	K("posix1version",	17, DS_INT,  DV_CONST, 200112, NULL),
 	/* xnu kern_sysctl.c: the constant NGROUPS_MAX (16) */
@@ -585,6 +612,14 @@ darwin_sysctl_answer(struct thread *td, const struct darwin_sysctl_ent *e,
 			return (darwin_sysctl_out(oldp, oldlenp,
 			    darwin_sandbox_sentinel,
 			    strlen(darwin_sandbox_sentinel) + 1));
+		if (e->src == DV_MACOS && jailed(td->td_ucred)) {
+			char s[D_MACOS_LEN];
+
+			strlcpy(s, darwin_macos[e->val], sizeof(s));
+			if (s[0] != '\0')
+				return (darwin_sysctl_out(oldp, oldlenp, s,
+				    strlen(s) + 1));
+		}
 		return (darwin_sysctl_out(oldp, oldlenp, e->str,
 		    strlen(e->str) + 1));
 	case DS_OPAQUE:

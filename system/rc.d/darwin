@@ -196,6 +196,8 @@ apple_user_log="/var/log/apple-user.log"
 mach_watch_pidfile="/var/run/mach-watch.pid"
 # the key of macOS's keychain (darwin_keystore)
 darwin_keystore_file="/var/db/darwin-keystore.key"
+# macOS's kernel's version line (apple_version), from mkroot.sh
+apple_kernel_version="/var/db/darwin-fairplay/kernel-version"
 
 # This script's own path, for the helpers it runs under daemon(8). At boot
 # /etc/rc sources rc.d scripts (rc.subr's run_rc_script: ". $_file" in a
@@ -642,6 +644,37 @@ apple_unlocked()
 	[ ! -e "$d$f" ] || { chown "$own" "$d$f"; chmod 600 "$d$f"; }
 }
 
+# apple_version: darwin.ko tells macOS's programs which macOS they run on
+# (kern.osproductversion, ...): the one in the Apple root, by its own files,
+# and the kernel's version line, which mkroot.sh keeps.
+apple_version()
+{
+	local d=$darwin_apple_root/System/Library p v release line
+
+	# (a darwin.ko from before this)
+	sysctl -N compat.darwin.macos > /dev/null 2>&1 || return 0
+	key() {
+		sed -n "/<key>$1<\/key>/{n;s/.*<string>\(.*\)<\/string>.*/\1/p;}" "$2"
+	}
+	p=$d/CoreServices/SystemVersion.plist
+	release=$(key CFBundleVersion "$d/Extensions/System.kext/Info.plist")
+	line=$(cat "$apple_kernel_version" 2> /dev/null)
+	case $line in
+	"Darwin Kernel Version $release:"*) ;;
+	*) line="Darwin Kernel Version $release" ;;
+	esac
+	for v in "osproductversion=$(key ProductVersion "$p")" \
+	    "osversion=$(key ProductBuildVersion "$p")" \
+	    "iossupportversion=$(key iOSSupportVersion "$p")" \
+	    "osrelease=$release" "version=$line"; do
+		if [ -z "${v#*=}" ] || [ -z "$release" ]; then
+			warn "the version of the macOS in $darwin_apple_root could not be read (${v%%=*})"
+			return 1
+		fi
+		sysctl -q "compat.darwin.macos.$v" > /dev/null || return 1
+	done
+}
+
 apple_start()
 {
 	local r=$darwin_apple_root
@@ -658,6 +691,7 @@ apple_start()
 	# takes a second or two: alongside the rest
 	apple_sep < /dev/null > /dev/null 2>&1 &
 	sysctl -q compat.darwin.apple_root="$r" > /dev/null
+	apple_version
 	# no reboot request left over from an earlier jail
 	sysctl -q compat.darwin.apple_reboot=0 > /dev/null
 	rm -f "$apple_user_ready" "$apple_user_failed"

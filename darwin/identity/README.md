@@ -9,6 +9,11 @@ boot object is m1n1).
 
 ## OS: the macOS 27 stub
 
+These are what Darling's programs are told. In the Apple root's jail the five
+that change with macOS (osrelease, version, osversion, osproductversion,
+iossupportversion) are its own macOS's, which the `darwin` service reads at
+each start (`apple_version`, `compat.darwin.macos`).
+
 | Value | | Source |
 |---|---|---|
 | kern.ostype | `Darwin` | stub kernelcache version string |

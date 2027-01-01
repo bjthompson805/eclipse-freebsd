@@ -11,6 +11,7 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 . "$ROOT/tools/env.sh"
 name=${1:?usage: mkrelease.sh NAME}
+sh "$ROOT/tools/check-versions.sh"
 BOOT_BIN=${BOOT_BIN:-$OBJ/boot/eclipse-boot.bin}
 INSTALLER_IMG=${INSTALLER_IMG:-$OBJ/installer/eclipse-installer.img}
 for f in "$BOOT_BIN" "$INSTALLER_IMG"; do

@@ -18,7 +18,7 @@
 # The firmware and the macOS system come from the stub ("MacOS Stub", or
 # --stub NAME), not from the running macOS: the stub's version is the one
 # Eclipse FreeBSD supports (SUPPORTED below, docs/install.md's list), the
-# one whose firmware iBoot starts, and the one darwin.ko reports. Its
+# one whose firmware iBoot starts, and the Apple desktop's. Its
 # volumes are mounted read-only, and unmounted again, to read them.
 #
 # The Metal compiler comes from Xcode in the running macOS, whose version
@@ -30,9 +30,9 @@
 # permissions) in 3.5 GB parts (FAT32's file size limit is 4 GB).
 set -u
 
-# The stub's supported macOS versions, as version:build: docs/install.md's
-# list (and README.txt's). darwin/apple/mkroot.sh's VERSION and BUILD are
-# the one darwin.ko reports, and must be on it.
+# The stub's supported macOS versions, as version:build, the newest last.
+# This is the list: darwin/apple/mkroot.sh reads it from here, and
+# tools/check-versions.sh checks that the guides say the same.
 SUPPORTED="27.2.1:26B131"
 
 usage() {
@@ -523,7 +523,8 @@ EOF
       ./xcodebuild -downloadComponent MetalToolchain
       sudo sh "$V/$(basename "$0")" --metal$stub_opt
 
-  After that you can delete that Xcode.
+  After that you can delete that Xcode. Updating the stub to a newer macOS
+  later needs that version's Xcode.
 EOF
 }
 

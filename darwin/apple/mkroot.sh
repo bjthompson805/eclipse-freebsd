@@ -43,11 +43,6 @@
 # a bug in the darwin layer, not something to add here.
 set -eu
 
-# darwin.ko reports this macOS (darwin_sysctl.c: kern.osproductversion,
-# kern.osversion); another version's binaries would be told the wrong one
-VERSION=27.2.1
-BUILD=26B131
-
 check=
 if [ "${1:-}" = -c ]; then
 	check=1
@@ -84,12 +79,20 @@ for t in macos cryptexes safari; do
 	ls "$SRC/$t.tar.gz.part-"* > /dev/null 2>&1 ||
 	    { echo "$0: no $SRC/$t.tar.gz.part-*" >&2; exit 1; }
 done
-if ! grep -q "ProductVersion:[[:space:]]*$VERSION\$" "$SRC/sw_vers.txt" ||
-    ! grep -q "BuildVersion:[[:space:]]*$BUILD\$" "$SRC/sw_vers.txt"; then
-	echo "$0: $SRC is not macOS $VERSION ($BUILD):" >&2
-	cat "$SRC/sw_vers.txt" >&2
+# The supported versions: the macOS-side script's list (version:build ...).
+fetch=$DARWIN_DIR/fetch-firmware-macos-metal.sh
+[ -f "$fetch" ] || fetch=$DARWIN_DIR/../tools/fetch-firmware-macos-metal.sh
+supported=$(sed -n 's/^SUPPORTED="\(.*\)"$/\1/p' "$fetch")
+[ -n "$supported" ] || { echo "$0: no list of versions in $fetch" >&2; exit 1; }
+v=$(awk '$1 == "ProductVersion:" { v = $2 } $1 == "BuildVersion:" { b = $2 }
+    END { print v ":" b }' "$SRC/sw_vers.txt")
+case " $supported " in
+*" $v "*) ;;
+*)
+	echo "$0: $SRC is macOS $v, which is not supported. Supported: $supported" >&2
 	exit 1
-fi
+	;;
+esac
 [ -z "$check" ] || exit 0
 
 # macOS's own metadata stays behind: its file flags, its extended
@@ -159,6 +162,10 @@ if [ -f "$SRC/kernel.gz" ] && [ -x "$X" ]; then
 	mkdir -m 700 "$F.new"
 	if gzip -dc "$SRC/kernel.gz" > "$F.new/kernel" &&
 	    "$X" -x "$F.new/kernel" "$F.new"; then
+		# its version line, for rc.d/darwin's apple_version
+		strings -a "$F.new/kernel" |
+		    sed -n 's/^.*\(Darwin Kernel Version .*\)$/\1/p' |
+		    head -1 > "$F.new/kernel-version"
 		rm -f "$F.new/kernel"
 		rm -rf "$F"
 		mv "$F.new" "$F"

@@ -42,6 +42,7 @@ OUT=$OBJ/pkg/base
 REVISION=${REVISION:-1}
 . "$ROOT/tools/pkg/lib.sh"
 
+sh "$ROOT/tools/check-versions.sh" || die "the macOS versions don't agree"
 command -v cargo > /dev/null || die "cargo is missing (tools/setup-host.sh)"
 [ "$(uname -p)" = aarch64 ] || die "run this on the Mac (FreeBSD/arm64)"
 [ "$(id -u)" != 0 ] || die "run this as a user, not root"

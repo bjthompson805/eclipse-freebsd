@@ -288,8 +288,10 @@ off.
 
 ## Identity
 
-`darwin.ko` reports the macOS that the stub runs, read from the stub
-itself: Darwin 27.2.0, macOS 27.2.1 (26B131), and the hardware identity of
+In the Apple root, `darwin.ko` reports the version of the macOS that is in it:
+the `darwin` service reads it from that macOS's own files at each start
+(`sysctl compat.darwin.macos`). Darling's programs are told Darwin 27.2.0,
+macOS 27.2.1 (26B131). Both get the hardware identity of
 the Mac (`Mac17,4`, `J815AP`). Page size, timebase, CPU count and memory
 are FreeBSD's real values. Every value and its source is in
 [darwin/identity/README.md](../darwin/identity/README.md).
