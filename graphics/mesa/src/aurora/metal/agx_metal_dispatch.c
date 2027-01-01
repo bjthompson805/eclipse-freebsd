@@ -354,6 +354,11 @@ agx_metal_launch_append(const struct agx_device *dev,
 
    memcpy(l->program, program.bytes, program.length);
    memcpy((uint8_t *)l->table + AGX_METAL_GRID_OFFSET, &grid_va, 8);
+   uint32_t grid_threads[3] = {0};
+   if (!indirect && !l->grid_in_threadgroups)
+      memcpy(grid_threads, l->grid, sizeof(grid_threads));
+   memcpy((uint8_t *)l->table + AGX_METAL_GRID_THREADS_OFFSET, grid_threads,
+          sizeof(grid_threads));
    *length += sink.length;
    /* hk_m5_compute_resources (hk_cmd_dispatch.c:2017-2019) */
    *resources = (struct agx_metal_compute_resources){

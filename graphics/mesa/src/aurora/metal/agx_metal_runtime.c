@@ -323,7 +323,8 @@ metal_stage(unsigned stage)
 #define SHADER_CACHE_MAGIC   0x58474149u /* "IAGX" */
 #define SHADER_CACHE_REFUSED 0x52474149u /* "IAGR" */
 #define SHADER_CACHE_WHY_MAX 4096u
-#define SHADER_CACHE_VERSION 2u /* 2: the shader's constexpr samplers */
+/* 2: the shader's constexpr samplers; 3: threads_per_grid from the table */
+#define SHADER_CACHE_VERSION 3u
 
 struct shader_cache_header {
    uint32_t magic, version;

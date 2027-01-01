@@ -195,6 +195,10 @@ agx_metal_compile_empty_fragment(void *memctx, const struct agx_metal_compile_op
 #define AGX_METAL_DRAW_UVS_INDEX           (AGX_METAL_DRAW_OFFSET + 32)
 #define AGX_METAL_DRAW_SIZE                (32 + 64 /* VARYING_SLOT_MAX */)
 #define AGX_METAL_TABLE_SIZE (AGX_METAL_DRAW_OFFSET + AGX_METAL_DRAW_SIZE)
+/* kernel, in place of the draw state: the three u32 thread counts of a
+ * dispatch given in threads, which [[threads_per_grid]] (load_global_size)
+ * reads; zeros for one given in threadgroups, which are all whole */
+#define AGX_METAL_GRID_THREADS_OFFSET  AGX_METAL_DRAW_OFFSET
 
 _Static_assert(AGX_METAL_GRID_OFFSET + 8 <= AGX_METAL_TEXTURES_OFFSET,
                "buffers, the constant-data and grid addresses fit before the textures");

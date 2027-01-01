@@ -452,6 +452,23 @@ lower_draw_sysval(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       rep = nir_u2uN(b, val, intr->def.bit_size);
       break;
    }
+   /* the launch's thread counts, or for whole threadgroups (zeros there)
+    * the threadgroup counts times the threadgroup's size */
+   case nir_intrinsic_load_global_size: {
+      if (b->shader->info.stage != MESA_SHADER_COMPUTE) {
+         ctx->error = "threads_per_grid outside a kernel";
+         return false;
+      }
+      nir_def *grid = table_load(b, 1, 64, nir_imm_int(b, AGX_METAL_GRID_OFFSET), 8);
+      nir_def *groups = nir_load_global_constant(b, 3, 32, grid, .align_mul = 4,
+                                                 .access = ACCESS_CAN_REORDER |
+                                                           ACCESS_CAN_SPECULATE);
+      nir_def *threads = table_load(b, 3, 32, nir_imm_int(b, AGX_METAL_GRID_THREADS_OFFSET), 4);
+      nir_def *whole = nir_imul(b, groups, nir_load_workgroup_size(b));
+      nir_def *val = nir_bcsel(b, nir_ieq_imm(b, nir_channel(b, threads, 0), 0), whole, threads);
+      rep = nir_u2uN(b, val, intr->def.bit_size);
+      break;
+   }
    default:
       return false;
    }

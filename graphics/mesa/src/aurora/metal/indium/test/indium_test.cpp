@@ -21,9 +21,10 @@
  *             BGRA8Unorm_sRGB texture and a 2D array of RGBA16Float
  *   refusals  newTexture of a BC1 or 3D texture, a sampler with
  *             ClampToZero and an opaque white border, host access to a
- *             private texture and an out-of-range region all fail;
- *             dispatchThreads over partial threadgroups throws, an empty
+ *             private texture and an out-of-range region all fail; an empty
  *             command buffer completes (no GPU work)
+ *   partial   store_id over 100 threads in groups of 64: the 100 run, no
+ *             more
  *   --chain   also: two encoders in one command buffer, mul_add 0..255 ->
  *             mid, then mul_add mid -> out with dispatchThreadgroups(4, 64);
  *             out[i] == (i*3+7)*3+7
@@ -221,27 +222,27 @@ namespace {
       } else {
          ok = false;
       }
-      auto state = pipeline("store_id");
-      if (!state)
-         return false;
       auto buffer = queue->commandBuffer();
-      auto encoder = buffer->computeCommandEncoder();
-      encoder->setComputePipelineState(state);
-      bool threw = false;
-      try {
-         encoder->dispatchThreads(Indium::Size { 100, 1, 1 }, Indium::Size { 64, 1, 1 });
-      } catch (const std::invalid_argument &) {
-         threw = true;
-      }
-      if (!threw) {
-         std::printf("refusals: dispatchThreads over partial threadgroups did not throw\n");
-         ok = false;
-      }
-      encoder->endEncoding();
+      buffer->computeCommandEncoder()->endEncoding();
       /* an empty command buffer completes, its handler runs */
       ok = run(buffer, "refusals (empty command buffer)") && ok;
       std::printf("refusals: %s\n", ok ? "PASS" : "FAIL");
       return ok;
+   }
+
+   bool testPartial() {
+      auto state = pipeline("store_id");
+      auto out = output();
+      if (!state || !out)
+         return false;
+      auto buffer = queue->commandBuffer();
+      auto encoder = buffer->computeCommandEncoder();
+      encoder->setComputePipelineState(state);
+      encoder->setBuffer(out, 0, 1);
+      encoder->dispatchThreads(Indium::Size { 100, 1, 1 }, Indium::Size { 64, 1, 1 });
+      encoder->endEncoding();
+      return run(buffer, "partial") &&
+             check("partial", out, [](uint32_t i) { return i < 100 ? i : 0xdeadbeefu; });
    }
 
    bool testChain() {
@@ -1134,6 +1135,7 @@ int main(int argc, char **argv) {
    bool ok = testMulAdd();
    ok = testCmul() && ok;
    ok = testRefusals() && ok;
+   ok = testPartial() && ok;
    ok = testGetBytes() && ok;
    /* the GPU's texture work only after the CPU's copies check out */
    if (ok) {

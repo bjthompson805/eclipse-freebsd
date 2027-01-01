@@ -829,19 +829,9 @@ void ComputeCommandEncoder::dispatchThreadgroups(Indium::Size threadgroupsPerGri
 }
 
 void ComputeCommandEncoder::dispatchThreads(Indium::Size threadsPerGrid, Indium::Size threadsPerThreadgroup) {
-   /* A grid of partial threadgroups: the direct launch carries global
-    * thread counts either way (agx3_cdm_direct_launch_semantic_core.h, the
-    * "direct-thread entry point"), but how the GPU treats the partial
-    * groups has not been checked on the M5 -- refused until it is, by
-    * throwing, as the interface's contract has it (Metal.framework turns it
-    * into an Objective-C exception, MTLComputeCommandEncoder.mm). */
-   if ((threadsPerThreadgroup.width && threadsPerGrid.width % threadsPerThreadgroup.width) ||
-       (threadsPerThreadgroup.height && threadsPerGrid.height % threadsPerThreadgroup.height) ||
-       (threadsPerThreadgroup.depth && threadsPerGrid.depth % threadsPerThreadgroup.depth)) {
-      INDIUM_AGX_NOT_IMPLEMENTED("dispatchThreads over a grid of partial threadgroups");
-      throw std::invalid_argument("indium-agx: dispatchThreads over a grid that is not a multiple "
-                                  "of the threadgroup size is not implemented yet");
-   }
+   /* The launch carries thread counts, and the GPU cuts the threadgroups at
+    * the grid's edge itself: threads_per_threadgroup is the cut size there
+    * (darwin/tests/kerneltest checks it on the M5). */
    record(threadsPerGrid, threadsPerThreadgroup, false, "dispatchThreads");
 }
 
