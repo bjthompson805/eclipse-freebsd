@@ -307,6 +307,28 @@ alpha(id<MTLLibrary> lib, id<MTLTexture> in)
 	compare(@"convertRGBAlpha with a mask", out, masked, 4);
 }
 
+/* a read_write texture's alpha replaced by another's red */
+static void
+compose(id<MTLLibrary> lib)
+{
+	id<MTLComputePipelineState> ps = pipeline(lib, @"composeRGBA", 0, 0);
+	id<MTLTexture> t = filled(^(unsigned x, unsigned y, float *p) {
+		p[0] = x; p[1] = y; p[2] = x + y; p[3] = 1;
+	});
+	id<MTLTexture> a = filled(^(unsigned x, unsigned y, float *p) {
+		p[0] = (x * 3 + y) % 9 * 0.125f; p[1] = p[2] = p[3] = 5;
+	});
+	id<MTLTexture> want = filled(^(unsigned x, unsigned y, float *p) {
+		p[0] = x; p[1] = y; p[2] = x + y;
+		p[3] = (x * 3 + y) % 9 * 0.125f;
+	});
+
+	if (ps == nil)
+		return;
+	dispatch(ps, @[t, a], 32, 32, nil);
+	compare(@"composeRGBA", t, want, 4);
+}
+
 /* out[i] = clamp(dot(guide * multiplier, coeff.rgb) + coeff.a + offset[i]) */
 static void
 guided(id<MTLLibrary> lib, id<MTLTexture> in)
@@ -393,6 +415,7 @@ main(void)
 		if (cine != nil) {
 			pairs(cine, in);
 			guided(cine, in);
+			compose(cine);
 		}
 		if (portrait != nil)
 			alpha(portrait, in);

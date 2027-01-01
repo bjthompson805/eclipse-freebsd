@@ -122,12 +122,41 @@ agx_metal_kernel_threadgroup_memory(const struct agx_metal_kernel *kernel)
    return kernel->shader->part.info.local_size;
 }
 
+static uint32_t
+threadgroup_alloc(unsigned local)
+{
+   /* hk_cmd_dispatch.c:1102-1104 */
+   return local ? MAX2(256u, ALIGN_POT(local, 64u)) : 0;
+}
+
 uint32_t
 agx_metal_kernel_threadgroup_alloc(const struct agx_metal_kernel *kernel)
 {
-   /* hk_cmd_dispatch.c:1102-1104 */
-   const unsigned local = kernel->shader->part.info.local_size;
-   return local ? MAX2(256u, ALIGN_POT(local, 64u)) : 0;
+   return threadgroup_alloc(kernel->shader->part.info.local_size);
+}
+
+uint64_t
+agx_metal_kernel_threadgroup_args(const struct agx_metal_kernel *kernel,
+                                  const uint64_t lengths[AGX_METAL_MAX_THREADGROUP_ARGS],
+                                  uint32_t bases[AGX_METAL_THREADGROUP_BASES_WORDS],
+                                  int *slot)
+{
+   const struct agx_metal_shader *sh = kernel->shader;
+   uint64_t at = sh->threadgroup_arg_base;
+
+   memset(bases, 0, AGX_METAL_THREADGROUP_BASES_WORDS * sizeof(*bases));
+   *slot = (int)sh->threadgroup_bases_slot - 1;
+   if (!sh->nr_threadgroup_args)
+      return 0;
+   assert(sh->nr_threadgroup_args <= AGX_METAL_MAX_THREADGROUP_ARGS);
+   for (unsigned i = 0; i < sh->nr_threadgroup_args; i++) {
+      if (i)
+         bases[i - 1] = (uint32_t)at;
+      /* a length past the limit is refused by the launch: kept from
+       * overflowing here */
+      at += ALIGN_POT(MIN2(lengths[i], UINT32_MAX), 16);
+   }
+   return at;
 }
 
 bool
@@ -229,7 +258,12 @@ agx_metal_launch_append(const struct agx_device *dev,
       *why = "the state-loader program's bound";
       return false;
    }
-   const uint32_t tg_bytes = agx_metal_kernel_threadgroup_alloc(kernel);
+   if (l->threadgroup_bytes > 32768) {
+      *why = "more than 32768 bytes of threadgroup memory";
+      return false;
+   }
+   const uint32_t tg_bytes =
+      threadgroup_alloc(MAX2(info->local_size, (uint32_t)l->threadgroup_bytes));
    struct agx3_g17p_graphics_program_desc desc = {
       .program_va = l->program_va,
       .shader_va = shader_va,

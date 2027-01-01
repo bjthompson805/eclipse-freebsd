@@ -263,10 +263,10 @@ a pass count. On the reference Mac every test passes:
 | System calls | `sysctltest` 35, `ioctltest` 33, `fstest` 37, `proctest` 49, `socktest` 56, `spawntest` 15, `procinfotest` 31, `mactest` 31, `attrtest` 28, `galtest` 49, `bulktest` 19, `hosttest` 3 + 10 in a jail (`hostjail.sh`), `audittest` 9 (14 as root), `shmtest` 10, `sptest` 10, `madvtest` 15, `mstest` 30 (as root), `guardtest` 18, `iokittest` 41 (mach.ko's IOKit), `witest` 14 (work intervals), `necptest` 29 |
 | Foundation, networking | `foundtest` 10, `wltest` 13, `tlstest` 33, `httpstest` 3, `cstest` 20 |
 | GUI, input, audio, images | `guitest` 4, `inputtest` 7, `audiotest` 6, `imgtest` 7 |
-| Metal | `mtltest` 136 (compute, render, textures and views, indirect draws, indirect command buffers, scratch), `imageblocktest` 21, in macOS 22 (Apple's kernels with imageblocks and arrays of textures) |
+| Metal | `mtltest` 136 (compute, render, textures and views, indirect draws, indirect command buffers, scratch), `imageblocktest` 22, in macOS 23 (Apple's kernels with imageblocks and arrays of textures), `kerneltest` 7 (threadgroup arguments, read_write textures) |
 
 Build a C test with `sh semtest.sh <name>`; the Objective-C ones have their
-own `<name>.sh`. `dyldrun.sh ./<program>` rebuilds and reloads `mach.ko` and
+own `<name>.sh`, the Metal ones `sh mtltest.sh <name>`. `dyldrun.sh ./<program>` rebuilds and reloads `mach.ko` and
 `darwin.ko`, runs the program under a DTrace fault probe, and prints what it
 hit by name. `constprobe.sh` and `abiprobe.c` compare Darwin's and
 FreeBSD's constants and layouts. `mtltest` needs the compiled

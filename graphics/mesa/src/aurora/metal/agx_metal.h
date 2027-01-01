@@ -88,6 +88,14 @@ struct agx_metal_shader {
    bool indexed;
    /* kernel: with a native constant program */
    bool cprog;
+   /* kernel: its [[threadgroup(n)]] arguments, n below nr_threadgroup_args,
+    * which setThreadgroupMemoryLength sizes, lie end to end, 16-aligned, from
+    * threadgroup_arg_base; the bases of the second and later ones are read
+    * from the buffer slot threadgroup_bases_slot - 1 (0: none is read), as
+    * air_shader_info has them */
+   unsigned nr_threadgroup_args;
+   unsigned threadgroup_arg_base;
+   unsigned threadgroup_bases_slot;
    /* vertex: the unlinked UVS layout (agx_nir_lower_uvs), for the draw
     * state and the fragment shader's linkage */
    struct agx_unlinked_uvs_layout uvs;
@@ -234,8 +242,9 @@ bool agx_metal_lower_table_uniform(struct nir_shader *nir, unsigned uniform);
 bool agx_metal_lower_pbe_records(struct nir_shader *nir);
 
 /* Texture reads, samples and gathers into 16-bit vectors (Metal's half4
- * reads) become 32-bit ones converted after, the only results M5's indexed
- * texture reads take. Run after agx_preprocess_nir_m5, before
+ * reads), and reads of read_write textures, become 32-bit ones converted
+ * after, the only results M5's indexed texture reads take. Run after
+ * agx_preprocess_nir_m5, before
  * agx_nir_lower_g17g_indexed_reads.
  */
 bool agx_metal_widen_16bit_tex(struct nir_shader *nir);

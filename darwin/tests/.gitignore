@@ -52,6 +52,7 @@ pathtest
 drmtest
 mtltest
 imageblocktest
+kerneltest
 egltest
 metalwin
 hkeytest

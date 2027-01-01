@@ -318,10 +318,33 @@ widen_16bit_tex(nir_builder *b, nir_tex_instr *tex, void *data)
    return true;
 }
 
+/* the same of a texture the shader writes too (access::read_write), whose
+ * reads are image loads */
+static bool
+widen_16bit_image_load(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if ((intr->intrinsic != nir_intrinsic_image_load &&
+        intr->intrinsic != nir_intrinsic_bindless_image_load) ||
+       intr->def.bit_size != 16)
+      return false;
+
+   const nir_alu_type base = nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr));
+   b->cursor = nir_after_instr(&intr->instr);
+   intr->def.bit_size = 32;
+   nir_intrinsic_set_dest_type(intr, base | 32);
+   nir_def *narrow = base == nir_type_float ? nir_f2f16(b, &intr->def)
+                                            : nir_u2u16(b, &intr->def);
+   nir_def_rewrite_uses_after(&intr->def, narrow);
+   return true;
+}
+
 bool
 agx_metal_widen_16bit_tex(nir_shader *nir)
 {
-   return nir_shader_tex_pass(nir, widen_16bit_tex, nir_metadata_control_flow, NULL);
+   bool progress = nir_shader_tex_pass(nir, widen_16bit_tex, nir_metadata_control_flow, NULL);
+   progress |= nir_shader_intrinsics_pass(nir, widen_16bit_image_load,
+                                          nir_metadata_control_flow, NULL);
+   return progress;
 }
 
 unsigned

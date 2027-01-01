@@ -318,6 +318,16 @@ compile_nir(void *memctx, void *ctx, nir_shader *nir, struct air_shader_info *in
    NIR_PASS(_, nir, agx_metal_lower_table_uniform, table);
    /* M5 image stores by PBE record index (hk_shader.c:5375-5379) */
    NIR_PASS(_, nir, agx_metal_lower_pbe_records);
+   if (info.has_threadgroup_arg) {
+      if (info.threadgroup_bases_ubo > AGX_METAL_MAX_BUFFERS) {
+         *why = "no buffer slot left for the threadgroup arguments' bases";
+         ralloc_free(ctx);
+         return AGX_METAL_SKIP;
+      }
+      out->nr_threadgroup_args = MAX2(info.num_threadgroup_args, 1);
+      out->threadgroup_arg_base = info.threadgroup_arg_base;
+      out->threadgroup_bases_slot = info.threadgroup_bases_ubo;
+   }
    out->table_uniform = table;
    out->nr_vbos = nr_vbos;
    out->samples = samples;

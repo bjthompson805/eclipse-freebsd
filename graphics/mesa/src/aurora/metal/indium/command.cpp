@@ -717,12 +717,15 @@ void ComputeCommandEncoder::setTextures(const std::vector<std::shared_ptr<Indium
       setTexture(i < textures.size() ? textures[i] : nullptr, range.start + i);
 }
 
-void ComputeCommandEncoder::setThreadgroupMemoryLength(size_t, size_t) {
-   /* [[threadgroup(n)]] kernel arguments: the length would add to the
-    * launch's threadgroup memory past the kernel's own (nir_air.h
-    * air_shader_info threadgroup_arg_base), which agx_metal_compile does
-    * not report yet */
-   INDIUM_AGX_NOT_IMPLEMENTED("ComputeCommandEncoder::setThreadgroupMemoryLength");
+/* A [[threadgroup(index)]] kernel argument's bytes: they add to the launch's
+ * threadgroup memory, past the kernel's own (record) */
+void ComputeCommandEncoder::setThreadgroupMemoryLength(size_t length, size_t index) {
+   if (index >= _threadgroupLengths.size()) {
+      log("setThreadgroupMemoryLength: index %zu is past the %zu served", index,
+          _threadgroupLengths.size());
+      return;
+   }
+   _threadgroupLengths[index] = length;
 }
 
 void ComputeCommandEncoder::sampleCounters(const std::shared_ptr<Indium::CounterSampleBuffer> &, size_t, bool) {
@@ -782,6 +785,23 @@ void ComputeCommandEncoder::record(Indium::Size grid, Indium::Size threads, bool
    /* the pipeline's constant data (agx_metal_kernel_constant_data_va) */
    const uint64_t constants = agx_metal_kernel_constant_data_va(&_pipeline->kernel());
    std::memcpy(d.table.data() + agx_metal_table_constant_data_offset(), &constants, 8);
+   /* the threadgroup arguments' memory, and where each begins, in this
+    * dispatch's table only */
+   uint32_t bases[AGX_METAL_THREADGROUP_BASES_WORDS];
+   int basesSlot = -1;
+   d.threadgroupBytes = agx_metal_kernel_threadgroup_args(&_pipeline->kernel(), _threadgroupLengths.data(),
+                                                          bases, &basesSlot);
+   if (d.threadgroupBytes && basesSlot >= 0) {
+      uint64_t va = 0;
+      if (!_commandBuffer->upload(bases, sizeof(bases), &va)) {
+         log("%s: allocating the threadgroup arguments' bases failed: the dispatch is dropped", method);
+         return;
+      }
+      const uint32_t size[2] = { sizeof(bases), 0 };
+      uint8_t *slot = d.table.data() + agx_metal_table_buffer_offset(unsigned(basesSlot));
+      std::memcpy(slot, &va, 8);
+      std::memcpy(slot + 8, size, 8);
+   }
    for (unsigned i = 0; i < 3; i++) {
       d.grid[i] = uint32_t(g[i]);
       d.threads[i] = uint32_t(t[i]);
@@ -941,6 +961,7 @@ void ComputeCommandEncoder::finish() {
          launch.threads_per_threadgroup[k] = d.threads[k];
       }
       launch.grid_in_threadgroups = d.inThreadgroups;
+      launch.threadgroup_bytes = d.threadgroupBytes;
       launch.uniforms = table + tableBytes;
       launch.uniforms_va = launch.table_va + tableBytes;
       launch.program = static_cast<uint8_t *>(stream->programs->map()) + i * AGX_METAL_LAUNCH_PROGRAM_SIZE;

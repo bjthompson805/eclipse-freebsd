@@ -836,6 +836,8 @@ namespace IndiumAgx {
          bool inThreadgroups;
          /* an indirect dispatch's arguments (GPU address), or 0 */
          uint64_t indirect;
+         /* with the [[threadgroup(n)]] arguments (agx_metal_launch) */
+         uint64_t threadgroupBytes;
       };
       /* INDIRECT: the GPU address of an indirect dispatch's threadgroup
        * counts (GRID is then unused), or 0 */
@@ -862,6 +864,8 @@ namespace IndiumAgx {
       std::vector<size_t> _offsets;
       std::vector<std::shared_ptr<Texture>> _textures;
       std::vector<std::shared_ptr<SamplerState>> _samplers;
+      /* setThreadgroupMemoryLength's, by index */
+      std::array<uint64_t, AGX_METAL_MAX_THREADGROUP_ARGS> _threadgroupLengths = {};
       std::vector<Dispatch> _dispatches;
       std::vector<std::shared_ptr<void>> _retained;
    };

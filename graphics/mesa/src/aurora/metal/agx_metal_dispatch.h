@@ -66,6 +66,21 @@ uint64_t agx_metal_kernel_constant_data_va(const struct agx_metal_kernel *kernel
 unsigned agx_metal_kernel_threadgroup_memory(const struct agx_metal_kernel *kernel);
 uint32_t agx_metal_kernel_threadgroup_alloc(const struct agx_metal_kernel *kernel);
 
+/* [[threadgroup(n)]] arguments served, as air_shader_info's */
+#define AGX_METAL_MAX_THREADGROUP_ARGS 8
+/* the buffer the kernel reads its second and later arguments' bases from
+ * (air_shader_info::threadgroup_bases_ubo): 7 words, then a word and 8
+ * addresses that are not filled in and read 0 */
+#define AGX_METAL_THREADGROUP_BASES_WORDS 24
+
+/* The threadgroup memory a launch needs for arguments of LENGTHS bytes
+ * (agx_metal_launch::threadgroup_bytes), 0 when the kernel has none. BASES
+ * is filled; *SLOT is the buffer index it must be bound at, or -1. */
+uint64_t agx_metal_kernel_threadgroup_args(const struct agx_metal_kernel *kernel,
+                                           const uint64_t lengths[AGX_METAL_MAX_THREADGROUP_ARGS],
+                                           uint32_t bases[AGX_METAL_THREADGROUP_BASES_WORDS],
+                                           int *slot);
+
 /* the caller's memory for one launch */
 /* the uniforms the state loader reads: the texture heap (halves 0..3), the
  * sampler heap (4..7), the argument table (agx_metal_shader::table_uniform,
@@ -102,6 +117,9 @@ struct agx_metal_launch {
     * (three u32 threadgroup counts), which the GPU reads when the launch
     * runs; grid is then unused. 0: a direct dispatch. */
    uint64_t indirect_va;
+   /* agx_metal_kernel_threadgroup_args's, at most Metal's
+    * maxThreadgroupMemoryLength, 32768; 0: the static memory only */
+   uint64_t threadgroup_bytes;
 
    void *uniforms;
    uint64_t uniforms_va;
