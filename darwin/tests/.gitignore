@@ -51,6 +51,7 @@ httpstest
 pathtest
 drmtest
 mtltest
+imageblocktest
 egltest
 metalwin
 hkeytest

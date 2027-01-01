@@ -2983,6 +2983,58 @@ argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type)
    return air_val_ptr(c, p);
 }
 
+/* -- arrays of textures or samplers as arguments (our port) ---------------- */
+
+/* `array<texture2d<half, write>, 2> out [[texture(2)]]` (Portrait's and
+ * CinematicUtil's guidedFilterApplyUpsamplingCoefficients): one parameter, a
+ * `ptr` in address space 0 to [N x ptr], and one descriptor whose
+ * air.location_index has the first index and N. Each element is a resource of
+ * its own at the next index, as the encoder binds them. */
+static bool
+resource_array_param(struct air_ctx *c, const struct air_md *node, unsigned param,
+                     struct air_ptr p, enum air_resource_kind kind, bool read, bool write)
+{
+   const int at = md_key(node, "air.location_index");
+   uint64_t index, count;
+   if (at < 0 || !md_int(node, at + 1, &index) || !md_int(node, at + 2, &count) || !count)
+      return air_error(c, "interface: an array of textures or samplers whose index or "
+                          "length is not a number");
+   if (index + count > AIR_MAX_TEXTURES)
+      return air_error(c, "interface: an array of %u textures or samplers from index %u, past "
+                          "the %u the table holds", (unsigned)count, (unsigned)index,
+                       AIR_MAX_TEXTURES);
+   for (unsigned i = 0; i < count; i++)
+      if (!add_resource(c, kind, index + i, 0, read, write, param, node))
+         return false;
+   p.binding = index;
+   c->params[param] = air_val_ptr(c, p);
+   return true;
+}
+
+/* an element of one: the resource at the first's index plus the element's */
+static struct air_val *
+resource_array_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type)
+{
+   if (!type || type->kind != AIR_TYPE_POINTER)
+      return air_error(c, "instruction: something that is not a pointer loaded from an array "
+                          "of textures or samplers"), NULL;
+   struct air_ptr p = {
+      .class = ptr.class == AIR_PTR_TEXTURE_ARRAY ? AIR_PTR_TEXTURE : AIR_PTR_SAMPLER,
+      .binding = ptr.binding, .is_image = ptr.is_image, .pointee = type->elem,
+   };
+   if (ptr.offset && nir_src_is_const(nir_src_for_ssa(ptr.offset))) {
+      p.binding += nir_src_as_uint(nir_src_for_ssa(ptr.offset)) / 8;
+   } else if (ptr.offset) {
+      /* (texture_op reads a texture at .binding + .offset; the image and
+       * sampler operations know only .binding) */
+      if (p.class != AIR_PTR_TEXTURE || p.is_image)
+         return air_error(c, "instruction: %s picked at run time out of an array",
+                          p.is_image ? "a written texture" : "a sampler"), NULL;
+      p.offset = nir_ushr_imm(&c->b, nir_u2u32(&c->b, ptr.offset), 3);
+   }
+   return air_val_ptr(c, p);
+}
+
 /* A KERNEL's [[stage_in]] attribute: fetched by the kernel itself out of the
  * buffer the pipeline's stageInputDescriptor names (Metal's compute stage-in:
  * VFX's blend_* and copy_*_generic mesh deformers read their vertices so), at
@@ -3315,6 +3367,12 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
          .binding = index,
          .is_image = write,
       };
+      if (t->kind == AIR_TYPE_POINTER && t->addrspace == 0) {
+         p.class = AIR_PTR_TEXTURE_ARRAY;
+         return resource_array_param(c, node, param, p,
+                                     write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE,
+                                     sample || read, write);
+      }
       struct air_resource *r = add_resource(c, write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, index, 0,
                                             sample || read, write, param, node);
       c->params[param] = air_val_ptr(c, p);
@@ -3325,6 +3383,10 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       uint64_t index = 0;
       md_key_int(node, "air.location_index", &index);
       struct air_ptr p = { .class = AIR_PTR_SAMPLER, .binding = index };
+      if (t->kind == AIR_TYPE_POINTER && t->addrspace == 0) {
+         p.class = AIR_PTR_SAMPLER_ARRAY;
+         return resource_array_param(c, node, param, p, AIR_RESOURCE_SAMPLER, true, false);
+      }
       struct air_resource *r = add_resource(c, AIR_RESOURCE_SAMPLER, index, 0, true, false, param, node);
       c->params[param] = air_val_ptr(c, p);
       return note_computed_location(c, node, param, r);
@@ -3382,6 +3444,27 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
     * gone. The message names the one that decides and points here for the one
     * that would decide next.
     */
+   /* (our port) The EXPLICIT imageblock of a kernel is another matter: memory
+    * the threads of one threadgroup share, with the layout the shader gives,
+    * not the attachments of a render pass. Portrait's and CinematicUtil's
+    * kernels (convertRGBAlpha, which macOS builds at every start) have each
+    * thread leave its pixel there and one of them copy the block to a texture.
+    * Threadgroup memory does that, and needs no tile. */
+   uint64_t ib_size = 0;
+   if (md_key(node, "air.imageblock") >= 0 && md_key(node, "explicit") >= 0 &&
+       c->nir->info.stage == MESA_SHADER_COMPUTE &&
+       md_key_int(node, "air.imageblock_data_size", &ib_size) && ib_size) {
+      if (c->imageblock_size)
+         return air_error(c, "interface: two imageblocks");
+      if (ib_size * AIR_IMAGEBLOCK_THREADS > 32768)
+         return air_error(c, "interface: an imageblock of %u bytes a thread, more than "
+                             "threadgroup memory holds", (unsigned)ib_size);
+      c->imageblock_size = (unsigned)ib_size;
+      /* the parameter itself is passed to no call */
+      c->params[param] = air_zero_val(c, t);
+      return c->params[param] != NULL;
+   }
+
    if (md_key(node, "air.imageblock") >= 0)
       return air_error(c, "interface: an imageblock input -- a tile shader nothing on "
                           "this device can ask for: CoreAnimation builds these only "
@@ -5179,6 +5262,13 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
        */
       if (p->ptr.class == AIR_PTR_ARGBUF) {
          struct air_val *res = argbuf_load(c, p->ptr, in->base.type);
+         if (!res)
+            return false;
+         air_set(c, &in->base, res);
+         return true;
+      }
+      if (p->ptr.class == AIR_PTR_TEXTURE_ARRAY || p->ptr.class == AIR_PTR_SAMPLER_ARRAY) {
+         struct air_val *res = resource_array_load(c, p->ptr, in->base.type);
          if (!res)
             return false;
          air_set(c, &in->base, res);
@@ -8933,6 +9023,11 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
 
    if (!c.error[0])
       plan_globals(&c);
+   if (!c.error[0] && c.imageblock_size) {
+      c.shared_size = ALIGN_POT(c.shared_size, 16);
+      c.imageblock_offset = c.shared_size;
+      c.shared_size += c.imageblock_size * AIR_IMAGEBLOCK_THREADS;
+   }
    if (!c.error[0]) {
       unsigned n = 0;
       for (unsigned i = 0; i < ARRAY_SIZE(c.tg_params_plus1); i++)

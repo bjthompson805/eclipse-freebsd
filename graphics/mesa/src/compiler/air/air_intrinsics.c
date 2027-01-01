@@ -1116,9 +1116,8 @@ barrier_op(struct air_ctx *c, const struct air_inst *in, bool simdgroup)
    /* Flag 8 is mem_threadgroup_imageblock, and the header's name for it is why
     * it gets threadgroup memory rather than the old catch-all fallback: an
     * explicit imageblock is per-threadgroup storage and Apple calls it that.
-    * It still cannot reach this function -- an imageblock input is refused at
-    * the interface -- so this is a mode for a case that does not arrive, which
-    * is better than a default that answers for it silently.
+    * (our port) A kernel's explicit imageblock is threadgroup memory here
+    * (imageblock_op), so this is also the mode it needs.
     */
    if (flags & 8)
       modes |= nir_var_mem_shared;
@@ -2364,6 +2363,21 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
                              "resolve to a texture", n->part[0]);
       bool is_null = c->null_texture_index >= 0 &&
                      t->ptr.binding == (unsigned)c->null_texture_index;
+      /* (our port) AN ARGUMENT CAN BE NULL TOO, when the encoder left its index
+       * unset, and that only the dispatch knows: Portrait's convertRGBAlpha
+       * asks it of its optional mask, and would take an unset one's zeros as
+       * the alpha of every pixel. Unset, the index holds the null texture,
+       * whose width reads as 0, as no other texture's does. */
+      const char *kind = n->part[0] + strlen("is_null_");
+      char query[48];
+      struct air_tex_name qt;
+      snprintf(query, sizeof(query), "get_width_%s", kind);
+      if (!is_null && parse_tex_name(query, &qt) && !qt.is_buffer && !qt.is_ms) {
+         nir_def *size = query_texture(c, &t->ptr, &qt, nir_texop_txs, nir_imm_int(&c->b, 0), 0);
+         air_set(c, &in->base,
+                 air_val_ssa(c, nir_ieq_imm(&c->b, nir_channel(&c->b, size, 0), 0)));
+         return true;
+      }
       air_set(c, &in->base, air_val_ssa(c, nir_imm_bool(&c->b, is_null)));
       return true;
    }
@@ -3014,6 +3028,153 @@ render_command_op(struct air_ctx *c, const struct air_inst *in, const struct air
    return true;
 }
 
+/* -- a kernel's explicit imageblock (our port) ---------------------------- */
+
+/* The block is threadgroup memory (air_to_nir.c, translate_input): element
+ * (x, y) at y * W + x, W the threadgroup's width, so that any shape of up to
+ * AIR_IMAGEBLOCK_THREADS threads fits. Metal's block has the size
+ * setImageblockWidth:height: gives it, which for a kernel is its threadgroup's.
+ *
+ *   ptr as(4) air.imageblock_data(<2 x i16> at, i32 sample, i16)
+ *   i16 air.get_imageblock_width(), air.get_imageblock_height()
+ *   void air.write_imageblock_slice_to_texture_2d.i16.v4f16(ptr as(1) texture,
+ *        ptr as(4) slice, i1 has_region, <2 x i16> origin, <2 x i16> size,
+ *        <2 x i16> to, i16 level, i1, i32 access)
+ *
+ * The slice is one member of element (0, 0), and the write copies that member
+ * of each element of the region, the whole block without one. One thread calls
+ * it for all of them, so it is a loop here. */
+static bool
+imageblock_slice_write(struct air_ctx *c, const struct air_inst *in, const struct air_name *n)
+{
+   nir_builder *b = &c->b;
+   struct air_ptr tex;
+   uint64_t has_region, level;
+   if (in->num_operands < 8 || n->num < 3)
+      return air_error(c, "intrinsic: air.%s with %u arguments", n->part[0], in->num_operands - 1);
+   if (!tex_handle(c, in, 1, AIR_PTR_TEXTURE, &tex) || !tex_flag(c, in, 3, &has_region) ||
+       !tex_flag(c, in, 7, &level))
+      return false;
+   if (!tex.is_image || level)
+      return air_error(c, "intrinsic: air.%s to %s", n->part[0],
+                       level ? "a level other than 0" : "a texture that is not written");
+   struct air_val *slice = air_get(c, in->operands[2]);
+   if (!slice || slice->kind != AIR_VAL_PTR || slice->ptr.class != AIR_PTR_SHARED)
+      return air_error(c, "intrinsic: air.%s of something that is not the imageblock's",
+                       n->part[0]);
+
+   /* the member's type, which the name gives: f16, v2f16, v4f32 ... */
+   const char *type = n->part[2];
+   unsigned comps = 1, bits = 0;
+   if (type[0] == 'v' && type[1] >= '2' && type[1] <= '4') {
+      comps = type[1] - '0';
+      type += 2;
+   }
+   if (!strcmp(type, "f16"))
+      bits = 16;
+   else if (!strcmp(type, "f32"))
+      bits = 32;
+   else
+      return air_error(c, "intrinsic: air.%s of %s", n->part[0], n->part[2]);
+
+   nir_def *to = air_get_ssa(c, in->operands[6]);
+   if (!to)
+      return false;
+   to = nir_u2u32(b, to);
+   nir_def *stride = nir_channel(b, nir_load_workgroup_size(b), 0);
+   nir_def *origin, *size;
+   if (has_region) {
+      origin = air_get_ssa(c, in->operands[4]);
+      size = air_get_ssa(c, in->operands[5]);
+      if (!origin || !size)
+         return false;
+      origin = nir_u2u32(b, origin);
+      size = nir_u2u32(b, size);
+   } else {
+      origin = nir_imm_ivec2(b, 0, 0);
+      size = nir_trim_vector(b, nir_load_workgroup_size(b), 2);
+   }
+   nir_def *first = slice->ptr.offset ? slice->ptr.offset : nir_imm_int(b, 0);
+
+   /* the control flow is unstructured here (nir_lower_goto_ifs comes later):
+    * x and y in registers, tested at the head, one pixel a turn */
+   nir_def *xr = nir_decl_reg(b, 1, 32, 0), *yr = nir_decl_reg(b, 1, 32, 0);
+   nir_block *blocks[3];
+   for (unsigned i = 0; i < ARRAY_SIZE(blocks); i++) {
+      blocks[i] = nir_block_create(b->impl);
+      exec_list_push_tail(&b->impl->body, &blocks[i]->cf_node.node);
+      blocks[i]->cf_node.parent = &b->impl->cf_node;
+   }
+   nir_block *head = blocks[0], *body = blocks[1], *done = blocks[2];
+   nir_store_reg(b, nir_imm_int(b, 0), xr);
+   nir_store_reg(b, nir_imm_int(b, 0), yr);
+   nir_def *any = nir_ine_imm(b, nir_channel(b, size, 0), 0);
+   nir_goto_if(b, head, any, done);
+
+   b->cursor = nir_after_block(head);
+   nir_goto_if(b, body, nir_ult(b, nir_load_reg(b, yr), nir_channel(b, size, 1)), done);
+
+   b->cursor = nir_after_block(body);
+   nir_def *x = nir_load_reg(b, xr), *y = nir_load_reg(b, yr);
+   nir_def *at = nir_vec2(b, x, y);
+   nir_def *from = nir_iadd(b, at, origin);
+   nir_def *element = nir_iadd(b, nir_imul(b, nir_channel(b, from, 1), stride),
+                               nir_channel(b, from, 0));
+   nir_def *value =
+      nir_load_shared(b, comps, bits,
+                      nir_iadd(b, first, nir_imul_imm(b, element, c->imageblock_size)),
+                      .base = 0, .align_mul = bits / 8);
+   nir_image_store(b, nir_imm_int(b, tex.binding),
+                   nir_pad_vector(b, nir_iadd(b, to, at), 4), nir_imm_int(b, 0),
+                   nir_pad_vector(b, value, 4), nir_imm_int(b, 0),
+                   .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false,
+                   .src_type = nir_type_float | bits);
+   nir_def *next = nir_iadd_imm(b, x, 1);
+   nir_def *more = nir_ult(b, next, nir_channel(b, size, 0));
+   nir_store_reg(b, nir_bcsel(b, more, next, nir_imm_int(b, 0)), xr);
+   nir_store_reg(b, nir_bcsel(b, more, y, nir_iadd_imm(b, y, 1)), yr);
+   nir_goto(b, head);
+
+   b->cursor = nir_after_block(done);
+   return true;
+}
+
+static bool
+imageblock_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n)
+{
+   const char *op = n->part[0];
+   if (!c->imageblock_size)
+      return air_error(c, "intrinsic: air.%s without an explicit imageblock", op);
+   if (!strcmp(op, "write_imageblock_slice_to_texture_2d"))
+      return imageblock_slice_write(c, in, n);
+   if (!strcmp(op, "get_imageblock_width") || !strcmp(op, "get_imageblock_height")) {
+      nir_def *v = nir_channel(&c->b, nir_load_workgroup_size(&c->b),
+                               !strcmp(op, "get_imageblock_height"));
+      air_set(c, &in->base,
+              air_val_ssa(c, nir_u2uN(&c->b, v, air_nir_bit_size(c, in->base.type))));
+      return true;
+   }
+   uint64_t sample, flag;
+   if (strcmp(op, "imageblock_data") || in->num_operands < 4 ||
+       !tex_flag(c, in, 2, &sample) || !tex_flag(c, in, 3, &flag) || sample || flag)
+      return air_error(c, "intrinsic: air.%s in a form not seen yet", op);
+   nir_def *at = air_get_ssa(c, in->operands[1]);
+   if (!at)
+      return false;
+   at = nir_u2u32(&c->b, at);
+   nir_def *element =
+      nir_iadd(&c->b, nir_imul(&c->b, nir_channel(&c->b, at, 1),
+                               nir_channel(&c->b, nir_load_workgroup_size(&c->b), 0)),
+               nir_channel(&c->b, at, 0));
+   struct air_ptr p = {
+      .class = AIR_PTR_SHARED,
+      .offset = nir_iadd_imm(&c->b, nir_imul_imm(&c->b, element, c->imageblock_size),
+                             c->imageblock_offset),
+   };
+   air_set(c, &in->base, air_val_ptr(c, p));
+   return true;
+}
+
 /* -- the dispatcher ----------------------------------------------------- */
 
 bool
@@ -3035,6 +3196,8 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
       return barrier_op(c, in, false);
    if (n.num >= 2 && !strcmp(n.part[0], "simdgroup") && !strcmp(n.part[1], "barrier"))
       return barrier_op(c, in, true);
+   if (strstr(n.part[0], "imageblock"))
+      return imageblock_op(c, in, &n);
    if (!strcmp(n.part[0], "atomic"))
       return atomic_op(c, in, &n);
    if (!strcmp(n.part[0], "draw_primitives_render_command") ||

@@ -80,6 +80,15 @@ enum air_ptr_class {
     * .binding is the input's index in air_ctx.interp_vars (our port).
     */
    AIR_PTR_INTERPOLANT,
+
+   /* AN ARRAY OF TEXTURES OR SAMPLERS TAKEN AS AN ARGUMENT (our port), Metal's
+    * `array<texture2d<half, write>, 2> out [[texture(2)]]`: the parameter is a
+    * `ptr` to [N x ptr], each element at Metal's next index. .binding is the
+    * first's, and a load of element i gives the texture at .binding + i
+    * (air_to_nir.c, resource_array_load).
+    */
+   AIR_PTR_TEXTURE_ARRAY,
+   AIR_PTR_SAMPLER_ARRAY,
 };
 
 struct air_ptr {
@@ -337,6 +346,12 @@ struct air_ctx {
    unsigned tg_param_plus1;   /* the [[threadgroup(0)]] argument's parameter + 1; 0 none */
    unsigned tg_params_plus1[8];   /* every [[threadgroup(n)]] argument's parameter + 1, by n */
 
+   /* A kernel's explicit imageblock (our port): threadgroup memory here, one
+    * element of imageblock_size bytes a thread, row by row, from
+    * imageblock_offset (air_intrinsics.c, imageblock_op). Size 0: none. */
+   unsigned imageblock_size;
+   unsigned imageblock_offset;
+
    /* A resource whose air.location_index is not a number but a program-scope
     * variable its air.static_init computes from function constants
     * (VideoToolbox's VTMTSComputeFunction1x1 names every texture so:
@@ -418,6 +433,10 @@ int air_null_texture_slot(struct air_ctx *c);
 /* the binding of the sampler air.get_read_sampler() hands a texel read (iOS 26 and later): no sampler of the
  * shader's, and nothing a sample may name */
 #define AIR_READ_SAMPLER_BINDING 0xfffffffeu
+
+/* the most threads Metal allows in a threadgroup, which an imageblock has an
+ * element each for (the size of one is known only at the dispatch) */
+#define AIR_IMAGEBLOCK_THREADS 1024
 
 nir_def *air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
                       unsigned align);
