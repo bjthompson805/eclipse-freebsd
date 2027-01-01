@@ -366,6 +366,38 @@ darwin_openat_dprotected_np(struct thread *td, void *argp)
 }
 
 /*
+ * __pthread_chdir(path) (348), __pthread_fchdir(fd) (349): a current
+ * directory for the calling thread alone; fd -1, the process's again (EBADF
+ * if the thread had none).  A child it forks starts there, as in xnu.
+ *
+ * Spotlight makes each file of an index so: into the index's directory,
+ * the file by its name, and back.  With ENOSYS no index was ever made, and
+ * photolibraryd, asked to drop its index first, tried again at once without
+ * end (34 times a second, 20 to 50% of a core).
+ */
+int
+darwin_pthread_chdir(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+
+	return (kern_chdir1(td, (const char *)a[0], UIO_USERSPACE, true));
+}
+
+int
+darwin_pthread_fchdir(struct thread *td, void *argp)
+{
+	register_t *a = argp;
+
+	if ((int)a[0] == -1) {
+		if (td->td_pwd == NULL)
+			return (EBADF);
+		pwd_chdir_thread(td, NULL);
+		return (0);
+	}
+	return (kern_fchdir(td, (int)a[0], true));
+}
+
+/*
  * guarded_write_np(fd, guard, buf, nbyte) (485), guarded_pwrite_np(fd,
  * guard, buf, nbyte, offset) (486), guarded_writev_np(fd, guard, iov,
  * iovcnt) (487): the guard is read (EFAULT), as xnu does, then the write;

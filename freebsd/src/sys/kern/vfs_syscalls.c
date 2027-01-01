@@ -888,14 +888,22 @@ struct fchdir_args {
 int
 sys_fchdir(struct thread *td, struct fchdir_args *uap)
 {
+
+	return (kern_fchdir(td, uap->fd, false));
+}
+
+/* thread: for td alone (pwd_chdir_thread) */
+int
+kern_fchdir(struct thread *td, int fd, bool thread)
+{
 	struct vnode *vp, *tdp;
 	struct mount *mp;
 	struct file *fp;
 	int error;
 	uint8_t fdflags;
 
-	AUDIT_ARG_FD(uap->fd);
-	error = getvnode_path(td, uap->fd, &cap_fchdir_rights, &fdflags,
+	AUDIT_ARG_FD(fd);
+	error = getvnode_path(td, fd, &cap_fchdir_rights, &fdflags,
 	    &fp);
 	if (error != 0)
 		return (error);
@@ -924,7 +932,10 @@ sys_fchdir(struct thread *td, struct fchdir_args *uap)
 		return (error);
 	}
 	VOP_UNLOCK(vp);
-	pwd_chdir(td, vp);
+	if (thread)
+		pwd_chdir_thread(td, vp);
+	else
+		pwd_chdir(td, vp);
 	return (0);
 }
 
@@ -946,6 +957,15 @@ sys_chdir(struct thread *td, struct chdir_args *uap)
 int
 kern_chdir(struct thread *td, const char *path, enum uio_seg pathseg)
 {
+
+	return (kern_chdir1(td, path, pathseg, false));
+}
+
+/* thread: for td alone (pwd_chdir_thread) */
+int
+kern_chdir1(struct thread *td, const char *path, enum uio_seg pathseg,
+    bool thread)
+{
 	struct nameidata nd;
 	int error;
 
@@ -960,7 +980,10 @@ kern_chdir(struct thread *td, const char *path, enum uio_seg pathseg)
 	}
 	VOP_UNLOCK(nd.ni_vp);
 	NDFREE_PNBUF(&nd);
-	pwd_chdir(td, nd.ni_vp);
+	if (thread)
+		pwd_chdir_thread(td, nd.ni_vp);
+	else
+		pwd_chdir(td, nd.ni_vp);
 	return (0);
 }
 

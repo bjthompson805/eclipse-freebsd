@@ -31,6 +31,7 @@
 #include "opt_hwpmc_hooks.h"
 #include "opt_hwt_hooks.h"
 #include <sys/systm.h>
+#include <sys/filedesc.h>
 #include <sys/kernel.h>
 #ifdef KTRACE
 #include <sys/ktrace.h>
@@ -356,6 +357,9 @@ kern_thr_exit(struct thread *td)
 	 * an unrelated thread.
 	 */
 	ast_kclear(td);
+
+	if (__predict_false(td->td_pwd != NULL))
+		pwd_chdir_thread(td, NULL);
 
 	/*
 	 * If all of the threads in a process call this routine to

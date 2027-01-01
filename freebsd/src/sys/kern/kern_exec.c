@@ -862,6 +862,8 @@ interpret:
 	 * shared after an exec.
 	 */
 	fdunshare(td);
+	if (__predict_false(td->td_pwd != NULL))
+		pwd_chdir_thread(td, NULL);
 	pdunshare(td);
 	/* close files on exec */
 	fdcloseexec(td);

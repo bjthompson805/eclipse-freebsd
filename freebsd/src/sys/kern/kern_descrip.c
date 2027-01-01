@@ -2427,7 +2427,13 @@ pdinit(struct pwddesc *pdp, bool keeplock)
 	}
 
 	PWDDESC_XLOCK(pdp);
-	newpwd = pwd_hold_pwddesc(pdp);
+	/* a fork by a thread in a directory of its own: the child's too */
+	if (__predict_false(curthread->td_pwd != NULL) &&
+	    pdp == curproc->p_pd) {
+		newpwd = pwd_thread(curthread, PWDDESC_XLOCKED_LOAD_PWD(pdp));
+		refcount_acquire(&newpwd->pwd_refcount);
+	} else
+		newpwd = pwd_hold_pwddesc(pdp);
 	smr_serialized_store(&newpdp->pd_pwd, newpwd, true);
 	if (!keeplock)
 		PWDDESC_XUNLOCK(pdp);
@@ -4245,6 +4251,8 @@ pwd_hold(struct thread *td)
 
 	vfs_smr_enter();
 	pwd = vfs_smr_entered_load(&pdp->pd_pwd);
+	if (__predict_false(td->td_pwd != NULL) && td == curthread)
+		pwd = pwd_thread(td, pwd);
 	if (pwd_hold_smr(pwd)) {
 		vfs_smr_exit();
 		return (pwd);
@@ -4255,6 +4263,24 @@ pwd_hold(struct thread *td)
 	MPASS(pwd != NULL);
 	PWDDESC_XUNLOCK(pdp);
 	return (pwd);
+}
+
+/*
+ * The directories thread td (curthread) looks paths up with, where its
+ * process's are pwd: its own (pwd_chdir_thread), if it has them and the
+ * process is still in the root and the jail they were made in.  A thread
+ * doesn't stay behind in the old root when another calls chroot(2) or
+ * jail_attach(2).
+ */
+struct pwd *
+pwd_thread(struct thread *td, struct pwd *pwd)
+{
+	struct pwd *own = td->td_pwd;
+
+	if (own == NULL || own->pwd_rdir != pwd->pwd_rdir ||
+	    own->pwd_jdir != pwd->pwd_jdir || own->pwd_adir != pwd->pwd_adir)
+		return (pwd);
+	return (own);
 }
 
 struct pwd *
@@ -4370,6 +4396,34 @@ pwd_chdir(struct thread *td, struct vnode *vp)
 	pwd_set(pdp, newpwd);
 	PWDDESC_XUNLOCK(pdp);
 	pwd_drop(oldpwd);
+}
+
+/*
+ * A current directory for curthread alone, vp (its reference is taken
+ * over); or, with NULL, its process's again.  Darwin's __pthread_chdir(2);
+ * FreeBSD itself has none.
+ */
+void
+pwd_chdir_thread(struct thread *td, struct vnode *vp)
+{
+	struct pwddesc *pdp;
+	struct pwd *newpwd, *oldpwd;
+
+	MPASS(td == curthread);
+	newpwd = NULL;
+	if (vp != NULL) {
+		VNPASS(vp->v_usecount > 0, vp);
+		newpwd = pwd_alloc();
+		newpwd->pwd_cdir = vp;
+		pdp = td->td_proc->p_pd;
+		PWDDESC_XLOCK(pdp);
+		pwd_fill(PWDDESC_XLOCKED_LOAD_PWD(pdp), newpwd);
+		PWDDESC_XUNLOCK(pdp);
+	}
+	oldpwd = td->td_pwd;
+	td->td_pwd = newpwd;
+	if (oldpwd != NULL)
+		pwd_drop(oldpwd);
 }
 
 /*

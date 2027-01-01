@@ -373,6 +373,8 @@ void	pdunshare(struct thread *td);
 
 void	pwd_altroot(struct thread *td, struct vnode *altroot_vp);
 void	pwd_chdir(struct thread *td, struct vnode *vp);
+void	pwd_chdir_thread(struct thread *td, struct vnode *vp);
+struct pwd *pwd_thread(struct thread *td, struct pwd *pwd);
 int	pwd_chroot(struct thread *td, struct vnode *vp);
 int	pwd_chroot_chdir(struct thread *td, struct vnode *vp);
 void	pwd_ensure_dirs(void);
@@ -389,7 +391,12 @@ pwd_set(struct pwddesc *pdp, struct pwd *newpwd)
 	smr_serialized_store(&pdp->pd_pwd, newpwd,
 	    (PWDDESC_ASSERT_XLOCKED(pdp), true));
 }
-#define	pwd_get_smr()	vfs_smr_entered_load(&curproc->p_pd->pd_pwd)
+/* (curthread's own, if it has one: pwd_chdir_thread) */
+#define	pwd_get_smr()							\
+	(__predict_true(curthread->td_pwd == NULL) ?			\
+	    vfs_smr_entered_load(&curproc->p_pd->pd_pwd) :		\
+	    pwd_thread(curthread,					\
+	    vfs_smr_entered_load(&curproc->p_pd->pd_pwd)))
 
 #endif /* _KERNEL */
 

@@ -209,6 +209,7 @@ static const struct {
 	const char	*name;
 	uint8_t		args;
 } darwin_path_calls[] = {
+	{ "__pthread_chdir", 0x1 },
 	{ "access", 0x1 }, { "chdir", 0x1 }, { "chflags", 0x1 },
 	{ "chmod", 0x1 }, { "chmod_extended", 0x1 }, { "chown", 0x1 },
 	{ "chroot", 0x1 }, { "execve", 0x1 }, { "faccessat", 0x2 },
@@ -1150,6 +1151,8 @@ darwin_sysvec_init(void)
 	    "open_dprotected_np");
 	darwin_sysent_set(218, darwin_openat_dprotected_np, 6,
 	    "openat_dprotected_np");
+	darwin_sysent_set(348, darwin_pthread_chdir, 1, "__pthread_chdir");
+	darwin_sysent_set(349, darwin_pthread_fchdir, 1, "__pthread_fchdir");
 	darwin_sysent_set(398, darwin_open, 3, "open_nocancel");
 	darwin_sysent_set(463, darwin_openat, 4, "openat");
 	darwin_sysent_set(464, darwin_openat, 4, "openat_nocancel");

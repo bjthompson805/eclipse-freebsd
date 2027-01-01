@@ -471,6 +471,8 @@ exit1(struct thread *td, int rval, int signo)
 	 * Close open files and release open-file table.
 	 * This may block!
 	 */
+	if (__predict_false(td->td_pwd != NULL))
+		pwd_chdir_thread(td, NULL);
 	pdescfree(td);
 	fdescfree(td);
 
