@@ -133,7 +133,16 @@ static struct darwin_iokit_stub darwin_pvgpu_fb = {
  * methods 4, 5, 6) and waits for that before its next; the stub gave every
  * swap ID 0 and completed none, and it presented once.  Here a swap ends
  * on the next vblank (60 Hz), which also sends the vsyncs.
- * Types 1 (power) and 9 (DCP reset) never fire.
+ * Type 9 (DCP reset) never fires.
+ *
+ * Type 1 is the display's power (args: the state, as the hot plug's), sent
+ * with each new size.  IOMobileFramebuffer asks for a display's size (method
+ * 8) once for each of its framebuffer objects, cuts each layer off at it
+ * (kern_SwapSetLayer), and forgets it when a mode is set through that object
+ * or this comes.  WindowServer sets modes through one object and shows the
+ * cursor through another, for which it enables this with a callback that does
+ * nothing; without it the cursor was cut off at the size the display had when
+ * the cursor was first on it.
  *
  * Type 3 is frame info, a swap's presentation feedback, and it is what
  * QuartzCore keeps its display timing by (CADisplayLink, the Language
@@ -216,6 +225,7 @@ static void pvgpu_host_display(u_int index, uint32_t width, uint32_t height,
 #define	PVGPU_DISPLAY_MIN	64
 #define	PVGPU_DISPLAY_MAX	8192
 #define	IOMFB_NOTIFY_HOTPLUG	0
+#define	IOMFB_NOTIFY_POWER	1
 
 struct pvgpu_display {
 	struct iokit_object *fb;
@@ -2246,8 +2256,10 @@ pvgpu_display_set(u_int index, uint32_t width, uint32_t height,
 	args[0] = 1;
 	args[1] = 0;
 	LIST_FOREACH(pc, &pvgpu_fbs, link)
-		if (pc->disp == d)
+		if (pc->disp == d) {
+			pvgpu_fb_notify(pc, IOMFB_NOTIFY_POWER, args, 2);
 			pvgpu_fb_notify(pc, IOMFB_NOTIFY_HOTPLUG, args, 2);
+		}
 	sx_xunlock(&pvgpu_fb_sx);
 	if (old != NULL)
 		darwin_iosurface_release(old);
