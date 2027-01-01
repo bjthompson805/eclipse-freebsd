@@ -418,7 +418,7 @@ void _CGSHostClipboardStart(id<CGSSelectionEndpoint> clipboard) {
 
 // The process holds a lock on a file for as long as it runs, and writes to the file once the general pasteboard shows
 // the host clipboard (or it knows that it cannot); a file that is locked and empty is a process still starting.
-static const char *const kServerProgram = "/usr/libexec/pbhost";
+static const char *const kServerProgram = "/usr/libexec/darwin-clipboard-host";
 static const int kServerStartTimeout = 3000; // milliseconds
 
 static bool serving;
@@ -437,7 +437,7 @@ static int openServerLock(void) {
         return -1;
     // The display may be the path of a socket.
     const char *slash = strrchr(display, '/');
-    if (snprintf(path, sizeof(path), "%s/darling-pbhost-%s.lock", directory, slash ? slash + 1 : display) >= (int) sizeof(path))
+    if (snprintf(path, sizeof(path), "%s/darwin-clipboard-host-%s.lock", directory, slash ? slash + 1 : display) >= (int) sizeof(path))
         return -1;
     return open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
 }

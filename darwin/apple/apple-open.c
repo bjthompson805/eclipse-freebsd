@@ -7,20 +7,20 @@
  *	apple-open -d -u USER -s SCRIPT -r ROOT -l LIBEXEC	(the daemon)
  *
  * The Apple root's session (its jail, rc.d/darwin's apple_start) and its
- * display (pvgpuhost, the paravirtual GPU's host, whose windows the
+ * display (darwin-display-host, the paravirtual GPU's host, whose windows the
  * session's windows are shown in) run only while something of the session
  * is open.  Starting them takes root, and the windows are a Wayland
  * client's, of the desktop of whoever asks.  So there are two halves:
  *
  * - The daemon (-d), root's, which the darwin service runs.  It listens on
  *   SOCKET and serves USER alone (the peer's credentials).  For a request
- *   it starts pvgpuhost, if it isn't running, on the Wayland connection
- *   the request brought; then pvvideohost, the video decoder for macOS (as
+ *   it starts darwin-display-host, if it isn't running, on the Wayland connection
+ *   the request brought; then darwin-video-host, the video decoder for macOS (as
  *   USER; without it macOS decodes on the CPU); then the jail, if it isn't
  *   running (SCRIPT oneapple_start), and waits for USER's login session in
  *   it; then it opens APP there (Apple's open -a).  When the session has stayed idle
- *   (the session's agent, pvgpuagent, says so with a file in ROOT) it
- *   stops the jail and both hosts.  pvgpuhost ends when its compositor
+ *   (the session's agent, eclipse-darwin-display-agent, says so with a file in ROOT) it
+ *   stops the jail and both hosts.  darwin-display-host ends when its compositor
  *   does; the jail is then stopped too.
  * - The command, anyone's, which connects to the compositor as any Wayland
  *   client does (WAYLAND_DISPLAY in XDG_RUNTIME_DIR) and hands that
@@ -68,16 +68,16 @@
 #include <unistd.h>
 
 #define	SOCKET		"/var/run/apple-open.sock"
-#define	HOST_LOG	"/var/log/pvgpuhost.log"
-#define	VIDEO_LOG	"/var/log/pvvideohost.log"
+#define	HOST_LOG	"/var/log/darwin-display-host.log"
+#define	VIDEO_LOG	"/var/log/darwin-video-host.log"
 #define	VIDEO_DEVICE	"/dev/darwin_pvvideo"
-#define	VIDEO_SECS	5	/* pvvideohost attaches within this */
+#define	VIDEO_SECS	5	/* darwin-video-host attaches within this */
 #define	VIDEO_AGAIN	60	/* and is started again after this */
-#define	IDLE_FILE	"/private/tmp/darwin.displays.idle"
-/* pvgpuagent's too: the desktop asked for, and the applications opened */
-#define	DESKTOP_FILE	"/private/tmp/darwin.displays.desktop"
-#define	DESKTOP_CLOSED	"/private/tmp/darwin.displays.desktop-closed"
-#define	OPENS_FILE	"/private/tmp/darwin.displays.opens"
+#define	IDLE_FILE	"/private/tmp/eclipse-darwin.displays.idle"
+/* eclipse-darwin-display-agent's too: the desktop asked for, and the applications opened */
+#define	DESKTOP_FILE	"/private/tmp/eclipse-darwin.displays.desktop"
+#define	DESKTOP_CLOSED	"/private/tmp/eclipse-darwin.displays.desktop-closed"
+#define	OPENS_FILE	"/private/tmp/eclipse-darwin.displays.opens"
 /* rc.d/darwin's apple_user is done and won't restart the jail */
 #define	READY_FILE	"/var/run/apple-user.ready"
 /* what it is doing, and why there will be no login; and apple_setup runs */
@@ -86,7 +86,7 @@
 #define	SETUP_FILE	"/var/run/apple-setup.state"
 #define	IDLE_SECS	20	/* idle this long: the session stops */
 #define	OPEN_GRACE	90	/* an open's window may take this long */
-#define	HOST_SECS	20	/* pvgpuhost attaches within this */
+#define	HOST_SECS	20	/* darwin-display-host attaches within this */
 #define	SESSION_SECS	300	/* the login session is up within this */
 #define	REGISTER_SECS	30	/* and LaunchServices knows its applications */
 #define	TELL_SECS	15	/* the client hears something this often */
@@ -97,7 +97,7 @@ static pid_t host = -1;
 static int host_status;	/* how the last one ended (wait(2)) */
 static bool hosting;	/* host started, and the session not stopped since */
 static time_t opened;
-static pid_t video = -1;	/* pvvideohost */
+static pid_t video = -1;	/* darwin-video-host */
 static time_t video_started;
 static volatile sig_atomic_t stop;
 
@@ -290,7 +290,7 @@ log_attached(const char *path)
 }
 
 /*
- * pvgpuhost started on the Wayland connection wl (libwayland's
+ * darwin-display-host started on the Wayland connection wl (libwayland's
  * WAYLAND_SOCKET), if it isn't running; false if it didn't attach.
  */
 static bool
@@ -306,7 +306,7 @@ host_start(int c, int wl)
 		return (false);
 	}
 	say(c, "starting the display");
-	snprintf(path, sizeof(path), "%s/pvgpuhost", libexec);
+	snprintf(path, sizeof(path), "%s/darwin-display-host", libexec);
 	(void)unlink(HOST_LOG);
 	if ((host = fork()) < 0) {
 		say(c, "error: fork: %s", strerror(errno));
@@ -333,14 +333,14 @@ host_start(int c, int wl)
 	hosting = true;
 	for (i = 0; i < HOST_SECS * 5 && !stop; i++) {
 		if (!host_up()) {
-			say(c, "error: pvgpuhost ended (%s)", HOST_LOG);
+			say(c, "error: darwin-display-host ended (%s)", HOST_LOG);
 			return (false);
 		}
 		if (log_attached(HOST_LOG))
 			return (true);
 		usleep(200000);
 	}
-	say(c, "error: pvgpuhost didn't attach (%s)", HOST_LOG);
+	say(c, "error: darwin-display-host didn't attach (%s)", HOST_LOG);
 	return (false);
 }
 
@@ -371,7 +371,7 @@ video_up(void)
 }
 
 /*
- * pvvideohost, the Mac's video decoder for macOS, if it isn't running.
+ * darwin-video-host, the Mac's video decoder for macOS, if it isn't running.
  * macOS's programs ask once whether there is one, so this comes before the
  * jail.  Without it they decode on the CPU: nothing here is an error.
  */
@@ -381,7 +381,7 @@ video_start(void)
 	char path[MAXPATHLEN], line[400];
 	int fd, i;
 
-	snprintf(path, sizeof(path), "%s/pvvideohost", libexec);
+	snprintf(path, sizeof(path), "%s/darwin-video-host", libexec);
 	if (video_up() || access(path, X_OK) != 0 ||
 	    access(VIDEO_DEVICE, F_OK) != 0)
 		return;
@@ -411,7 +411,7 @@ video_start(void)
 	if (!last_line(VIDEO_LOG, line, sizeof(line)))
 		line[0] = '\0';
 	video_started = 0;	/* no use in trying again (idle_check) */
-	syslog(LOG_WARNING, "macOS decodes videos on the CPU: pvvideohost "
+	syslog(LOG_WARNING, "macOS decodes videos on the CPU: darwin-video-host "
 	    "didn't attach: %s", line);
 }
 
@@ -542,7 +542,7 @@ apple_uid(char *uid, size_t size)
 }
 
 /*
- * The display (pvgpuhost, on the Wayland connection wl) and the Apple
+ * The display (darwin-display-host, on the Wayland connection wl) and the Apple
  * session, started for client c if they aren't running, and USER's login
  * session in it: its uid there in uid (uidsize bytes).  False, with c told
  * why, if not.
@@ -617,7 +617,7 @@ session_ready(int c, int wl, char *uid, size_t uidsize)
 			return (false);
 		}
 		if (!host_up()) {
-			say(c, "error: the display (pvgpuhost) ended (%s)",
+			say(c, "error: the display (darwin-display-host) ended (%s)",
 			    HOST_LOG);
 			return (false);		/* idle_check stops the rest */
 		}
@@ -792,7 +792,7 @@ idle_check(void)
 	time_t now = time(NULL);
 
 	/*
-	 * pvgpuhost ends when its compositor does (the desktop was quit):
+	 * darwin-display-host ends when its compositor does (the desktop was quit):
 	 * the session can't be shown, and its GPU work and memory would
 	 * keep the compositor from starting again.
 	 */
@@ -803,7 +803,7 @@ idle_check(void)
 		    WTERMSIG(host_status) != SIGINT &&
 		    WTERMSIG(host_status) != SIGTERM)
 			(void)run(crashed_argv);
-		session_stop("the display (pvgpuhost) ended");
+		session_stop("the display (darwin-display-host) ended");
 		return;
 	}
 	if (!jail_up()) {

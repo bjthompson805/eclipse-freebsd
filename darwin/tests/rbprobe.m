@@ -1,7 +1,7 @@
 /*
  * rbprobe DIR: RenderBox's primitive_image pipeline that drew FaceTime's
  * icon wrong (pass 24, draw 17: vhe2ab2a7ba2dheja4 + fhe2ab2a7ba2dheja4,
- * the metallibs pvgpuhost's watch wrote, in DIR) run alone through Indium
+ * the metallibs darwin-display-host's watch wrote, in DIR) run alone through Indium
  * with that draw's 244-byte RB::Shader::Globals.  The source is a 960x448
  * RGBA16Float whose texel (x, y) holds (x / 1024, y / 1024, 0.5, 1), so a
  * pixel's colour says which texel it sampled; the target is 224x224
@@ -27,7 +27,7 @@
 #include <stdio.h>
 #include <string.h>
 
-/* draw 17's globals (pvgpuhost's dump of fragment buffer 0) */
+/* draw 17's globals (darwin-display-host's dump of fragment buffer 0) */
 static const uint32_t globals[61] = {
 	0x3ff24925, 0x80000000, 0, 0xbff24925, 0xbf800000, 0x3f800000,
 	0x80000000, 0xc500e874,
@@ -117,7 +117,7 @@ main(int argc, char **argv)
 	    texture2DDescriptorWithPixelFormat: MTLPixelFormatRGBA16Float width: SW height: SH mipmapped: NO];
 	td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
 	td.storageMode = MTLStorageModeShared;
-	/* LINEAR=1: the source a linear texture on a buffer, as pvgpuhost
+	/* LINEAR=1: the source a linear texture on a buffer, as darwin-display-host
 	 * makes the guest's textures (its memory, 7680 bytes a row) */
 	id<MTLBuffer> sbuf = getenv("LINEAR") ? [dev newBufferWithLength: SW * SH * 8
 	    options: MTLResourceStorageModeShared] : nil;
@@ -249,7 +249,7 @@ main(int argc, char **argv)
 		[enc setFragmentTexture: src atIndex: 0];
 		[enc setFragmentSamplerState: ss atIndex: 0];
 		if (getenv("OFFSET") != NULL && step == 2) {
-			/* OFFSET=1: as pvgpuhost replays the pass, one big buffer:
+			/* OFFSET=1: as darwin-display-host replays the pass, one big buffer:
 			 * a decoy at 0x4d00 (draw 17's globals with ImageStretch
 			 * zeroed, words 21-26) bound and drawn first, then both
 			 * stages moved to 0x4e00 (the real globals) with

@@ -355,7 +355,7 @@ mach_vm_msync(vm_map_t target_task, mach_vm_address_t addr, mach_vm_size_t size,
  *    here, as fork(2) makes it (vm_map_copy_entry), so a write after a later
  *    vm_protect() doesn't reach the copy.
  * Writable memory is left to the byte copy: its pages may be mapped by the
- * GPU (pvgpuhost), which wouldn't follow the source to its new pages.
+ * GPU (darwin-display-host), which wouldn't follow the source to its new pages.
  */
 bool
 mach_vm_cow_source(vm_map_t map, vm_offset_t start, vm_size_t size,

@@ -24,7 +24,7 @@
 #             TRANSFER is optional here: it only brings Apple's Metal
 #             compiler (without it, one already installed stays)
 #   -g        (no TRANSFER) only the Apple root's display programs,
-#             pvgpuhost and pvgpuagent (darwin/build.sh pvgpu), and the
+#             darwin-display-host and eclipse-darwin-display-agent (darwin/build.sh pvgpu), and the
 #             service's script: they are built after the root they link
 #             against is installed
 # launchd runs as the user who ran sudo ($SUDO_USER; DARWIN_USER=name to
@@ -44,23 +44,23 @@ if [ "${1:-}" = -r ]; then
 	shift
 fi
 # The Apple root's display programs (darwin/build.sh pvgpu), if built, into
-# the service's darwin_libexec: rc.d/darwin copies pvgpuagent into the
-# Apple root from there, and pvgpuhost is run from there.
+# the service's darwin_libexec: rc.d/darwin copies eclipse-darwin-display-agent into the
+# Apple root from there, and darwin-display-host is run from there.
 install_pvgpu() {
 	local d p
 
 	d=$(sysrc -n darwin_libexec 2>/dev/null || echo /usr/local/libexec/darwin)
-	for p in pvgpuhost pvgpuagent; do
+	for p in darwin-display-host eclipse-darwin-display-agent; do
 		[ -x "$DARWIN_DIR/pvgpu/$p" ] || continue
 		mkdir -p "$d"
 		install -m 555 "$DARWIN_DIR/pvgpu/$p" "$d/$p"
 		echo "== $d/$p"
 	done
-	# pvvideohost: apple-open runs it from there
-	if [ -x "$DARWIN_DIR/pvvideo/pvvideohost" ]; then
+	# darwin-video-host: apple-open runs it from there
+	if [ -x "$DARWIN_DIR/pvvideo/darwin-video-host" ]; then
 		mkdir -p "$d"
-		install -m 555 "$DARWIN_DIR/pvvideo/pvvideohost" "$d/pvvideohost"
-		echo "== $d/pvvideohost"
+		install -m 555 "$DARWIN_DIR/pvvideo/darwin-video-host" "$d/darwin-video-host"
+		echo "== $d/darwin-video-host"
 	fi
 	# sepctl: the service starts the Secure Enclave's driver with it
 	if [ -x "$ROOT/tools/sep/sepctl" ]; then

@@ -1,5 +1,5 @@
 #!/bin/sh
-# pvvideohost's decoding tried without macOS (decodetest.c), with movies made
+# darwin-video-host's decoding tried without macOS (decodetest.c), with movies made
 # of tools/avd's clips and one with film grain.
 # Usage: sh darwin/pvvideo/decodetest.sh [FILE.mp4 ...]
 set -e

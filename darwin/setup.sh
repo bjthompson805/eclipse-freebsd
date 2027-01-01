@@ -77,7 +77,7 @@ sh "$DARWIN_DIR/build.sh" native mesa gui
 step "install"
 sudo env DARLING_ROOT="$DARLING_ROOT" sh "$DARWIN_DIR/install.sh" "$t"
 
-step "the Apple root's display: pvgpuhost and pvgpuagent"
+step "the Apple root's display: darwin-display-host and eclipse-darwin-display-agent"
 sh "$DARWIN_DIR/build.sh" pvgpu
 sudo sh "$DARWIN_DIR/install.sh" -g
 step "done"

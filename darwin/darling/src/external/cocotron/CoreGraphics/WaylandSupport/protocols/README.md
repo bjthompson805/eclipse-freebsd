@@ -249,7 +249,7 @@ releases of wayland-protocols ship only version 2 of this XML, without the hold 
 ## ext-data-control
 
 `ext-data-control-v1.xml` is the staging `ext_data_control_manager_v1` protocol, which gives a client the clipboard
-without a focused window. Only `pbhost` uses it (see `_CGSHostClipboardServe()`), to keep the general pasteboard in step
+without a focused window. Only `darwin-clipboard-host` uses it (see `_CGSHostClipboardServe()`), to keep the general pasteboard in step
 with the compositor's selection for programs that have no window.
 
 - Source: https://gitlab.freedesktop.org/wayland/wayland-protocols,

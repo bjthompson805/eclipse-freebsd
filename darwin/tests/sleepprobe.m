@@ -1,5 +1,5 @@
 /*
- * sleepprobe [SECONDS]: what pvgpuagent goes by to wake macOS's displays
+ * sleepprobe [SECONDS]: what eclipse-darwin-display-agent goes by to wake macOS's displays
  * (its user_active), each second: which displays are asleep, and how long
  * ago the last input was, by CoreGraphics' two states (0: the session's,
  * 1: the HID system's), of any kind, a pointer's move and a modifier key.

@@ -1,5 +1,5 @@
 /*
- * pvgpuhost: the paravirtual GPU's host, on the Darling side: it attaches
+ * darwin-display-host: the paravirtual GPU's host, on the Darling side: it attaches
  * to darwin.ko's AppleParavirtGPUHost (as root, outside the Apple jail),
  * takes what the Apple root's Metal driver sends (darwin_pvgpu.c: object
  * operations and submissions, in order) and replays it on Darling's Metal
@@ -15,8 +15,8 @@
  *     functions above;
  *   - submissions are completed (status 0) without running them.
  *
- * Usage: pvgpuhost [SECONDS]   (default: until interrupted)
- * Build: sh build.sh pvgpuhost
+ * Usage: darwin-display-host [SECONDS]   (default: until interrupted)
+ * Build: sh build.sh darwin-display-host
  */
 #define	IOKIT	1
 #import <Foundation/Foundation.h>
@@ -116,7 +116,7 @@ ct_add(int kind, uint64_t t0, const char *what)
 	ct_ns[kind] += ns;
 	ct_n[kind]++;
 	if (ns / 1000000 >= CT_SLOW)
-		printf("pvgpuhost: %s took %llu ms\n", what,
+		printf("darwin-display-host: %s took %llu ms\n", what,
 		    (unsigned long long)(ns / 1000000));
 }
 
@@ -163,13 +163,13 @@ on_fault(int sig, siginfo_t *si, void *uc)
 	int i, n;
 
 	(void)uc;
-	n = snprintf(line, sizeof(line), "pvgpuhost: signal %d at address "
+	n = snprintf(line, sizeof(line), "darwin-display-host: signal %d at address "
 	    "%#llx\n", sig, (unsigned long long)a);
 	write(2, line, n);
 	for (i = 0; i < NGONE; i++)
 		if (gone_maps[i].size != 0 && a >= gone_maps[i].addr &&
 		    a - gone_maps[i].addr < gone_maps[i].size) {
-			n = snprintf(line, sizeof(line), "pvgpuhost: in a "
+			n = snprintf(line, sizeof(line), "darwin-display-host: in a "
 			    "guest mapping let go (%#llx, %llu bytes; %u "
 			    "removed since)\n",
 			    (unsigned long long)gone_maps[i].addr,
@@ -560,7 +560,7 @@ render_descriptor(uint32_t gid, const uint8_t *d, size_t len)
 		if (ser_has(&e, 9))
 			c.writeMask = e.v[9];
 		if (trace)
-			printf("pvgpuhost:   attachment %llu: format %llu, keys "
+			printf("darwin-display-host:   attachment %llu: format %llu, keys "
 			    "%#llx, blending %llu (rgb %llu %llu op %llu, alpha "
 			    "%llu %llu op %llu), write mask %s%llu\n",
 			    (unsigned long long)e.v[0],
@@ -588,7 +588,7 @@ render_descriptor(uint32_t gid, const uint8_t *d, size_t len)
 	for (k = 12; k < SER_KEYS; k++)
 		if (ser_has(&root, k) && k != 25 && (unknown & 1ULL << k) == 0) {
 			unknown |= 1ULL << k;
-			printf("pvgpuhost: render pipeline key %u (= %llu) not "
+			printf("darwin-display-host: render pipeline key %u (= %llu) not "
 			    "applied\n", k, (unsigned long long)root.v[k]);
 		}
 	return (rp);
@@ -602,7 +602,7 @@ hexdump(const char *what, uint32_t ref, const uint8_t *p, uint32_t len)
 {
 	uint32_t i;
 
-	printf("pvgpuhost: %s %#x (%u bytes):", what, ref, len);
+	printf("darwin-display-host: %s %#x (%u bytes):", what, ref, len);
 	for (i = 0; i + 4 <= len && i < 512; i += 4)
 		printf("%s%x", i % 32 == 0 ? "\n  " : " ",
 		    *(const uint32_t *)(p + i));
@@ -718,13 +718,13 @@ state_object(uint32_t gid, const uint8_t *p, uint32_t len)
 		return;
 	rp = render_descriptor(gid, p + 20, dlen);
 	if (rp == nil) {
-		fprintf(stderr, "pvgpuhost: pipeline %#x: descriptor not read\n",
+		fprintf(stderr, "darwin-display-host: pipeline %#x: descriptor not read\n",
 		    ref);
 		npipefail++;
 		return;
 	}
 	if (rp.vertexFunction == nil) {
-		fprintf(stderr, "pvgpuhost: pipeline %#x (%s): no vertex "
+		fprintf(stderr, "darwin-display-host: pipeline %#x (%s): no vertex "
 		    "function\n", ref, rp.label.UTF8String);
 		npipefail++;
 		return;
@@ -742,7 +742,7 @@ state_object(uint32_t gid, const uint8_t *p, uint32_t len)
 		ct_add(CT_RENDER, t0, rp.label != nil ?
 		    rp.label.UTF8String : "a render pipeline");
 		rpcache[rkey] = ps != nil ? (id)ps : (id)[NSNull null];
-		printf("pvgpuhost: pipeline %#x %s: %s, %s + %s, color0 %lu, "
+		printf("darwin-display-host: pipeline %#x %s: %s, %s + %s, color0 %lu, "
 		    "%lu samples%s%s\n", ref, ps != nil ? "made" : "NOT made",
 		    rp.label.UTF8String, rp.vertexFunction.name.UTF8String,
 		    rp.fragmentFunction != nil ?
@@ -763,7 +763,7 @@ state_object(uint32_t gid, const uint8_t *p, uint32_t len)
 	if (trace) {
 		MTLVertexDescriptor *vd = rp.vertexDescriptor;
 
-		printf("pvgpuhost:   pipeline %#x: depth format %lu, stencil "
+		printf("darwin-display-host:   pipeline %#x: depth format %lu, stencil "
 		    "format %lu, color1 %lu, color0 write mask %lu\n", ref,
 		    (unsigned long)rp.depthAttachmentPixelFormat,
 		    (unsigned long)rp.stencilAttachmentPixelFormat,
@@ -771,7 +771,7 @@ state_object(uint32_t gid, const uint8_t *p, uint32_t len)
 		    (unsigned long)rp.colorAttachments[0].writeMask);
 		for (unsigned i = 0; i < 31; i++)
 			if (vd.attributes[i].format != MTLVertexFormatInvalid)
-				printf("pvgpuhost:   attribute %u: format %lu, "
+				printf("darwin-display-host:   attribute %u: format %lu, "
 				    "buffer %lu + %lu (stride %lu, step %lu)\n", i,
 				    (unsigned long)vd.attributes[i].format,
 				    (unsigned long)vd.attributes[i].bufferIndex,
@@ -815,7 +815,7 @@ state_object(uint32_t gid, const uint8_t *p, uint32_t len)
 		pblends[@[@(gid), @(ref)]] = bl;
 	}
 	if (skipping(gid, ref))
-		printf("pvgpuhost: pipeline %#x: its draws are SKIPPED "
+		printf("darwin-display-host: pipeline %#x: its draws are SKIPPED "
 		    "(PVGPU_SKIP)\n", ref);
 	npipes++;
 }
@@ -843,7 +843,7 @@ skip_load(void)
 		skip_draws[strcspn(skip_draws, "\r\n")] = '\0';
 		fclose(f);
 	}
-	printf("pvgpuhost: draws skipped now: %s\n",
+	printf("darwin-display-host: draws skipped now: %s\n",
 	    skip_draws[0] != '\0' ? skip_draws : "none");
 	watch_draws[0] = '\0';
 	first_draws = first_env;
@@ -869,21 +869,21 @@ skip_load(void)
 			first_h = h;
 			if (k == 3)
 				first_k = 0;
-			printf("pvgpuhost: only the first %u draws of %s pass "
+			printf("darwin-display-host: only the first %u draws of %s pass "
 			    "into a %ux%u texture\n", n, first_k != 0 ? "one" :
 			    "a", w, h);
 		} else if (line[0] != '\0' &&
 		    (k = sscanf(line, "first %u %x", &n, &ref)) >= 1) {
 			first_draws = n;
 			first_ref = k == 2 ? ref : 0;
-			printf("pvgpuhost: only the first %u draws of %s\n", n,
+			printf("darwin-display-host: only the first %u draws of %s\n", n,
 			    first_ref != 0 ? "a pass into the watched texture" :
 			    "each pass");
 		}
 		if (first_draws != 0 && fgets(line, sizeof(line), f) != NULL) {
 			if (sscanf(line, "skip %u %u", &skip_lo,
 			    &skip_hi) == 2)
-				printf("pvgpuhost: draws %u-%u of a limited "
+				printf("darwin-display-host: draws %u-%u of a limited "
 				    "pass left out\n", skip_lo, skip_hi);
 			split_pass = strstr(line, "split") != NULL;
 			rebind_last = strstr(line, "rebind") != NULL;
@@ -894,16 +894,16 @@ skip_load(void)
 				sscanf(strstr(line, "rebind=") + 7, "%7[a-z]",
 				    rebind_slots);
 			if (rebind_last)
-				printf("pvgpuhost: a limited pass's last draw "
+				printf("darwin-display-host: a limited pass's last draw "
 				    "gets the replay's state again (%s unbound "
 				    "first)\n", rebind_slots);
 			if (split_pass)
-				printf("pvgpuhost: a limited pass starts a "
+				printf("darwin-display-host: a limited pass starts a "
 				    "command buffer of its own\n");
 		}
 		fclose(f);
 	}
-	printf("pvgpuhost: draws watched now: %s\n",
+	printf("darwin-display-host: draws watched now: %s\n",
 	    watch_draws[0] != '\0' ? watch_draws : "none");
 	watched = nil;
 	fflush(stdout);
@@ -1003,7 +1003,7 @@ texture_descriptor2(const uint8_t *p)
 		td.swizzle = MTLTextureSwizzleChannelsMake(p[35], p[36], p[37],
 		    p[38]);
 		if (!said)
-			printf("pvgpuhost: a swizzled texture (%u %u %u %u)\n",
+			printf("darwin-display-host: a swizzled texture (%u %u %u %u)\n",
 			    p[35], p[36], p[37], p[38]);
 		said = true;
 	}
@@ -1187,7 +1187,7 @@ static volatile unsigned big_dropped, big_gone;
 		__sync_fetch_and_sub(&big_live, 1);
 		__sync_fetch_and_add(&big_gone, 1);
 		if (big_log)
-			printf("pvgpuhost: big: %.1f s: guest %u's %lux%lu let go; "
+			printf("darwin-display-host: big: %.1f s: guest %u's %lux%lu let go; "
 			    "%u held, %u of them let go by the guest\n",
 			    clock_gettime_nsec_np(CLOCK_MONOTONIC) /
 			    1e9, self.big - 1, (unsigned long)self.texture.width,
@@ -1270,7 +1270,7 @@ static volatile unsigned big_dropped, big_gone;
 
 			for (i = 0; i + 8 <= total; i += total / 4096 & ~7ULL)
 				n += *(const uint64_t *)(self.bytes + i) != 0;
-			printf("pvgpuhost:   uploaded %lux%lu (format %lu) "
+			printf("darwin-display-host:   uploaded %lux%lu (format %lu) "
 			    "from the guest: %llu of 4096 samples not 0\n",
 			    (unsigned long)self.texture.width,
 			    (unsigned long)self.texture.height,
@@ -1424,7 +1424,7 @@ texture_made(uint32_t gid, uint32_t ref, MTLTextureDescriptor *td,
 	 */
 	if (bytes != NULL && (offset > size ||
 	    bpr * td.height * td.depth > size - offset)) {
-		printf("pvgpuhost: texture %#x (%lux%lu, %llu bytes per row): "
+		printf("darwin-display-host: texture %#x (%lux%lu, %llu bytes per row): "
 		    "its memory is %llu bytes at %llu: NOT USED\n", ref,
 		    (unsigned long)td.width, (unsigned long)td.height,
 		    (unsigned long long)bpr, (unsigned long long)size,
@@ -1455,7 +1455,7 @@ texture_made(uint32_t gid, uint32_t ref, MTLTextureDescriptor *td,
 			tex = [mem newTextureWithDescriptor:td offset:offset
 			    bytesPerRow:bpr];
 		if (tex == nil) {
-			printf("pvgpuhost: texture %#x (%lux%lu, format %lu, "
+			printf("darwin-display-host: texture %#x (%lux%lu, format %lu, "
 			    "%lu levels; %llu bytes per row, %llu of memory): "
 			    "not on the guest's memory: COPIED\n",
 			    ref, (unsigned long)td.width,
@@ -1489,7 +1489,7 @@ texture_made(uint32_t gid, uint32_t ref, MTLTextureDescriptor *td,
 		if (live > big_most)
 			big_most = live;
 		if (big_log)
-			printf("pvgpuhost: big: %.1f s: guest %u texture %#x "
+			printf("darwin-display-host: big: %.1f s: guest %u texture %#x "
 			    "%lux%lu format %lu usage %#lx samples %lu levels "
 			    "%lu%s; %u held\n",
 			    clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1e9, gid,
@@ -1576,7 +1576,7 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 	ref = *(const uint32_t *)(in + RES_ARG_DRIVER + 4);
 	length = *(const uint64_t *)(in + RES_ARG_DRIVER + 8);
 	if (trace)
-		printf("pvgpuhost: resource %u: type %#x, size %llu, kind %u, "
+		printf("darwin-display-host: resource %u: type %#x, size %llu, kind %u, "
 		    "ref %#x, length %llu (the one before: %u)\n", rid,
 		    *(const uint32_t *)(p + 4),
 		    (unsigned long long)*(const uint64_t *)(in + 72), kind,
@@ -1590,7 +1590,7 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 	case RES_BUFFER:
 		if ((map = res_mapping(gid, rid)) == nil ||
 		    (size = map.size) < length) {
-			fprintf(stderr, "pvgpuhost: buffer %#x: resource %u "
+			fprintf(stderr, "darwin-display-host: buffer %#x: resource %u "
 			    "not mapped\n", ref, rid);
 			return;
 		}
@@ -1602,7 +1602,7 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 		b.rid = rid;
 		/* the guest's memory itself; a copy only if Indium refuses it */
 		if ((b.buffer = guest_buffer(mem, size, map)) == nil) {
-			printf("pvgpuhost: buffer %#x (%llu bytes): not on the "
+			printf("darwin-display-host: buffer %#x (%llu bytes): not on the "
 			    "guest's memory: COPIED\n", ref,
 			    (unsigned long long)length);
 			b.buffer = [device newBufferWithLength:length
@@ -1658,7 +1658,7 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 				break;
 			}
 			if (td == nil) {
-				printf("pvgpuhost: texture %#x: no texture "
+				printf("darwin-display-host: texture %#x: no texture "
 				    "operation in its resource's %u bytes\n",
 				    ref, oplen);
 				if (trace)
@@ -1670,7 +1670,7 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 				hexdump("texture prefix", ref, op, o);
 			if (strstr(watch_draws, "copies") != NULL &&
 			    td.mipmapLevelCount > 1) {
-				printf("pvgpuhost: copies: guest %u texture %#x: "
+				printf("darwin-display-host: copies: guest %u texture %#x: "
 				    "resource %u type %#x kind %u (before: %u), "
 				    "length %llu, %lux%lu %lu levels, storage %lu\n",
 				    gid, ref, rid, *(const uint32_t *)(p + 4),
@@ -1707,7 +1707,7 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 		if (!texture_made(gid, ref, td, mem, size,
 		    mem != NULL ? *(const uint32_t *)(op + TEX_OP_OFFSET) : 0,
 		    *(const uint64_t *)(op + TEX_OP_BPR), 0, map))
-			fprintf(stderr, "pvgpuhost: texture %#x NOT made\n",
+			fprintf(stderr, "darwin-display-host: texture %#x NOT made\n",
 			    ref);
 		else
 			texture_of_resource(gid, ref, rid);
@@ -1740,7 +1740,7 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 	    KERN_SUCCESS || io_connect_map_memory_into_task(host, 0,
 	    mach_task_self(), &addr, &msize, 1) != KERN_SUCCESS ||
 	    sout[5] + sout[3] * td.height > msize) {
-		fprintf(stderr, "pvgpuhost: texture %#x: surface %u plane %u "
+		fprintf(stderr, "darwin-display-host: texture %#x: surface %u plane %u "
 		    "not mapped\n", ref, sid, plane);
 		if (addr != 0)
 			(void)mach_vm_deallocate(mach_task_self(), addr,
@@ -1753,7 +1753,7 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 	map.addr = addr;
 	map.size = msize;
 	if (trace)
-		printf("pvgpuhost: texture %#x: surface %u%s, %llux%llu, "
+		printf("darwin-display-host: texture %#x: surface %u%s, %llux%llu, "
 		    "format %lu; the texture %lux%lu, the surface's rows %llu "
 		    "bytes, format %#llx\n", ref, sid,
 		    plane != 0 ? " plane 1+" : "",
@@ -1762,7 +1762,7 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 		    sout[3], sout[4]);
 	if (!texture_made(gid, ref, td, (uint8_t *)addr, msize, sout[5],
 	    sout[3], sid, map))
-		fprintf(stderr, "pvgpuhost: texture %#x NOT made\n", ref);
+		fprintf(stderr, "darwin-display-host: texture %#x NOT made\n", ref);
 	else {
 		PVTexture *t = textures[@[@(gid), @(ref)]];
 
@@ -1828,7 +1828,7 @@ guest_gone(uint32_t gid)
 	}
 	nguestsgone++;
 	if (trace)
-		printf("pvgpuhost: guest %u gone; %lu mappings (%llu MB) "
+		printf("darwin-display-host: guest %u gone; %lu mappings (%llu MB) "
 		    "held now\n", gid, maps_live,
 		    (unsigned long long)(maps_bytes >> 20));
 }
@@ -1858,7 +1858,7 @@ static unsigned ninput, ninputfail;
 
 /*
  * The built-in display's window was asked to close, which is the guest's
- * agent's to do (pvgpuagent).  The agent is the login session's: at macOS's
+ * agent's to do (eclipse-darwin-display-agent).  The agent is the login session's: at macOS's
  * login window, and while macOS starts, there is none, and the window could
  * not be closed.  So when the window is still there after CLOSE_SECS and
  * darwin.ko still has the request, which nobody took, this ends, and with
@@ -1884,7 +1884,7 @@ close_unheard(void *arg)
 	buf[len] = '\0';
 	if (sscanf(buf, "%*u %*u %*d %*d %*u %x", &mask) == 1 &&
 	    (mask & 1) != 0) {
-		printf("pvgpuhost: closed with no agent in macOS: ending\n");
+		printf("darwin-display-host: closed with no agent in macOS: ending\n");
 		stop = 1;
 	}
 	return (NULL);
@@ -1902,14 +1902,14 @@ display_input(uint32_t disp, uint32_t kind, int64_t a, int64_t b, int64_t c)
 
 	/* (the window's own events go to the guest's agent, as input does) */
 	if (trace && kind >= PVD_INPUT_FOCUS)
-		printf("pvgpuhost: display %u: its window %s (%lld, %lld)\n",
+		printf("darwin-display-host: display %u: its window %s (%lld, %lld)\n",
 		    disp, kind == PVD_INPUT_FOCUS ? "has the keyboard" :
 		    kind == PVD_INPUT_CLOSE ? "was asked to close" :
 		    "was given a size", (long long)a, (long long)b);
 	kr = host_call(HOST_INPUT, in, 5, NULL, 0, NULL, NULL);
 	ninput++;
 	if (kr != KERN_SUCCESS && ninputfail++ == 0)
-		fprintf(stderr, "pvgpuhost: display: input to the guest: 0x%x "
+		fprintf(stderr, "darwin-display-host: display: input to the guest: 0x%x "
 		    "(an older darwin.ko?)\n", kr);
 	if (kind == PVD_INPUT_CLOSE && disp == 0) {
 		pthread_t t;
@@ -1973,7 +1973,7 @@ display_buffer(uint32_t sid, bool alpha)
 		return (true);
 	if (!surface_map(sid, &addr, &msize, sout)) {
 		if (nswapfail++ == 0)
-			fprintf(stderr, "pvgpuhost: display: surface %u not "
+			fprintf(stderr, "darwin-display-host: display: surface %u not "
 			    "mapped\n", sid);
 		return (false);
 	}
@@ -1981,7 +1981,7 @@ display_buffer(uint32_t sid, bool alpha)
 	    pvd_surface(sid, (void *)addr, msize, sout[5], (uint32_t)sout[3],
 	    (uint32_t)sout[1], (uint32_t)sout[2], alpha) != 0) {
 		if (nswapfail++ == 0)
-			fprintf(stderr, "pvgpuhost: display: surface %u (%llux%llu, "
+			fprintf(stderr, "darwin-display-host: display: surface %u (%llux%llu, "
 			    "format %#llx, rows %llu, at %#llx of %llu bytes) not "
 			    "shown\n", sid, sout[1], sout[2], sout[4], sout[3],
 			    sout[5], (unsigned long long)msize);
@@ -1992,7 +1992,7 @@ display_buffer(uint32_t sid, bool alpha)
 	(void)mach_vm_deallocate(mach_task_self(), addr, msize);
 	nswapsurfaces++;
 	if (trace)
-		printf("pvgpuhost: display: surface %u (%llux%llu%s) is a "
+		printf("darwin-display-host: display: surface %u (%llux%llu%s) is a "
 		    "buffer\n", sid, sout[1], sout[2], alpha ? ", alpha" : "");
 	return (true);
 }
@@ -2031,7 +2031,7 @@ display_swap(const uint8_t *p, uint32_t len)
 
 		if (memcmp(now, last, sizeof(now)) != 0) {
 			memcpy(last, now, sizeof(now));
-			printf("pvgpuhost: display %u: pointer layer: surface %u "
+			printf("darwin-display-host: display %u: pointer layer: surface %u "
 			    "at %d,%d %dx%d\n", disp, psid, px, py, pw, ph);
 		}
 	}
@@ -2103,14 +2103,14 @@ display_state(const uint8_t *p, uint32_t len)
 
 	if (!display_on || len < 12)
 		return;
-	printf("pvgpuhost: display %u: %ux%u\n", m[0], m[1], m[2]);
+	printf("darwin-display-host: display %u: %ux%u\n", m[0], m[1], m[2]);
 	if (m[1] == 0)
 		pvd_close(m[0]);
 	else if (len >= 16 && m[3] != 0 &&
 	    pvd_adopt(m[0], m[3] - 1, m[1], m[2]) == 0)
 		return;
 	else if (pvd_open(m[0], m[1], m[2]) != 0)
-		fprintf(stderr, "pvgpuhost: display %u: no window\n", m[0]);
+		fprintf(stderr, "darwin-display-host: display %u: no window\n", m[0]);
 }
 
 /*
@@ -2140,7 +2140,7 @@ texture_object(uint32_t gid, const uint8_t *p, uint32_t len)
 
 		ref = *(const uint32_t *)p;
 		if (trace)
-			printf("pvgpuhost: texture %#x in heap %#x: %lux%lu, "
+			printf("darwin-display-host: texture %#x in heap %#x: %lux%lu, "
 			    "format %lu, %lu levels\n", ref,
 			    *(const uint32_t *)(p + 16), (unsigned long)td.width,
 			    (unsigned long)td.height,
@@ -2154,7 +2154,7 @@ texture_object(uint32_t gid, const uint8_t *p, uint32_t len)
 
 		if (type < 64 && (said & (1ULL << type)) == 0) {
 			said |= 1ULL << type;
-			printf("pvgpuhost: texture operation %#x not handled\n",
+			printf("darwin-display-host: texture operation %#x not handled\n",
 			    type);
 			hexdump("texture operation", *(const uint32_t *)p, p,
 			    MIN(len, 96));
@@ -2166,7 +2166,7 @@ texture_object(uint32_t gid, const uint8_t *p, uint32_t len)
 		MTLTextureDescriptor *td = type == OP_TEXTURE2 ?
 		    texture_descriptor2(p + 16) : texture_descriptor(p + 16);
 
-		printf("pvgpuhost: texture %#x: %lux%lu, format %lu, %lu levels, "
+		printf("darwin-display-host: texture %#x: %lux%lu, format %lu, %lu levels, "
 		    "storage %lu, usage %#lx\n", ref, (unsigned long)td.width,
 		    (unsigned long)td.height, (unsigned long)td.pixelFormat,
 		    (unsigned long)td.mipmapLevelCount,
@@ -2218,12 +2218,12 @@ texture_view(uint32_t gid, const uint8_t *p, uint32_t len)
 		td = type == OP_BUFFER_TEXTURE2 ? texture_descriptor2(op + 32) :
 		    texture_descriptor(op + 32);
 		if ((b = buffers[@[@(gid), @(parent)]]) == nil) {
-			printf("pvgpuhost: texture %#x on buffer %#x: no such "
+			printf("darwin-display-host: texture %#x on buffer %#x: no such "
 			    "buffer\n", ref, parent);
 			return;
 		}
 		if (trace)
-			printf("pvgpuhost: texture %#x on buffer %#x: %lux%lu, "
+			printf("darwin-display-host: texture %#x on buffer %#x: %lux%lu, "
 			    "format %lu, at %llu, %llu bytes per row\n", ref,
 			    parent, (unsigned long)td.width,
 			    (unsigned long)td.height,
@@ -2240,7 +2240,7 @@ texture_view(uint32_t gid, const uint8_t *p, uint32_t len)
 
 		if ((pt = textures[@[@(gid), @(parent)]]) == nil ||
 		    pt.texture == nil) {
-			printf("pvgpuhost: view %#x of texture %#x: no such "
+			printf("darwin-display-host: view %#x of texture %#x: no such "
 			    "texture%s\n", ref, parent,
 			    pt != nil ? " (memoryless)" : "");
 			return;
@@ -2255,7 +2255,7 @@ texture_view(uint32_t gid, const uint8_t *p, uint32_t len)
 		    swizzle:MTLTextureSwizzleChannelsMake(sw[0], sw[1], sw[2],
 		    sw[3])];
 		if (tex == nil) {
-			printf("pvgpuhost: view %#x of texture %#x (format %u, "
+			printf("darwin-display-host: view %#x of texture %#x (format %u, "
 			    "type %u): not made\n", ref, parent,
 			    *(const uint16_t *)(op + 16),
 			    *(const uint16_t *)(op + 18));
@@ -2273,7 +2273,7 @@ texture_view(uint32_t gid, const uint8_t *p, uint32_t len)
 		 */
 		t.parent = pt.parent != nil ? pt.parent : pt.copied ? pt : nil;
 		if (strstr(watch_draws, "copies") != NULL && t.parent != nil)
-			printf("pvgpuhost: copies: guest %u view %#x of %#x, "
+			printf("darwin-display-host: copies: guest %u view %#x of %#x, "
 			    "levels %llu+%llu\n", gid, ref, parent,
 			    *(const unsigned long long *)(op + 20),
 			    *(const unsigned long long *)(op + 28));
@@ -2318,7 +2318,7 @@ sampler_object(uint32_t gid, const uint8_t *p, uint32_t len)
 	sd.lodMinClamp = *(const float *)(p + 24);
 	sd.lodMaxClamp = *(const float *)(p + 28);
 	if ((s = [device newSamplerStateWithDescriptor:sd]) == nil) {
-		fprintf(stderr, "pvgpuhost: sampler %#x NOT made\n",
+		fprintf(stderr, "darwin-display-host: sampler %#x NOT made\n",
 		    *(const uint32_t *)p);
 		return;
 	}
@@ -2381,7 +2381,7 @@ depth_stencil_object(uint32_t gid, const uint8_t *p, uint32_t len)
 	if (b & 0x20)
 		dd.backFaceStencil = stencil_descriptor(p + 32);
 	if ((s = [device newDepthStencilStateWithDescriptor:dd]) == nil) {
-		fprintf(stderr, "pvgpuhost: depth-stencil state %#x NOT made\n",
+		fprintf(stderr, "darwin-display-host: depth-stencil state %#x NOT made\n",
 		    *(const uint32_t *)p);
 		return;
 	}
@@ -2394,7 +2394,7 @@ depth_stencil_object(uint32_t gid, const uint8_t *p, uint32_t len)
 	    *(const uint32_t *)(p + 28), *(const uint32_t *)(p + 32),
 	    *(const uint32_t *)(p + 36), *(const uint32_t *)(p + 40)];
 	if (trace)
-		printf("pvgpuhost: depth-stencil state %#x: bits %#x, front "
+		printf("darwin-display-host: depth-stencil state %#x: bits %#x, front "
 		    "%#x/%#x/%#x, back %#x/%#x/%#x\n", *(const uint32_t *)p, b,
 		    *(const uint32_t *)(p + 20), *(const uint32_t *)(p + 24),
 		    *(const uint32_t *)(p + 28), *(const uint32_t *)(p + 32),
@@ -2446,14 +2446,14 @@ compute_pipeline(uint32_t gid, const uint8_t *p, uint32_t len)
 		reply = (uint32_t *)((uint8_t *)reply + roff);
 		memset(reply, 0, 48);
 	} else {
-		printf("pvgpuhost: compute pipeline %#x: no reply area "
+		printf("darwin-display-host: compute pipeline %#x: no reply area "
 		    "(resource %u + %#llx)\n", ref, *(const uint32_t *)p,
 		    (unsigned long long)roff);
 		reply = NULL;
 	}
 	fn = lookup(functions, gid, fref);
 	if (fn == nil || fn.functionType != MTLFunctionTypeKernel) {
-		fprintf(stderr, "pvgpuhost: compute pipeline %#x: function "
+		fprintf(stderr, "darwin-display-host: compute pipeline %#x: function "
 		    "%#x %s\n", ref, fref, fn == nil ? "unknown" :
 		    "not a kernel");
 		npipefail++;
@@ -2471,7 +2471,7 @@ compute_pipeline(uint32_t gid, const uint8_t *p, uint32_t len)
 		    error:&err];
 		ct_add(CT_COMPUTE, t0, fn.name.UTF8String);
 		cpcache[ckey] = ps != nil ? (id)ps : (id)[NSNull null];
-		printf("pvgpuhost: compute pipeline %#x %s: %s%s%s\n", ref,
+		printf("darwin-display-host: compute pipeline %#x %s: %s%s%s\n", ref,
 		    ps != nil ? "made" : "NOT made", fn.name.UTF8String,
 		    ps == nil ? ": " : "",
 		    ps == nil ? err.localizedDescription.UTF8String : "");
@@ -2494,7 +2494,7 @@ compute_pipeline(uint32_t gid, const uint8_t *p, uint32_t len)
 
 		memcpy(reply, r, sizeof(r));
 		if (trace)
-			printf("pvgpuhost:   reply: %u threads, width %u, %u "
+			printf("darwin-display-host:   reply: %u threads, width %u, %u "
 			    "bytes threadgroup memory\n", r[1], r[5], r[7]);
 	}
 }
@@ -2540,7 +2540,7 @@ function_variant(uint32_t gid, const uint8_t *p, uint32_t len)
 	size = *(const uint64_t *)(p + 16);
 	code = guest_bytes(HOST_SELECT_RES, gid, res, off, size);
 	if (code == nil) {
-		fprintf(stderr, "pvgpuhost: function %#x: no code (resource "
+		fprintf(stderr, "darwin-display-host: function %#x: no code (resource "
 		    "%u, %#llx + %#llx)\n", ref, res, off, size);
 		nlibfail++;
 		return;
@@ -2565,7 +2565,7 @@ function_variant(uint32_t gid, const uint8_t *p, uint32_t len)
 	    NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
 	lib = [device newLibraryWithData:dd error:&err];
 	if (lib == nil) {
-		fprintf(stderr, "pvgpuhost: function %#x: metallib of %llu "
+		fprintf(stderr, "darwin-display-host: function %#x: metallib of %llu "
 		    "bytes not loaded: %s\n", ref, size,
 		    err.localizedDescription.UTF8String);
 		nlibfail++;
@@ -2576,7 +2576,7 @@ function_variant(uint32_t gid, const uint8_t *p, uint32_t len)
 	for (NSString *name in lib.functionNames) {
 		id<MTLFunction> f = [lib newFunctionWithName:name];
 
-		printf("pvgpuhost: function %#x: %s %s\n", ref,
+		printf("darwin-display-host: function %#x: %s %s\n", ref,
 		    f != nil ? "made" : "NOT made", name.UTF8String);
 		/* PVGPU_DUMP: the library as the guest sent it (NAME.metallib;
 		 * CoreAnimation builds its shaders as it goes, they are in
@@ -2702,7 +2702,7 @@ watch_draw(void)
 	if ([watched containsObject:s])
 		return;
 	[watched addObject:s];
-	printf("pvgpuhost: watch: %s\n", s.UTF8String);
+	printf("darwin-display-host: watch: %s\n", s.UTF8String);
 	fflush(stdout);
 	/* and textures 3 and 9 (CoreAnimation's img_tex_0A and noise_tex),
 	 * read back by the GPU once the submission is done (watch_readback) */
@@ -2802,7 +2802,7 @@ watch_readback(id<MTLCommandBuffer> cb)
 			fclose(f);
 			fclose(fa);
 			free(px8);
-			printf("pvgpuhost: watch: texture %#x level %u (%llux%llu) "
+			printf("darwin-display-host: watch: texture %#x level %u (%llux%llu) "
 			    "written\n", r, lv, w, h);
 			fflush(stdout);
 		}];
@@ -2848,7 +2848,7 @@ watch_call(const char *kind, uint64_t type, uint64_t start, uint64_t count,
 			/* the vertex function's buffer 0: the same globals? */
 			PVBuffer *vb = lookup(buffers, rgid, rvb0);
 			if (rvb0 != rfb0 || rvb0_off != rfb0_off) {
-				printf("pvgpuhost: watch: vertex buffer 0 is %#x + "
+				printf("darwin-display-host: watch: vertex buffer 0 is %#x + "
 				    "%#llx, fragment buffer 0 %#x + %#llx\n", rvb0,
 				    (unsigned long long)rvb0_off, rfb0,
 				    (unsigned long long)rfb0_off);
@@ -2857,7 +2857,7 @@ watch_call(const char *kind, uint64_t type, uint64_t start, uint64_t count,
 					    (const uint8_t *)vb.bytes + rvb0_off,
 					    (uint32_t)MIN(vb.length - rvb0_off, 256));
 			} else
-				printf("pvgpuhost: watch: vertex buffer 0 the "
+				printf("darwin-display-host: watch: vertex buffer 0 the "
 				    "same\n");
 			/* the same bytes when the GPU is done: did the guest
 			 * write them again before the draw ran? */
@@ -2867,7 +2867,7 @@ watch_call(const char *kind, uint64_t type, uint64_t start, uint64_t count,
 				for (uint32_t i = 0; i < n; i++)
 					diff += live[i] != ((const uint8_t *)
 					    then.bytes)[i];
-				printf("pvgpuhost: watch: draw #%u's fragment "
+				printf("darwin-display-host: watch: draw #%u's fragment "
 				    "buffer 0 at completion: %u of %u bytes "
 				    "changed\n", draw, diff, n);
 				if (diff != 0)
@@ -2888,7 +2888,7 @@ watch_call(const char *kind, uint64_t type, uint64_t start, uint64_t count,
 	if ([watched containsObject:s])
 		return;
 	[watched addObject:s];
-	printf("pvgpuhost: watch: draw %s\n", s.UTF8String);
+	printf("darwin-display-host: watch: draw %s\n", s.UTF8String);
 	fflush(stdout);
 }
 
@@ -2917,7 +2917,7 @@ note_op(uint32_t op, const char *why)
 
 	if (op < 512 && (ops_unknown[op / 64] & 1ULL << (op % 64)) == 0) {
 		ops_unknown[op / 64] |= 1ULL << (op % 64);
-		printf("pvgpuhost: PG opcode %#x %s\n", op, why);
+		printf("darwin-display-host: PG opcode %#x %s\n", op, why);
 	}
 }
 
@@ -2992,7 +2992,7 @@ dump_guest_texture(PVTexture *t, uint32_t ref)
 	fclose(fa);
 	if (f != NULL)
 		fclose(f);
-	printf("pvgpuhost: guest %u texture %#x (%llux%llu, format %lu, rows "
+	printf("darwin-display-host: guest %u texture %#x (%llux%llu, format %lu, rows "
 	    "%llu%s): %llu pixels with color, %llu with alpha\n", rgid, ref, w,
 	    h, (unsigned long)fmt, (unsigned long long)t.bytesPerRow,
 	    t.copied ? ", copied" : "", lit, solid);
@@ -3021,7 +3021,7 @@ use_texture(uint32_t ref)
 				was = [NSMutableDictionary dictionary];
 			if (![was[@(ref)] isEqual:@(nz != 0)]) {
 				was[@(ref)] = @(nz != 0);
-				printf("pvgpuhost: copies: guest %u %#x uploaded: "
+				printf("darwin-display-host: copies: guest %u %#x uploaded: "
 				    "level 0 %s (%llu of %llu samples)\n", rgid,
 				    ref, nz != 0 ? "HAS DATA" : "empty",
 				    (unsigned long long)nz,
@@ -3123,7 +3123,7 @@ watch_snap(id<MTLCommandBuffer> cb)
 		}
 		fclose(f);
 		fclose(fa);
-		printf("pvgpuhost: watch: snap %04u tex %#x %llux%llu fmt %lu, "
+		printf("darwin-display-host: watch: snap %04u tex %#x %llux%llu fmt %lu, "
 		    "%u draws%s, %llu of %llu not transparent (command buffer "
 		    "%#lx): %s\n", n, sref,
 		    w, h, (unsigned long)x.pixelFormat, ndrawn,
@@ -3210,7 +3210,7 @@ watch_replay_one(unsigned variant)
 		c0 = rp.colorAttachments[0].texture;
 		c1 = c0;	/* (only checked for nil below) */
 	}
-	printf("pvgpuhost: watch: replay: depth fmt %lu, stencil fmt %lu\n",
+	printf("darwin-display-host: watch: replay: depth fmt %lu, stencil fmt %lu\n",
 	    (unsigned long)rr_dfmt, (unsigned long)rr_sfmt);
 	if (c0 != nil && c1 != nil &&
 	    (e = [rcb renderCommandEncoderWithDescriptor:rp]) != nil) {
@@ -3231,7 +3231,7 @@ watch_replay_one(unsigned variant)
 		[e drawIndexedPrimitives:rr_type indexCount:rr_count
 		    indexType:rr_itype indexBuffer:rr_ib indexBufferOffset:rr_ioff];
 		[e endEncoding];
-		printf("pvgpuhost: watch: replay %u of the pass's last draw: "
+		printf("darwin-display-host: watch: replay %u of the pass's last draw: "
 		    "texture %s, sampler %s, buffers %s, depth-stencil %s, "
 		    "viewport %s (%g %g %g %g %g %g), scissor %s (%lu %lu %lu "
 		    "%lu); the next snap\n", variant,
@@ -3348,7 +3348,7 @@ render_pass(const uint8_t *p, uint32_t len)
 		if (*(const uint32_t *)a == 0)
 			continue;
 		if ((t = attachment(*(const uint32_t *)a)) == nil) {
-			printf("pvgpuhost: render pass: no texture %#x\n",
+			printf("darwin-display-host: render pass: no texture %#x\n",
 			    *(const uint32_t *)a);
 			continue;
 		}
@@ -3357,7 +3357,7 @@ render_pass(const uint8_t *p, uint32_t len)
 		if (strstr(watch_draws, "copies") != NULL &&
 		    (t.copied || t.parent != nil) &&
 		    c.texture.mipmapLevelCount > 1)
-			printf("pvgpuhost: copies: guest %u pass into %#x%s "
+			printf("darwin-display-host: copies: guest %u pass into %#x%s "
 			    "(%lux%lu, %lu levels), level %u, store %u\n", rgid,
 			    *(const uint32_t *)a, t.parent != nil ? " (view)" : "",
 			    (unsigned long)c.texture.width,
@@ -3376,7 +3376,7 @@ render_pass(const uint8_t *p, uint32_t len)
 		    *(const double *)(a + 0x24), *(const double *)(a + 0x2c),
 		    *(const double *)(a + 0x34));
 		if (trace)
-			printf("pvgpuhost:   color %u: texture %#x (surface %u, "
+			printf("darwin-display-host:   color %u: texture %#x (surface %u, "
 			    "%lux%lu, format %lu), load %u, store %u, clear "
 			    "(%g %g %g %g)\n", i, *(const uint32_t *)a,
 			    t.surface, (unsigned long)c.texture.width,
@@ -3411,7 +3411,7 @@ render_pass(const uint8_t *p, uint32_t len)
 	}
 	if (trace && (rp.depthAttachment.texture != nil ||
 	    rp.stencilAttachment.texture != nil))
-		printf("pvgpuhost:   depth: texture %#x (format %lu), load %lu, "
+		printf("darwin-display-host:   depth: texture %#x (format %lu), load %lu, "
 		    "store %lu; stencil: texture %#x (format %lu, %lux%lu), "
 		    "load %lu, store %lu, clear %u\n", *(const uint32_t *)p,
 		    (unsigned long)rp.depthAttachment.texture.pixelFormat,
@@ -3478,7 +3478,7 @@ render_pass(const uint8_t *p, uint32_t len)
 	}
 	if (rlimited) {
 		rr_rp = [rp copy];
-		printf("pvgpuhost: watch: limited pass: render target %lux%lu, "
+		printf("darwin-display-host: watch: limited pass: render target %lux%lu, "
 		    "raster samples %lu, tile %lux%lu, imageblock %lu, "
 		    "threadgroup memory %lu, visibility buffer %s, layers %lu\n",
 		    (unsigned long)rp.renderTargetWidth,
@@ -3496,7 +3496,7 @@ render_pass(const uint8_t *p, uint32_t len)
 
 		[rcb commit];
 		[rcb waitUntilCompleted];
-		printf("pvgpuhost: watch: split: the work before the pass done "
+		printf("darwin-display-host: watch: split: the work before the pass done "
 		    "in %.3f ms (%s)\n", (now_ns() - t) / 1e6,
 		    rcb.error != nil ? rcb.error.localizedDescription.UTF8String :
 		    "no error");
@@ -3504,7 +3504,7 @@ render_pass(const uint8_t *p, uint32_t len)
 	}
 	renc = [rcb renderCommandEncoderWithDescriptor:rp];
 	if (renc == nil)
-		printf("pvgpuhost: render pass: no encoder\n");
+		printf("darwin-display-host: render pass: no encoder\n");
 }
 
 /* {u32 first, u32 count, then count refs}: textures or samplers */
@@ -3625,7 +3625,7 @@ rr_capture(uint32_t type, uint32_t itype, uint32_t ref, uint64_t count,
 	rr_sref[0] = rsref[0];
 	rr_sref[1] = rsref[1];
 	rr_skipped = skipped;
-	printf("pvgpuhost: watch: replay will be of %s (pipeline %#x)\n",
+	printf("darwin-display-host: watch: replay will be of %s (pipeline %#x)\n",
 	    skipped ? "the first draw left out" : "the last draw", rpref);
 }
 
@@ -3657,7 +3657,7 @@ trace_plain(uint64_t type, uint64_t start, uint64_t count)
 
 	if (!trace_pass)
 		return;
-	printf("pvgpuhost: watch: %s: type %llu, vertices %llu + %llu\n",
+	printf("darwin-display-host: watch: %s: type %llu, vertices %llu + %llu\n",
 	    rpname.UTF8String, (unsigned long long)type,
 	    (unsigned long long)start, (unsigned long long)count);
 	trace_vertices(start, count);
@@ -3694,7 +3694,7 @@ draw_indexed(uint32_t type, uint32_t itype, uint32_t ref, uint64_t count,
 			n++;
 		}
 		if (n != 0) {
-			printf("pvgpuhost:   draw: %llu indices, x %g..%g, y "
+			printf("darwin-display-host:   draw: %llu indices, x %g..%g, y "
 			    "%g..%g; vertex 0:", (unsigned long long)count,
 			    lo[0], hi[0], lo[1], hi[1]);
 			if (rvb1_off + MIN(rstride, 48) <= vb.length) {
@@ -3711,7 +3711,7 @@ draw_indexed(uint32_t type, uint32_t itype, uint32_t ref, uint64_t count,
 		const unsigned isz = itype == MTLIndexTypeUInt16 ? 2 : 4;
 		uint32_t top = 0;
 
-		printf("pvgpuhost: watch: %s: indices (%u bytes) at %#llx:",
+		printf("darwin-display-host: watch: %s: indices (%u bytes) at %#llx:",
 		    rpname.UTF8String, isz, (unsigned long long)off);
 		for (uint64_t i = 0; ib != nil && i < MIN(count, 512) &&
 		    off + isz * (i + 1) <= ib.length; i++) {
@@ -3755,7 +3755,7 @@ draw_indexed(uint32_t type, uint32_t itype, uint32_t ref, uint64_t count,
 					[renc setViewport:rr_viewport];
 				if (rr_have_scissor)
 					[renc setScissorRect:rr_scissor];
-				printf("pvgpuhost: watch: rebind: the replay's "
+				printf("darwin-display-host: watch: rebind: the replay's "
 				    "state set again before the last draw\n");
 			}
 		}
@@ -3800,7 +3800,7 @@ replay_compute(uint32_t op, const uint8_t *p, uint32_t len)
 		if (cpipeline != nil)
 			[cenc setComputePipelineState:cpipeline];
 		else if (trace)
-			printf("pvgpuhost:   (no compute pipeline)\n");
+			printf("darwin-display-host:   (no compute pipeline)\n");
 		break;
 	case 0xcb:
 		if (len < 8)
@@ -3871,7 +3871,7 @@ replay_compute(uint32_t op, const uint8_t *p, uint32_t len)
 			break;
 		if (w[0] == 0 || w[1] == 0 || w[2] == 0 || w[3] == 0 ||
 		    w[4] == 0 || w[5] == 0) {
-			printf("pvgpuhost: dispatch %#x: an empty size (%llu %llu "
+			printf("darwin-display-host: dispatch %#x: an empty size (%llu %llu "
 			    "%llu, %llu %llu %llu): skipped\n", op,
 			    (unsigned long long)w[0], (unsigned long long)w[1],
 			    (unsigned long long)w[2], (unsigned long long)w[3],
@@ -3946,7 +3946,7 @@ compute_pipeline_info(const uint8_t *p, uint32_t len)
 	b = lookup(buffers, rgid, *(const uint32_t *)(p + 4));
 	off = *(const uint64_t *)(p + 8);
 	if (ps == nil || b == nil || off + 28 > b.length) {
-		printf("pvgpuhost: compute pipeline info: pipeline %#x %s, "
+		printf("darwin-display-host: compute pipeline info: pipeline %#x %s, "
 		    "buffer %#x %s (+%#llx)\n", *(const uint32_t *)p,
 		    ps ? "known" : "unknown", *(const uint32_t *)(p + 4),
 		    b ? "known" : "unknown", (unsigned long long)off);
@@ -3960,7 +3960,7 @@ compute_pipeline_info(const uint8_t *p, uint32_t len)
 	if (b.copied)
 		memcpy((uint8_t *)b.buffer.contents + off, b.bytes + off, 28);
 	if (trace)
-		printf("pvgpuhost:   compute pipeline %#x: %llu threads, width "
+		printf("darwin-display-host:   compute pipeline %#x: %llu threads, width "
 		    "%llu, %llu bytes threadgroup memory\n",
 		    *(const uint32_t *)p, (unsigned long long)info[0],
 		    (unsigned long long)info[1], (unsigned long long)info[2]);
@@ -3972,7 +3972,7 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 {
 
 	if (trace) {
-		printf("pvgpuhost:   op %#x (%u):", op, len);
+		printf("darwin-display-host:   op %#x (%u):", op, len);
 		for (uint32_t i = 0; i < len / 4 && i < 12; i++)
 			printf(" %x", ((const uint32_t *)p)[i]);
 		printf("%s\n", op >= 0xc8 && op <= 0xe6 ? "" :
@@ -4012,7 +4012,7 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 		    (be = [rcb blitCommandEncoder]) != nil) {
 			[be generateMipmapsForTexture:t.texture];
 			if (strstr(watch_draws, "copies") != NULL)
-				printf("pvgpuhost: copies: guest %u mipmaps of "
+				printf("darwin-display-host: copies: guest %u mipmaps of "
 				    "%#x%s%s\n", rgid, *(const uint32_t *)p,
 				    t.copied ? " (copied)" : "",
 				    t.parent != nil ? " (view)" : "");
@@ -4020,7 +4020,7 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 			[rwritten addObject:t];
 			nmipmaps++;
 		} else if (trace)
-			printf("pvgpuhost:   (no mipmaps made: texture %#x %s)\n",
+			printf("darwin-display-host:   (no mipmaps made: texture %#x %s)\n",
 			    *(const uint32_t *)p, t == nil ? "unknown" :
 			    "has one level");
 		return (true);
@@ -4438,7 +4438,7 @@ dump_half(PVTexture *t, id<MTLBuffer> readback)
 			fwrite(rgb, 1, 3, f);
 		}
 	fclose(f);
-	printf("pvgpuhost: %s: surface %u (%llux%llu, half float): %llu "
+	printf("darwin-display-host: %s: surface %u (%llux%llu, half float): %llu "
 	    "pixels lit\n", path, t.surface, w, h, lit);
 }
 
@@ -4493,7 +4493,7 @@ dump_texture(PVTexture *t, id<MTLBuffer> readback)
 				fwrite(rgb, 1, 3, f);
 			}
 		fclose(f);
-		printf("pvgpuhost: surface %u (%ux%u BGRA, rows %llu) written "
+		printf("darwin-display-host: surface %u (%ux%u BGRA, rows %llu) written "
 		    "through a %lux%lu texture of format %lu\n", t.surface,
 		    t.surfWidth, t.surfHeight,
 		    (unsigned long long)t.bytesPerRow,
@@ -4532,7 +4532,7 @@ dump_texture(PVTexture *t, id<MTLBuffer> readback)
 				if ((v & 0xffffff) != 0)
 					notblack++;
 			}
-		printf("pvgpuhost: %s (%llux%llu): %llu pixels not 0, %llu not "
+		printf("darwin-display-host: %s (%llux%llu): %llu pixels not 0, %llu not "
 		    "black (first %#x)\n", name, w, h, nonzero, notblack, first);
 	}
 	if ((f = fopen(path, "w")) == NULL)
@@ -4646,7 +4646,7 @@ replay(uint32_t gid, uint32_t kcid, uint32_t slid, uint64_t seq)
 		/* the first list not understood, always: what it was */
 		if (trace || (end == 0 && nseglistbad == 0)) {
 			if (end == 0)
-				printf("pvgpuhost: segment list %#x: %llu "
+				printf("darwin-display-host: segment list %#x: %llu "
 				    "bytes, first command at %#x\n", slid,
 				    (unsigned long long)smsize, off);
 			hexdump("segment list", slid, (const uint8_t *)saddr,
@@ -4657,7 +4657,7 @@ replay(uint32_t gid, uint32_t kcid, uint32_t slid, uint64_t seq)
 	if (end == 0 || end > msize) {
 		/* as before: every command that parses, stale ones too */
 		if (nseglistbad++ == 0)
-			printf("pvgpuhost: guest %u: segment list %#x of "
+			printf("darwin-display-host: guest %u: segment list %#x of "
 			    "command buffer %#x not understood (end %#x, "
 			    "buffer %#llx)\n", gid, slid, kcid, end,
 			    (unsigned long long)msize);
@@ -4665,7 +4665,7 @@ replay(uint32_t gid, uint32_t kcid, uint32_t slid, uint64_t seq)
 	} else
 		limit = end;
 	if (trace)
-		printf("pvgpuhost:  commands %#x..%#llx\n", off,
+		printf("darwin-display-host:  commands %#x..%#llx\n", off,
 		    (unsigned long long)limit);
 	rgid = gid;
 	rcb = [queue commandBuffer];
@@ -4688,7 +4688,7 @@ replay(uint32_t gid, uint32_t kcid, uint32_t slid, uint64_t seq)
 				uint8_t *d = res_map(gid, rid, &rsize);
 
 				if (trace)
-					printf("pvgpuhost:  exec %u of %u (command "
+					printf("darwin-display-host:  exec %u of %u (command "
 					    "at %#x, %u bytes): resource %u, "
 					    "length %u of %llu, chunk %#x %#x\n",
 					    i, count, off, csize, rid, rlen,
@@ -4765,7 +4765,7 @@ replay(uint32_t gid, uint32_t kcid, uint32_t slid, uint64_t seq)
 				    rpending);
 
 			if (cb.error != nil) {
-				printf("pvgpuhost: command buffer failed: %s\n",
+				printf("darwin-display-host: command buffer failed: %s\n",
 				    cb.error.localizedDescription.UTF8String);
 				__sync_fetch_and_add(&nreplayfail, 1);
 			} else
@@ -4779,7 +4779,7 @@ replay(uint32_t gid, uint32_t kcid, uint32_t slid, uint64_t seq)
 				uint64_t d = now_ns() - t0, m;
 
 				if (trace)
-					printf("pvgpuhost: submission %llu "
+					printf("darwin-display-host: submission %llu "
 					    "(guest %u) done in %.3f ms\n",
 					    (unsigned long long)seq, gid,
 					    d / 1e6);
@@ -4866,7 +4866,7 @@ handle_message(const uint8_t *rec, bool early)
 	uint64_t in[2];
 
 	if (trace)
-		printf("pvgpuhost: msg %llu: guest %u %s %#x%s%#x%s\n",
+		printf("darwin-display-host: msg %llu: guest %u %s %#x%s%#x%s\n",
 		    (unsigned long long)MSG_SEQ(rec), gid,
 		    kind == MSG_SUBMIT ? "submit, queue" : "method", a,
 		    kind == MSG_METHOD ? ", ref " : ", kc ", MSG_REF(rec),
@@ -4933,7 +4933,7 @@ handle_message(const uint8_t *rec, bool early)
 			hexdump("copies: method", a, rec + HOST_HEADER, plen);
 		else if (a < 0x2000 && (said[a / 64] & 1ULL << (a % 64)) == 0) {
 			said[a / 64] |= 1ULL << (a % 64);
-			printf("pvgpuhost: method %#x (%u bytes, waited %u) not "
+			printf("darwin-display-host: method %#x (%u bytes, waited %u) not "
 			    "handled\n", a, plen, MSG_NQ(rec));
 			hexdump("unhandled method", MSG_REF(rec),
 			    rec + HOST_HEADER, MIN(plen, 64));
@@ -5040,7 +5040,7 @@ look_ahead(uint32_t gid)
 			if (MSG_A(r) == OBJ_FUNCTION)
 				function_waits = true;
 		} else if (MSG_A(r) == OBJ_STATE && function_waits)
-			printf("pvgpuhost: state object %#x waits for a "
+			printf("darwin-display-host: state object %#x waits for a "
 			    "function before it\n", MSG_REF(r));
 		else {
 			handle_message(r, true);
@@ -5096,7 +5096,7 @@ late_texture(uint32_t gid, uint32_t ref)
 		if (MSG_A(r) == OBJ_TEXTURE_RELEASED)
 			return;
 		if (MSG_A(r) == OBJ_TEXTURE) {
-			printf("pvgpuhost: texture %#x made for a pass: it %s\n",
+			printf("darwin-display-host: texture %#x made for a pass: it %s\n",
 			    ref, i < here ? "was waiting" : "came late");
 			handle_message(r, true);
 			ahead[i] = [NSNull null];
@@ -5134,7 +5134,7 @@ main(int argc, char **argv)
 	end = argc > 1 ? time(NULL) + atoi(argv[1]) : 0;
 	device = MTLCreateSystemDefaultDevice();
 	if (device == nil) {
-		fprintf(stderr, "pvgpuhost: no Metal device\n");
+		fprintf(stderr, "darwin-display-host: no Metal device\n");
 		return (1);
 	}
 	functions = [NSMutableDictionary dictionary];
@@ -5185,11 +5185,11 @@ main(int argc, char **argv)
 	kr = io_service_open_extended(svc, mach_task_self(), 0, ndr, NULL, 0,
 	    &result, &host);
 	if (svc == MACH_PORT_NULL || kr != KERN_SUCCESS || result != 0) {
-		fprintf(stderr, "pvgpuhost: no host connection (0x%x, 0x%x)\n",
+		fprintf(stderr, "darwin-display-host: no host connection (0x%x, 0x%x)\n",
 		    kr, result);
 		return (1);
 	}
-	printf("pvgpuhost: attached; Metal device %s\n",
+	printf("darwin-display-host: attached; Metal device %s\n",
 	    device.name.UTF8String);
 	/*
 	 * The displays' windows: the built-in display's now (darwin_pvgpu.c's
@@ -5207,7 +5207,7 @@ main(int argc, char **argv)
 		    ct_n[0] + ct_n[1] + ct_n[2] != ct_last) {
 			ct_said = time(NULL);
 			ct_last = ct_n[0] + ct_n[1] + ct_n[2];
-			printf("pvgpuhost: compiling:");
+			printf("darwin-display-host: compiling:");
 			for (int k = 0; k < CT_KINDS; k++)
 				printf(" %u %s, %llu ms;", ct_n[k],
 				    ct_names[k],
@@ -5219,7 +5219,7 @@ main(int argc, char **argv)
 		/* PVGPU_TRACE: what is held, every 10 s */
 		if (trace && time(NULL) >= said + 10) {
 			said = time(NULL);
-			printf("pvgpuhost: held: %lu mappings, %llu MB (%lu "
+			printf("darwin-display-host: held: %lu mappings, %llu MB (%lu "
 			    "made); %lu textures, %lu buffers, %u submissions, "
 			    "%u pending\n", maps_live,
 			    (unsigned long long)(maps_bytes >> 20), maps_made,
@@ -5248,7 +5248,7 @@ main(int argc, char **argv)
 			continue;
 		}
 		if (kr != KERN_SUCCESS) {
-			fprintf(stderr, "pvgpuhost: wait: 0x%x\n", kr);
+			fprintf(stderr, "darwin-display-host: wait: 0x%x\n", kr);
 			break;
 		}
 		handle_message(rec, false);
@@ -5258,10 +5258,10 @@ main(int argc, char **argv)
 	for (int i = 0; rpending != 0 && i < 500; i++)
 		usleep(10000);
 	if (nseglistbad != 0)
-		printf("pvgpuhost: %u submissions' segment lists not "
+		printf("darwin-display-host: %u submissions' segment lists not "
 		    "understood: all the commands in their buffers were "
 		    "replayed\n", nseglistbad);
-	printf("pvgpuhost: %u metallibs loaded (%u failed), %u functions, "
+	printf("darwin-display-host: %u metallibs loaded (%u failed), %u functions, "
 	    "%u render pipelines (%u failed), %u textures (%u failed), %u "
 	    "buffers, %u samplers, %u depth-stencil states; %u submissions: "
 	    "%u replayed (%u failed), "
@@ -5272,7 +5272,7 @@ main(int argc, char **argv)
 	    ndraws,
 	    ndispatches,
 	    ntexcopied, nbufcopied);
-	printf("pvgpuhost: let go: %u resources, %u textures; held now: %lu "
+	printf("darwin-display-host: let go: %u resources, %u textures; held now: %lu "
 	    "resource mappings, %lu textures, %lu buffers; %u guests gone; "
 	    "guest memory mapped: %lu mappings, %llu MB (%lu made)\n",
 	    nresdeleted,
@@ -5280,17 +5280,17 @@ main(int argc, char **argv)
 	    (unsigned long)textures.count, (unsigned long)buffers.count,
 	    nguestsgone, maps_live, (unsigned long long)(maps_bytes >> 20),
 	    maps_made);
-	printf("pvgpuhost: host-owned textures of a million pixels or more: "
+	printf("darwin-display-host: host-owned textures of a million pixels or more: "
 	    "%u held at most, the GPU waited for %u times; %u memoryless "
 	    "textures shared %u of the host's at most\n", big_most,
 	    big_waits, nmemoryless, npooled_most);
 	if (display_on)
-		printf("pvgpuhost: display: %u swaps, %u surfaces made buffers "
+		printf("darwin-display-host: display: %u swaps, %u surfaces made buffers "
 		    "(%u failed), %llu frames shown; %u input events (%u "
 		    "failed)\n", nswaps, nswapsurfaces, nswapfail,
 		    (unsigned long long)pvd_shown(), ninput, ninputfail);
 	if (nreplayed + nreplayfail != 0)
-		printf("pvgpuhost: per submission (%s): encode %.3f ms, until "
+		printf("darwin-display-host: per submission (%s): encode %.3f ms, until "
 		    "done %.3f ms (max %.3f)\n", force_copy ? "PVGPU_COPY" :
 		    "zero-copy",
 		    t_encode / 1e6 / (nreplayed + nreplayfail),

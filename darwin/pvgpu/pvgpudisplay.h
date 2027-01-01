@@ -1,7 +1,7 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * pvgpuhost's display windows (pvgpudisplay.c): a window for each of the
+ * darwin-display-host's display windows (pvgpudisplay.c): a window for each of the
  * guest's displays, by the display's index (darwin_pvgpu.c's).
  */
 

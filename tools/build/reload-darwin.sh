@@ -58,12 +58,14 @@ if [ -z "$mach" ] && cmp -s "$(built darwin)" "$old_darwin"; then
 fi
 
 # What the service doesn't stop has to be closed first. Its own programs are
-# launchd's children, pbhost and pvgpuhost.
+# launchd's children, darwin-clipboard-host and darwin-display-host.  (The
+# kernel keeps 19 characters of a program's name.)
+clip=darwin-clipboard-ho
 lpid=$(cat /var/run/darling-launchd.pid 2>/dev/null || echo 0)
 [ -n "$(darwin_procs)" ] || [ "$lpid" = 0 ] ||
 	die "can't list the Darwin programs"
-open=$(darwin_procs | awk -v l="$lpid" '$1 != l && $2 != l &&
-    $3 != "pbhost" && $3 != "pvgpuhost" { print $1 }')
+open=$(darwin_procs | awk -v l="$lpid" -v c="$clip" '$1 != l && $2 != l &&
+    $3 != c && $3 != "darwin-display-host" { print $1 }')
 if [ -n "$open" ]; then
 	echo "These macOS programs are still open. Close them, then run this again:" >&2
 	for p in $open; do
@@ -87,17 +89,17 @@ mkdir -p "$new" && cp "$(built mach)" "$(built darwin)" "$new/" ||
 
 say "stopping the darwin service"
 service darwin stop
-pkill -x pbhost 2>/dev/null
+pkill -x "$clip" 2>/dev/null
 # from here on the service is started again whatever happens
 trap 'service darwin start' EXIT
 trap 'exit 1' INT TERM
 i=0
-while [ -n "$(darwin_procs)" ] || pgrep -q -x 'pvgpuhost|pvvideohost' ||
+while [ -n "$(darwin_procs)" ] || pgrep -q -x 'darwin-display-host|darwin-video-host' ||
     jls -j apple > /dev/null 2>&1; do
 	i=$((i + 1))
 	if [ $i -gt 20 ]; then
 		darwin_procs >&2
-		pgrep -l -x 'pvgpuhost|pvvideohost' >&2
+		pgrep -l -x 'darwin-display-host|darwin-video-host' >&2
 		die "these are still running; the modules weren't touched"
 	fi
 	sleep 1

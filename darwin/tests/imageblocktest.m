@@ -12,7 +12,7 @@
  *
  * Build: sh mtltest.sh imageblocktest. Run: ./imageblocktest; a library not
  * yet installed: DYLD_LIBRARY_PATH=(its directory) ./imageblocktest
- * It runs in macOS too (copied into the jail), through pvgpuhost. Only there
+ * It runs in macOS too (copied into the jail), through darwin-display-host. Only there
  * do function constants work (Indium takes each as 0), which the guided
  * filter's second texture and the transfer functions need.
  */

@@ -6,7 +6,7 @@
 # program (NAME.m) is linked against /compat/darling's Metal and Foundation
 # (as ../tests/mtltest.sh), so it runs on Indium.
 #
-# pvgpuhost's display window (pvgpudisplay.c) is a Wayland client: the
+# darwin-display-host's display window (pvgpudisplay.c) is a Wayland client: the
 # protocols' code is generated with the host's wayland-scanner into
 # obj/pvgpu, and it links Darling's native libwayland-client and libdrm
 # (Mach-O builds of them, /compat/darling/usr/lib/native).
@@ -21,7 +21,7 @@ NATIVE=$ROOT/obj/native-macho/stage/usr/lib/native
 GEN=$ROOT/obj/pvgpu
 WP=/usr/local/share/wayland-protocols
 
-# pvgpudisplay.o and the protocols' objects, for pvgpuhost
+# pvgpudisplay.o and the protocols' objects, for darwin-display-host
 display_objs() {
 	mkdir -p $GEN
 	for x in stable/xdg-shell/xdg-shell stable/viewporter/viewporter \
@@ -42,11 +42,11 @@ display_objs() {
 }
 
 #
-# pvgpuagent runs in the Apple root, not Darling's (rc.d/darwin puts it
+# eclipse-darwin-display-agent runs in the Apple root, not Darling's (rc.d/darwin puts it
 # there): it is linked the same way and loads Apple's frameworks itself.
-for p in ${*:-pvgpucap pvgpuhost pvgpuagent}; do
+for p in ${*:-pvgpucap darwin-display-host eclipse-darwin-display-agent}; do
 	DISPLAY_OBJS= DISPLAY_LIBS=
-	[ $p = pvgpuhost ] && display_objs
+	[ $p = darwin-display-host ] && display_objs
 	if [ -f $p.m ]; then
 		clang19 -target arm64-apple-macos11 -isysroot $SDK -fobjc-arc \
 		    -O1 -I../tests -Wno-nullability-completeness \

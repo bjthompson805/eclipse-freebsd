@@ -81,11 +81,11 @@
 # reboot path); the next start logs the user in.
 #
 # The user is made before the first start with a display: sysadminctl
-# scales the account's picture on the GPU, and with pvgpuhost attached and
+# scales the account's picture on the GPU, and with darwin-display-host attached and
 # busy it waited for that until it was killed, each time (2026-12-29).
 # With none attached GPU work completes at once.  apple_setup starts the
 # jail for this alone and stops it again; eclipse-setup-apple-desktop runs
-# it, and apple-open's daemon before it starts pvgpuhost.  It does nothing
+# it, and apple-open's daemon before it starts darwin-display-host.  It does nothing
 # once the user is there.
 #
 # apple_user writes what it is doing to apple-user.status in /var/run,
@@ -95,7 +95,7 @@
 # The session is a Mac's: launchd runs every daemon and agent a Mac does
 # (the Dock, the wallpaper, the Finder, ...), and what doesn't work here is
 # fixed, not turned off.  The one exception is bluetoothd, which stays
-# disabled, with darwin.nobluetooth in its place (apple_nobluetooth_daemon).
+# disabled, with eclipse-darwin.nobluetooth in its place (apple_nobluetooth_daemon).
 #
 # An Apple window on the FreeBSD desktop is a display of its own, shown in
 # a host window of its own (darwin_pvgpu.c, "The displays"): the window
@@ -104,17 +104,17 @@
 # displays darwin.ko has: the built-in one and one for each window that can
 # be open at a time (1: the built-in display alone, every window in its one
 # host window).  darwin.ko reads it when it loads, so a change takes a
-# reboot.  The session's agent for them (darwin/pvgpu/pvgpuagent.c, the
-# launchd agent darwin.displays) is copied into the Apple root from
+# reboot.  The session's agent for them (darwin/pvgpu/eclipse-darwin-display-agent.c, the
+# launchd agent eclipse-darwin.displays) is copied into the Apple root from
 # darwin_libexec and given the Accessibility permission it moves windows
 # with (apple_user).
 #
-# The host windows are pvgpuhost's (the paravirtual GPU's host), a Wayland
+# The host windows are darwin-display-host's (the paravirtual GPU's host), a Wayland
 # client of the user's desktop, whichever that is.  So the session isn't
 # started at boot: with darwin_apple_enable, apple_session runs apple-open's
 # daemon (darwin/apple/apple-open.c), and `apple-open APP`, run by
 # darwin_user in a Wayland session, hands it a connection to that session's
-# compositor.  The daemon starts pvgpuhost on it, then the jail
+# compositor.  The daemon starts darwin-display-host on it, then the jail
 # (apple_start), opens APP in the user's login session, and stops both
 # again when the session's agent says nothing of it is open.  apple_start
 # and apple_stop by hand start and stop the jail alone.
@@ -909,7 +909,7 @@ apple_kcpassword()
 	    }
 }
 
-# apple_agents: darwin.displays (apple_displays_agent) and darwin.nobluetooth
+# apple_agents: eclipse-darwin.displays (apple_displays_agent) and eclipse-darwin.nobluetooth
 # (apple_nobluetooth_daemon) written into the Apple root as the settings
 # say, or removed; prints " displays" and " nobluetooth" for those it
 # changed.  Plain files, so apple_start writes them
@@ -921,15 +921,15 @@ apple_agents()
 
 	# the displays' agent and its program, when there are displays for
 	# windows and the program is installed
-	f=$d/darwin.displays.plist
+	f=$d/eclipse-darwin.displays.plist
 	p=$darwin_apple_root/System/Volumes/Data$apple_displays_program
 	if [ "$darwin_apple_displays" -le 1 ] ||
-	    [ ! -x "$darwin_libexec/pvgpuagent" ]; then
+	    [ ! -x "$darwin_libexec/eclipse-darwin-display-agent" ]; then
 		[ ! -e "$f" ] || { rm -f "$f" "$p"; echo -n " displays"; }
 	else
-		if ! cmp -s "$darwin_libexec/pvgpuagent" "$p"; then
+		if ! cmp -s "$darwin_libexec/eclipse-darwin-display-agent" "$p"; then
 			mkdir -p "${p%/*}"
-			install -m 555 "$darwin_libexec/pvgpuagent" "$p"
+			install -m 555 "$darwin_libexec/eclipse-darwin-display-agent" "$p"
 			echo -n " displays"
 		fi
 		if ! apple_displays_agent | cmp -s - "$f"; then
@@ -941,7 +941,7 @@ apple_agents()
 	fi
 	# the stand-in for bluetoothd's name coreaudiod asks for (bluetoothd
 	# is disabled)
-	f=$darwin_apple_root/System/Volumes/Data/Library/LaunchDaemons/darwin.nobluetooth.plist
+	f=$darwin_apple_root/System/Volumes/Data/Library/LaunchDaemons/eclipse-darwin.nobluetooth.plist
 	if ! apple_nobluetooth_daemon | cmp -s - "$f"; then
 		mkdir -p "${f%/*}"
 		apple_nobluetooth_daemon > "$f" &&
@@ -950,7 +950,7 @@ apple_agents()
 	fi
 }
 
-# apple_nobluetooth_daemon: darwin.nobluetooth's launchd daemon on stdout.
+# apple_nobluetooth_daemon: eclipse-darwin.nobluetooth's launchd daemon on stdout.
 # coreaudiod's Bluetooth plug-in connects to bluetoothd's service
 # com.apple.BTAudioHALPlugin.xpc; with bluetoothd disabled launchd has no
 # such name, the connection fails at once, and the plug-in connects again:
@@ -969,7 +969,7 @@ apple_nobluetooth_daemon()
 	<plist version="1.0">
 	<dict>
 		<key>Label</key>
-		<string>darwin.nobluetooth</string>
+		<string>eclipse-darwin.nobluetooth</string>
 		<key>MachServices</key>
 		<dict>
 			<key>com.apple.BTAudioHALPlugin.xpc</key>
@@ -985,10 +985,10 @@ apple_nobluetooth_daemon()
 	EOF
 }
 
-# apple_displays_agent: darwin.displays' launchd agent on stdout: the
-# session's agent for darwin.ko's displays (pvgpuagent), kept running for
+# apple_displays_agent: eclipse-darwin.displays' launchd agent on stdout: the
+# session's agent for darwin.ko's displays (eclipse-darwin-display-agent), kept running for
 # as long as the session lasts.  Its log is the user's.
-apple_displays_program="/Library/Application Support/darwin/pvgpuagent"
+apple_displays_program="/Library/Application Support/eclipse-darwin/eclipse-darwin-display-agent"
 apple_displays_agent()
 {
 
@@ -998,7 +998,7 @@ apple_displays_agent()
 	<plist version="1.0">
 	<dict>
 		<key>Label</key>
-		<string>darwin.displays</string>
+		<string>eclipse-darwin.displays</string>
 		<key>ProgramArguments</key>
 		<array>
 			<string>$apple_displays_program</string>
@@ -1010,9 +1010,9 @@ apple_displays_agent()
 		<key>KeepAlive</key>
 		<true/>
 		<key>StandardOutPath</key>
-		<string>/private/tmp/darwin.displays.log</string>
+		<string>/private/tmp/eclipse-darwin.displays.log</string>
 		<key>StandardErrorPath</key>
-		<string>/private/tmp/darwin.displays.log</string>
+		<string>/private/tmp/eclipse-darwin.displays.log</string>
 	</dict>
 	</plist>
 	EOF
@@ -1095,7 +1095,7 @@ apple_setup_run()
 apple_host_crashed()
 {
 	darwin_notify "The Apple desktop closed" \
-	    "Its display program crashed. Details: /var/log/pvgpuhost.log"
+	    "Its display program crashed. Details: /var/log/darwin-display-host.log"
 }
 
 # apple_user_fail REASON: there will be no login; whoever waits is told.
@@ -1274,7 +1274,7 @@ apple_user()
 	# row in the system's TCC database, for the agent's path (allowed, set
 	# by the system).  tccd reads it at the next request: no restart.
 	if [ "$darwin_apple_displays" -gt 1 ] &&
-	    [ -x "$darwin_libexec/pvgpuagent" ]; then
+	    [ -x "$darwin_libexec/eclipse-darwin-display-agent" ]; then
 		f="/Library/Application Support/com.apple.TCC/TCC.db"
 		s="service = 'kTCCServiceAccessibility' AND client = '$apple_displays_program'"
 		if [ "$(aj /usr/bin/sqlite3 "$f" \
@@ -1301,30 +1301,30 @@ apple_user()
 			[ $t -ge 180 ] && {
 				apple_user_fail "macOS didn't log $u in within" \
 				    "$t seconds ($darwin_apple_log," \
-				    "/var/log/pvgpuhost.log)"
+				    "/var/log/darwin-display-host.log)"
 				return 1
 			}
 			sleep 2; t=$((t + 2))
 		done
 	fi
-	# launchd loads darwin.displays there with RunAtLoad but doesn't
+	# launchd loads eclipse-darwin.displays there with RunAtLoad but doesn't
 	# start it (runs stays 0), so it is started once it is loaded, if it
 	# hasn't run.
-	f=$darwin_apple_root/System/Volumes/Data/Library/LaunchAgents/darwin.displays.plist
+	f=$darwin_apple_root/System/Volumes/Data/Library/LaunchAgents/eclipse-darwin.displays.plist
 	if [ -n "$id" ] && [ -e "$f" ]; then
 		t=0
-		until r=$(aj /bin/launchctl print "gui/$id/darwin.displays" 2> /dev/null); do
+		until r=$(aj /bin/launchctl print "gui/$id/eclipse-darwin.displays" 2> /dev/null); do
 			[ $t -ge 60 ] && break
 			sleep 1; t=$((t + 1))
 		done
 		case "$r" in
 		*"runs = 0"*)
-			aj /bin/launchctl kickstart "gui/$id/darwin.displays" ||
-			    logger -t darwin "apple_user: darwin.displays didn't start"
+			aj /bin/launchctl kickstart "gui/$id/eclipse-darwin.displays" ||
+			    logger -t darwin "apple_user: eclipse-darwin.displays didn't start"
 			;;
 		esac
 	fi
-	# Every job runs, but bluetoothd (darwin.nobluetooth has its name).
+	# Every job runs, but bluetoothd (eclipse-darwin.nobluetooth has its name).
 	# launchctl disable keeps it from loading at the next start, so the
 	# jail restarts for it once.
 	if ! aj /bin/launchctl print-disabled system 2> /dev/null |
@@ -1341,7 +1341,7 @@ apple_user()
 		echo "waiting for the macOS desktop" > "$apple_user_status"
 		if ! apple_user_desktop; then
 			apple_user_fail "the macOS desktop (the Dock) didn't" \
-			    "start ($darwin_apple_log, /var/log/pvgpuhost.log)"
+			    "start ($darwin_apple_log, /var/log/darwin-display-host.log)"
 			return 1
 		fi
 		touch "$apple_user_ready"

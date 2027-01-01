@@ -13,8 +13,8 @@ install(TARGETS pbcopy pbpaste DESTINATION libexec/darling/usr/bin)
 add_darling_executable(pboard pboard.c)
 target_link_libraries(pboard CoreFoundation)
 
-add_darling_executable(pbhost pbhost.m)
-target_link_libraries(pbhost CoreGraphics Foundation objc)
+add_darling_executable(darwin-clipboard-host darwin-clipboard-host.m)
+target_link_libraries(darwin-clipboard-host CoreGraphics Foundation objc)
 
-install(TARGETS pboard pbhost DESTINATION libexec/darling/usr/libexec)
+install(TARGETS pboard darwin-clipboard-host DESTINATION libexec/darling/usr/libexec)
 install(FILES com.apple.pboard.plist DESTINATION libexec/darling/System/Library/LaunchDaemons)

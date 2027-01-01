@@ -1,8 +1,8 @@
 #!/bin/sh
-# Builds the native FreeBSD tests of pvgpuhost's display path (not Darwin
+# Builds the native FreeBSD tests of darwin-display-host's display path (not Darwin
 # programs, unlike build.sh's), against the host's Mesa, libdrm and
 # libwayland-client, and agxdrm's uapi header from the Mesa tree:
-#   importtest   the host's EGL imports pvgpuhost's kind of dma-buf
+#   importtest   the host's EGL imports darwin-display-host's kind of dma-buf
 #   displaytest  pvgpudisplay.c's window, without the Apple jail
 # The protocols' code is generated into obj/pvgpu-native.
 set -e

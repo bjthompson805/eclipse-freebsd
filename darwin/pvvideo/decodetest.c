@@ -1,7 +1,7 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * pvvideohost's decoding without macOS: a movie's own format description and
+ * darwin-video-host's decoding without macOS: a movie's own format description and
  * samples go through its config_read(), decoder_open() and decode(), and
  * each picture is compared with FFmpeg's on the CPU.  Every sample has to
  * give one, in the order of the samples (VideoToolbox's).
@@ -9,7 +9,7 @@
  * Usage: decodetest FILE.mp4 ...	(sh darwin/pvvideo/decodetest.sh)
  */
 #define	main	host_main
-#include "pvvideohost.c"
+#include "darwin-video-host.c"
 #undef main
 
 #include <libavformat/avformat.h>

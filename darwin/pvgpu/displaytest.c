@@ -1,5 +1,5 @@
 /*
- * displaytest: pvgpuhost's display window (pvgpudisplay.c) without the
+ * displaytest: darwin-display-host's display window (pvgpudisplay.c) without the
  * Apple jail, as a native FreeBSD program.  Two 1920x1080 surfaces of
  * 16K-aligned anonymous memory stand for WindowServer's two display
  * IOSurfaces; each gets a pattern, is made a buffer once (GEM_USERPTR,
@@ -86,7 +86,7 @@ largepage(size_t len)
 	return (p);
 }
 
-/* The window's input, as pvgpuhost would send it to the guest. */
+/* The window's input, as darwin-display-host would send it to the guest. */
 static void
 print_input(uint32_t disp, uint32_t kind, int64_t a, int64_t b, int64_t c)
 {

@@ -1,6 +1,6 @@
 pvgpucap
-pvgpuhost
-pvgpuagent
+darwin-display-host
+eclipse-darwin-display-agent
 importtest
 displaytest
 *.o

@@ -1,6 +1,6 @@
 /*
  * importtest: does the host's EGL (Mesa asahi, what Hyprland samples with)
- * import the kind of dma-buf pvgpuhost gives the compositor, and read the
+ * import the kind of dma-buf darwin-display-host gives the compositor, and read the
  * right pixels from it?  A native FreeBSD program, run with no compositor
  * involved, so a failure here cannot take the session down.
  *
@@ -349,7 +349,7 @@ case_userptr(void)
 	uint8_t *p;
 	int fd, fd2, error;
 
-	/* a DRM file of its own, as pvgpuhost's: on EGL's, the object's
+	/* a DRM file of its own, as darwin-display-host's: on EGL's, the object's
 	 * handle would be Mesa's import's too, closed twice */
 	fd2 = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
 	p = mmap(NULL, SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE |

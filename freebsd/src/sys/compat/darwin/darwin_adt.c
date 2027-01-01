@@ -22,8 +22,8 @@
  *
  * /chosen's chip-id (0x8142) is left out: with it, WindowServer's
  * framebuffer became a 10-bit extended-range surface ('&BGA', 0x26424741)
- * that pvgpuhost can't show, instead of BGRA, and the desktop stayed on
- * pvgpuhost's start-up logo.  libimage4 doesn't need it (cryptexd runs
+ * that darwin-display-host can't show, instead of BGRA, and the desktop stayed on
+ * darwin-display-host's start-up logo.  libimage4 doesn't need it (cryptexd runs
  * without it; manifest-properties has CHIP).
  */
 

@@ -98,7 +98,7 @@ extern id<CGSSelectionEndpoint> _CGSNativeConnectionNewSelection(NSString *name)
 extern void _CGSHostClipboardStart(id<CGSSelectionEndpoint> clipboard);
 
 // A Wayland compositor shows the clipboard only to the client with the focus, and what a client copied goes when the
-// client does, so a program without a window can do neither by itself. One process per compositor (pbhost) has the
+// client does, so a program without a window can do neither by itself. One process per compositor (darwin-clipboard-host) has the
 // bridge for all of them, through ext_data_control_v1.
 //
 // Makes sure that process runs, and waits (3 s at most) until the general pasteboard shows the host clipboard. Does

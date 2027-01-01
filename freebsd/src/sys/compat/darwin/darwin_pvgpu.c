@@ -602,7 +602,7 @@ mode_timing(uint32_t id, uint32_t w, uint32_t hfp, uint32_t hsync,
  * the built-in display is one pixel a point (2880x1800 points), since the
  * panel has no size on glass that it knows (its "physical size" stayed 0
  * with DisplayAttributes too).  The session's agent sets two pixels a point
- * when it starts (pvgpuagent's builtin_mode).
+ * when it starts (eclipse-darwin-display-agent's builtin_mode).
  */
 static void
 darwin_pvgpu_modes(struct iokit_object *fb, uint32_t width, uint32_t height)
@@ -2662,7 +2662,7 @@ darwin_pvgpu_accel_method(void *priv, struct iokit_call *c)
 		 * usage on this host"): CoreAnimation's surface textures in
 		 * WindowServer, every frame.  With it the texture
 		 * operations carry the second descriptor (39 bytes, usage
-		 * 32 bits; pvgpuhost's texture_descriptor2).
+		 * 32 bits; darwin-display-host's texture_descriptor2).
 		 */
 		out[PVGPU_DEVINFO_SIZE + PVGPU_FEAT_TEXDESC2] = 1;
 		/*
@@ -2682,7 +2682,7 @@ darwin_pvgpu_accel_method(void *priv, struct iokit_call *c)
 		 * transient surface heap", 48 times a run, and the layers
 		 * that go through it (the Language Chooser's background)
 		 * never reached a frame.  A heap is a resource (kind 5); its
-		 * textures are operations 0x15 and 0x38 (pvgpuhost).
+		 * textures are operations 0x15 and 0x38 (darwin-display-host).
 		 *
 		 * This flag alone changed nothing: -[AppleParavirtDevice
 		 * newHeapWithDescriptor:] first asks supportsResourceHeaps,

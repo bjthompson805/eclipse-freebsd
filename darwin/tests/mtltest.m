@@ -2083,7 +2083,7 @@ fetchGlyphs(id<MTLDevice> dev)
 			d.vertexFunction = [lib newFunctionWithName: @"fg_vs"];
 			d.fragmentFunction = [lib newFunctionWithName: fs[k]];
 			/* MTLTEST_RB: a directory with RenderBox's own
-			 * mask_accumulate and accumulator_color, as pvgpuhost's
+			 * mask_accumulate and accumulator_color, as darwin-display-host's
 			 * watch saves them */
 			if (k <= 1 && getenv("MTLTEST_RB") != NULL &&
 			    strchr(getenv("MTLTEST_RB_PARTS") ?: "md", "md"[k])) {

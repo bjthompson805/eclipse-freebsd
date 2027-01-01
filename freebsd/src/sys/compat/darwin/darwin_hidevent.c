@@ -4,7 +4,7 @@
  * The input devices: a pointer and a keyboard, as IOHIDFamily's
  * IOHIDEventService (an IOHIDEventDriver on a Mac), whose events the HID
  * event system in WindowServer reads.  The events come from the host's
- * window (pvgpuhost, through darwin_pvgpu.c's host connection): an
+ * window (darwin-display-host, through darwin_pvgpu.c's host connection): an
  * absolute pointer in the display's 0..1 range, buttons, scrolling and
  * keys as HID usages.
  *

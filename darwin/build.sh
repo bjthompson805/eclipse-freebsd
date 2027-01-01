@@ -12,8 +12,8 @@
 #   mesa     Mesa for Darwin: GL/EGL into the native stage, then Indium
 #            (needs graphics/build-mesa.sh host first)
 #   gui      Darling again with the GUI frameworks, against the native stage
-#   pvgpu    the Apple root's display: pvgpuhost (the paravirtual GPU's
-#            host, its windows) and pvgpuagent (the Apple session's agent
+#   pvgpu    the Apple root's display: darwin-display-host (the paravirtual GPU's
+#            host, its windows) and eclipse-darwin-display-agent (the Apple session's agent
 #            for them), darwin/pvgpu/build.sh.  They link against the
 #            installed root with the GUI frameworks: after gui's install.
 #            And apple-open (darwin/apple), which starts the session, and
@@ -76,13 +76,13 @@ for stage; do
 		build
 		;;
 	pvgpu)
-		sh "$ROOT/darwin/pvgpu/build.sh" pvgpuhost pvgpuagent \
+		sh "$ROOT/darwin/pvgpu/build.sh" darwin-display-host eclipse-darwin-display-agent \
 		    > "$LOGS/pvgpu.txt" 2>&1 || { tail -30 "$LOGS/pvgpu.txt"; exit 1; }
 		# apple-open, the command and the service's daemon (FreeBSD's)
 		cc -O2 -Wall -o "$ROOT/darwin/apple/apple-open" \
 		    "$ROOT/darwin/apple/apple-open.c" -ljail \
 		    >> "$LOGS/pvgpu.txt" 2>&1 || { tail -30 "$LOGS/pvgpu.txt"; exit 1; }
-		# pvvideohost, macOS's video decoder (FreeBSD's too)
+		# darwin-video-host, macOS's video decoder (FreeBSD's too)
 		sh "$ROOT/darwin/pvvideo/build.sh" \
 		    >> "$LOGS/pvgpu.txt" 2>&1 || { tail -30 "$LOGS/pvgpu.txt"; exit 1; }
 		# sepctl, with which the service starts the Secure Enclave's driver

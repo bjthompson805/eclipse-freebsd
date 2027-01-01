@@ -1,7 +1,7 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * pvgpuhost's displays: each paravirtual display's frames in a window of
+ * darwin-display-host's displays: each paravirtual display's frames in a window of
  * its own on the host's Wayland compositor, without copying them.  The
  * guest's displays come and go and change size (darwin_pvgpu.c's "The
  * displays"); a window is opened, resized and closed with its display.
@@ -750,7 +750,7 @@ dispatcher(void *arg)
 
 	while (wl_display_dispatch(display) != -1)
 		;
-	fprintf(stderr, "pvgpuhost: display: the compositor's connection "
+	fprintf(stderr, "darwin-display-host: display: the compositor's connection "
 	    "ended: %s\n", strerror(wl_display_get_error(display)));
 	pthread_mutex_lock(&pvd_mtx);
 	broken = true;
@@ -782,7 +782,7 @@ black_open(void)
 	memset(&gc, 0, sizeof(gc));
 	gc.size = BLACK_SIZE * BLACK_SIZE * 4;
 	if (drmIoctl(drm_fd, DRM_IOCTL_ASAHI_GEM_CREATE, &gc) != 0) {
-		fprintf(stderr, "pvgpuhost: display: black: GEM_CREATE: %s\n",
+		fprintf(stderr, "darwin-display-host: display: black: GEM_CREATE: %s\n",
 		    strerror(errno));
 		return;
 	}
@@ -791,7 +791,7 @@ black_open(void)
 	    &fd) != 0) {
 		struct drm_gem_close c = { .handle = black_handle };
 
-		fprintf(stderr, "pvgpuhost: display: black: dma-buf export: "
+		fprintf(stderr, "darwin-display-host: display: black: dma-buf export: "
 		    "%s\n", strerror(errno));
 		(void)drmIoctl(drm_fd, DRM_IOCTL_GEM_CLOSE, &c);
 		black_handle = 0;
@@ -834,7 +834,7 @@ pvd_init(pvd_input_fn *input)
 
 	input_fn = input;
 	if ((display = wl_display_connect(NULL)) == NULL) {
-		fprintf(stderr, "pvgpuhost: display: no Wayland compositor "
+		fprintf(stderr, "darwin-display-host: display: no Wayland compositor "
 		    "(WAYLAND_DISPLAY %s)\n", getenv("WAYLAND_DISPLAY") ?
 		    getenv("WAYLAND_DISPLAY") : "unset");
 		return (-1);
@@ -843,13 +843,13 @@ pvd_init(pvd_input_fn *input)
 	wl_registry_add_listener(registry, &registry_listener, NULL);
 	wl_display_roundtrip(display);
 	if (compositor == NULL || wm_base == NULL || dmabuf == NULL) {
-		fprintf(stderr, "pvgpuhost: display: the compositor lacks %s\n",
+		fprintf(stderr, "darwin-display-host: display: the compositor lacks %s\n",
 		    compositor == NULL ? "wl_compositor" : wm_base == NULL ?
 		    "xdg_wm_base" : "zwp_linux_dmabuf_v1 2+");
 		return (-1);
 	}
 	if ((drm_fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC)) < 0) {
-		fprintf(stderr, "pvgpuhost: display: /dev/dri/renderD128: %s\n",
+		fprintf(stderr, "darwin-display-host: display: /dev/dri/renderD128: %s\n",
 		    strerror(errno));
 		return (-1);
 	}
@@ -860,7 +860,7 @@ pvd_init(pvd_input_fn *input)
 	if (pthread_create(&t, NULL, dispatcher, NULL) != 0)
 		return (-1);
 	pthread_detach(t);
-	printf("pvgpuhost: display: on the compositor; a display is %s%s%s\n",
+	printf("darwin-display-host: display: on the compositor; a display is %s%s%s\n",
 	    black != NULL ? "fit to its window's size" : viewporter != NULL ?
 	    "stretched to its window's size" : "its window's size",
 	    black != NULL ? ", with a pointer layer" : "",
@@ -910,7 +910,7 @@ window_close(struct pvd_window *w)
  * whole placeholder.  Drawn by the CPU
  * into two wl_shm buffers of the display's shape (the GPU path is for the
  * guest's frames), until the display's first frame or its window goes;
- * once per pvgpuhost (a later window of display 0 isn't a start).
+ * once per darwin-display-host (a later window of display 0 isn't a start).
  */
 #define	SPLASH_W	960		/* 2880x1800 / 3 */
 #define	SPLASH_H	600
@@ -1010,7 +1010,7 @@ splash_mark(uint32_t *px)
 static bool
 splash_buffers(void)
 {
-	char path[] = "/tmp/pvgpuhost-splash-XXXXXX";
+	char path[] = "/tmp/darwin-display-host-splash-XXXXXX";
 	size_t size = (size_t)SPLASH_W * SPLASH_H * 4;
 	struct wl_shm_pool *pool;
 	uint8_t *mem;
@@ -1190,7 +1190,7 @@ pvd_open(uint32_t index, uint32_t width, uint32_t height)
 	else
 		snprintf(title, sizeof(title), "Apple display %u", index);
 	xdg_toplevel_set_title(w->toplevel, title);
-	xdg_toplevel_set_app_id(w->toplevel, "pvgpuhost");
+	xdg_toplevel_set_app_id(w->toplevel, "darwin-display-host");
 	w->screen = w->surface;
 	if (black != NULL) {
 		w->screen = layer_open(w, &w->screen_sub, &w->screen_vp);
@@ -1209,7 +1209,7 @@ pvd_open(uint32_t index, uint32_t width, uint32_t height)
 	wl_surface_commit(w->surface);
 	wl_display_flush(display);
 	pthread_mutex_unlock(&pvd_mtx);
-	printf("pvgpuhost: display %u: a window for %ux%u\n", index, width,
+	printf("darwin-display-host: display %u: a window for %ux%u\n", index, width,
 	    height);
 	return (0);
 }
@@ -1282,7 +1282,7 @@ pvd_adopt(uint32_t index, uint32_t from, uint32_t width, uint32_t height)
 		wl_surface_commit(w->surface);
 	wl_display_flush(display);
 	pthread_mutex_unlock(&pvd_mtx);
-	printf("pvgpuhost: display %u: display %u's window, for %ux%u\n", index,
+	printf("darwin-display-host: display %u: display %u's window, for %ux%u\n", index,
 	    from, width, height);
 	/* (the window's size, for a display that fills it, as at a configure) */
 	if (ww > 0 && wh > 0 && input_fn != NULL)
@@ -1348,7 +1348,7 @@ pvd_crop(uint32_t index, uint32_t width, uint32_t height, uint32_t x,
 			else
 				wl_surface_commit(w->surface);
 			wl_display_flush(display);
-			printf("pvgpuhost: display %u: shows %ux%u of it at "
+			printf("darwin-display-host: display %u: shows %ux%u of it at "
 			    "%u,%u\n", index, shown_w(w), shown_h(w),
 			    shown_x(w), shown_y(w));
 		}
@@ -1421,7 +1421,7 @@ mem_import(const char *what, uint32_t n, void *mem, uint64_t size,
 	/* (not READ_ONLY: the compositor's Mesa binds what it imports
 	 * read-write, and agxdrm refuses that for a read-only object) */
 	if (drmIoctl(drm_fd, DRM_IOCTL_ASAHI_GEM_USERPTR, &up) != 0) {
-		fprintf(stderr, "pvgpuhost: display: %s %u: GEM_USERPTR: "
+		fprintf(stderr, "darwin-display-host: display: %s %u: GEM_USERPTR: "
 		    "%s\n", what, n, strerror(errno));
 		return (-1);
 	}
@@ -1432,7 +1432,7 @@ mem_import(const char *what, uint32_t n, void *mem, uint64_t size,
 	    fd) != 0) {
 		struct drm_gem_close gc = { .handle = up.handle };
 
-		fprintf(stderr, "pvgpuhost: display: %s %u: dma-buf "
+		fprintf(stderr, "darwin-display-host: display: %s %u: dma-buf "
 		    "export: %s\n", what, n, strerror(errno));
 		(void)drmIoctl(drm_fd, DRM_IOCTL_GEM_CLOSE, &gc);
 		return (-1);

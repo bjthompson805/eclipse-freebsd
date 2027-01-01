@@ -1,7 +1,7 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * pvvideohost [-d device] [-u user] [-v]: the video decoder of the Apple
+ * darwin-video-host [-d device] [-u user] [-v]: the video decoder of the Apple
  * root's VideoToolbox, a FreeBSD program.  VideoToolbox there takes itself
  * for a virtual machine's and sends its compressed frames to its "host":
  * darwin.ko passes the messages to /dev/darwin_pvvideo (darwin_pvvideo.h),
@@ -153,7 +153,7 @@ say(const char *fmt, ...)
 
 	strftime(when, sizeof(when), "%H:%M:%S", localtime_r(&t, &tm));
 	flockfile(stderr);
-	fprintf(stderr, "%s pvvideohost: ", when);
+	fprintf(stderr, "%s darwin-video-host: ", when);
 	va_start(ap, fmt);
 	vfprintf(stderr, fmt, ap);
 	va_end(ap);
@@ -1411,7 +1411,7 @@ main(int argc, char **argv)
 			verbose++;
 			break;
 		default:
-			fprintf(stderr, "usage: pvvideohost [-d device] "
+			fprintf(stderr, "usage: darwin-video-host [-d device] "
 			    "[-u user] [-v]\n");
 			return (2);
 		}

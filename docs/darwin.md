@@ -130,15 +130,15 @@ The setup also makes your macOS user (if the kernel was updated too, the first
 wait, they say what for; if macOS doesn't come up, they stop it and say why,
 in a notification when there is no terminal. The details are in
 `/var/log/messages`, `/var/log/apple-user.log` (making the user),
-`/var/log/apple-launchd.log` (macOS) and `/var/log/pvgpuhost.log` (the display).
+`/var/log/apple-launchd.log` (macOS) and `/var/log/darwin-display-host.log` (the display).
 
 macOS's programs play HEVC, H.264, VP9 and AV1 videos with the Mac's video decoder:
 VideoToolbox takes itself for a virtual machine's and sends the frames to its
-host, which is `pvvideohost`, a FreeBSD program that decodes them with FFmpeg
+host, which is `darwin-video-host`, a FreeBSD program that decodes them with FFmpeg
 and VA-API (`darwin/pvvideo`; `darwin.ko` passes the messages). `apple-open`
-starts it before macOS, as your user; its log is `/var/log/pvvideohost.log`.
+starts it before macOS, as your user; its log is `/var/log/darwin-video-host.log`.
 Without it, and for other formats, macOS decodes on the CPU. AV1 with film
-grain is decoded by `pvvideohost`, on the CPU: the decoder doesn't add the
+grain is decoded by `darwin-video-host`, on the CPU: the decoder doesn't add the
 grain. macOS gives VP9 only to programs that ask for it
 (`VTRegisterSupplementalVideoDecoderIfAvailable`), which QuickTime Player
 doesn't. `darwin/pvvideo/decodetest.sh` tries the decoding without macOS.

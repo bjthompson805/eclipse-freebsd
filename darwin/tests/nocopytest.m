@@ -8,7 +8,7 @@
  * The memory is an IOSurface's (darwin.ko's IOSurfaceRoot, method 0): its
  * pixels come in 16K blocks, physically contiguous, mapped 16K-aligned,
  * which agxdrm takes (the GPU's pages are 16K, the kernel's 4K). This is
- * how the paravirtual GPU's host (darwin/pvgpu/pvgpuhost) draws into the
+ * how the paravirtual GPU's host (darwin/pvgpu/darwin-display-host) draws into the
  * Apple root's surfaces and reads its buffers in place.
  *
  * Checked: the CPU's writes are what a GPU blit reads; a render pass that
@@ -267,7 +267,7 @@ main(void)
 		unsigned left = 0, right = 0;
 
 		md.usage = MTLTextureUsageRenderTarget;
-		/* (private: what pvgpuhost gives a guest's memoryless one) */
+		/* (private: what darwin-display-host gives a guest's memoryless one) */
 		md.storageMode = MTLStorageModePrivate;
 		mt = [dev newTextureWithDescriptor:md];
 		pd.vertexFunction = [lib newFunctionWithName:@"vs"];

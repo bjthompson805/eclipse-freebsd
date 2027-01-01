@@ -1,11 +1,11 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * pvgpuagent: the Apple session's agent for darwin.ko's displays
+ * eclipse-darwin-display-agent: the Apple session's agent for darwin.ko's displays
  * (darwin_pvgpu.c, "The displays"), a launchd agent of the Apple jail's
- * user session (rc.d/darwin installs it: darwin.displays).  An Apple
+ * user session (rc.d/darwin installs it: eclipse-darwin.displays).  An Apple
  * window on the FreeBSD desktop is a display of its own in a host window
- * of its own (pvgpuhost's), and this makes it so from inside:
+ * of its own (darwin-display-host's), and this makes it so from inside:
  * - a display taken for each standard window of the session, in the mode
  *   of two pixels a point, and given back when the window is gone;
  * - the window kept filling its display under the menu bar, and the
@@ -21,7 +21,7 @@
  * It needs the Accessibility permission (TCC) for its path.
  *
  * With arguments it is a probe of the same things instead, for a run in
- * the session (launchctl asuser UID pvgpuagent VERB ...): "displays" (the
+ * the session (launchctl asuser UID eclipse-darwin-display-agent VERB ...): "displays" (the
  * online and the active ones), "enable ID X Y" and "disable ID" (SkyLight's
  * SLSConfigureDisplayEnabled, the origin in the global coordinate space),
  * and modes, windows, spaces, ax, warp, post, dump, described at main.
@@ -69,7 +69,7 @@ sym(const char *name)
 	if (p == NULL && sl != NULL)
 		p = dlsym(sl, name);
 	if (p == NULL) {
-		fprintf(stderr, "pvgpuagent: no %s\n", name);
+		fprintf(stderr, "eclipse-darwin-display-agent: no %s\n", name);
 		exit(1);
 	}
 	return (p);
@@ -210,7 +210,7 @@ display_mode(uint32_t id, size_t pw, size_t ph, int set, int list)
 }
 
 /*
- * The same, set, by a process of its own ("pvgpuagent mode ID W H"): in the
+ * The same, set, by a process of its own ("eclipse-darwin-display-agent mode ID W H"): in the
  * process that turned the display on (displays_power), CoreGraphics keeps
  * the modes it had before, and the new size's are never among them.
  */
@@ -383,9 +383,9 @@ static int took;
  * button ends it (desktop_close, from agent_events): DESKTOP_CLOSED, the
  * agent's own file, says which number was closed.
  */
-#define	DESKTOP_FILE	"/private/tmp/darwin.displays.desktop"
-#define	DESKTOP_CLOSED	"/private/tmp/darwin.displays.desktop-closed"
-#define	OPENS_FILE	"/private/tmp/darwin.displays.opens"
+#define	DESKTOP_FILE	"/private/tmp/eclipse-darwin.displays.desktop"
+#define	DESKTOP_CLOSED	"/private/tmp/eclipse-darwin.displays.desktop-closed"
+#define	OPENS_FILE	"/private/tmp/eclipse-darwin.displays.opens"
 #define	OPENS_SECS	90	/* apple-open's OPEN_GRACE */
 static long desktop_gen, desktop_seen;
 static int desktop_on, desktop_close;
@@ -421,7 +421,7 @@ ax_init(void)
 	void *as = dlopen(AS, RTLD_NOW);
 
 	if (as == NULL) {
-		fprintf(stderr, "pvgpuagent: %s\n", dlerror());
+		fprintf(stderr, "eclipse-darwin-display-agent: %s\n", dlerror());
 		exit(1);
 	}
 	ax_trusted = dlsym(as, "AXIsProcessTrusted");
@@ -444,7 +444,7 @@ ax_init(void)
 	    ax_set == NULL || ax_timeout == NULL || ax_window == NULL ||
 	    ax_value == NULL || ax_get == NULL || cf_str == NULL ||
 	    cf_dict == NULL || cf_number == NULL || cf_equal == NULL) {
-		fprintf(stderr, "pvgpuagent: Accessibility: a function is "
+		fprintf(stderr, "eclipse-darwin-display-agent: Accessibility: a function is "
 		    "missing\n");
 		exit(1);
 	}
@@ -468,7 +468,7 @@ ax_init(void)
 	ax_settable = dlsym(as, "AXUIElementIsAttributeSettable");
 	if (ax_act == NULL || cf_cstring == NULL || ax_settable == NULL ||
 	    dlsym(RTLD_DEFAULT, "kCFBooleanTrue") == NULL) {
-		fprintf(stderr, "pvgpuagent: Accessibility: a function is "
+		fprintf(stderr, "eclipse-darwin-display-agent: Accessibility: a function is "
 		    "missing\n");
 		exit(1);
 	}
@@ -582,7 +582,7 @@ display_set(unsigned index, unsigned width, unsigned height)
  * in IDS_FILE too, for the next agent.  WindowServer starts with all of the
  * displays on, so those of a session before this one are replaced.
  */
-#define	IDS_FILE	"/private/tmp/darwin.displays.ids"
+#define	IDS_FILE	"/private/tmp/eclipse-darwin.displays.ids"
 static uint32_t display_ids[WINS];
 
 /* The IDs an agent before this one left. */
@@ -1178,9 +1178,9 @@ agent_window(int pid, void *app, void *win)
  * that lost their last window, and when.
  */
 #define	LEAVING_MS	2000
-#define	IDLE_FILE	"/private/tmp/darwin.displays.idle"
+#define	IDLE_FILE	"/private/tmp/eclipse-darwin.displays.idle"
 #define	NOTHING_MS	60000	/* nothing shown this long after the start */
-#define	LOCK_FILE	"/private/tmp/darwin.displays.lock"
+#define	LOCK_FILE	"/private/tmp/eclipse-darwin.displays.lock"
 static struct {
 	int pid;
 	uint64_t ms;
@@ -1604,7 +1604,7 @@ user_active(int moved)
 		if (iokit != NULL && str != NULL) {
 			declare = dlsym(iokit,
 			    "IOPMAssertionDeclareUserActivity");
-			name = str(NULL, "darwin.displays: input", 0x08000100);
+			name = str(NULL, "eclipse-darwin.displays: input", 0x08000100);
 		}
 		if (declare == NULL || name == NULL) {
 			declare = NULL;
@@ -1685,7 +1685,7 @@ agent(void)
 		(void)display_set(i, 0, 0);
 	displays_load();
 	if (pthread_create(&thread, NULL, windows_thread, NULL) != 0) {
-		perror("pvgpuagent: pthread_create");
+		perror("eclipse-darwin-display-agent: pthread_create");
 		exit(1);
 	}
 	for (;;) {
@@ -1693,7 +1693,7 @@ agent(void)
 		len = sizeof(buf) - 1;
 		if (ksysctl("compat.darwin.pvgpu_cursor", buf, &len, NULL,
 		    0) != 0) {
-			perror("pvgpuagent: compat.darwin.pvgpu_cursor");
+			perror("eclipse-darwin-display-agent: compat.darwin.pvgpu_cursor");
 			exit(1);
 		}
 		buf[len] = '\0';
@@ -1791,10 +1791,10 @@ ax_find(int (*copy)(void *, void *, void **),
 }
 
 /*
- * "pvgpuagent ax PID [X Y W H]": whether this process may use the
+ * "eclipse-darwin-display-agent ax PID [X Y W H]": whether this process may use the
  * Accessibility API (TCC), process PID's windows as it gives them (role,
  * subrole, title), and with a rectangle, the first window moved and sized
- * to it.  "pvgpuagent menu PID ITEM": the same, then ITEM in its menus
+ * to it.  "eclipse-darwin-display-agent menu PID ITEM": the same, then ITEM in its menus
  * pressed.
  */
 static void
@@ -1820,7 +1820,7 @@ ax(int argc, char **argv)
 	int error;
 
 	if (as == NULL || trusted == NULL) {
-		fprintf(stderr, "pvgpuagent: no ApplicationServices\n");
+		fprintf(stderr, "eclipse-darwin-display-agent: no ApplicationServices\n");
 		exit(1);
 	}
 	printf("trusted: %d (uid %d)\n", trusted(), (int)getuid());
@@ -1911,7 +1911,7 @@ main(int argc, char **argv)
 	int error;
 
 	if ((cg = dlopen(CG, RTLD_NOW)) == NULL) {
-		fprintf(stderr, "pvgpuagent: %s\n", dlerror());
+		fprintf(stderr, "eclipse-darwin-display-agent: %s\n", dlerror());
 		return (1);
 	}
 	sl = dlopen(SL, RTLD_NOW);
@@ -1922,7 +1922,7 @@ main(int argc, char **argv)
 		void *p = dlsym(RTLD_DEFAULT, argv[2]);
 
 		if (p == NULL) {
-			fprintf(stderr, "pvgpuagent: no %s\n", argv[2]);
+			fprintf(stderr, "eclipse-darwin-display-agent: no %s\n", argv[2]);
 			return (1);
 		}
 		fprintf(stderr, "%s %p\n", argv[2], p);

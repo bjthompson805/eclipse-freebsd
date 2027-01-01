@@ -1,6 +1,6 @@
 /*
  * pvfreetest: a paravirtual GPU guest's memory let go while the host's GPU
- * may still use it, as darwin/pvgpu/pvgpuhost does when a guest deletes a
+ * may still use it, as darwin/pvgpu/darwin-display-host does when a guest deletes a
  * resource: a guest resource (AppleParavirtGPU method 9), mapped by the
  * host (AppleParavirtGPUHost method 3), a no-copy Metal buffer and a linear
  * texture on that mapping, GPU work drawing into it committed and NOT
@@ -11,7 +11,7 @@
  * memory is damaged (this test exists because of such a panic).
  *
  * Modes (argv[2]): "wait" removes the mapping only when the buffer's
- * deallocator has run (pvgpuhost's way); "now" removes it at once.
+ * deallocator has run (darwin-display-host's way); "now" removes it at once.
  *
  * Build: sh pvfreetest.sh.  Run: sudo ./pvfreetest [rounds [wait|now]]
  */
@@ -190,7 +190,7 @@ main(int argc, char **argv)
 	host = open_conn(main_port, "AppleParavirtGPUHost", 0);
 	guest = open_conn(main_port, "AppleParavirtGPU", 5);
 	if (dev == nil || host == MACH_PORT_NULL || guest == MACH_PORT_NULL) {
-		printf("pvfreetest: no device, host or guest (is pvgpuhost "
+		printf("pvfreetest: no device, host or guest (is darwin-display-host "
 		    "running?)\n");
 		return (1);
 	}
