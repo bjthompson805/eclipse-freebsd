@@ -52,6 +52,7 @@
 #include <sys/jail.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 
@@ -99,6 +100,9 @@
 #define	SESSION_SECS	300	/* the login session is up within this */
 #define	REGISTER_SECS	30	/* and LaunchServices knows its applications */
 #define	TELL_SECS	15	/* the client hears something this often */
+#define	SWEEP_AFTER	15	/* what macOS's start needed is swapped out so
+				 * long after what was asked for is open */
+#define	SWEEP_SECS	5	/* if it isn't used for so long */
 #define	BUSY_SECS	5	/* no word from the daemon: another's turn */
 
 static const char *user, *script, *root, *libexec;
@@ -106,6 +110,8 @@ static pid_t host = -1;
 static int host_status;	/* how the last one ended (wait(2)) */
 static bool hosting;	/* host started, and the session not stopped since */
 static time_t opened;
+static bool fresh;	/* the jail started, and nothing opened in it yet */
+static time_t sweep_at;	/* when to sweep its memory, or 0 */
 static pid_t video = -1;	/* darwin-video-host */
 static time_t video_started;
 static volatile sig_atomic_t stop;
@@ -617,6 +623,8 @@ session_ready(int c, int wl, char *uid, size_t uidsize)
 			host_stop();
 			return (false);
 		}
+		fresh = true;
+		sweep_at = 0;
 	}
 	/*
 	 * The user's login session, launchd's gui/UID, once rc.d/darwin's
@@ -680,6 +688,32 @@ session_ready(int c, int wl, char *uid, size_t uidsize)
 }
 
 /*
+ * The first thing in a new session is open: most of what its ~500 processes
+ * have in memory was for the start, and goes to swap in a while
+ * (sys/compat/darwin/darwin_idle.c).
+ */
+static void
+sweep_soon(void)
+{
+
+	if (fresh)
+		sweep_at = time(NULL) + SWEEP_AFTER;
+	fresh = false;
+}
+
+static void
+sweep(void)
+{
+	int secs = SWEEP_SECS;
+
+	sweep_at = 0;
+	if (sysctlbyname("compat.darwin.idle_sweep", NULL, NULL, &secs,
+	    sizeof(secs)) != 0)
+		syslog(LOG_NOTICE, "macOS's unused memory isn't swapped out: "
+		    "%m");
+}
+
+/*
  * The request "desktop" with the Wayland connection wl, for client c: the
  * session's agent told to show the whole desktop, in a host window on the
  * workspace the command was run on (see the top).
@@ -703,6 +737,7 @@ serve_desktop(int c, int wl)
 		say(c, "error: %s%s: %s", root, DESKTOP_FILE, strerror(errno));
 		return;
 	}
+	sweep_soon();
 	say(c, "ok");
 }
 
@@ -761,6 +796,7 @@ serve_open(int c, const char *app, int wl)
 		    time(NULL) - sb.st_mtime < REGISTER_SECS)
 			sleep(1);
 		opened = time(NULL);
+		sweep_soon();
 		if (status != 0)
 			say(c, "error: open -a %s: exit status %d", app, status);
 		else
@@ -847,6 +883,8 @@ idle_check(void)
 			session_stop("the Apple jail is gone");
 		return;
 	}
+	if (sweep_at != 0 && now >= sweep_at)
+		sweep();
 	/* it crashed: programs opened from now on have a decoder again */
 	if (video_started != 0 && !video_up() &&
 	    now - video_started > VIDEO_AGAIN)
