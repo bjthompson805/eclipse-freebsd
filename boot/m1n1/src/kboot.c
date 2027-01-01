@@ -3189,7 +3189,9 @@ static int dt_setup_mtd_phram(void)
  * security state from them). The OS can't read the ADT itself: a kernel
  * read of its range froze an M5. Placeholder properties (size's top bit),
  * "name" (the node name says it) and /chosen's random-seed are left out.
- * A failure drops /apple-adt and the boot goes on.
+ * /apple-adt's own properties are the ADT root's in adt_copy_root_props:
+ * macOS reads the main board's serial number and the model and region numbers
+ * there. A failure drops /apple-adt and the boot goes on.
  */
 #define ADT_SIZE_PLACEHOLDER 0x80000000u
 
@@ -3197,6 +3199,11 @@ static const char *const adt_copy_paths[][2] = {
     {"/chosen", "chosen"},
     {"/chosen/manifest-properties", "chosen/manifest-properties"},
     {"/defaults", "defaults"},
+};
+
+static const char *const adt_copy_root_props[] = {
+    "mlb-serial-number", "model-number",            "region-info",
+    "config-number",     "regulatory-model-number",
 };
 
 static bool adt_copy_prop(const struct adt_property *prop, char name[33])
@@ -3207,12 +3214,29 @@ static bool adt_copy_prop(const struct adt_property *prop, char name[33])
            strcmp(name, "random-seed");
 }
 
+static bool adt_copy_root_prop(const struct adt_property *prop, char name[33])
+{
+    if (!adt_copy_prop(prop, name))
+        return false;
+    for (size_t i = 0; i < ARRAY_SIZE(adt_copy_root_props); i++)
+        if (!strcmp(name, adt_copy_root_props[i]))
+            return true;
+    return false;
+}
+
 /* An upper bound on what dt_copy_adt adds to the FDT. */
 static size_t dt_copy_adt_size(void)
 {
     size_t size = SZ_4K;
     char name[33];
+    int aroot = adt_path_offset(adt, "/");
 
+    if (aroot >= 0)
+        ADT_FOREACH_PROPERTY(adt, aroot, prop)
+        {
+            if (adt_copy_root_prop(prop, name))
+                size += 12 + ALIGN_UP(prop->size, 4) + strlen(name) + 1;
+        }
     for (size_t i = 0; i < ARRAY_SIZE(adt_copy_paths); i++) {
         int anode = adt_path_offset(adt, adt_copy_paths[i][0]);
         if (anode < 0)
@@ -3235,6 +3259,19 @@ static void dt_copy_adt(void)
     if (base < 0) {
         printf("FDT: couldn't add /apple-adt: %d\n", base);
         return;
+    }
+    int aroot = adt_path_offset(adt, "/");
+    if (aroot >= 0) {
+        int count = 0;
+        ADT_FOREACH_PROPERTY(adt, aroot, prop)
+        {
+            if (!adt_copy_root_prop(prop, name))
+                continue;
+            if (fdt_setprop(dt, base, name, prop->value, prop->size))
+                goto fail;
+            count++;
+        }
+        printf("FDT: copied %d properties of the ADT's root\n", count);
     }
     for (size_t i = 0; i < ARRAY_SIZE(adt_copy_paths); i++) {
         int anode = adt_path_offset(adt, adt_copy_paths[i][0]);
