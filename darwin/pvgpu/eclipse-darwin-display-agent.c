@@ -36,6 +36,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -53,6 +54,7 @@
 
 int	proc_name(int, void *, uint32_t);	/* libproc's */
 int	proc_pidpath(int, void *, uint32_t);
+int	proc_listallpids(void *, int);
 
 typedef struct { double x, y, w, h; } rect_t;
 typedef void *config_t;
@@ -336,7 +338,8 @@ static int (*cf_cstring)(void *, char *, long, uint32_t);
 static int (*ax_settable)(void *, void *, unsigned char *);
 static void *s_windows, *s_position, *s_size, *s_title, *s_subrole,
     *s_standard, *s_pid, *s_layer, *s_close, *s_press, *s_raise, *s_main,
-    *s_frontmost, *s_onscreen, *s_bounds, *cf_true;
+    *s_frontmost, *s_onscreen, *s_bounds, *s_modal, *s_children, *s_role,
+    *s_sheet, *cf_true;
 
 /*
  * The agent's windows: display N (1..) is window wins[N].wid's, of process
@@ -394,8 +397,9 @@ static int took;
  * display left there (desktop_window).  DESKTOP_FILE's number, new for
  * each request: one not seen before brings the host window to the
  * workspace the command was run on (closed and opened again).  Its close
- * button ends it (desktop_close, from agent_events): DESKTOP_CLOSED, the
- * agent's own file, says which number was closed.
+ * button ends it (desktop_close, from agent_events), once what is on it
+ * has closed (desktop_closing): DESKTOP_CLOSED, the agent's own file, says
+ * which number was closed.
  */
 #define	DESKTOP_FILE	"/private/tmp/eclipse-darwin.displays.desktop"
 #define	DESKTOP_CLOSED	"/private/tmp/eclipse-darwin.displays.desktop-closed"
@@ -477,6 +481,10 @@ ax_init(void)
 	s_frontmost = cf_str(NULL, "AXFrontmost", UTF8);
 	s_onscreen = cf_str(NULL, "kCGWindowIsOnscreen", UTF8);
 	s_bounds = cf_str(NULL, "kCGWindowBounds", UTF8);
+	s_modal = cf_str(NULL, "AXModal", UTF8);
+	s_children = cf_str(NULL, "AXChildren", UTF8);
+	s_role = cf_str(NULL, "AXRole", UTF8);
+	s_sheet = cf_str(NULL, "AXSheet", UTF8);
 	ax_act = dlsym(as, "AXUIElementPerformAction");
 	cf_cstring = dlsym(RTLD_DEFAULT, "CFStringGetCString");
 	ax_settable = dlsym(as, "AXUIElementIsAttributeSettable");
@@ -797,12 +805,12 @@ display_bounds(unsigned index, rect_t *r, uint32_t *idp)
 }
 
 /*
- * Whether process pid is an application with a menu bar of its own
- * (NSRunningApplication's activationPolicy, regular: 0); one that isn't
- * an application counts as having one.
+ * Process pid's NSRunningApplication activationPolicy: 0 regular (in the
+ * Dock, with a menu bar of its own), 1 accessory, 2 prohibited; -1 if it
+ * isn't an application.
  */
-static int
-app_has_menu(int pid)
+static long
+app_policy(int pid)
 {
 	static void *(*get_class)(const char *), *(*sel)(const char *);
 	static void *msg;
@@ -816,14 +824,25 @@ app_has_menu(int pid)
 		msg = dlsym(RTLD_DEFAULT, "objc_msgSend");
 		if (get_class == NULL || sel == NULL || msg == NULL) {
 			msg = NULL;
-			return (1);
+			return (-1);
 		}
 	}
 	app = ((void *(*)(void *, void *, int))msg)(
 	    get_class("NSRunningApplication"),
 	    sel("runningApplicationWithProcessIdentifier:"), pid);
-	return (app == NULL ||
-	    ((long (*)(void *, void *))msg)(app, sel("activationPolicy")) == 0);
+	return (app == NULL ? -1 :
+	    ((long (*)(void *, void *))msg)(app, sel("activationPolicy")));
+}
+
+/*
+ * Whether process pid is an application with a menu bar of its own; one
+ * that isn't an application counts as having one.
+ */
+static int
+app_has_menu(int pid)
+{
+
+	return (app_policy(pid) <= 0);
 }
 
 /* Display d's host window shows w x h pixels from 0, y (0 x 0: all). */
@@ -1243,7 +1262,7 @@ app_quit(int pid)
 	app = ((void *(*)(void *, void *, int))msg)(
 	    get_class("NSRunningApplication"),
 	    sel("runningApplicationWithProcessIdentifier:"), pid);
-	printf("process %d has no window left: asked to quit%s\n", pid,
+	printf("process %d: asked to quit%s\n", pid,
 	    app == NULL ? " (not an application)" : "");
 	if (app != NULL)
 		(void)((int (*)(void *, void *))msg)(app, sel("terminate"));
@@ -1268,6 +1287,207 @@ app_leaving(int pid, int has)
 		leaving[spare].pid = pid;
 		leaving[spare].ms = now_ms;
 	}
+}
+
+/*
+ * The desktop's close button: what is on the desktop is closed as at a
+ * logout, and only then the desktop's host window (agent_windows), so an
+ * application's question (unsaved changes) is seen and answered there.
+ * quitting[] are the applications asked to quit: each one in the Dock with
+ * no window on a display of its own, whether it has a window or not (it
+ * may be hidden).  The others, and the Finder, which is always there, have
+ * only their windows on the desktop closed.
+ *
+ * An application doesn't say that its question was cancelled.  So when
+ * something is left QUIT_MS after the last question was seen, the desktop
+ * stays; its close button asks again.
+ */
+#define	QUIT_MS		10000
+#define	FINDER		"/System/Library/CoreServices/Finder.app/"
+static int quitting[64], nquitting, quit_front;
+static uint64_t quit_ms;	/* since when nothing is asked; 0: not closing */
+static long quit_gen;		/* the desktop_gen that is closing */
+
+static int
+window_has_display(uint32_t wid)
+{
+	unsigned d;
+
+	for (d = 1; d < WINS; d++)
+		if (wins[d].wid == wid)
+			return (1);
+	return (0);
+}
+
+static int
+app_is_quitting(int pid)
+{
+	int i;
+
+	for (i = 0; i < nquitting; i++)
+		if (quitting[i] == pid)
+			return (1);
+	return (0);
+}
+
+/* The applications to quit, asked to. */
+static void
+desktop_quit(void)
+{
+	static int all[4096];
+	char path[1024];
+	unsigned d;
+	int i, n;
+
+	nquitting = 0;
+	quit_front = 0;
+	n = proc_listallpids(all, sizeof(all));
+	for (i = 0; i < n && nquitting < 64; i++) {
+		if (all[i] <= 1 || all[i] == getpid() ||
+		    kill(all[i], 0) != 0 ||
+		    proc_pidpath(all[i], path, sizeof(path)) <= 0 ||
+		    strstr(path, ".app/Contents/MacOS/") == NULL ||
+		    strncmp(path, FINDER, sizeof(FINDER) - 1) == 0)
+			continue;
+		for (d = 1; d < WINS; d++)
+			if (wins[d].wid != 0 && wins[d].pid == all[i])
+				break;
+		/* (nor one apple-open started, its window yet to come) */
+		if (d < WINS || app_policy(all[i]) != 0 || opened_app(all[i]))
+			continue;
+		quitting[nquitting++] = all[i];
+		app_quit(all[i]);
+	}
+}
+
+/* Whether window win asks something: it is modal, or has a sheet. */
+static int
+window_asks(void *win)
+{
+	void *v, *role;
+	long i, n;
+	int asks = 0;
+
+	v = NULL;
+	if (ax_copy(win, s_modal, &v) == 0 && v != NULL) {
+		asks = v == cf_true;
+		cf_release(v);
+	}
+	v = NULL;
+	if (asks || ax_copy(win, s_children, &v) != 0 || v == NULL)
+		return (asks);
+	n = cf_count(v);
+	for (i = 0; i < n && !asks; i++) {
+		role = NULL;
+		if (ax_copy(cf_at(v, i), s_role, &role) == 0 && role != NULL) {
+			asks = cf_equal(role, s_sheet);
+			cf_release(role);
+		}
+	}
+	cf_release(v);
+	return (asks);
+}
+
+/*
+ * Process pid's part of the closing desktop: its windows there closed
+ * (ask: this once), unless it quits as a whole.  True while something of
+ * it is left; *asks set if it has a question, which is brought to the
+ * front.
+ */
+static int
+desktop_left(int pid, int ask, int *asks)
+{
+	void *app, *awins, *win, *sub, *button;
+	uint32_t wid;
+	long i, n;
+	int left, mine, quits;
+
+	quits = app_is_quitting(pid);
+	if (quits && kill(pid, 0) != 0)
+		return (0);
+	left = quits;
+	mine = 0;
+	app = ax_app(pid);
+	ax_timeout(app, 1.0);
+	awins = NULL;
+	if (ax_copy(app, s_windows, &awins) != 0 || awins == NULL) {
+		cf_release(app);
+		return (left);
+	}
+	n = cf_count(awins);
+	for (i = 0; i < n; i++) {
+		win = cf_at(awins, i);
+		wid = 0;
+		if (ax_window(win, &wid) != 0 || wid == 0 ||
+		    window_has_display(wid))
+			continue;
+		if (window_asks(win))
+			mine = 1;
+		sub = NULL;
+		if (quits || ax_copy(win, s_subrole, &sub) != 0 || sub == NULL)
+			continue;
+		if (cf_equal(sub, s_standard)) {
+			left = 1;
+			button = NULL;
+			if (ask && ax_copy(win, s_close, &button) == 0 &&
+			    button != NULL) {
+				ax_act(button, s_press);
+				cf_release(button);
+				printf("window %u of %d: closed with the "
+				    "desktop\n", wid, pid);
+			}
+		}
+		cf_release(sub);
+	}
+	if (left && mine) {
+		/* (one at a time, the next once this one is answered) */
+		if (!*asks && quit_front != pid) {
+			quit_front = pid;
+			ax_set(app, s_frontmost, cf_true);
+			printf("process %d asks before it closes\n", pid);
+		}
+		*asks = 1;
+	}
+	cf_release(awins);
+	cf_release(app);
+	return (left);
+}
+
+/*
+ * The closing desktop looked at, pids[] the processes with a window; begin:
+ * its close button was used just now.  True once nothing is left on it.
+ */
+static int
+desktop_closing(const int *pids, int npids, int begin)
+{
+	int asks = 0, i, left = 0;
+
+	if (begin) {
+		printf("the desktop: closing\n");
+		quit_gen = desktop_gen;
+		quit_ms = now_ms;
+		desktop_quit();
+	} else if (!desktop_on || desktop_gen != quit_gen) {
+		/* (asked for again meanwhile: it stays) */
+		quit_ms = 0;
+		return (0);
+	}
+	for (i = 0; i < nquitting; i++)
+		left += desktop_left(quitting[i], 0, &asks);
+	for (i = 0; i < npids; i++)
+		if (!app_is_quitting(pids[i]))
+			left += desktop_left(pids[i], begin, &asks);
+	if (left == 0) {
+		quit_ms = 0;
+		return (1);
+	}
+	if (asks)
+		quit_ms = now_ms;
+	else if (now_ms - quit_ms >= QUIT_MS) {
+		quit_ms = 0;
+		printf("the desktop: stays, %d still open\n", left);
+	}
+	return (0);
 }
 
 /*
@@ -1304,7 +1524,7 @@ agent_windows(void)
 	static int main_count, had, idle;
 	static uint64_t start_ms;
 	uint64_t t0;
-	int busy;
+	int busy, closing;
 	void *all, *app, *awins, *sub;
 	const void *n;
 	rect_t mr, wr;
@@ -1353,25 +1573,25 @@ agent_windows(void)
 	 * that window came, and that display opened a window of its own).
 	 */
 	desktop_read();
-	if (desktop_close) {
-		/* (the built-in display's close button: the desktop's) */
-		desktop_close = 0;
-		if (desktop_on) {
-			char text[32];
+	/* (the built-in display's close button: the desktop's) */
+	closing = desktop_close && desktop_on;
+	desktop_close = 0;
+	if ((closing || quit_ms != 0) &&
+	    desktop_closing(pids, npids, closing)) {
+		char text[32];
 
-			snprintf(text, sizeof(text), "%ld\n", desktop_gen);
-			if ((i = open(DESKTOP_CLOSED, O_WRONLY | O_CREAT |
-			    O_TRUNC, 0644)) >= 0) {
-				(void)write(i, text, strlen(text));
-				close(i);
-			}
-			desktop_on = 0;
-			desktop_seen = desktop_gen;
-			main_shown = 0;
-			main_count = 0;
-			(void)display_set(0, 0, 0);
-			printf("the desktop: closed\n");
+		snprintf(text, sizeof(text), "%ld\n", desktop_gen);
+		if ((i = open(DESKTOP_CLOSED, O_WRONLY | O_CREAT |
+		    O_TRUNC, 0644)) >= 0) {
+			(void)write(i, text, strlen(text));
+			close(i);
 		}
+		desktop_on = 0;
+		desktop_seen = desktop_gen;
+		main_shown = 0;
+		main_count = 0;
+		(void)display_set(0, 0, 0);
+		printf("the desktop: closed\n");
 	}
 	if (desktop_on) {
 		/*
