@@ -3,7 +3,8 @@
  * (those stay in darwin_proc.c), as xnu-7195's bsd/kern/proc_info.c:
  *
  *   LISTPIDS     all, by process group, tty, uid, ruid or parent; zombies too
- *   PIDINFO      PROC_PIDTBSDINFO, PROC_PIDPATHINFO, PROC_PIDT_SHORTBSDINFO,
+ *   PIDINFO      PROC_PIDTBSDINFO, PROC_PIDTASKINFO, PROC_PIDPATHINFO,
+ *                PROC_PIDT_SHORTBSDINFO,
  *                PROC_PIDUNIQIDENTIFIERINFO, PROC_PIDT_BSDINFOWITHUNIQID,
  *                PROC_PIDCOALITIONINFO, PROC_PIDEXITREASONBASICINFO, for
  *                any process (xnu's same-user rule; root sees all)
@@ -90,6 +91,7 @@
 #define	D_PROC_KDBG_ONLY	7
 
 #define	D_PROC_PIDTBSDINFO		3
+#define	D_PROC_PIDTASKINFO		4
 #define	D_PROC_PIDPATHINFO		11
 #define	D_PROC_PIDT_SHORTBSDINFO	13
 #define	D_PROC_PIDUNIQIDENTIFIERINFO	17
@@ -173,6 +175,31 @@ struct darwin_proc_bsdinfo {
 	uint64_t	pbi_start_tvusec;
 };
 CTASSERT(sizeof(struct darwin_proc_bsdinfo) == 136);
+
+#define	D_POLICY_TIMESHARE	1
+#define	D_BASEPRI_DEFAULT	31
+
+struct darwin_proc_taskinfo {
+	uint64_t	pti_virtual_size;
+	uint64_t	pti_resident_size;
+	uint64_t	pti_total_user;
+	uint64_t	pti_total_system;
+	uint64_t	pti_threads_user;
+	uint64_t	pti_threads_system;
+	int32_t		pti_policy;
+	int32_t		pti_faults;
+	int32_t		pti_pageins;
+	int32_t		pti_cow_faults;
+	int32_t		pti_messages_sent;
+	int32_t		pti_messages_received;
+	int32_t		pti_syscalls_mach;
+	int32_t		pti_syscalls_unix;
+	int32_t		pti_csw;
+	int32_t		pti_threadnum;
+	int32_t		pti_numrunning;
+	int32_t		pti_priority;
+};
+CTASSERT(sizeof(struct darwin_proc_taskinfo) == 96);
 
 struct darwin_proc_bsdshortinfo {
 	uint32_t	pbsi_pid;
@@ -376,6 +403,74 @@ darwin_same_user(struct thread *td, struct proc *p)
 	return (td->td_ucred->cr_uid == p->p_ucred->cr_uid ? 0 : EPERM);
 }
 
+static uint64_t	darwin_tv_abs(const struct timeval *tv, uint64_t freq);
+
+/*
+ * PROC_PIDTASKINFO (xnu fill_taskprocinfo()): what sysmond, and with it
+ * Activity Monitor, shows of each process.  Times are in
+ * mach_absolute_time units.  Not counted here, so 0: the live threads' own
+ * share of the times, copy-on-write faults and system calls.  The policy
+ * is POLICY_TIMESHARE and the priority xnu's default, for every process.
+ */
+static int
+darwin_pidtaskinfo(struct thread *td, int pid, void *ubuf, uint32_t bufsize)
+{
+	struct darwin_proc_taskinfo ti;
+	struct rusage ru;
+	struct thread *t;
+	struct timeval ut, st;
+	struct vmspace *vm;
+	struct proc *p;
+	int error;
+
+	if (bufsize < sizeof(ti))
+		return (ENOMEM);
+	if ((p = pfind(pid)) == NULL)
+		return (ESRCH);
+	if ((error = darwin_same_user(td, p)) != 0) {
+		PROC_UNLOCK(p);
+		return (error);
+	}
+	/* an exiting process can't be held, and its memory is going */
+	if ((p->p_flag & P_WEXIT) != 0) {
+		PROC_UNLOCK(p);
+		return (ESRCH);
+	}
+	memset(&ti, 0, sizeof(ti));
+	PROC_STATLOCK(p);
+	rufetch(p, &ru);
+	calcru(p, &ut, &st);
+	PROC_STATUNLOCK(p);
+	FOREACH_THREAD_IN_PROC(p, t) {
+		ti.pti_threadnum++;
+		if (TD_IS_RUNNING(t) || TD_ON_RUNQ(t))
+			ti.pti_numrunning++;
+	}
+	_PHOLD(p);
+	PROC_UNLOCK(p);
+
+	ti.pti_total_user = darwin_tv_abs(&ut, MACH_ABSTIME_HZ);
+	ti.pti_total_system = darwin_tv_abs(&st, MACH_ABSTIME_HZ);
+	ti.pti_policy = D_POLICY_TIMESHARE;
+	ti.pti_priority = D_BASEPRI_DEFAULT;
+	ti.pti_faults = (int32_t)(ru.ru_minflt + ru.ru_majflt);
+	ti.pti_pageins = (int32_t)ru.ru_majflt;
+	ti.pti_messages_sent = (int32_t)ru.ru_msgsnd;
+	ti.pti_messages_received = (int32_t)ru.ru_msgrcv;
+	ti.pti_csw = (int32_t)(ru.ru_nvcsw + ru.ru_nivcsw);
+	if ((vm = vmspace_acquire_ref(p)) != NULL) {
+		ti.pti_virtual_size = vm->vm_map.size;
+		ti.pti_resident_size =
+		    ptoa((uint64_t)vmspace_resident_count(vm));
+		vmspace_free(vm);
+	}
+	PRELE(p);
+	error = copyout(&ti, ubuf, sizeof(ti));
+	if (error == 0)
+		td->td_retval[0] = sizeof(ti);
+	return (error);
+}
+
 static int
 darwin_pidinfo(struct thread *td, int pid, int flavor, uint64_t arg,
     void *ubuf, uint32_t bufsize)
@@ -389,6 +484,8 @@ darwin_pidinfo(struct thread *td, int pid, int flavor, uint64_t arg,
 	int error, findzomb = 0, check_same = 1;
 
 	switch (flavor) {
+	case D_PROC_PIDTASKINFO:
+		return (darwin_pidtaskinfo(td, pid, ubuf, bufsize));
 	case D_PROC_PIDTBSDINFO:
 		size = sizeof(struct darwin_proc_bsdinfo);
 		break;

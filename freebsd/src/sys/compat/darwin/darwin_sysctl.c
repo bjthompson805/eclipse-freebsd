@@ -60,6 +60,8 @@
 #define	D_CTL_MACHDEP		7
 /* "security" has no number in xnu (OID_AUTO); this is the first auto one. */
 #define	D_CTL_SECURITY		100
+/* Nor has "sysctl"; its names are 0's in xnu, where a pid would follow. */
+#define	D_CTL_SYSCTL		101
 #define	D_SYSCTL_NAME2OID	3	/* {0,3}: name to MIB */
 #define	D_MAXPATHLEN		1024
 
@@ -88,6 +90,7 @@ enum {
 	DV_WQ_MAX,		/* kern.wq_max_threads, darwin_workq.c's */
 	DV_WQ_MAX_CONSTRAINED,	/* kern.wq_max_constrained_threads */
 	DV_SANDBOX_SENTINEL,	/* security.mac.sandbox.sentinel */
+	DV_PROC_CPUTYPE,	/* sysctl.proc_cputype, of a pid */
 };
 
 struct darwin_sysctl_ent {
@@ -332,6 +335,9 @@ static const struct darwin_sysctl_ent darwin_sysctls[] = {
 	 */
 	{ "security.mac.sandbox.sentinel", D_CTL_SECURITY, 0, DS_STR,
 	    DV_SANDBOX_SENTINEL, 0, NULL, -1 },
+	/* asked for with a pid after its mib (sysmond); alone, the caller's */
+	{ "sysctl.proc_cputype", D_CTL_SYSCTL, 0, DS_INT, DV_PROC_CPUTYPE,
+	    0x0100000c, NULL, -1 },
 };
 
 /* security.mac.sandbox.sentinel's value, made when the module loads */
@@ -875,7 +881,12 @@ _Static_assert(offsetof(struct darwin_kinfo_proc, e_flag) == 612, "e_flag");
 _Static_assert(offsetof(struct darwin_kinfo_proc, e_spare) == 628, "spare");
 
 #define	D_KERN_PROC		14
+#define	D_KERN_PROC_ALL		0
 #define	D_KERN_PROC_PID		1
+#define	D_KERN_PROC_PGRP	2
+#define	D_KERN_PROC_TTY		4
+#define	D_KERN_PROC_UID		5
+#define	D_KERN_PROC_RUID	6
 #define	D_KERN_PROCSLOP		(5 * sizeof(struct darwin_kinfo_proc))
 
 /* xnu bsd/sys/proc.h */
@@ -1062,6 +1073,118 @@ darwin_sysctl_proc_pid(struct thread *td, int pid, void *oldp,
 	return (error);
 }
 
+/*
+ * kern.proc.<what> {CTL_KERN, KERN_PROC, what[, arg]}, a list: every
+ * process, or those of a process group, a terminal, a user or a real user,
+ * as xnu sysctl_prochandle (ps lists with it).  No buffer asks for the
+ * size, with KERN_PROCSLOP to spare; one too short gets the records that
+ * fit, and ENOMEM.  Only those the caller may see: the Apple root's jail
+ * sees its own.
+ */
+static int
+darwin_sysctl_proc_list(struct thread *td, int what, int arg, void *oldp,
+    void *oldlenp)
+{
+	struct darwin_kinfo_proc *kp;
+	struct proc *p;
+	size_t i, max, n = 0, oldlen = 0;
+	int error;
+	bool want;
+
+	if (oldp != NULL &&
+	    (error = copyin(oldlenp, &oldlen, sizeof(oldlen))) != 0)
+		return (error);
+	/* (the most there can be: what the caller says isn't trusted) */
+	max = oldp == NULL ? 0 : MIN(oldlen / sizeof(*kp), (size_t)maxproc);
+	kp = max == 0 ? NULL : malloc(max * sizeof(*kp), M_TEMP, M_WAITOK);
+	if (what == D_KERN_PROC_PGRP)
+		arg = darwin_apple_pid_in(td, arg);
+
+	sx_slock(&proctree_lock);
+	sx_slock(&allproc_lock);
+	FOREACH_PROC_IN_SYSTEM(p) {
+		PROC_LOCK(p);
+		if (p->p_state == PRS_NEW || p_cansee(td, p) != 0) {
+			PROC_UNLOCK(p);
+			continue;
+		}
+		switch (what) {
+		case D_KERN_PROC_PGRP:
+			want = p->p_pgrp != NULL && p->p_pgrp->pg_id == arg;
+			break;
+		case D_KERN_PROC_TTY:
+			want = false;
+			if ((p->p_flag & P_CONTROLT) != 0 &&
+			    p->p_pgrp != NULL) {
+				struct session *sp = p->p_pgrp->pg_session;
+
+				SESS_LOCK(sp);
+				want = sp->s_ttyp != NULL &&
+				    (int)tty_udev(sp->s_ttyp) == arg;
+				SESS_UNLOCK(sp);
+			}
+			break;
+		case D_KERN_PROC_UID:
+			want = p->p_ucred != NULL &&
+			    p->p_ucred->cr_uid == (uid_t)arg;
+			break;
+		case D_KERN_PROC_RUID:
+			want = p->p_ucred != NULL &&
+			    p->p_ucred->cr_ruid == (uid_t)arg;
+			break;
+		default:
+			want = true;
+			break;
+		}
+		if (want) {
+			if (n < max)
+				darwin_fill_kinfo_proc(p, &kp[n]);
+			n++;
+		}
+		PROC_UNLOCK(p);
+	}
+	sx_sunlock(&allproc_lock);
+	sx_sunlock(&proctree_lock);
+
+	error = 0;
+	if (oldp == NULL)
+		oldlen = n * sizeof(*kp) + D_KERN_PROCSLOP;
+	else {
+		i = MIN(n, max);
+		oldlen = i * sizeof(*kp);
+		if (i != 0)
+			error = copyout(kp, oldp, oldlen);
+		if (error == 0 && i < n)
+			error = ENOMEM;
+	}
+	free(kp, M_TEMP);
+	if (error == 0 || error == ENOMEM) {
+		int e = copyout(&oldlen, oldlenp, sizeof(oldlen));
+		if (e != 0)
+			error = e;
+	}
+	return (error);
+}
+
+/*
+ * sysctl.proc_cputype's mib with a pid after it: the process's cputype,
+ * arm64's for every one there is here.
+ */
+static int
+darwin_sysctl_proc_cputype(struct thread *td, int pid, void *oldp,
+    void *oldlenp)
+{
+	struct proc *p;
+	int error;
+
+	if ((p = pfind(darwin_apple_pid_in(td, pid))) == NULL)
+		return (EINVAL);
+	error = p_cansee(td, p);
+	PROC_UNLOCK(p);
+	return (error != 0 ? EINVAL :
+	    darwin_sysctl_number(oldp, oldlenp, 0x0100000c, sizeof(int32_t)));
+}
+
 /* sysctl(name, namelen, old, oldlenp, new, newlen) */
 int
 darwin_sysctl(struct thread *td, void *argp)
@@ -1087,6 +1210,19 @@ darwin_sysctl(struct thread *td, void *argp)
 	if (n == 4 && name[0] == D_CTL_KERN && name[1] == D_KERN_PROC &&
 	    name[2] == D_KERN_PROC_PID)
 		return (darwin_sysctl_proc_pid(td, name[3], (void *)a[2],
+		    (void *)a[3]));
+	/* (KERN_PROC_ALL's argument may be left out) */
+	if ((n == 4 || (n == 3 && name[2] == D_KERN_PROC_ALL)) &&
+	    name[0] == D_CTL_KERN && name[1] == D_KERN_PROC &&
+	    (name[2] == D_KERN_PROC_ALL || name[2] == D_KERN_PROC_PGRP ||
+	    name[2] == D_KERN_PROC_TTY || name[2] == D_KERN_PROC_UID ||
+	    name[2] == D_KERN_PROC_RUID))
+		return (darwin_sysctl_proc_list(td, name[2],
+		    n == 4 ? name[3] : 0, (void *)a[2], (void *)a[3]));
+	if (n == 3 && name[0] == D_CTL_SYSCTL &&
+	    (e = darwin_sysctl_bymib(name, 2)) != NULL &&
+	    e->src == DV_PROC_CPUTYPE)
+		return (darwin_sysctl_proc_cputype(td, name[2], (void *)a[2],
 		    (void *)a[3]));
 	/* Darwin CTL_NET (4), PF_ROUTE (17) */
 	if (n == 6 && name[0] == 4 && name[1] == 17 &&
