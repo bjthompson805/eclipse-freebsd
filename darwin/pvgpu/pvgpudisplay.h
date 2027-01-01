@@ -88,11 +88,12 @@ bool	pvd_placeholder(uint32_t index);
 /* Shows sid's buffer (pvd_surface's) in display index's window */
 void	pvd_show(uint32_t index, uint32_t sid);
 /*
- * A display's pointer: sid's buffer (an alpha one) over the display at x,
- * y, w by h display pixels; sid 0 hides it
+ * A display's pointer: the part src of sid's buffer (an alpha one) over the
+ * display at dst, in display pixels; sid 0, or nothing of it, hides it
  */
-void	pvd_pointer(uint32_t index, uint32_t sid, int32_t x, int32_t y,
-	    uint32_t w, uint32_t h);
+struct pvd_rect { int32_t x, y, w, h; };
+void	pvd_pointer(uint32_t index, uint32_t sid, struct pvd_rect src,
+	    struct pvd_rect dst);
 /* How many frames were shown */
 uint64_t pvd_shown(void);
 

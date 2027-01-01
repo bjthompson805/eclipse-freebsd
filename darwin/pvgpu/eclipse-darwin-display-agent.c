@@ -211,30 +211,43 @@ display_mode(uint32_t id, size_t pw, size_t ph, int set, int list)
 }
 
 /*
- * The same, set, by a process of its own ("eclipse-darwin-display-agent mode ID W H"): in the
- * process that turned the display on (displays_power), CoreGraphics keeps
- * the modes it had before, and the new size's are never among them.
+ * This program run with args (args[0] is filled in), in a process of its
+ * own: true if it exited with 0.
  */
 static int
-display_mode_fresh(uint32_t id, size_t pw, size_t ph)
+run_self(char **args)
 {
 	extern char **environ;
-	char path[1024], ids[16], ws[16], hs[16];
-	char *args[] = { path, "mode", ids, ws, hs, NULL };
+	char path[1024];
 	pid_t pid;
 	int status;
 
 	if (proc_pidpath(getpid(), path, sizeof(path)) <= 0)
 		return (0);
-	snprintf(ids, sizeof(ids), "%#x", id);
-	snprintf(ws, sizeof(ws), "%zu", pw);
-	snprintf(hs, sizeof(hs), "%zu", ph);
+	args[0] = path;
 	if (posix_spawn(&pid, path, NULL, NULL, args, environ) != 0)
 		return (0);
 	while (waitpid(pid, &status, 0) < 0)
 		if (errno != EINTR)
 			return (0);
 	return (WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/*
+ * The same, set, by a process of its own ("eclipse-darwin-display-agent mode
+ * ID W H"): CoreGraphics may still have the display's modes as they were
+ * here, without the new size's.
+ */
+static int
+display_mode_fresh(uint32_t id, size_t pw, size_t ph)
+{
+	char ids[16], ws[16], hs[16];
+	char *args[] = { NULL, "mode", ids, ws, hs, NULL };
+
+	snprintf(ids, sizeof(ids), "%#x", id);
+	snprintf(ws, sizeof(ws), "%zu", pw);
+	snprintf(hs, sizeof(hs), "%zu", ph);
+	return (run_self(args));
 }
 
 /*
@@ -631,36 +644,28 @@ displays_find(void)
 }
 
 /*
- * The displays in mask (bit N: display N) turned on or off, those that
- * aren't already, in one change of the desktop.  False if that failed.
+ * "power ON ID...": the displays with these IDs turned on or off, those
+ * that aren't already, in one change of the desktop.  False if that failed.
  */
 static int
-displays_power(unsigned mask, int on)
+power(int on, char **ids, int n)
 {
-	static int (*active)(uint32_t), (*begin)(config_t *);
-	static int (*complete)(config_t, int), (*cancel)(config_t);
-	static int (*enable)(config_t, uint32_t, int);
+	int (*active)(uint32_t) = sym("CGDisplayIsActive");
+	int (*begin)(config_t *) = sym("CGBeginDisplayConfiguration");
+	int (*complete)(config_t, int) = sym("CGCompleteDisplayConfiguration");
+	int (*cancel)(config_t) = sym("CGCancelDisplayConfiguration");
+	int (*enable)(config_t, uint32_t, int) =
+	    sym("SLSConfigureDisplayEnabled");
 	config_t config;
-	unsigned d;
-	int error = 0;
+	uint32_t id;
+	int error, i;
 
-	if (enable == NULL) {
-		active = sym("CGDisplayIsActive");
-		begin = sym("CGBeginDisplayConfiguration");
-		complete = sym("CGCompleteDisplayConfiguration");
-		cancel = sym("CGCancelDisplayConfiguration");
-		enable = sym("SLSConfigureDisplayEnabled");
-	}
-	for (d = 1; d < WINS; d++)
-		if ((mask & 1u << d) != 0 && (display_ids[d] == 0 ||
-		    !active(display_ids[d]) == !on))
-			mask &= ~(1u << d);
-	if (mask == 0)
-		return (1);
 	if ((error = begin(&config)) == 0) {
-		for (d = 1; d < WINS && error == 0; d++)
-			if ((mask & 1u << d) != 0)
-				error = enable(config, display_ids[d], on);
+		for (i = 0; i < n && error == 0; i++) {
+			id = (uint32_t)strtoul(ids[i], NULL, 0);
+			if (!active(id) != !on)
+				error = enable(config, id, on);
+		}
 		/* 1: kCGConfigureForSession */
 		if (error != 0)
 			(void)cancel(config);
@@ -668,9 +673,39 @@ displays_power(unsigned mask, int on)
 			error = complete(config, 1);
 	}
 	if (error != 0)
-		printf("displays %#x: not turned %s, error %d\n", mask,
-		    on ? "on" : "off", error);
+		printf("displays: not turned %s, error %d\n", on ? "on" :
+		    "off", error);
 	return (error == 0);
+}
+
+/*
+ * The displays in mask (bit N: display N) turned on or off, those that
+ * aren't already; false if that failed.
+ *
+ * By a process of its own: in the one that does it, CoreGraphics may keep
+ * the other displays as they were.  A display that got a new size while
+ * another was turned off (one of two host windows side by side closed) had
+ * its old bounds in the agent from then on: its window was never placed
+ * again, and cursor_keep took the cursor back to the old bounds' middle
+ * whenever it went past them.
+ */
+static int
+displays_power(unsigned mask, int on)
+{
+	int (*active)(uint32_t) = sym("CGDisplayIsActive");
+	char ids[WINS][16];
+	char *args[WINS + 4] = { NULL, "power", on ? "1" : "0" };
+	unsigned d;
+	int n = 3;
+
+	for (d = 1; d < WINS; d++)
+		if ((mask & 1u << d) != 0 && display_ids[d] != 0 &&
+		    !active(display_ids[d]) != !on) {
+			snprintf(ids[d], sizeof(ids[d]), "%#x",
+			    display_ids[d]);
+			args[n++] = ids[d];
+		}
+	return (n == 3 || run_self(args));
 }
 
 
@@ -2036,6 +2071,9 @@ main(int argc, char **argv)
 		show(copy(cid));
 		return (0);
 	}
+	if (argc >= 4 && strcmp(argv[1], "power") == 0)
+		/* "power ON ID...": displays turned on or off */
+		return (!power(atoi(argv[2]), argv + 3, argc - 3));
 	if (argc >= 5 && strcmp(argv[1], "mode") == 0)
 		/* "mode ID WIDTH HEIGHT": that mode set (display_mode_fresh) */
 		return (!display_mode((uint32_t)strtoul(argv[2], NULL, 0),

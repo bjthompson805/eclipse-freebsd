@@ -1554,14 +1554,17 @@ pvd_show(uint32_t index, uint32_t sid)
 }
 
 void
-pvd_pointer(uint32_t index, uint32_t sid, int32_t x, int32_t y, uint32_t pw,
-    uint32_t ph)
+pvd_pointer(uint32_t index, uint32_t sid, struct pvd_rect src,
+    struct pvd_rect dst)
 {
 	struct pvd_window *w;
 	struct pvd_buffer *b = NULL;
+	wl_fixed_t none = wl_fixed_from_int(-1);
 
 	if (index >= PVD_WINDOWS)
 		return;
+	if (dst.w <= 0 || dst.h <= 0)
+		sid = 0;
 	pthread_mutex_lock(&pvd_mtx);
 	if (broken || (w = window_shows(index)) == NULL || !w->configured ||
 	    w->cursor == NULL ||
@@ -1578,11 +1581,25 @@ pvd_pointer(uint32_t index, uint32_t sid, int32_t x, int32_t y, uint32_t pw,
 	} else {
 		b->used = shows;	/* (not a frame of the display's) */
 		w->cursor_sid = sid;
-		w->cursor_rect[0] = x;
-		w->cursor_rect[1] = y;
-		w->cursor_rect[2] = (int32_t)pw;
-		w->cursor_rect[3] = (int32_t)ph;
+		w->cursor_rect[0] = dst.x;
+		w->cursor_rect[1] = dst.y;
+		w->cursor_rect[2] = dst.w;
+		w->cursor_rect[3] = dst.h;
 		cursor_place(w);
+		/*
+		 * At a display's edge WindowServer shows a part of it: that
+		 * part, not all of it squeezed into the part's place.  (One
+		 * outside the buffer is a protocol error: all of it, then.)
+		 */
+		if (src.x >= 0 && src.y >= 0 && src.w > 0 && src.h > 0 &&
+		    (int64_t)src.x + src.w <= b->w &&
+		    (int64_t)src.y + src.h <= b->h)
+			wp_viewport_set_source(w->cursor_vp,
+			    wl_fixed_from_int(src.x), wl_fixed_from_int(src.y),
+			    wl_fixed_from_int(src.w), wl_fixed_from_int(src.h));
+		else
+			wp_viewport_set_source(w->cursor_vp, none, none, none,
+			    none);
 		wl_surface_attach(w->cursor, b->buffer, 0, 0);
 		wl_surface_damage_buffer(w->cursor, 0, 0, INT32_MAX,
 		    INT32_MAX);

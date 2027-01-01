@@ -1845,6 +1845,7 @@ guest_gone(uint32_t gid)
  * hardware cursor) is a buffer with alpha over it, shown at its rect.
  */
 #define	SWAP_SURFACES	4
+#define	SWAP_SRC	0x14	/* rects {x, y, w, h}, a layer each */
 #define	SWAP_DST	0x74	/* rects {x, y, w, h}, a layer each */
 #define	SWAP_SET	0xb4
 #define	SWAP_LEN	0xb8
@@ -2001,7 +2002,7 @@ static void
 display_swap(const uint8_t *p, uint32_t len)
 {
 	uint32_t set, sid, psid, disp;
-	int32_t px, py, pw, ph;
+	struct pvd_rect from, to;
 	bool ptr;
 	id<MTLCommandBuffer> cb;
 
@@ -2018,21 +2019,21 @@ display_swap(const uint8_t *p, uint32_t len)
 	/* the pointer (layer 1): surface 0 hides it */
 	ptr = (set & 2) != 0;
 	psid = *(const uint32_t *)(p + SWAP_SURFACES + 4);
-	px = *(const int32_t *)(p + SWAP_DST + 16);
-	py = *(const int32_t *)(p + SWAP_DST + 20);
-	pw = *(const int32_t *)(p + SWAP_DST + 24);
-	ph = *(const int32_t *)(p + SWAP_DST + 28);
+	memcpy(&from, p + SWAP_SRC + sizeof(from), sizeof(from));
+	memcpy(&to, p + SWAP_DST + sizeof(to), sizeof(to));
 	if (ptr && psid != 0 && !display_buffer(psid, true))
 		ptr = false;
 	/* PVGPU_TRACE: the pointer layer, as WindowServer moves it */
 	if (trace && ptr) {
-		static int32_t last[6];
-		int32_t now[6] = { (int32_t)psid, px, py, pw, ph, (int32_t)disp };
+		static int32_t last[8];
+		int32_t now[8] = { (int32_t)psid, to.x, to.y, to.w, to.h,
+		    from.x, from.y, (int32_t)disp };
 
 		if (memcmp(now, last, sizeof(now)) != 0) {
 			memcpy(last, now, sizeof(now));
 			printf("darwin-display-host: display %u: pointer layer: surface %u "
-			    "at %d,%d %dx%d\n", disp, psid, px, py, pw, ph);
+			    "at %d,%d %dx%d, from %d,%d\n", disp, psid, to.x,
+			    to.y, to.w, to.h, from.x, from.y);
 		}
 	}
 	if (sid == 0 && !ptr)
@@ -2080,8 +2081,7 @@ display_swap(const uint8_t *p, uint32_t len)
 		if (sid != 0 && !blank)
 			pvd_show(disp, sid);
 		if (ptr)
-			pvd_pointer(disp, psid, px, py, (uint32_t)pw,
-			    (uint32_t)ph);
+			pvd_pointer(disp, psid, from, to);
 		if (times != NULL)
 			fprintf(times, "W %.3f %u %u %u %.3f\n", t0 / 1e6, disp,
 			    sid, ptr ? psid : 0, (ct_now() - t0) / 1e6);
