@@ -22,8 +22,9 @@
  *
  *	0x16		the server's version: a byte out
  *	0x24, 0x34	make a context: its external form (16 bytes), the log
- *			level (a byte) and a tracking number (4) out
- *	0x01		the same without the tracking number
+ *			level (a byte) and a tracking number (4) out; 0x34's is
+ *			a reserved one, see below
+ *	0x01		the same as 0x24 without the tracking number
  *	0x25, 0x12	open one by its external form: 4 bytes out, not 0 if it
  *			is there, the log level, and for 0x25 the number
  *	0x13		a context's external form is asked for: nothing out
@@ -41,6 +42,16 @@
  *	0x03		verify a policy: the context, the policy's name, a byte,
  *			an age, parameters; out 4 bytes, not 0 if it is
  *			satisfied, and the requirement
+ *	0x19		get a variable: its number (4 bytes)
+ *
+ * There is room for 256 contexts, 192 of them reserved.  When all are taken,
+ * a new one takes the place of the one used longest ago that isn't reserved.
+ * Variable 69 says how many there are: 13 numbers of 2 bytes, the two limits,
+ * the contexts, those not reserved, those reserved, and how many were last
+ * used over a week, a day, 12 hours, an hour, 30, 10 and 1 minutes ago, and
+ * since.  coreauthd asks for it at each new context, and without an answer
+ * takes the pool for full and ends the context it has had longest: that of a
+ * password box that is open.
  *
  * Parameters are their number, and for each its type, length and bytes.
  *
@@ -114,11 +125,12 @@
 #define	ACM_CMD_OPEN_OLD	0x12
 #define	ACM_CMD_EXTERNAL_FORM	0x13
 #define	ACM_CMD_SERVER_VERSION	0x16
+#define	ACM_CMD_GET_VARIABLE	0x19
 #define	ACM_CMD_CREATE		0x24
 #define	ACM_CMD_OPEN		0x25
 #define	ACM_CMD_SET_DATA	0x28
 #define	ACM_CMD_GET_DATA	0x29
-#define	ACM_CMD_CREATE_FLAGS	0x34
+#define	ACM_CMD_CREATE_RESERVED	0x34
 #define	ACM_CMD_COPY_DATA	0x35
 
 #define	ACM_LOG_ERRORS		0x46	/* ACMLib prints errors only */
@@ -156,8 +168,13 @@
 #define	ACM_MAX_DATA		0xe00
 #define	ACM_MAX_POLICY		0x80
 #define	ACM_MAX_ITEMS		32	/* credentials, or data, of a context */
-#define	ACM_MAX_CONTEXTS	256	/* of a connection */
+#define	ACM_MAX_CONTEXTS	256	/* of all programs */
+#define	ACM_MAX_RESERVED	192
 #define	ACM_SCOPE_CONTEXT	1
+
+#define	ACM_VAR_POOL		69	/* how many contexts there are */
+#define	ACM_POOL_AGES		7
+#define	ACM_POOL_LEN		(2 * (5 + ACM_POOL_AGES + 1))
 
 struct acm_item {
 	TAILQ_ENTRY(acm_item) link;
@@ -169,7 +186,7 @@ struct acm_item {
 TAILQ_HEAD(acm_items, acm_item);
 
 struct acm_conn {
-	u_int		contexts;
+	char		unused;		/* its address is what counts */
 };
 
 struct acm_context {
@@ -178,6 +195,8 @@ struct acm_context {
 	uint8_t		id[DARWIN_ACM_ID_LEN];
 	uint8_t		seed[ACM_SEED_LEN];
 	uint32_t	number;
+	time_t		used;		/* uptime at its last command */
+	bool		reserved;
 	bool		verified;	/* AppleKeyStore checked a password */
 	struct acm_items creds, data;
 	u_int		ncreds, ndata;
@@ -197,7 +216,11 @@ static const uint16_t acm_data_max[ACM_DATA_TYPES] = {
 	0x2b, 0x14, 0x10, ACM_MAX_DATA, 0x100, 0, 0
 };
 
-static darwin_seen_t acm_seen;		/* commands */
+static const int acm_pool_ages[ACM_POOL_AGES] = {	/* seconds */
+	7 * 86400, 86400, 12 * 3600, 3600, 1800, 600, 60
+};
+
+static darwin_seen_t acm_seen;		/* commands, from 256 on variables */
 static u_int acm_logged;
 
 static struct acm_context *
@@ -232,7 +255,6 @@ acm_context_free(struct acm_context *ctx)
 	while ((it = TAILQ_FIRST(&ctx->data)) != NULL)
 		acm_item_free(&ctx->data, it, &ctx->ndata);
 	TAILQ_REMOVE(&acm_contexts, ctx, link);
-	ctx->owner->contexts--;
 	zfree(ctx, M_ACM);
 }
 
@@ -426,18 +448,35 @@ acm_params(const uint8_t *in, size_t len, bool *encp)
 
 static int
 acm_create(struct acm_conn *conn, uint8_t *out, size_t room, size_t *lenp,
-    bool numbered)
+    bool numbered, bool reserve)
 {
-	struct acm_context *ctx;
+	struct acm_context *ctx, *oldest;
 	size_t len;
+	u_int count, reserved;
 
 	len = DARWIN_ACM_ID_LEN + 1 + (numbered ? 4 : 0);
 	if (room < len)
 		return (ACM_ERR_PARAM);
-	if (conn->contexts >= ACM_MAX_CONTEXTS)
+	oldest = NULL;
+	count = reserved = 0;
+	TAILQ_FOREACH(ctx, &acm_contexts, link) {
+		count++;
+		if (ctx->reserved)
+			reserved++;
+		else if (oldest == NULL || ctx->used <= oldest->used)
+			oldest = ctx;	/* (the list starts with the newest) */
+	}
+	if (reserve && reserved >= ACM_MAX_RESERVED)
 		return (ACM_ERR_MEMORY);
+	if (count >= ACM_MAX_CONTEXTS) {
+		if (oldest == NULL)
+			return (ACM_ERR_MEMORY);
+		acm_context_free(oldest);
+	}
 	ctx = malloc(sizeof(*ctx), M_ACM, M_WAITOK | M_ZERO);
 	ctx->owner = conn;
+	ctx->used = time_uptime;
+	ctx->reserved = reserve;
 	TAILQ_INIT(&ctx->creds);
 	TAILQ_INIT(&ctx->data);
 	arc4random_buf(ctx->id, sizeof(ctx->id));
@@ -445,7 +484,6 @@ acm_create(struct acm_conn *conn, uint8_t *out, size_t room, size_t *lenp,
 	if (++acm_last_number == 0)
 		acm_last_number = 1;
 	ctx->number = acm_last_number;
-	conn->contexts++;
 	TAILQ_INSERT_HEAD(&acm_contexts, ctx, link);
 
 	memcpy(out, ctx->id, sizeof(ctx->id));
@@ -453,6 +491,45 @@ acm_create(struct acm_conn *conn, uint8_t *out, size_t room, size_t *lenp,
 	if (numbered)
 		le32enc(out + DARWIN_ACM_ID_LEN + 1, ctx->number);
 	*lenp = len;
+	return (ACM_OK);
+}
+
+static int
+acm_get_variable(const uint8_t *in, size_t len, uint8_t *out, size_t room,
+    size_t *lenp)
+{
+	struct acm_context *ctx;
+	uint16_t n[ACM_POOL_LEN / 2];
+	uint32_t var;
+	u_int i;
+
+	if (len < 4)
+		return (ACM_ERR_PARAM);
+	var = le32dec(in);
+	if (var != ACM_VAR_POOL) {
+		if (var < 256 && darwin_first_seen(acm_seen, 256 + var))
+			darwin_log("darwin: AppleCredentialManager: pid %d (%s) "
+			    "variable %u: not known\n", curproc->p_pid,
+			    curproc->p_comm, var);
+		return (ACM_ERR_NOT_FOUND);
+	}
+	if (room < ACM_POOL_LEN)
+		return (ACM_ERR_PARAM);
+
+	memset(n, 0, sizeof(n));
+	n[0] = ACM_MAX_CONTEXTS;
+	n[1] = ACM_MAX_RESERVED;
+	TAILQ_FOREACH(ctx, &acm_contexts, link) {
+		n[2]++;
+		n[ctx->reserved ? 4 : 3]++;
+		for (i = 0; i < ACM_POOL_AGES; i++)
+			if (time_uptime - ctx->used > acm_pool_ages[i])
+				break;
+		n[5 + i]++;
+	}
+	for (i = 0; i < nitems(n); i++)
+		le16enc(out + 2 * i, n[i]);
+	*lenp = ACM_POOL_LEN;
 	return (ACM_OK);
 }
 
@@ -798,11 +875,14 @@ acm_command(struct acm_conn *conn, const uint8_t *in, size_t len,
 		out[0] = ACM_VERSION;
 		*lenp = 1;
 		return (ACM_OK);
+	case ACM_CMD_GET_VARIABLE:
+		return (acm_get_variable(in, len, out, room, lenp));
 	case ACM_CMD_CREATE_OLD:
 	case ACM_CMD_CREATE:
-	case ACM_CMD_CREATE_FLAGS:
+	case ACM_CMD_CREATE_RESERVED:
 		return (acm_create(conn, out, room, lenp,
-		    cmd != ACM_CMD_CREATE_OLD));
+		    cmd != ACM_CMD_CREATE_OLD,
+		    cmd == ACM_CMD_CREATE_RESERVED));
 	case ACM_CMD_OPEN_OLD:
 	case ACM_CMD_OPEN:
 		return (acm_open_context(in, len, out, room, lenp,
@@ -830,6 +910,7 @@ acm_command(struct acm_conn *conn, const uint8_t *in, size_t len,
 
 	if (len < DARWIN_ACM_ID_LEN || (ctx = acm_find(in)) == NULL)
 		return (ACM_ERR_PARAM);
+	ctx->used = time_uptime;
 	in += DARWIN_ACM_ID_LEN;
 	len -= DARWIN_ACM_ID_LEN;
 	switch (cmd) {

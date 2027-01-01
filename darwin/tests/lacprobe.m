@@ -75,11 +75,14 @@ main(int argc, char **argv)
 	BOOL (*set)(id, SEL, id, uint32_t, NSError **) = (void *)objc_msgSend;
 	id (*getd)(id, SEL, uint32_t, NSError **) = (void *)objc_msgSend;
 	BOOL (*has)(id, SEL, uint32_t, NSError **) = (void *)objc_msgSend;
+	id (*crypt)(id, SEL, id, id, id, NSError **) = (void *)objc_msgSend;
 	SEL isset = sel_registerName("isCredentialOfTypeSet:error:");
 	NSError *err = nil;
-	NSData *ctx, *d;
+	NSData *ctx, *d, *e, *seed;
+	NSMutableArray *las;
 	id a, b;
 	long rc;
+	int i;
 
 	if (argc != 2) {
 		fprintf(stderr, "usage: lacprobe PASSWORD\n");
@@ -121,6 +124,64 @@ main(int argc, char **argv)
 		printf("the password: %ld\n", rc);
 		check("the password is right", rc == 0);
 		check("and the context is verified", has(a, isset, 1, &err));
+
+		/*
+		 * coreauthd's contexts, several at once: it ends one at each
+		 * new one if it can't learn how many there is room for.
+		 */
+		dlopen("/System/Library/Frameworks/LocalAuthentication."
+		    "framework/LocalAuthentication", RTLD_NOW);
+		las = [NSMutableArray array];
+		for (i = 0; i < 20; i++) {
+			a = [[NSClassFromString(@"LAContext") alloc] init];
+			if (((NSData *)get(a, "externalizedContext")).length !=
+			    16)
+				break;
+			[las addObject:a];
+		}
+		check("20 of coreauthd's contexts are made", i == 20);
+		for (i = 0; i < (int)las.count; i++)
+			if (((NSData *)get(las[i],
+			    "externalizedContext")).length != 16)
+				break;
+		printf("the first %d of them are still there\n", i);
+		check("and all stay", i == 20);
+		ctx = las.count > 0 ? get(las[0], "externalizedContext") : nil;
+		check("the password is right for the first of them",
+		    ctx.length == 16 &&
+		    verify([NSString stringWithUTF8String:argv[1]], ctx) == 0);
+
+		/* iCloud Keychain's setup reads the password back from it. */
+		if (ctx.length == 16) {
+			b = ((id (*)(id, SEL, id))objc_msgSend)(
+			    [NSClassFromString(@"LACACMHelper") alloc],
+			    sel_registerName("initWithExternalizedContext:"),
+			    ctx);
+			d = [[NSString stringWithUTF8String:argv[1]]
+			    dataUsingEncoding:NSUTF8StringEncoding];
+			seed = getd(b, sel_registerName("dataWithType:error:"),
+			    13, &err);
+			check("the context has a seed", seed.length == 32);
+			if (seed.length != 32)
+				return (1);
+			/* "encoded" is data encrypted by the caller. */
+			e = crypt([b class], sel_registerName("encodeData:seed:"
+			    "externalizedContext:error:"), d, seed, ctx, &err);
+			check("the password stored in it, encrypted",
+			    e.length > d.length &&
+			    ((BOOL (*)(id, SEL, id, uint32_t, BOOL,
+			    NSError **))objc_msgSend)(b, sel_registerName(
+			    "setData:type:encoded:error:"), e, 7, YES, &err));
+			check("and read back", [getd(b, sel_registerName(
+			    "dataWithType:error:"), 7, &err) isEqual:d]);
+			e = ((id (*)(id, SEL, uint32_t, BOOL, NSError **))
+			    objc_msgSend)(b, sel_registerName(
+			    "dataWithType:encoded:error:"), 7, YES, &err);
+			check("and encrypted", e.length > d.length &&
+			    [crypt([b class], sel_registerName("decodeData:"
+			    "seed:externalizedContext:error:"), e, seed, ctx,
+			    &err) isEqual:d]);
+		}
 	}
 	printf(failed ? "FAIL\n" : "PASS\n");
 	return (failed);
