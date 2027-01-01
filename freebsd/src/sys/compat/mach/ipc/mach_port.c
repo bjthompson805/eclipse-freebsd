@@ -380,6 +380,13 @@ mach_port_type(
 	if (space == IS_NULL)
 		return KERN_INVALID_TASK;
 
+	if (name == MACH_PORT_NAME_NULL)
+		return KERN_INVALID_NAME;
+	if (name == MACH_PORT_NAME_DEAD) {	/* as xnu */
+		*typep = MACH_PORT_TYPE_DEAD_NAME;
+		return KERN_SUCCESS;
+	}
+
 	/*
 	 * Write-locked, as xnu's: ipc_right_info converts a send right to a
 	 * dead port into a dead name (ipc_right_check), taking it out of the
@@ -657,6 +664,9 @@ mach_port_destroy(
 	if (space == IS_NULL)
 		return KERN_INVALID_TASK;
 
+	if (!MACH_PORT_NAME_VALID(name))	/* as xnu */
+		return KERN_SUCCESS;
+
 	kr = ipc_right_lookup_write(space, name, &entry);
 	if (kr != KERN_SUCCESS)
 		return kr;
@@ -694,6 +704,9 @@ mach_port_deallocate(
 
 	if (space == IS_NULL)
 		return KERN_INVALID_TASK;
+
+	if (!MACH_PORT_NAME_VALID(name))	/* as xnu */
+		return KERN_SUCCESS;
 
 	kr = ipc_right_lookup_write(space, name, &entry);
 	if (kr != KERN_SUCCESS)
@@ -738,6 +751,20 @@ mach_port_get_refs(
 
 	if (right >= MACH_PORT_RIGHT_NUMBER)
 		return KERN_INVALID_VALUE;
+
+	/*
+	 * As xnu: the null and dead names have one send (or send-once) right.
+	 * WebKit checks each port a message brings this way, one that died on
+	 * the way (MACH_PORT_DEAD) too, and crashes on any other answer.
+	 */
+	if (!MACH_PORT_NAME_VALID(name)) {
+		if (right == MACH_PORT_RIGHT_SEND ||
+		    right == MACH_PORT_RIGHT_SEND_ONCE) {
+			*urefsp = 1;
+			return KERN_SUCCESS;
+		}
+		return KERN_INVALID_NAME;
+	}
 
 	/* write-locked, as mach_port_type (ipc_right_info may change it) */
 	kr = ipc_right_lookup_write(space, name, &entry);

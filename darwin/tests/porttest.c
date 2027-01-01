@@ -677,6 +677,51 @@ main(void)
 		    "host_set_atm_diagnostic_flag: root only");
 	}
 
+	/*
+	 * The null and dead names, as xnu answers for them: WebKit asks
+	 * get_refs about each port a message brings, and crashed for one that
+	 * had died (Safari's GPU process, 2027-01-01).
+	 */
+	{
+		static const mach_port_name_t names[] = { MACH_PORT_NULL,
+		    MACH_PORT_DEAD };
+		mach_port_urefs_t refs;
+		char buf[96];
+		int i;
+
+		for (i = 0; i < 2; i++) {
+			refs = 99;
+			kr = mach_port_get_refs(self, names[i],
+			    MACH_PORT_RIGHT_SEND, &refs);
+			snprintf(buf, sizeof(buf), "get_refs(%#x, SEND): 1 "
+			    "(0x%x, %u)", names[i], kr, refs);
+			expect(kr == KERN_SUCCESS && refs == 1, buf);
+			refs = 99;
+			kr = mach_port_get_refs(self, names[i],
+			    MACH_PORT_RIGHT_SEND_ONCE, &refs);
+			snprintf(buf, sizeof(buf), "get_refs(%#x, SEND_ONCE): "
+			    "1 (0x%x, %u)", names[i], kr, refs);
+			expect(kr == KERN_SUCCESS && refs == 1, buf);
+			snprintf(buf, sizeof(buf), "get_refs(%#x, DEAD_NAME): "
+			    "no such name", names[i]);
+			expect_kr(mach_port_get_refs(self, names[i],
+			    MACH_PORT_RIGHT_DEAD_NAME, &refs),
+			    KERN_INVALID_NAME, buf);
+			snprintf(buf, sizeof(buf), "deallocate(%#x)", names[i]);
+			expect_kr(mach_port_deallocate(self, names[i]),
+			    KERN_SUCCESS, buf);
+			snprintf(buf, sizeof(buf), "destroy(%#x)", names[i]);
+			expect_kr(mach_port_destroy(self, names[i]),
+			    KERN_SUCCESS, buf);
+		}
+		expect_kr(mach_port_type(self, MACH_PORT_NULL, &type),
+		    KERN_INVALID_NAME, "type of the null name");
+		type = 0;
+		kr = mach_port_type(self, MACH_PORT_DEAD, &type);
+		expect(kr == KERN_SUCCESS && type == MACH_PORT_TYPE_DEAD_NAME,
+		    "type of the dead name: DEAD_NAME");
+	}
+
 	/* gethostuuid */
 	memset(u, 0, sizeof(u));
 	memset(zero, 0, sizeof(zero));
