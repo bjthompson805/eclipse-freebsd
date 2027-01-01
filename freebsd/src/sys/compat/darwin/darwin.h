@@ -551,6 +551,16 @@ void	darwin_necp_fini(void);
 int	darwin_necp_open(struct thread *, void *);
 int	darwin_necp_client_action(struct thread *, void *);
 int	darwin_necp_match_policy(struct thread *, void *);
+uint32_t darwin_if_functional_type(bool loopback);
+/* darwin_kctl.c: kernel control sockets; ENOIOCTL for any other socket */
+int	darwin_kctl_socket(struct thread *td);
+int	darwin_kctl_ioctl(struct thread *td, int fd, u_long com, void *uaddr);
+int	darwin_kctl_connect(struct thread *td, int fd, const void *uaddr,
+	    size_t len);
+int	darwin_kctl_send(struct thread *td, int fd, const void *ubuf,
+	    size_t len, bool addressed);
+/* darwin_ifioctl.c: a network interface's type, link and quality */
+int	darwin_if_ioctl(struct thread *td, int fd, u_long com, void *uaddr);
 struct socket;
 struct sockaddr;
 int	darwin_necp_sock_register(struct thread *, struct socket *,

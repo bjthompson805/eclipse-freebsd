@@ -873,11 +873,12 @@ apple_scutil()
 
 # The host's network as the Apple root gets it, one fact a line:
 # "addr IF ADDR MASK" for each IPv4 address of an Ethernet interface (the
-# ones darwin.ko's I/O Registry has), "default IF ROUTER", and "ns ADDR",
-# "search DOMAIN", "domain DOMAIN" from resolv.conf.
+# ones darwin.ko's I/O Registry has), "default IF ROUTER", "routerhw ROUTER
+# MAC" when ARP knows it, and "ns ADDR", "search DOMAIN", "domain DOMAIN"
+# from resolv.conf.
 apple_net_host()
 {
-	local i r
+	local i r g
 
 	for i in $(ifconfig -l ether); do
 		# "inet ADDR netmask 0xffffff00 broadcast ..."
@@ -891,6 +892,10 @@ apple_net_host()
 	r=$(route -n get -inet default 2> /dev/null)
 	echo "$r" | awk '$1 == "interface:" { i = $2 } $1 == "gateway:" { g = $2 }
 	    END { if (i != "" && g != "") print "default", i, g }'
+	g=$(echo "$r" | awk '$1 == "gateway:" { print $2 }')
+	# "? (ROUTER) at MAC on IF ..."; "(incomplete)" isn't one
+	[ -z "$g" ] || arp -n "$g" 2> /dev/null | awk -v g="$g" '
+	    $3 == "at" && $4 ~ /^[0-9a-f:]+$/ { print "routerhw", g, $4; exit }'
 	[ -r /etc/resolv.conf ] && awk '
 	    $1 == "nameserver" { print "ns", $2 }
 	    $1 == "search" { for (i = 2; i <= NF; i++) print "search", $i }
@@ -927,9 +932,14 @@ apple_net_services()
 # IPv6 off on each service, then its IPv4 state (addresses; the router
 # on the default route's interface) and, on the default route's
 # service, the DNS state.  Fails when configd has no services yet.
+#
+# With the router goes NetworkSignature, which tells one network from
+# another, as Apple's DHCP client writes it (IPConfiguration's strings).
+# configd hands a hash of it to the kernel (darwin_ifioctl.c), where symptomsd
+# reads it.
 apple_net_sync()
 {
-	local host="$1" services dif gw ns search dom
+	local host="$1" services dif gw hw ns search dom
 
 	services=$(apple_net_services)
 	[ -n "$services" ] || return 1
@@ -945,6 +955,7 @@ apple_net_sync()
 
 	dif=$(echo "$host" | awk '$1 == "default" { print $2 }')
 	gw=$(echo "$host" | awk '$1 == "default" { print $3 }')
+	hw=$(echo "$host" | awk '$1 == "routerhw" { print $3 }')
 	ns=$(echo "$host" | awk '$1 == "ns" { printf " %s", $2 }')
 	search=$(echo "$host" | awk '$1 == "search" { printf " %s", $2 }')
 	dom=$(echo "$host" | awk '$1 == "domain" { print $2; exit }')
@@ -963,6 +974,8 @@ apple_net_sync()
 		echo "d.add Addresses *$addrs"
 		echo "d.add SubnetMasks *$masks"
 		[ "$dev" = "$dif" ] && echo "d.add Router $gw"
+		[ "$dev" = "$dif" ] && [ -n "$hw" ] && echo "d.add" \
+		    "NetworkSignature IPv4.Router=$gw;IPv4.RouterHardwareAddress=$hw"
 		echo "d.add InterfaceName $dev"
 		echo "set $k/IPv4"
 		if [ "$dev" = "$dif" ] && [ -n "$ns" ]; then
@@ -976,16 +989,17 @@ apple_net_sync()
 		fi
 	done | apple_scutil > /dev/null
 	logger -t darwin "Apple root network: $(echo "$host" |
-	    awk '$1 != "configd" { printf "%s%s", s, $0; s = ", " }')"
+	    awk '$1 != "configd" && $1 != "routerhw" { printf "%s%s", s, $0; s = ", " }')"
 }
 
 # The mirror (daemon(8) runs it): apple_net_sync when the host's network
 # or configd's process changes (configd's store starts empty), and again
 # if configd has lost the primary service (checked every minute); ends
-# when the jail is gone.
+# when the jail is gone.  ARP forgets the router's hardware address now and
+# then: the last one seen stays until the router changes.
 apple_net()
 {
-	local host last="" pid n=0
+	local host last="" pid n=0 hw="" new gw
 
 	while jls -j apple > /dev/null 2>&1; do
 		pid=$(pgrep -j apple -x configd 2> /dev/null | head -1)
@@ -996,6 +1010,15 @@ apple_net()
 		fi
 		host="configd $pid
 $(apple_net_host)"
+		new=$(echo "$host" | grep '^routerhw ')
+		gw=$(echo "$host" | awk '$1 == "default" { print $3 }')
+		if [ -n "$new" ]; then
+			hw=$new
+		elif [ -n "$hw" ] && [ -n "$gw" ] &&
+		    [ "${hw#routerhw $gw }" != "$hw" ]; then
+			host="$host
+$hw"
+		fi
 		n=$((n + 1))
 		if [ "$host" = "$last" ] && [ $n -ge 30 ]; then
 			n=0

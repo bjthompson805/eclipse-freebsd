@@ -422,12 +422,21 @@ necp_parse(const uint8_t *p, uint32_t len, struct necp_parsed *pp)
 
 /* ---- the routing answer ---- */
 
+/* Also SIOCGIFFUNCTIONALTYPE's answer (darwin_ifioctl.c) */
+uint32_t
+darwin_if_functional_type(bool loopback)
+{
+
+	return (loopback ? D_IFRTYPE_FUNCTIONAL_LOOPBACK :
+	    D_IFRTYPE_FUNCTIONAL_WIRED);
+}
+
 static uint32_t
 necp_functional_type(if_t ifp)
 {
 
-	return ((if_getflags(ifp) & IFF_LOOPBACK) != 0 ?
-	    D_IFRTYPE_FUNCTIONAL_LOOPBACK : D_IFRTYPE_FUNCTIONAL_WIRED);
+	return (darwin_if_functional_type(
+	    (if_getflags(ifp) & IFF_LOOPBACK) != 0));
 }
 
 static bool

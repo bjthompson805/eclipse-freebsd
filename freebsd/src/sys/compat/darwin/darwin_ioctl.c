@@ -312,6 +312,16 @@ darwin_ioctl(struct thread *td, void *argp)
 	    (error = darwin_kev_ioctl(td, fd, com, uaddr)) != ENOIOCTL)
 		return (error);
 
+	/* kernel control sockets' (darwin_kctl.c) */
+	if (IOCGROUP(com) == 'N' &&
+	    (error = darwin_kctl_ioctl(td, fd, com, uaddr)) != ENOIOCTL)
+		return (error);
+
+	/* a network interface's type, link and quality (darwin_ifioctl.c) */
+	if (IOCGROUP(com) == 'i' &&
+	    (error = darwin_if_ioctl(td, fd, com, uaddr)) != ENOIOCTL)
+		return (error);
+
 	/*
 	 * /dev/fsevents and its watchers (darwin_fsevents.c): their own
 	 * commands, group 's', encoded alike and handled there.

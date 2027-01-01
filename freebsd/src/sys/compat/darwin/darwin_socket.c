@@ -11,8 +11,9 @@
  * - AF_INET6 is 30 on Darwin, 28 on FreeBSD (28 is Darwin's AF_ISDN), so
  *   every address is copied through the kernel and its family translated.
  *   Only AF_UNSPEC, AF_UNIX, AF_INET and AF_INET6 are accepted, and
- *   AF_SYSTEM's kernel event sockets (below) (my choice: others, routing
- *   sockets and kernel control included, are refused and logged).
+ *   AF_SYSTEM's kernel event sockets (below) and kernel control sockets
+ *   (darwin_kctl.c) (my choice: others, routing sockets included, are
+ *   refused and logged).
  * - Control messages: Darwin aligns them to 4 bytes (__DARWIN_ALIGN32,
  *   CMSG_LEN(0) 12), FreeBSD to 8 (CMSG_LEN(0) 16), so they are repacked
  *   both ways, as freebsd32 does for 32-bit processes, and their types
@@ -780,10 +781,12 @@ exit:
  * KernelEventMonitor opens one when it loads and crashed without it
  * (prime() used the queue load() made after the socket).  Marked by
  * so_user_cookie, which no Darwin option reaches, for the ioctls below.
- * Other PF_SYSTEM sockets (kernel control, SYSPROTO_CONTROL) are refused.
+ * Kernel control sockets (SYSPROTO_CONTROL, SOCK_DGRAM) are darwin_kctl.c's;
+ * other PF_SYSTEM sockets are refused.
  */
 #define	D_PF_SYSTEM		32
 #define	D_SYSPROTO_EVENT	1
+#define	D_SYSPROTO_CONTROL	2
 #define	D_KEV_COOKIE		0x6b657673	/* 'kevs' */
 
 /* the event socket ioctls, group 'e' (SDK sys/kern_event.h) */
@@ -868,6 +871,9 @@ darwin_socket(struct thread *td, void *argp)
 	if ((int)a[0] == D_PF_SYSTEM && (int)a[1] == SOCK_RAW &&
 	    (int)a[2] == D_SYSPROTO_EVENT)
 		return (darwin_kev_socket(td));
+	if ((int)a[0] == D_PF_SYSTEM && (int)a[1] == SOCK_DGRAM &&
+	    (int)a[2] == D_SYSPROTO_CONTROL)
+		return (darwin_kctl_socket(td));
 	if ((af = darwin_af_in((int)a[0])) <= 0) {
 		darwin_sock_log(td, "socket domain", (int)a[0], (int)a[1]);
 		return (EAFNOSUPPORT);
@@ -919,6 +925,10 @@ darwin_connect(struct thread *td, void *argp)
 	union darwin_sabuf sab;
 	int error;
 
+	error = darwin_kctl_connect(td, (int)a[0], (void *)a[1],
+	    (socklen_t)a[2]);
+	if (error != ENOIOCTL)
+		return (error);
 	error = darwin_sockaddr_in(td, (void *)a[1], (socklen_t)a[2], &sab);
 	if (error != 0)
 		return (error);
@@ -1108,6 +1118,10 @@ darwin_sendto(struct thread *td, void *argp)
 	struct iovec aiov;
 	int error;
 
+	error = darwin_kctl_send(td, (int)a[0], (void *)a[1], (size_t)a[2],
+	    a[4] != 0);
+	if (error != ENOIOCTL)
+		return (error);
 	memset(&msg, 0, sizeof(msg));
 	if (a[4] != 0) {
 		error = darwin_sockaddr_in(td, (void *)a[4], (socklen_t)a[5],

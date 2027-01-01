@@ -27,7 +27,9 @@ SRCS=	darwin_adt.c \
 	darwin_fairplay.c \
 	darwin_iosurface.c \
 	darwin_iosevent.c \
+	darwin_ifioctl.c \
 	darwin_ioctl.c \
+	darwin_kctl.c \
 	darwin_kevent.c \
 	darwin_kqwl.c \
 	darwin_memstat.c \
