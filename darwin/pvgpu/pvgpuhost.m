@@ -4875,6 +4875,11 @@ handle_message(const uint8_t *rec, bool early)
  * never sees that order.  So: what is queued, or comes within a tick, up
  * to the guest's next submission, is taken; the creations in it of refs
  * the guest did not release first are made now, the rest wait their turn.
+ *
+ * A pipeline names its functions by ref, so once a function waits, the
+ * pipelines after it wait too.  Made at once they had no function, or the
+ * one that had the ref before, and what they draw was missing until macOS
+ * was started again: a button, a text field's text, the wallpaper.
  */
 static void
 look_ahead(uint32_t gid)
@@ -4884,6 +4889,7 @@ look_ahead(uint32_t gid)
 	uint64_t in[1];
 	uint32_t len;
 	NSUInteger i;
+	bool function_waits = false;
 
 	while (ahead.count < 64) {
 		in[0] = 1;
@@ -4909,8 +4915,15 @@ look_ahead(uint32_t gid)
 			continue;
 		if (MSG_A(r) == 0x102 || MSG_A(r) == 0x103)
 			[released addObject:@(MSG_REF(r))];
-		else if (is_creation(MSG_A(r)) &&
-		    ![released containsObject:@(MSG_REF(r))]) {
+		else if (!is_creation(MSG_A(r)))
+			continue;
+		else if ([released containsObject:@(MSG_REF(r))]) {
+			if (MSG_A(r) == OBJ_FUNCTION)
+				function_waits = true;
+		} else if (MSG_A(r) == OBJ_STATE && function_waits)
+			printf("pvgpuhost: state object %#x waits for a "
+			    "function before it\n", MSG_REF(r));
+		else {
 			handle_message(r, true);
 			ahead[i] = [NSNull null];
 		}
