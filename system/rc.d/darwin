@@ -194,6 +194,8 @@ apple_setup_state="/var/run/apple-setup.state"
 apple_setup_lock="/var/run/apple-setup.lock"
 apple_user_log="/var/log/apple-user.log"
 mach_watch_pidfile="/var/run/mach-watch.pid"
+# the key of macOS's keychain (darwin_keystore)
+darwin_keystore_file="/var/db/darwin-keystore.key"
 
 # This script's own path, for the helpers it runs under daemon(8). At boot
 # /etc/rc sources rc.d scripts (rc.subr's run_rc_script: ". $_file" in a
@@ -244,6 +246,33 @@ darwin_modules()
 	done
 	sysctl -q compat.darwin.nodyld=0 compat.darwin.debug=0 \
 	    compat.darwin.darling_root="$darling_root" > /dev/null
+	darwin_keystore ||
+	    warn "no key for macOS's keychain: it can't save or read passwords"
+	return 0
+}
+
+# The key that macOS's keychain is encrypted with here (darwin_keystore.c),
+# made once: without it every password saved in macOS is lost. It is given to
+# darwin.ko as a sysctl.conf file, so that it isn't in a command's arguments.
+# One that is there is never replaced, even if darwin.ko refuses it.
+darwin_keystore()
+{
+	local f=$darwin_keystore_file k
+
+	# (a darwin.ko from before this)
+	k=$(sysctl -qn compat.darwin.keystore_key) || return 0
+	[ "$k" != set ] || return 0
+	if [ ! -e "$f" ]; then
+		(
+			umask 077
+			k=$(od -An -v -tx1 -N32 /dev/random | tr -d ' \n')
+			[ ${#k} -eq 64 ] &&
+			    echo "compat.darwin.keystore_key=$k" > "$f.new" &&
+			    fsync "$f.new" && mv "$f.new" "$f"
+		) || return 1
+	fi
+	sysctl -q -f "$f" > /dev/null 2>&1
+	[ "$(sysctl -qn compat.darwin.keystore_key)" = set ]
 }
 
 darwin_start()
