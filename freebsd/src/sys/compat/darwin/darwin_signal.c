@@ -100,7 +100,8 @@ struct darwin_mcontext64 {
 		uint64_t	x[29];
 		uint64_t	fp, lr, sp, pc;
 		uint32_t	cpsr;
-		uint32_t	pad;
+		uint32_t	flags;
+#define	D_SS_NO_PTRAUTH	0x1	/* fp, lr, sp, pc aren't signed */
 	} ss;
 	struct {
 		__uint128_t	v[32];
@@ -181,6 +182,7 @@ darwin_sendsig(sig_t catcher, ksiginfo_t *ksi, sigset_t *mask)
 	frame.mctx.ss.sp = mc.mc_gpregs.gp_sp;
 	frame.mctx.ss.pc = mc.mc_gpregs.gp_elr;
 	frame.mctx.ss.cpsr = (uint32_t)mc.mc_gpregs.gp_spsr;
+	frame.mctx.ss.flags = D_SS_NO_PTRAUTH;
 	if (mc.mc_flags & _MC_FP_VALID) {
 		memcpy(frame.mctx.ns.v, mc.mc_fpregs.fp_q,
 		    sizeof(frame.mctx.ns.v));

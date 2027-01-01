@@ -87,6 +87,7 @@ struct d_arm_thread_state64 {
 	uint64_t	pc;
 	uint32_t	cpsr;
 	uint32_t	flags;
+#define	D_THREAD_STATE64_NO_PTRAUTH	0x1
 };
 CTASSERT(sizeof(struct d_arm_thread_state64) == 272);	/* count 68 */
 
@@ -290,6 +291,13 @@ mach_state64_get(struct thread *td, struct d_arm_thread_state64 *ts)
 	ts->sp = tf->tf_sp;
 	ts->pc = tf->tf_elr;
 	ts->cpsr = (uint32_t)tf->tf_spsr;
+	/*
+	 * xnu signs fp, lr, sp and pc for an arm64e reader, which checks
+	 * them; these aren't signed, which the flag says.  Without it
+	 * JavaScriptCore's collector, reading the stack pointer of a thread
+	 * it had suspended, was killed (App Store, Books, Games).
+	 */
+	ts->flags = D_THREAD_STATE64_NO_PTRAUTH;
 }
 
 /* xnu thread_state64_to_saved_state: NZCV from the caller, the rest kept. */

@@ -108,6 +108,9 @@ spaceprobe
 opstateprobe
 reconfprobe
 codeprobe
+hostloadtest
+proclisttest
+quitprobe
 notifyprobe
 iconprobe
 imgwprobe

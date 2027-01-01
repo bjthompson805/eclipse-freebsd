@@ -13,12 +13,15 @@ __FBSDID("$FreeBSD$");
 #include <sys/eventhandler.h>
 #include <sys/lock.h>
 #include <sys/mutex.h>
+#include <sys/pcpu.h>
+#include <sys/resource.h>	/* read_cpu_time() */
 #include <sys/smp.h>		/* mp_ncpus */
 #include <sys/counter.h>
 #include <sys/vmmeter.h>	/* vm_cnt, vm_free_count(), vm_wire_count() */
 
 #include <vm/vm.h>
 #include <vm/vm_param.h>
+#include <vm/vm_kern.h>		/* kernel_map */
 #include <vm/vm_extern.h>	/* vm_active_count(), vm_inactive_count() */
 
 #include <sys/mach/mach_types.h>
@@ -197,6 +200,36 @@ host_page_size(
 )
 UNSUPPORTED;
 
+/*
+ * CPU time since boot by state, in the SDK's order (mach/machine.h; the
+ * header here has an older one) and xnu's unit, hundredths of a second.
+ * Interrupt time is system time, as xnu counts it.
+ */
+#define	D_CPU_STATE_USER		0
+#define	D_CPU_STATE_SYSTEM		1
+#define	D_CPU_STATE_IDLE		2
+#define	D_CPU_STATE_NICE		3
+#define	D_CPU_STATE_MAX			4
+#define	D_PROCESSOR_CPU_LOAD_INFO	2
+
+static void
+host_cpu_ticks(const long *cp_time, natural_t *ticks)
+{
+	uint64_t rate = stathz != 0 ? stathz : hz;
+
+#define	TICKS(t)	((natural_t)((uint64_t)(t) * 100 / rate))
+	ticks[D_CPU_STATE_USER] = TICKS(cp_time[CP_USER]);
+	ticks[D_CPU_STATE_SYSTEM] = TICKS(cp_time[CP_SYS] + cp_time[CP_INTR]);
+	ticks[D_CPU_STATE_IDLE] = TICKS(cp_time[CP_IDLE]);
+	ticks[D_CPU_STATE_NICE] = TICKS(cp_time[CP_NICE]);
+#undef TICKS
+}
+
+/*
+ * host_processor_info: an array with an entry for each processor, returned
+ * out of line (an M_MACH_VM buffer, which vm_map_copyin takes).  Activity
+ * Monitor quits without PROCESSOR_CPU_LOAD_INFO.
+ */
 int
 host_processor_info(
 	host_t host,
@@ -205,7 +238,52 @@ host_processor_info(
 	processor_info_array_t *out_processor_info,
 	mach_msg_type_number_t *out_processor_infoCnt
 )
-UNSUPPORTED;
+{
+	struct processor_basic_info *bi;
+	vm_map_copy_t copy;
+	natural_t *buf;
+	size_t each;
+	int cpu, n = 0;
+
+	if (host == HOST_NULL)
+		return (KERN_INVALID_ARGUMENT);
+	switch (flavor) {
+	case PROCESSOR_BASIC_INFO:
+		each = PROCESSOR_BASIC_INFO_COUNT;
+		break;
+	case D_PROCESSOR_CPU_LOAD_INFO:
+		each = D_CPU_STATE_MAX;
+		break;
+	default:
+		return (KERN_INVALID_ARGUMENT);
+	}
+	buf = malloc(mp_ncpus * each * sizeof(natural_t), M_MACH_VM,
+	    M_WAITOK | M_ZERO);
+	CPU_FOREACH(cpu) {
+		if (n == mp_ncpus)
+			break;
+		if (flavor == PROCESSOR_BASIC_INFO) {
+			bi = (struct processor_basic_info *)(buf + n * each);
+#if defined(__aarch64__)
+			bi->cpu_type = CPU_TYPE_ARM64;
+			bi->cpu_subtype = CPU_SUBTYPE_ARM64_ALL;
+#endif
+			bi->running = TRUE;
+			bi->slot_num = n;
+			bi->is_master = n == 0;
+		} else
+			host_cpu_ticks(pcpu_find(cpu)->pc_cp_time,
+			    buf + n * each);
+		n++;
+	}
+	if (vm_map_copyin(kernel_map, (vm_offset_t)buf,
+	    n * each * sizeof(natural_t), FALSE, &copy) != KERN_SUCCESS)
+		return (KERN_RESOURCE_SHORTAGE);
+	*out_processor_count = n;
+	*out_processor_info = (processor_info_array_t)copy;
+	*out_processor_infoCnt = n * each;
+	return (KERN_SUCCESS);
+}
 
 int
 host_register_mach_voucher_attr_manager(
@@ -482,6 +560,17 @@ host_statistics(
 			break;
 		vs->speculative_count = 0;
 		*host_info_outCnt = HOST_VM_INFO_REV2_COUNT;
+		break;
+	}
+
+	case HOST_CPU_LOAD_INFO: {
+		long cp_time[CPUSTATES];
+
+		if (*host_info_outCnt < D_CPU_STATE_MAX)
+			return (KERN_FAILURE);
+		read_cpu_time(cp_time);
+		host_cpu_ticks(cp_time, (natural_t *)host_info_out);
+		*host_info_outCnt = D_CPU_STATE_MAX;
 		break;
 	}
 
