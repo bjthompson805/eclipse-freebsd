@@ -460,6 +460,9 @@ void	darwin_smc_init(struct iokit_object *res);
 /* darwin_pvvideo.c: VideoToolbox's paravirtual decoder, /dev/darwin_pvvideo */
 void	darwin_pvvideo_init(struct iokit_object *res);
 void	darwin_pvvideo_fini(void);
+/* darwin_fairplay.c: FairPlayIOKit for adid, /dev/darwin_fairplay */
+void	darwin_fairplay_init(struct iokit_object *res);
+void	darwin_fairplay_fini(void);
 /* darwin_watchdog.c: IOWatchdog, never armed (watchdogd checks in) */
 void	darwin_watchdog_init(struct iokit_object *res);
 /* darwin_adt.c: /chosen and /defaults from this boot's ADT (libimage4) */

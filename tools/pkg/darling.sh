@@ -7,9 +7,11 @@
 #   eclipse-apple-desktop  the programs that show the Apple root's desktop
 #                          (darwin-display-host, eclipse-darwin-display-agent, apple-open and
 #                          apple-desktop), darwin-video-host, which decodes its
-#                          videos (with ffmpeg), and sepctl, for the Secure
+#                          videos (with ffmpeg), darwin-fairplay-host, for its
+#                          iCloud sign-in, and sepctl, for the Secure
 #                          Enclave's driver. The Apple root itself is made on
-#                          each Mac from its own macOS.
+#                          each Mac from its own macOS, and so is the driver
+#                          darwin-fairplay-host runs.
 #
 # Neither has anything of Apple's closed software in it: the Metal compiler
 # and macOS come from the user's own Mac (darwin/transfer.sh).
@@ -102,10 +104,11 @@ x=$a/usr/local/libexec/darwin
 mkdir -p "$x" "$a/usr/local/bin"
 DARLING_ROOT=$d/compat/darling sh "$ROOT/darwin/build.sh" pvgpu
 install -m 555 "$ROOT/darwin/pvgpu/darwin-display-host" "$ROOT/darwin/pvgpu/eclipse-darwin-display-agent" \
-    "$ROOT/darwin/pvvideo/darwin-video-host" "$ROOT/darwin/apple/apple-open" "$ROOT/tools/sep/sepctl" "$x/"
+    "$ROOT/darwin/pvvideo/darwin-video-host" "$ROOT/darwin/fairplay/darwin-fairplay-host" \
+    "$ROOT/darwin/apple/apple-open" "$ROOT/tools/sep/sepctl" "$x/"
 ln -s ../libexec/darwin/apple-open "$a/usr/local/bin/apple-open"
 ln -s ../libexec/darwin/apple-open "$a/usr/local/bin/apple-desktop"
-aver=1.$(srcversion darwin/pvgpu darwin/pvvideo darwin/apple tools/sep)
+aver=1.$(srcversion darwin/pvgpu darwin/pvvideo darwin/fairplay darwin/apple tools/sep)
 # darwin-video-host's libraries
 ffver=$(pkg query %v ffmpeg) || die "ffmpeg isn't installed"
 cat > "$W/eclipse-apple-desktop.ucl" <<EOF

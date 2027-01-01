@@ -85,6 +85,9 @@ for stage; do
 		# darwin-video-host, macOS's video decoder (FreeBSD's too)
 		sh "$ROOT/darwin/pvvideo/build.sh" \
 		    >> "$LOGS/pvgpu.txt" 2>&1 || { tail -30 "$LOGS/pvgpu.txt"; exit 1; }
+		# darwin-fairplay-host, for macOS's iCloud sign-in (FreeBSD's too)
+		sh "$ROOT/darwin/fairplay/build.sh" \
+		    >> "$LOGS/pvgpu.txt" 2>&1 || { tail -30 "$LOGS/pvgpu.txt"; exit 1; }
 		# sepctl, with which the service starts the Secure Enclave's driver
 		cc -O2 -Wall -idirafter "$SRC/sys" -o "$ROOT/tools/sep/sepctl" \
 		    "$ROOT/tools/sep/sepctl.c" -lgeom \

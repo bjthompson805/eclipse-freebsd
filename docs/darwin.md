@@ -145,6 +145,18 @@ grain. macOS gives VP9 only to programs that ask for it
 (`VTRegisterSupplementalVideoDecoderIfAvailable`), which QuickTime Player
 doesn't. `darwin/pvvideo/decodetest.sh` tries the decoding without macOS.
 
+Signing in to iCloud needs Apple's FairPlay driver: macOS's identity service
+(`adid`) asks it when it sets up this Mac's identity with Apple.
+`darwin-fairplay-host`, a FreeBSD program (`darwin/fairplay`), runs that driver,
+unchanged, as an ordinary process with no files, network or root, and
+`darwin.ko` passes `adid`'s calls to it, no other program's. `apple-open` starts
+it before macOS; its log is `/var/log/darwin-fairplay-host.log`. The driver can't
+be redistributed, so it comes from the Mac's own macOS: it exists only inside
+the kernel, which `fetch-firmware-macos-metal.sh` copies (`macos-system/kernel.gz`)
+and `mkroot.sh` takes the driver out of, into `/var/db/darwin-fairplay`, by the
+kernel's own tables and symbols. `darwin-fairplay-host -t /var/db/darwin-fairplay`
+tries it without macOS.
+
 If the transfer partition doesn't have what a command needs, it copies
 `fetch-firmware-macos-metal.sh` onto the partition and says what to run in
 macOS. With `darwin_enable="YES"` set by hand and no Darling, a message at

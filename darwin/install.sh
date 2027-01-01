@@ -62,6 +62,12 @@ install_pvgpu() {
 		install -m 555 "$DARWIN_DIR/pvvideo/darwin-video-host" "$d/darwin-video-host"
 		echo "== $d/darwin-video-host"
 	fi
+	# darwin-fairplay-host: the same
+	if [ -x "$DARWIN_DIR/fairplay/darwin-fairplay-host" ]; then
+		mkdir -p "$d"
+		install -m 555 "$DARWIN_DIR/fairplay/darwin-fairplay-host" "$d/darwin-fairplay-host"
+		echo "== $d/darwin-fairplay-host"
+	fi
 	# sepctl: the service starts the Secure Enclave's driver with it
 	if [ -x "$ROOT/tools/sep/sepctl" ]; then
 		mkdir -p "$d"

@@ -369,6 +369,25 @@ tar_parts() {
 	rm -f "$err"
 }
 
+# The stub's kernel, decompressed, to $1 (gzip): the FairPlay driver is only
+# in it. It is a signed wrapper (IMG4) around an LZFSE stream, which starts
+# with its first block's "bvx" and a letter and ends with "bvx$".
+fetch_kernel() {
+	local k a z
+	k=$VG/boot/$(cat "$VG/boot/active")/System/Library/Caches/com.apple.kernelcaches/kernelcache
+	[ -f "$k" ] || { say "  (no kernel at $k)"; return 1; }
+	a=$(LC_ALL=C grep -abo 'bvx[12n-]' "$k" | head -1 | cut -d: -f1)
+	z=$(LC_ALL=C grep -abo 'bvx\$' "$k" | tail -1 | cut -d: -f1)
+	[ -n "$a" ] && [ -n "$z" ] && [ "$z" -gt "$a" ] ||
+	    { say "  (the kernel, $k, is not compressed as expected)"; return 1; }
+	tail -c +$((a + 1)) "$k" | head -c $((z + 4 - a)) |
+	    compression_tool -decode -a lzfse 2> /dev/null | gzip -c > "$1"
+	# a 64-bit Mach-O file
+	[ "$(gzip -dc "$1" 2> /dev/null | head -c 4 | od -An -tx1 | tr -d ' \n')" = cffaedfe ] ||
+	    { say "  (the kernel, $k, could not be decompressed)"; rm -f "$1"; return 1; }
+	say "  copied  kernel: $(size "$1")"
+}
+
 # ------------------------------------------------------------------- macOS
 fetch_macos() {
 	local D=$V/macos-system C=/System/Volumes/Preboot/Cryptexes X R=${S:-/} cx= img k
@@ -376,7 +395,8 @@ fetch_macos() {
 	title "macOS -> macos-system/"
 	say "A copy of the stub's macOS system, from which FreeBSD's Darwin layer"
 	say "makes its Apple root, /compat/apple (to run macOS apps). Copied: /System,"
-	say "/usr, /bin, /sbin, the OS and App cryptexes, and the Safari.app link."
+	say "/usr, /bin, /sbin, the OS and App cryptexes, the Safari.app link, and the"
+	say "kernel (for its FairPlay driver, which signing in to iCloud needs)."
 	say "Not copied: your files and settings (/Users, /Library, /private, the"
 	say "Data volume), /usr/local and other apps. This takes 15 to 30 minutes."
 
@@ -423,7 +443,7 @@ fetch_macos() {
 
 	mkdir -p "$D" || oops "could not create $D."
 	rm -f "$D"/macos.tar.gz.part-* "$D"/cryptexes.tar.gz.part-* \
-	    "$D"/safari.tar.gz.part-* "$D/tar-errors.txt"
+	    "$D"/safari.tar.gz.part-* "$D/kernel.gz" "$D/tar-errors.txt"
 	# sw_vers's format, of the stub (darwin/apple/mkroot.sh checks it)
 	printf 'ProductName:\t\t%s\nProductVersion:\t\t%s\nBuildVersion:\t\t%s\n' \
 	    "$(pl "$R/System/Library/CoreServices/SystemVersion.plist" ProductName)" \
@@ -447,6 +467,8 @@ fetch_macos() {
 		[ -f "$R/usr/share/firmlinks" ] &&
 		    cut -f1 "$R/usr/share/firmlinks" | sed 's|^/|^|'
 	} > "$X"
+	fetch_kernel "$D/kernel.gz" ||
+	    say "  The Apple desktop works without it, except for signing in to iCloud."
 	tar_parts macos "$D" -C "$R" -X "$X" -czf - System usr bin sbin
 	tar_parts cryptexes "$D" -C "$C" -czf - OS App
 	# /Applications is a firmlink (left out above), on the Data volume, and

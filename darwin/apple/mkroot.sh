@@ -147,6 +147,29 @@ zfs rename "$DSP" "$DS"
 zfs set mountpoint="$DST" "$DS"
 rmdir "$P" 2> /dev/null || true
 echo "== $DST: $(du -sh "$DST" | cut -f1)"
+
+# Apple's FairPlay driver, out of that macOS's kernel, for
+# darwin-fairplay-host (darwin/fairplay). Only iCloud needs it.
+F=/var/db/darwin-fairplay
+X=$DARWIN_DIR/darwin-fairplay-host
+[ -x "$X" ] || X=$DARWIN_DIR/fairplay/darwin-fairplay-host
+if [ -f "$SRC/kernel.gz" ] && [ -x "$X" ]; then
+	echo "== the FairPlay driver, for iCloud: $F"
+	rm -rf "$F.new"
+	mkdir -m 700 "$F.new"
+	if gzip -dc "$SRC/kernel.gz" > "$F.new/kernel" &&
+	    "$X" -x "$F.new/kernel" "$F.new"; then
+		rm -f "$F.new/kernel"
+		rm -rf "$F"
+		mv "$F.new" "$F"
+	else
+		rm -rf "$F.new"
+		echo "$0: no FairPlay driver: signing in to iCloud won't work" >&2
+	fi
+else
+	echo "$0: no $SRC/kernel.gz or darwin-fairplay-host:" \
+	    "signing in to iCloud won't work" >&2
+fi
 [ -z "${ECLIPSE_SETUP:-}" ] || exit 0	# eclipse-setup-apple-desktop does that
 [ "$DST" = /compat/apple ] || r=" darwin_apple_root=$DST"
 echo "Start it with: sysrc darwin_apple_enable=YES${r:-};" \

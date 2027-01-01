@@ -17,11 +17,12 @@
  *   SOCKET and serves USER alone (the peer's credentials).  For a request
  *   it starts darwin-display-host, if it isn't running, on the Wayland connection
  *   the request brought; then darwin-video-host, the video decoder for macOS (as
- *   USER; without it macOS decodes on the CPU); then the jail, if it isn't
+ *   USER; without it macOS decodes on the CPU) and darwin-fairplay-host, which
+ *   macOS's iCloud sign-in needs; then the jail, if it isn't
  *   running (SCRIPT oneapple_start), and waits for USER's login session in
  *   it; then it opens APP there (Apple's open -a).  When the session has stayed idle
  *   (the session's agent, eclipse-darwin-display-agent, says so with a file in ROOT) it
- *   stops the jail and both hosts.  darwin-display-host ends when its compositor
+ *   stops the jail and the hosts.  darwin-display-host ends when its compositor
  *   does; the jail is then stopped too.
  * - The command, anyone's, which connects to the compositor as any Wayland
  *   client does (WAYLAND_DISPLAY in XDG_RUNTIME_DIR) and hands that
@@ -79,10 +80,8 @@
 #define	ROOT		"/compat/apple"		/* the command's, without -r */
 #define	SOCKET		"/var/run/apple-open.sock"
 #define	HOST_LOG	"/var/log/darwin-display-host.log"
-#define	VIDEO_LOG	"/var/log/darwin-video-host.log"
-#define	VIDEO_DEVICE	"/dev/darwin_pvvideo"
-#define	VIDEO_SECS	5	/* darwin-video-host attaches within this */
-#define	VIDEO_AGAIN	60	/* and is started again after this */
+#define	HELPER_SECS	5	/* one of helpers attaches within this */
+#define	HELPER_AGAIN	60	/* and is started again after this */
 #define	IDLE_FILE	"/private/tmp/eclipse-darwin.displays.idle"
 /* eclipse-darwin-display-agent's too: the desktop asked for, and the applications opened */
 #define	DESKTOP_FILE	"/private/tmp/eclipse-darwin.displays.desktop"
@@ -112,8 +111,26 @@ static bool hosting;	/* host started, and the session not stopped since */
 static time_t opened;
 static bool fresh;	/* the jail started, and nothing opened in it yet */
 static time_t sweep_at;	/* when to sweep its memory, or 0 */
-static pid_t video = -1;	/* darwin-video-host */
-static time_t video_started;
+
+/* FreeBSD programs that do something for macOS, started before it. */
+static struct helper {
+	const char *name, *device, *log;
+	const char *needs;	/* not without this file */
+	const char *arg;	/* its argument; or NULL: -u USER */
+	const char *without;	/* what it means that it doesn't run */
+	pid_t pid;
+	time_t started;
+} helpers[] = {
+	/* the Mac's video decoder */
+	{ "darwin-video-host", "/dev/darwin_pvvideo",
+	    "/var/log/darwin-video-host.log", NULL, NULL,
+	    "macOS decodes videos on the CPU", -1, 0 },
+	/* Apple's FairPlay driver (darwin/fairplay), from the Mac's macOS */
+	{ "darwin-fairplay-host", "/dev/darwin_fairplay",
+	    "/var/log/darwin-fairplay-host.log",
+	    "/var/db/darwin-fairplay/driver.txt", "/var/db/darwin-fairplay",
+	    "macOS can't set up this Mac's identity for iCloud", -1, 0 },
+};
 static volatile sig_atomic_t stop;
 
 static void idle_check(void);
@@ -292,7 +309,7 @@ host_up(void)
 static bool
 log_attached(const char *path)
 {
-	char buf[4096];
+	static char buf[65536];
 	ssize_t n;
 	int fd;
 
@@ -380,35 +397,36 @@ host_stop(void)
 }
 
 static bool
-video_up(void)
+helper_up(struct helper *h)
 {
 
-	if (video > 0 && waitpid(video, NULL, WNOHANG) == video)
-		video = -1;
-	return (video > 0);
+	if (h->pid > 0 && waitpid(h->pid, NULL, WNOHANG) == h->pid)
+		h->pid = -1;
+	return (h->pid > 0);
 }
 
 /*
- * darwin-video-host, the Mac's video decoder for macOS, if it isn't running.
- * macOS's programs ask once whether there is one, so this comes before the
- * jail.  Without it they decode on the CPU: nothing here is an error.
+ * A helper, if it isn't running.  macOS's programs ask once whether there is
+ * what it does, so this comes before the jail.  macOS does without it:
+ * nothing here is an error.
  */
 static void
-video_start(void)
+helper_start(struct helper *h)
 {
 	char path[MAXPATHLEN], line[400];
 	int fd, i;
 
-	snprintf(path, sizeof(path), "%s/darwin-video-host", libexec);
-	if (video_up() || access(path, X_OK) != 0 ||
-	    access(VIDEO_DEVICE, F_OK) != 0)
+	snprintf(path, sizeof(path), "%s/%s", libexec, h->name);
+	if (helper_up(h) || access(path, X_OK) != 0 ||
+	    access(h->device, F_OK) != 0 ||
+	    (h->needs != NULL && access(h->needs, F_OK) != 0))
 		return;
-	video_started = time(NULL);
-	(void)unlink(VIDEO_LOG);
-	if ((video = fork()) < 0)
+	h->started = time(NULL);
+	(void)unlink(h->log);
+	if ((h->pid = fork()) < 0)
 		return;
-	if (video == 0) {
-		if ((fd = open(VIDEO_LOG, O_WRONLY | O_CREAT | O_TRUNC,
+	if (h->pid == 0) {
+		if ((fd = open(h->log, O_WRONLY | O_CREAT | O_TRUNC,
 		    0644)) >= 0) {
 			dup2(fd, 1);
 			dup2(fd, 2);
@@ -417,37 +435,56 @@ video_start(void)
 			dup2(fd, 0);
 		closefrom(3);
 		(void)chdir("/");
-		execl(path, path, "-u", user, (char *)NULL);
+		if (h->arg != NULL)
+			execl(path, path, h->arg, (char *)NULL);
+		else
+			execl(path, path, "-u", user, (char *)NULL);
 		fprintf(stderr, "apple-open: %s: %s\n", path, strerror(errno));
 		_exit(127);
 	}
-	for (i = 0; i < VIDEO_SECS * 10 && !stop && video_up(); i++) {
-		if (log_attached(VIDEO_LOG))
+	for (i = 0; i < HELPER_SECS * 10 && !stop && helper_up(h); i++) {
+		if (log_attached(h->log))
 			return;
 		usleep(100000);
 	}
-	if (!last_line(VIDEO_LOG, line, sizeof(line)))
+	if (!last_line(h->log, line, sizeof(line)))
 		line[0] = '\0';
-	video_started = 0;	/* no use in trying again (idle_check) */
-	syslog(LOG_WARNING, "macOS decodes videos on the CPU: darwin-video-host "
-	    "didn't attach: %s", line);
+	h->started = 0;		/* no use in trying again (idle_check) */
+	syslog(LOG_WARNING, "%s: %s didn't attach: %s", h->without, h->name,
+	    line);
 }
 
 static void
-video_stop(void)
+helpers_start(void)
+{
+
+	for (size_t i = 0; i < nitems(helpers); i++)
+		helper_start(&helpers[i]);
+}
+
+static void
+helper_stop(struct helper *h)
 {
 	int i;
 
-	if (!video_up())
+	if (!helper_up(h))
 		return;
-	kill(video, SIGTERM);
-	for (i = 0; i < 20 && video_up(); i++)
+	kill(h->pid, SIGTERM);
+	for (i = 0; i < 20 && helper_up(h); i++)
 		usleep(100000);
-	if (video_up()) {
-		kill(video, SIGKILL);
-		(void)waitpid(video, NULL, 0);
-		video = -1;
+	if (helper_up(h)) {
+		kill(h->pid, SIGKILL);
+		(void)waitpid(h->pid, NULL, 0);
+		h->pid = -1;
 	}
+}
+
+static void
+helpers_stop(void)
+{
+
+	for (size_t i = 0; i < nitems(helpers); i++)
+		helper_stop(&helpers[i]);
 }
 
 static void
@@ -460,7 +497,7 @@ session_stop(const char *why)
 	syslog(LOG_NOTICE, "stopping the Apple session: %s", why);
 	if (jail_up())
 		(void)run(stop_argv);
-	video_stop();
+	helpers_stop();
 	host_stop();
 	hosting = false;
 	snprintf(path, sizeof(path), "%s%s", root, IDLE_FILE);
@@ -611,7 +648,7 @@ session_ready(int c, int wl, char *uid, size_t uidsize)
 	opened = time(NULL);
 	if (!host_start(c, wl))
 		return (false);
-	video_start();
+	helpers_start();
 	if (!jail_up()) {
 		say(c, "starting the Apple session");
 		snprintf(path, sizeof(path), "%s%s", root, IDLE_FILE);
@@ -619,7 +656,7 @@ session_ready(int c, int wl, char *uid, size_t uidsize)
 		if (run_say(c, start_argv, false) != 0 || !jail_up()) {
 			say(c, "error: the Apple jail didn't start (%s "
 			    "oneapple_start)", script);
-			video_stop();
+			helpers_stop();
 			host_stop();
 			return (false);
 		}
@@ -885,10 +922,11 @@ idle_check(void)
 	}
 	if (sweep_at != 0 && now >= sweep_at)
 		sweep();
-	/* it crashed: programs opened from now on have a decoder again */
-	if (video_started != 0 && !video_up() &&
-	    now - video_started > VIDEO_AGAIN)
-		video_start();
+	/* one crashed: programs opened from now on have it again */
+	for (size_t i = 0; i < nitems(helpers); i++)
+		if (helpers[i].started != 0 && !helper_up(&helpers[i]) &&
+		    now - helpers[i].started > HELPER_AGAIN)
+			helper_start(&helpers[i]);
 	if (!host_up() || now - opened <= OPEN_GRACE)
 		return;
 	snprintf(path, sizeof(path), "%s%s", root, IDLE_FILE);
