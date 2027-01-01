@@ -37,7 +37,7 @@ Three names:
 | Ships | Yes | No: Apple's binaries can't be redistributed, so each machine makes its own |
 | ABI | arm64 | arm64e (pointer authentication) |
 | How programs reach it | `compat.darwin.darling_root`: absolute paths look there first, then in `/` (as the Linuxulator's `/compat/linux`) | The jail its launchd runs in (`sudo jexec apple /usr/bin/sw_vers`), or a chroot while that jail's firmlinks are mounted (`sudo chroot -u $USER /compat/apple /usr/bin/sw_vers`) |
-| launchd | Darling's, started by the `darwin` service | Boots and starts services, not yet usable (see [future.md](future.md)). Apple's launchd runs only as process 1 and as root, so it runs as root in a FreeBSD jail on `/compat/apple`, which the `darwin` service starts with `darwin_apple_enable="YES"` (or `service darwin apple_start`): the jail devfs ruleset plus darwin.ko's `/dev/fsevents`, with the jail's `/dev/console` a log file, `private/var/log/console.log`, instead of the real console; `allow.set_hostname`; `allow.chflags`, as macOS's root sets system flags (dirhelper makes `/var/folders/zz` no-unlink); the firmlinks mounted; a guard that, when free memory or the jail's process count passes `darwin_apple_minfree` or `darwin_apple_maxproc`, has macOS's applications save and quit (as Shut Down does) and then stops the jail: after 60 seconds at most, and at once 1 GB or 200 processes past the limit; it warns 768 MB before; and the host's network mirrored into configd, since the jail shares the host's stack and can neither run DHCP nor set addresses: IPv4 and IPv6 off on configd's network services (Apple's `networksetup`, so `ipconfigd` leaves the interfaces alone), the host's addresses, default router and `resolv.conf` as their state (Apple's `scutil`), again whenever they change or configd restarts (IPv6 isn't mirrored yet). Inside the Apple root `darwin.ko` makes the process that execs `/sbin/launchd` process 1 (`compat.darwin.apple_launchd` gives its real ID) |
+| launchd | Darling's, started by the `darwin` service | Boots and starts services, not yet usable (see [future.md](future.md)). Apple's launchd runs only as process 1 and as root, so it runs as root in a FreeBSD jail on `/compat/apple`, which the `darwin` service starts with `darwin_apple_enable="YES"` (or `service darwin apple_start`): the jail devfs ruleset plus darwin.ko's `/dev/fsevents`, with the jail's `/dev/console` a log file, `private/var/log/console.log`, instead of the real console; `allow.set_hostname`; `allow.chflags`, as macOS's root sets system flags (dirhelper makes `/var/folders/zz` no-unlink); the firmlinks mounted; a guard that closes macOS when memory runs low ([below](#when-memory-runs-low)); and the host's network mirrored into configd, since the jail shares the host's stack and can neither run DHCP nor set addresses: IPv4 and IPv6 off on configd's network services (Apple's `networksetup`, so `ipconfigd` leaves the interfaces alone), the host's addresses, default router and `resolv.conf` as their state (Apple's `scutil`), again whenever they change or configd restarts (IPv6 isn't mirrored yet). Inside the Apple root `darwin.ko` makes the process that execs `/sbin/launchd` process 1 (`compat.darwin.apple_launchd` gives its real ID) |
 | IOKit | Darling's `iokitd`, which Darling's IOKitUser reaches by its own protocol | `mach.ko`'s, in the kernel as on macOS: xnu's IOKit MIG interface (subsystem 2800, server generated from xnu's `device.defs`) behind `host_get_io_main`, and an I/O Registry `darwin.ko` builds for this Mac (platform expert, IOResources, the power plane's IOPMrootDomain, IONetworkStack, and a controller and IOEthernetInterface for each of the host's Ethernet interfaces, kept as they come and go, so configd names them and makes its network services; IOHIDSystem, with the event globals WindowServer maps; IOTimeSyncFamily's services, which clocksyncd waits for). No drivers: properties, paths, matching, iterators and user clients, and Apple's `ioreg` lists it. darwin.ko can give an entry a user client (`iokit_entry_set_userclient`): methods, async methods and memory mapped into the caller go to it; the time-sync ones are stubs that log each new call |
 | NECP (network path evaluation) | none | `darwin.ko`'s clients (`necp_open`, `necp_client_action`, `necp_match_policy`), so Network.framework (and mDNSResponder, CFNetwork) can tell whether and where a connection goes: each client's result is FreeBSD's routing table's answer (interface, satisfied, IPv4/IPv6, local/direct, gateway, MTU), worked out again when addresses, links, interfaces or routes change, the fd readable while one is unread; interface details. Socket flows: `ADD_FLOW`, sockets tied by `SO_NECP_CLIENTUUID` and assigned when they connect (`connectx` too), and Darwin's `EVFILT_SOCK` (the kernel's `EVFILT_DARWINSOCK` slot) for connected/closed events. No policies (`necp_session_*`), agents or Skywalk yet. With it Apple's mDNSResponder resolves names and NSURLSession fetches HTTPS pages (`nscurl https://www.apple.com/`) in the Apple root |
 | What runs | Everything else in this document | So far Apple's shell tools (`ls`, `find`, `date`) and CoreFoundation tools (`sw_vers`, `plutil`) |
@@ -244,6 +244,35 @@ Darwin programs and the FreeBSD programs they run share it. It also links
 FreeBSD programs find the `/private/tmp/...` names Darwin programs use. Unmount
 `/compat/darling/private/tmp` before deleting a Darling root: `rm -r` would
 empty the host's `/tmp`.
+
+## When memory runs low
+
+macOS shares this Mac's memory with FreeBSD. If too little is left, macOS is
+closed, so that the whole computer doesn't freeze:
+
+1. **Warning:** a notification tells you that memory is getting low.
+2. **Closing:** if it drops further, every macOS app is asked to save and
+   quit, the same as choosing Shut Down in the Apple menu. Apps that save
+   automatically keep unsaved work for next time; others may ask you what to
+   do.
+3. **After 60 seconds** macOS closes even if an app hasn't answered, and
+   anything still unsaved is lost.
+
+If memory drops very fast, macOS is closed at once, without step 2. The limits
+are `darwin_apple_minfree` (MB) and `darwin_apple_maxproc` (processes) in
+`/etc/rc.conf`.
+
+To keep memory free, what macOS doesn't use leaves it:
+
+- **Program data** goes to swap: once shortly after macOS starts, as most of
+  its 500 processes are only needed then, and later whatever wasn't used for
+  10 minutes. This needs a swap partition; without one the data stays in
+  memory.
+- **The shared cache**, the code all macOS programs share, needs no swap: parts
+  unused for 10 minutes are dropped, and read from disk again when needed.
+
+`sysctl compat.darwin.idle_secs` is the 10 minutes, in seconds; 0 turns both
+off.
 
 ## Identity
 
