@@ -1630,6 +1630,11 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 		 * made, and every pass drawing into it was dropped
 		 * (CoreAnimation's surface textures: the screen stayed
 		 * black).
+		 *
+		 * The second's type, before its size, is 0x34 too: looked
+		 * for by size and ref alone, the texture whose ref is 0x34
+		 * was found a word early, and in the starts where
+		 * CoreAnimation drew into that one the same happened.
 		 */
 		{
 			uint32_t o, oplen = len - 16 - RES_ARGS, sz;
@@ -1639,6 +1644,10 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 				sz = *(const uint32_t *)(op + o);
 				if (*(const uint32_t *)(op + o + 4) != ref ||
 				    (sz != 0x2c && sz != OP_TEXTURE2_SIZE))
+					continue;
+				if (sz == OP_TEXTURE2_SIZE &&
+				    *(const uint32_t *)(op + o - 4) !=
+				    OP_TEXTURE2)
 					continue;
 				if (sz == OP_TEXTURE2_SIZE) {
 					if (o + 8 + TEXDESC2 > oplen)
