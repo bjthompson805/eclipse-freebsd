@@ -41,6 +41,7 @@ SRCS=	darwin_adt.c \
 	darwin_route.c \
 	darwin_setattr.c \
 	darwin_shared_region.c \
+	darwin_idle.c \
 	darwin_socket.c \
 	darwin_spawn.c \
 	darwin_sysctl.c \

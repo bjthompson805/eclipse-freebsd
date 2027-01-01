@@ -303,7 +303,15 @@ void	darwin_sr_hold(struct darwin_sr *sr);
 void	darwin_sr_rele(struct darwin_sr *sr);
 void	darwin_sr_exec(struct thread *td, struct proc *p, struct vm_map *map);
 void	darwin_sr_setregs(struct thread *td);
+u_long	darwin_sr_idle_look(int looks);
+struct vnode;
+bool	darwin_sr_has_root(struct vnode *root);
 void	darwin_sr_fini(void);
+/* darwin_idle.c: macOS's unused memory */
+struct vm_page;
+bool	darwin_idle_free(struct vm_page *m);
+void	darwin_idle_start(void);
+void	darwin_idle_fini(void);
 int	darwin_shared_region_check_np(struct thread *, void *);
 int	darwin_shared_region_map_and_slide_2_np(struct thread *, void *);
 /* darwin_pthread.c: a process's shared region */

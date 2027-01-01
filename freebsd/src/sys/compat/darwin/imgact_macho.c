@@ -755,6 +755,7 @@ darwin_modevent(module_t mod __unused, int type, void *data __unused)
 			darwin_identitysvc_fini();
 			darwin_coalition_fini();
 			darwin_pthread_fini();
+			darwin_idle_fini();
 			darwin_sr_fini();
 			darwin_fsevents_fini();
 			darwin_commpage_fini();
