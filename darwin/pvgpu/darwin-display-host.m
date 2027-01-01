@@ -26,6 +26,7 @@
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <execinfo.h>
+#include <libproc.h>
 #include <signal.h>
 #include <unistd.h>
 #include <stdio.h>
@@ -1861,30 +1862,44 @@ static unsigned ninput, ninputfail;
  * The built-in display's window was asked to close, which is the guest's
  * agent's to do (eclipse-darwin-display-agent).  The agent is the login session's: at macOS's
  * login window, and while macOS starts, there is none, and the window could
- * not be closed.  So when the window is still there after CLOSE_SECS and
- * darwin.ko still has the request, which nobody took, this ends, and with
- * it the session (apple-open's idle_check).
+ * not be closed.  So when the window is still there after CLOSE_SECS and no
+ * agent runs, this ends, and with it the session (apple-open's idle_check).
  *
- * compat.darwin.pvgpu_cursor is what the agent waits on: a read gives, sixth,
- * the displays asked to close since the last one.
+ * (Whether the request was taken says less: an agent that was busy hadn't
+ * yet, and a read of compat.darwin.pvgpu_cursor to find out took the next
+ * request from it.  Closing the window twice ended macOS, with all that was
+ * open in it.)
  */
 #define	CLOSE_SECS	2
+#define	AGENT		"eclipse-darwin-disp"	/* what the kernel keeps */
+
+/* Whether the agent runs; true as well if that can't be told. */
+static bool
+agent_runs(void)
+{
+	char name[64];
+	pid_t *pids;
+	int i, n;
+	bool runs = false;
+
+	n = proc_listallpids(NULL, 0);
+	if (n <= 0 || (pids = calloc(n + 256, sizeof(*pids))) == NULL)
+		return (true);
+	n = proc_listallpids(pids, (n + 256) * sizeof(*pids));
+	for (i = 0; i < n && !runs; i++)
+		runs = proc_name(pids[i], name, sizeof(name)) > 0 &&
+		    strncmp(name, AGENT, sizeof(AGENT) - 1) == 0;
+	free(pids);
+	return (runs || n <= 0);
+}
 
 static void *
 close_unheard(void *arg)
 {
-	char buf[512];
-	size_t len = sizeof(buf) - 1;
-	unsigned mask;
 
 	(void)arg;
 	sleep(CLOSE_SECS);
-	if (!pvd_is_open(0) ||
-	    sysctlbyname("compat.darwin.pvgpu_cursor", buf, &len, NULL, 0) != 0)
-		return (NULL);
-	buf[len] = '\0';
-	if (sscanf(buf, "%*u %*u %*d %*d %*u %x", &mask) == 1 &&
-	    (mask & 1) != 0) {
+	if (pvd_is_open(0) && !agent_runs()) {
 		printf("darwin-display-host: closed with no agent in macOS: ending\n");
 		stop = 1;
 	}
