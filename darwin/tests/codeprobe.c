@@ -1,6 +1,7 @@
 /*
- * codeprobe LIBRARY SYMBOL [BYTES]: the code of SYMBOL (or of an address
- * given as 0x..., this process's own) as hex words for llvm-objdump, then
+ * codeprobe LIBRARY SYMBOL [BYTES]: the code of SYMBOL (or of a method,
+ * "-[CLASS METHOD]", or of an address given as 0x..., this process's own)
+ * as hex words for llvm-objdump, then
  * each call target and each adrp/add or adrp/ldr reference named: calls
  * through the shared cache's stubs are followed to the function they reach,
  * addresses are named by dladdr, and strings are printed.  For reading
@@ -24,6 +25,8 @@ name(uintptr_t a)
 	int i, ok = 1;
 
 	printf("%#lx ", (unsigned long)a);
+	if (a < 0x100000000UL)		/* no pointer */
+		return;
 	if (dladdr((void *)a, &di) != 0 && di.dli_sname != NULL &&
 	    (uintptr_t)di.dli_saddr == a) {
 		printf("%s", di.dli_sname);
@@ -81,7 +84,23 @@ main(int argc, char **argv)
 		printf("dlopen: %s\n", dlerror());
 		return (1);
 	}
-	f = strncmp(argv[2], "0x", 2) == 0 ?
+	if (argv[2][0] == '-' && argv[2][1] == '[') {	/* -[CLASS METHOD] */
+		void *(*cls)(const char *) = dlsym(RTLD_DEFAULT,
+		    "objc_getClass");
+		void *(*sel)(const char *) = dlsym(RTLD_DEFAULT,
+		    "sel_registerName");
+		void *(*imp)(void *, void *) = dlsym(RTLD_DEFAULT,
+		    "class_getMethodImplementation");
+		char *c = argv[2] + 2, *s = strchr(c, ' ');
+
+		if (cls == NULL || s == NULL || (*s++ = '\0',
+		    s[strlen(s) - 1] = '\0', cls(c)) == NULL) {
+			printf("no class\n");
+			return (1);
+		}
+		f = STRIP(imp(cls(c), sel(s)));
+	} else
+		f = strncmp(argv[2], "0x", 2) == 0 ?
 	    (uintptr_t)strtoull(argv[2], NULL, 16) : STRIP(dlsym(h, argv[2]));
 	if (f == 0) {
 		printf("no %s\n", argv[2]);
