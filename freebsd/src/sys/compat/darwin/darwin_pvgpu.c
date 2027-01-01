@@ -943,6 +943,8 @@ struct darwin_pvgpu_accel_conn {
 	LIST_HEAD(, pvgpu_res) res;	/* resources with memory */
 	uint32_t	next_id;	/* queue IDs */
 	uint32_t	submits;	/* trap 0's count, its answer */
+	uint32_t	nqueued;	/* its methods the host has yet to
+					   take (pvgpu_host_mtx) */
 	uint32_t	next_res;	/* resource IDs */
 	uint64_t	next_gpu_va;	/* for resources without memory */
 	vm_offset_t	shared;		/* the client shared region in use */
@@ -999,6 +1001,8 @@ struct pvgpu_submission {
 	uint32_t	argsize;
 	uint64_t	blocks[2];
 	uint8_t		*args;		/* argsize bytes, M_TEMP */
+	/* while pending, whose nqueued counts it, or NULL */
+	struct darwin_pvgpu_accel_conn *counted;
 	/*
 	 * A method whose caller waits for the host (pvgpu_method_waits):
 	 * the caller owns it and frees it; the host's complete only marks it
@@ -1033,6 +1037,14 @@ struct pvgpu_submission {
 #define	PVGPU_HOST_HEADER	32
 #define	PVGPU_HOST_PAYLOAD_MAX	(4096 - PVGPU_HOST_HEADER)
 TAILQ_HEAD(pvgpu_submissions, pvgpu_submission);
+
+/*
+ * The most methods of one guest queued for the host.  With more it waits
+ * (pvgpu_forward_method) until half are taken: a program that made objects
+ * faster than the host could filled the kernel's memory with their messages,
+ * 800 MB in six seconds, until the Apple jail's guard stopped it.
+ */
+#define	PVGPU_QUEUED_MAX	4096
 
 static void
 pvgpu_msg_free(struct pvgpu_submission *s)
@@ -1733,6 +1745,17 @@ pvgpu_forward_method(struct darwin_pvgpu_accel_conn *ac,
 
 	if (!atomic_load_bool(&pvgpu_host_attached))
 		return;
+	/* too many queued: wait.  A signal ends the wait, not the method,
+	 * which the host needs: it is queued past the limit.  (ac stays: the
+	 * call holds its connection, which closes with the last reference) */
+	mtx_lock(&pvgpu_host_mtx);
+	if (ac->nqueued >= PVGPU_QUEUED_MAX)
+		while (pvgpu_host_attached && error == 0 &&
+		    ac->nqueued > PVGPU_QUEUED_MAX / 2)
+			error = msleep(&ac->nqueued, &pvgpu_host_mtx, PCATCH,
+			    "pvgpuq", 0);
+	mtx_unlock(&pvgpu_host_mtx);
+	error = 0;
 	len = MIN(c->struct_in_size, PVGPU_HOST_PAYLOAD_MAX - plen);
 	if (len < c->struct_in_size)
 		darwin_log("darwin: AppleParavirtGPU: pid %d: method %#x's input "
@@ -1759,6 +1782,10 @@ pvgpu_forward_method(struct darwin_pvgpu_accel_conn *ac,
 		return;
 	}
 	s->seq = ++pvgpu_host_seq;
+	if (s->wait == PVGPU_W_NONE) {
+		s->counted = ac;
+		ac->nqueued++;
+	}
 	TAILQ_INSERT_TAIL(&pvgpu_pending, s, link);
 	wakeup(&pvgpu_pending);
 	if (s->wait == PVGPU_W_NONE) {
@@ -2755,6 +2782,10 @@ pvgpu_host_close(void *priv)
 			TAILQ_REMOVE(&pvgpu_pending, s, link);
 			s->wait = PVGPU_W_ANSWERED;
 			wakeup(s);
+		} else if (s->counted != NULL) {
+			s->counted->nqueued = 0;
+			wakeup(&s->counted->nqueued);
+			s->counted = NULL;
 		}
 	TAILQ_CONCAT(&left, &pvgpu_inflight, link);
 	TAILQ_CONCAT(&left, &pvgpu_pending, link);
@@ -2790,6 +2821,11 @@ pvgpu_host_wait(struct iokit_call *c)
 		    0xe00002eb);			/* kIOReturnAborted */
 	}
 	TAILQ_REMOVE(&pvgpu_pending, s, link);
+	if (s->counted != NULL) {
+		if (--s->counted->nqueued == PVGPU_QUEUED_MAX / 2)
+			wakeup(&s->counted->nqueued);
+		s->counted = NULL;
+	}
 	/* copied while held: a method's waiter may give up and free it */
 	out = c->struct_out;
 	memset(out, 0, PVGPU_HOST_HEADER);
