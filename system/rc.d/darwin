@@ -16,8 +16,9 @@
 #                               # stops it when nothing of it is open
 #   darwin_apple_root="/compat/apple"
 #   darwin_apple_ruleset="40"   # the devfs ruleset its jail gets
-#   darwin_apple_minfree="3072" # MB; below it the guard stops the jail
-#   darwin_apple_maxproc="600"  # the guard stops a jail with more
+#   darwin_apple_minfree="3072" # MB; below it the guard has macOS's programs
+#                               # save and quit, then stops the jail
+#   darwin_apple_maxproc="600"  # so too for a jail with more processes
 #                               # (a Mac at its login window runs a few
 #                               # hundred; ~2 MB each with the shared region)
 #   darwin_apple_private_logs="NO"  # YES: the Apple root's logs show what
@@ -156,6 +157,11 @@ load_rc_config $name
 : ${darwin_apple_ruleset:="40"}
 : ${darwin_apple_minfree:="3072"}
 : ${darwin_apple_maxproc:="600"}
+# the guard's steps (apple_guard)
+apple_guard_warn=768		# MB
+apple_guard_hard=1024		# MB
+apple_guard_hardproc=200
+apple_guard_secs=60
 : ${darwin_apple_private_logs:="NO"}
 : ${darwin_apple_log:="/var/log/apple-launchd.log"}
 : ${darwin_apple_env:=""}
@@ -691,15 +697,43 @@ apple_start()
 	    darwin_helper "$apple_user_pidfile" oneapple_user
 }
 
-# The guard (daemon(8) runs it): stops the jail when it passes the limits,
-# and ends when the jail is gone. It also carries out the jail's own
+# apple_save_all: has macOS's applications save and quit, as its Shut Down
+# does (eclipse-darwin-display-agent's "saveall"): one with autosave keeps an
+# unsaved document and has it again when it is next opened, another asks.
+# Ends when they are gone, or after apple_guard_secs; fails when one is still
+# open, when nobody is logged in, or when they couldn't be asked.
+apple_save_all()
+{
+	local id
+
+	pgrep -j apple -x Dock > /dev/null 2>&1 || return 1
+	id=$(timeout 10 jexec apple /usr/bin/id -u "$darwin_apple_user") ||
+	    return 1
+	timeout $((apple_guard_secs + 5)) jexec apple /bin/launchctl asuser \
+	    "$id" /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+	    /usr/bin/sudo -H -u "#$id" "$apple_displays_program" saveall \
+	    "$apple_guard_secs" > /dev/null 2>&1
+}
+
+# The guard (daemon(8) runs it): keeps the jail within the limits, and ends
+# when the jail is gone.  In steps, as what isn't saved is lost when the jail
+# is killed:
+#  - apple_guard_warn MB before darwin_apple_minfree, the user is told, once
+#    until there is twice that again;
+#  - past a limit, macOS's applications are asked to save and quit
+#    (apple_save_all);
+#  - it is killed when they have, or after apple_guard_secs (one may hang, or
+#    ask something), and at once when it goes as far past the limit as
+#    apple_guard_hard (MB) or apple_guard_hardproc (processes): that protects
+#    the rest of the Mac.
+# It also carries out the jail's own
 # reboot(2) (darwin.ko's compat.darwin.apple_reboot: 1 restart, 2 halt; a
 # Mac restarting is the jail restarting, the user's choice, 2026-12-16):
 # apple_restart, under daemon(8), stops the jail and, for a restart,
 # starts it again with a new guard, so this one just ends.
 apple_guard()
 {
-	local f n r
+	local f n r asked="" kill warned="" why=""
 
 	while jls -j apple > /dev/null 2>&1; do
 		r=$(sysctl -n compat.darwin.apple_reboot 2> /dev/null)
@@ -713,20 +747,54 @@ apple_guard()
 		fi
 		f=$(apple_free_mb)
 		n=$(ps -J apple -o pid= 2> /dev/null | wc -l | tr -d ' ')
-		if [ "$f" -lt "$darwin_apple_minfree" ] ||
-		    [ "$n" -gt "$darwin_apple_maxproc" ]; then
-			logger -s -t darwin "Apple jail stopped by its guard:" \
+		kill=""
+		if [ "$f" -lt $((darwin_apple_minfree - apple_guard_hard)) ] ||
+		    [ "$n" -gt $((darwin_apple_maxproc +
+		    apple_guard_hardproc)) ]; then
+			kill="far past the limit"
+		elif [ -n "$asked" ] && ! kill -0 "$asked" 2> /dev/null; then
+			if wait "$asked"; then
+				kill="its programs have saved and quit"
+			else
+				kill="not all of its programs quit"
+			fi
+		fi
+		if [ -z "$why" ] && { [ -n "$kill" ] ||
+		    [ "$f" -lt "$darwin_apple_minfree" ] ||
+		    [ "$n" -gt "$darwin_apple_maxproc" ]; }; then
+			logger -s -t darwin "The Apple jail is past its limits:" \
 			    "${f} MB free (at least $darwin_apple_minfree)," \
 			    "$n processes (at most $darwin_apple_maxproc)"
-			if [ "$f" -lt "$darwin_apple_minfree" ]; then
-				r="The Mac was running out of memory ($f MB free). Close other programs and try again."
+			if [ "$n" -gt "$darwin_apple_maxproc" ]; then
+				why="macOS ran too many processes ($n)."
 			else
-				r="macOS ran too many processes ($n)."
+				why="The Mac was running out of memory ($f MB free). Close other programs and try again."
 			fi
-			echo "macOS was stopped. $r" > "$apple_user_failed"
+			if [ -z "$kill" ]; then
+				apple_save_all &
+				asked=$!
+				darwin_notify "The Apple desktop is closing" \
+				    "$why Its programs save their documents now. If one asks you something, answer it within $apple_guard_secs seconds." &
+			fi
+		fi
+		if [ -n "$kill" ]; then
+			logger -s -t darwin "Apple jail stopped by its guard" \
+			    "($kill): ${f} MB free, $n processes"
+			echo "macOS was stopped. $why" > "$apple_user_failed"
 			apple_kill
-			darwin_notify "The Apple desktop was stopped" "$r"
+			darwin_notify "The Apple desktop was stopped" "$why"
 			break
+		fi
+		if [ "$f" -ge $((darwin_apple_minfree +
+		    2 * apple_guard_warn)) ]; then
+			warned=""
+		elif [ -z "$warned$why" ] &&
+		    [ "$f" -lt $((darwin_apple_minfree +
+		    apple_guard_warn)) ]; then
+			warned=1
+			logger -t darwin "The Apple jail nears its limit: ${f} MB free"
+			darwin_notify "Memory is running low" \
+			    "$f MB are left. Save your work in macOS and close programs: below $darwin_apple_minfree MB macOS is closed." &
 		fi
 		sleep 1
 	done

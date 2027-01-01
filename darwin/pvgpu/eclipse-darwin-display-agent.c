@@ -2211,6 +2211,85 @@ mouse_watch(double seconds)
 	(void)run(*mode, seconds, 0);
 }
 
+/*
+ * "saveall SECONDS", for rc.d/darwin's guard, before it kills macOS: every
+ * application with a place in the Dock is asked to quit as loginwindow has
+ * them at a shutdown, all at once, and waited for.  (Shut Down itself asks
+ * one after the other: one that hangs kept the rest from saving.)
+ *
+ * What loginwindow does is the quit Apple event with two attributes, both
+ * type codes: kAEQuitReason 'why?', kAEShutDown, and kAEQuitPreserveState
+ * 'stat', kAEYes.  With the second, an application with autosave saves an
+ * unsaved document by itself and has it again when it is next opened;
+ * without it, it asks.  One without autosave asks all the same.
+ *
+ * Gives how many are still open after that time.
+ */
+static int
+save_all(int secs)
+{
+	enum { NO_REPLY = 1, TYPE_AEVT = 0x61657674 /* 'aevt' */ };
+	static int all[4096];
+	static int asked[256];
+	void *(*get_class)(const char *), *(*sel)(const char *);
+	void *app, *attr, *cls, *err, *ev, *msg;
+	char path[1024];
+	int i, n, nasked = 0, open = 0, t;
+
+	if (app_policy(getpid()) == 0)		/* (this loads AppKit) */
+		return (0);
+	get_class = dlsym(RTLD_DEFAULT, "objc_getClass");
+	sel = dlsym(RTLD_DEFAULT, "sel_registerName");
+	msg = dlsym(RTLD_DEFAULT, "objc_msgSend");
+	if (get_class == NULL || sel == NULL || msg == NULL ||
+	    (cls = get_class("NSAppleEventDescriptor")) == NULL)
+		return (-1);
+	n = proc_listallpids(all, sizeof(all));
+	for (i = 0; i < n && nasked < 256; i++) {
+		if (all[i] <= 1 || all[i] == getpid() ||
+		    kill(all[i], 0) != 0 ||
+		    proc_pidpath(all[i], path, sizeof(path)) <= 0 ||
+		    strstr(path, ".app/Contents/MacOS/") == NULL ||
+		    strncmp(path, FINDER, sizeof(FINDER) - 1) == 0 ||
+		    app_policy(all[i]) != 0)
+			continue;
+		app = ((void *(*)(void *, void *, int))msg)(cls,
+		    sel("descriptorWithProcessIdentifier:"), all[i]);
+		ev = ((void *(*)(void *, void *, uint32_t, uint32_t, void *,
+		    int16_t, int32_t))msg)(cls,
+		    sel("appleEventWithEventClass:eventID:targetDescriptor:"
+		    "returnID:transactionID:"), TYPE_AEVT,
+		    0x71756974 /* 'quit' */, app, -1, 0);
+		attr = ((void *(*)(void *, void *, uint32_t))msg)(cls,
+		    sel("descriptorWithTypeCode:"), 0x73687574 /* 'shut' */);
+		((void (*)(void *, void *, void *, uint32_t))msg)(ev,
+		    sel("setAttributeDescriptor:forKeyword:"), attr,
+		    0x7768793f /* 'why?' */);
+		attr = ((void *(*)(void *, void *, uint32_t))msg)(cls,
+		    sel("descriptorWithTypeCode:"), 0x79657320 /* 'yes ' */);
+		((void (*)(void *, void *, void *, uint32_t))msg)(ev,
+		    sel("setAttributeDescriptor:forKeyword:"), attr,
+		    0x73746174 /* 'stat' */);
+		err = NULL;
+		(void)((void *(*)(void *, void *, unsigned long, double,
+		    void **))msg)(ev,
+		    sel("sendEventWithOptions:timeout:error:"), NO_REPLY, 2.0,
+		    &err);
+		printf("process %d: asked to save and quit%s\n", all[i],
+		    err != NULL ? " (error)" : "");
+		asked[nasked++] = all[i];
+	}
+	for (t = 0; t <= secs * 5; t++) {
+		for (i = open = 0; i < nasked; i++)
+			open += kill(asked[i], 0) == 0;
+		if (open == 0)
+			break;
+		usleep(200000);
+	}
+	printf("%d of %d still open\n", open, nasked);
+	return (open);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2240,6 +2319,8 @@ main(int argc, char **argv)
 		fwrite(p, 1, strtoul(argv[3], NULL, 0), stdout);
 		return (0);
 	}
+	if (argc >= 3 && strcmp(argv[1], "saveall") == 0)
+		return (save_all(atoi(argv[2])) != 0);
 	if (argc >= 3 && strcmp(argv[1], "mouse") == 0) {
 		mouse_watch(atof(argv[2]));
 		return (0);
