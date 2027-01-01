@@ -339,7 +339,7 @@ static int (*ax_settable)(void *, void *, unsigned char *);
 static void *s_windows, *s_position, *s_size, *s_title, *s_subrole,
     *s_standard, *s_pid, *s_layer, *s_close, *s_press, *s_raise, *s_main,
     *s_frontmost, *s_onscreen, *s_bounds, *s_modal, *s_children, *s_role,
-    *s_sheet, *cf_true;
+    *s_sheet, *s_minimize, *s_enabled, *cf_true;
 
 /*
  * The agent's windows: display N (1..) is window wins[N].wid's, of process
@@ -475,6 +475,8 @@ ax_init(void)
 	s_pid = cf_str(NULL, "kCGWindowOwnerPID", UTF8);
 	s_layer = cf_str(NULL, "kCGWindowLayer", UTF8);
 	s_close = cf_str(NULL, "AXCloseButton", UTF8);
+	s_minimize = cf_str(NULL, "AXMinimizeButton", UTF8);
+	s_enabled = cf_str(NULL, "AXEnabled", UTF8);
 	s_press = cf_str(NULL, "AXPress", UTF8);
 	s_raise = cf_str(NULL, "AXRaise", UTF8);
 	s_main = cf_str(NULL, "AXMain", UTF8);
@@ -953,6 +955,43 @@ desktop_window(int pid, struct pt pos, struct pt size)
 	return (!opened_app(pid));
 }
 
+/* Whether win has a minimize button that is on: an alert has none. */
+static int
+can_minimize(void *win)
+{
+	void *button = NULL, *on = NULL;
+	int yes;
+
+	if (ax_copy(win, s_minimize, &button) != 0 || button == NULL)
+		return (0);
+	yes = ax_copy(button, s_enabled, &on) == 0 && on != NULL &&
+	    cf_equal(on, cf_true);
+	if (on != NULL)
+		cf_release(on);
+	cf_release(button);
+	return (yes);
+}
+
+/*
+ * Whether window wid, which doesn't take another size, is to be asked again:
+ * for 3 seconds from the first time.
+ */
+static int
+size_asked(uint32_t wid)
+{
+	static struct { uint32_t wid; uint64_t ms; } asked[WINS];
+	static unsigned next;
+	unsigned i;
+
+	for (i = 0; i < WINS; i++)
+		if (asked[i].wid == wid)
+			return (now_ms - asked[i].ms < 3000);
+	asked[next].wid = wid;
+	asked[next].ms = now_ms;
+	next = (next + 1) % WINS;
+	return (1);
+}
+
 static void
 agent_window(int pid, void *app, void *win)
 {
@@ -1017,8 +1056,21 @@ agent_window(int pid, void *app, void *win)
 				other.y = size.y - 32;
 				ax_place(win, pos, other);
 				if (ax_frame(win, &got_pos, &got) &&
-				    got.x == size.x && got.y == size.y)
-					fixed = nomenu = 1;
+				    got.x == size.x && got.y == size.y) {
+					/*
+					 * An application that is still opening
+					 * keeps its size a while too (System
+					 * Settings): a window that isn't an
+					 * alert, as it can be minimized, is
+					 * asked again for 3 seconds.
+					 */
+					fixed = 1;
+					nomenu = !can_minimize(win);
+					if (!nomenu && size_asked(wid)) {
+						hurry = 1;
+						return;
+					}
+				}
 			}
 		}
 		cw = ch = 0;
