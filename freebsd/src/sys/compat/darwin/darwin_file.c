@@ -1759,11 +1759,13 @@ darwin_getentropy(struct thread *td, void *argp)
 
 /*
  * gethostuuid(uuid_buf, timeoutp): xnu-7195 sys_generic.c copies the
- * timeout in, then gives IOKit's platform UUID (IOPlatformUUID). There is
- * no IOKit platform expert here: the UUID is FreeBSD's per-install
- * kern.hostuuid (the caller's jail's), in uuid_t's byte order, big-endian
- * as its string form (my choice). It is always available, so the timeout
- * is only checked.
+ * timeout in, then gives IOKit's platform UUID (IOPlatformUUID), in
+ * uuid_t's byte order, big-endian as its string form. In a jail (macOS) it
+ * is that: the Mac's own (darwin_adt.c); a jail's hostuuid is all zeros, and
+ * macOS named its keychain folder and ByHost preferences for it. Outside one
+ * (Darling) it stays FreeBSD's per-install kern.hostuuid, which the keychain
+ * folders there are named for. It is always available, so the timeout is
+ * only checked.
  */
 int
 darwin_gethostuuid(struct thread *td, void *argp)
@@ -1777,6 +1779,8 @@ darwin_gethostuuid(struct thread *td, void *argp)
 
 	if ((error = copyin((void *)a[1], &ts, sizeof(ts))) != 0)
 		return (error);
+	if (jailed(td->td_ucred) && darwin_platform_uuid(buf))
+		return (copyout(buf, (void *)a[0], sizeof(buf)));
 	getcredhostuuid(td->td_ucred, str, sizeof(str));
 	if (parse_uuid(str, &uuid) != 0)
 		return (EINVAL);

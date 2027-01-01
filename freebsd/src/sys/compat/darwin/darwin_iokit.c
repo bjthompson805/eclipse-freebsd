@@ -36,8 +36,9 @@
  *
  * The platform expert has the device tree root's model, compatible,
  * target-type and manufacturer (as data, as the ADT gives them), and
- * IOPlatformUUID, which is gethostuuid's (darwin_file.c: kern.hostuuid),
- * upper case as macOS writes it, and the real serial number (the FDT
+ * IOPlatformUUID, the Mac's own (darwin_adt.c; kern.hostuuid without the
+ * ADT's chip IDs), upper case as macOS writes it, the main board's serial
+ * number and others of the ADT root's, and the real serial number (the FDT
  * root's, which m1n1 takes from the ADT) as IOPlatformSerialNumber and
  * serial-number.  Under it in IODeviceTree, product: the ADT's /product
  * identity (product-description etc., for MobileGestalt).  IOPMrootDomain
@@ -600,6 +601,7 @@ darwin_iokit_init(void)
 	struct iokit_object *root, *pe, *res, *stack, *adda, *patriarch, *conn;
 	struct iokit_object *pm;
 	char uuid[HOSTUUIDLEN];
+	uint8_t u[16];
 	int i;
 
 	root = iokit_registry_root();
@@ -612,7 +614,13 @@ darwin_iokit_init(void)
 	PROP_CDATA(pe, "target-type", "J815");
 	PROP_CDATA(pe, "manufacturer", "Apple Inc.");
 	PROP_CDATA(pe, "name", "device-tree");
-	getcredhostuuid(curthread->td_ucred, uuid, sizeof(uuid));
+	if (darwin_platform_uuid(u))
+		snprintf(uuid, sizeof(uuid), "%02x%02x%02x%02x-%02x%02x-"
+		    "%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x", u[0], u[1],
+		    u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10],
+		    u[11], u[12], u[13], u[14], u[15]);
+	else
+		getcredhostuuid(curthread->td_ucred, uuid, sizeof(uuid));
 	for (i = 0; uuid[i] != '\0'; i++)
 		if (uuid[i] >= 'a' && uuid[i] <= 'f')
 			uuid[i] -= 'a' - 'A';

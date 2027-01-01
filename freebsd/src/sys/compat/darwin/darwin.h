@@ -458,6 +458,7 @@ void	darwin_pvvideo_fini(void);
 void	darwin_watchdog_init(struct iokit_object *res);
 /* darwin_adt.c: /chosen and /defaults from this boot's ADT (libimage4) */
 void	darwin_adt_init(struct iokit_object *pe);
+bool	darwin_platform_uuid(uint8_t uuid[16]);
 /* darwin_apfs.c: apfs.kext's registry objects for a container (no FS) */
 bool	darwin_apfs_is_container(const uint8_t *b);
 struct iokit_object *darwin_apfs_container(void *disk,
