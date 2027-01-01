@@ -3311,6 +3311,21 @@ pass_texture(PVTexture *t, NSMutableArray *seen)
 	return (pool.backing[n]);
 }
 
+static void late_texture(uint32_t gid, uint32_t ref);
+
+/* a render pass's texture; one not made yet is looked for */
+static PVTexture *
+attachment(uint32_t ref)
+{
+	PVTexture *t = use_texture(ref);
+
+	if (t == nil) {
+		late_texture(rgid, ref);
+		t = use_texture(ref);
+	}
+	return (t);
+}
+
 /* 0x1a: the render pass, its encoder begun */
 static void
 render_pass(const uint8_t *p, uint32_t len)
@@ -3332,7 +3347,7 @@ render_pass(const uint8_t *p, uint32_t len)
 
 		if (*(const uint32_t *)a == 0)
 			continue;
-		if ((t = use_texture(*(const uint32_t *)a)) == nil) {
+		if ((t = attachment(*(const uint32_t *)a)) == nil) {
 			printf("pvgpuhost: render pass: no texture %#x\n",
 			    *(const uint32_t *)a);
 			continue;
@@ -3372,7 +3387,7 @@ render_pass(const uint8_t *p, uint32_t len)
 			    c.clearColor.green, c.clearColor.blue,
 			    c.clearColor.alpha);
 		if (*(const uint32_t *)(a + 4) != 0 &&
-		    (t = use_texture(*(const uint32_t *)(a + 4))) != nil) {
+		    (t = attachment(*(const uint32_t *)(a + 4))) != nil) {
 			c.resolveTexture = t.texture;
 			c.resolveLevel = *(const uint16_t *)(a + 0xe);
 			c.resolveSlice = *(const uint16_t *)(a + 0x10);
@@ -3380,14 +3395,14 @@ render_pass(const uint8_t *p, uint32_t len)
 		}
 	}
 	if (*(const uint32_t *)p != 0 &&
-	    (t = use_texture(*(const uint32_t *)p)) != nil) {
+	    (t = attachment(*(const uint32_t *)p)) != nil) {
 		rp.depthAttachment.texture = pass_texture(t, seen);
 		rp.depthAttachment.loadAction = *(const uint16_t *)(p + 0x14);
 		rp.depthAttachment.storeAction = *(const uint16_t *)(p + 0x16);
 		rp.depthAttachment.clearDepth = *(const double *)(p + 0x1c);
 	}
 	if (*(const uint32_t *)(p + 0x28) != 0 &&
-	    (t = use_texture(*(const uint32_t *)(p + 0x28))) != nil) {
+	    (t = attachment(*(const uint32_t *)(p + 0x28))) != nil) {
 		rp.stencilAttachment.texture = pass_texture(t, seen);
 		rp.stencilAttachment.loadAction = *(const uint16_t *)(p + 0x3c);
 		rp.stencilAttachment.storeAction = *(const uint16_t *)(p + 0x3e);
@@ -4056,6 +4071,61 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 			    destinationBytesPerRow:q[7]
 			    destinationBytesPerImage:q[8]];
 			[be endEncoding];
+		}
+		return (true);
+	}
+	/*
+	 * 0x12c, -[PGSerializerBlitCommandEncoder copyFromBuffer:
+	 * sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:
+	 * toTexture:destinationSlice:destinationLevel:destinationOrigin:
+	 * options:], 88 bytes: {u32 buffer ref, u32 texture ref, u64 offset,
+	 * bytes per row, bytes per image, u64 size w, h, d, u64 origin x, y,
+	 * z, then 8 bytes taken as u32 slice and u32 level, as 0x12e's} (seen
+	 * from imageblocktest's upload of a 200x140 picture; zeros in the
+	 * last 32).  Skipped, a program's uploaded textures were empty.
+	 */
+	if (op == 0x12c && len >= 88) {
+		const uint64_t *q = (const uint64_t *)(p + 8);
+		uint32_t slice = *(const uint32_t *)(p + 80);
+		uint32_t level = *(const uint32_t *)(p + 84);
+		id<MTLBlitCommandEncoder> be;
+		id<MTLTexture> tx;
+		id<MTLBuffer> b;
+		PVTexture *t;
+		uint64_t w, h, d, need;
+
+		end_encoder();
+		b = use_buffer(*(const uint32_t *)p);
+		t = use_texture(*(const uint32_t *)(p + 4));
+		tx = t.texture;
+		if (tx == nil || b == nil) {
+			note_op(op, "(buffer to texture) without its texture or "
+			    "buffer: skipped");
+			return (true);
+		}
+		w = MAX(tx.width >> level, 1);
+		h = MAX(tx.height >> level, 1);
+		d = tx.textureType == MTLTextureType3D ?
+		    MAX(tx.depth >> level, 1) : 1;
+		need = q[2] * (q[5] != 0 ? q[5] - 1 : 0) +
+		    q[1] * (q[4] != 0 ? q[4] - 1 : 0);
+		if (level >= tx.mipmapLevelCount ||
+		    slice >= MAX(tx.arrayLength, 1) *
+		    (tx.textureType == MTLTextureTypeCube ? 6 : 1) ||
+		    q[6] + q[3] > w || q[7] + q[4] > h || q[8] + q[5] > d ||
+		    q[0] > b.length || need > b.length - q[0]) {
+			note_op(op, "(buffer to texture) out of range: skipped");
+			return (true);
+		}
+		if ((be = [rcb blitCommandEncoder]) != nil) {
+			[be copyFromBuffer:b sourceOffset:q[0]
+			    sourceBytesPerRow:q[1] sourceBytesPerImage:q[2]
+			    sourceSize:MTLSizeMake(q[3], q[4], q[5])
+			    toTexture:tx destinationSlice:slice
+			    destinationLevel:level
+			    destinationOrigin:MTLOriginMake(q[6], q[7], q[8])];
+			[be endEncoding];
+			[rwritten addObject:t];
 		}
 		return (true);
 	}
@@ -4876,6 +4946,12 @@ handle_message(const uint8_t *rec, bool early)
  * to the guest's next submission, is taken; the creations in it of refs
  * the guest did not release first are made now, the rest wait their turn.
  *
+ * All objects share the refs, but only a texture's own release (0x102)
+ * makes a texture wait, and only another object's (0x103) a state object
+ * or function: they are kept apart here, so the release of the one leaves
+ * the other alone.  A texture that had waited for a pipeline's release was
+ * missing from the submission's render pass, which was dropped.
+ *
  * A pipeline names its functions by ref, so once a function waits, the
  * pipelines after it wait too.  Made at once they had no function, or the
  * one that had the ref before, and what they draw was missing until macOS
@@ -4885,7 +4961,8 @@ static void
 look_ahead(uint32_t gid)
 {
 	static uint8_t rec[4096];
-	NSMutableSet *released = [NSMutableSet set];
+	NSMutableSet *textures_released = [NSMutableSet set];
+	NSMutableSet *others_released = [NSMutableSet set];
 	uint64_t in[1];
 	uint32_t len;
 	NSUInteger i;
@@ -4913,11 +4990,14 @@ look_ahead(uint32_t gid)
 			break;
 		if (MSG_KIND(r) != MSG_METHOD)
 			continue;
-		if (MSG_A(r) == 0x102 || MSG_A(r) == 0x103)
-			[released addObject:@(MSG_REF(r))];
+		if (MSG_A(r) == OBJ_TEXTURE_RELEASED)
+			[textures_released addObject:@(MSG_REF(r))];
+		else if (MSG_A(r) == 0x103)
+			[others_released addObject:@(MSG_REF(r))];
 		else if (!is_creation(MSG_A(r)))
 			continue;
-		else if ([released containsObject:@(MSG_REF(r))]) {
+		else if ([MSG_A(r) == OBJ_TEXTURE ? textures_released :
+		    others_released containsObject:@(MSG_REF(r))]) {
 			if (MSG_A(r) == OBJ_FUNCTION)
 				function_waits = true;
 		} else if (MSG_A(r) == OBJ_STATE && function_waits)
@@ -4926,6 +5006,57 @@ look_ahead(uint32_t gid)
 		else {
 			handle_message(r, true);
 			ahead[i] = [NSNull null];
+		}
+	}
+}
+
+/*
+ * Guest GID's pass names texture REF, which it has not: its creation is
+ * among the messages waiting, or not here yet (look_ahead waits a tick
+ * only).  Made now; without it the pass would be dropped.  Given up at the
+ * guest's next submission, at a release of REF, or after 50 ms.
+ */
+static void
+late_texture(uint32_t gid, uint32_t ref)
+{
+	static uint8_t rec[4096];
+	const uint64_t start = ct_now();
+	const NSUInteger here = ahead.count;
+	uint64_t in[1];
+	uint32_t len;
+
+	for (NSUInteger i = 0;; i++) {
+		const uint8_t *r;
+
+		while (i >= ahead.count) {
+			if (ct_now() - start > 50000000)
+				return;
+			in[0] = 5;
+			len = sizeof(rec);
+			if (host_call(HOST_WAIT, in, 1, NULL, 0, rec, &len) ==
+			    KERN_SUCCESS)
+				[ahead addObject:[NSData dataWithBytes:rec
+				    length:len]];
+			else if (stop)
+				return;
+		}
+		if (ahead[i] == [NSNull null])
+			continue;
+		r = [ahead[i] bytes];
+		if (MSG_GID(r) != gid)
+			continue;
+		if (MSG_KIND(r) == MSG_SUBMIT)
+			return;
+		if (MSG_KIND(r) != MSG_METHOD || MSG_REF(r) != ref)
+			continue;
+		if (MSG_A(r) == OBJ_TEXTURE_RELEASED)
+			return;
+		if (MSG_A(r) == OBJ_TEXTURE) {
+			printf("pvgpuhost: texture %#x made for a pass: it %s\n",
+			    ref, i < here ? "was waiting" : "came late");
+			handle_message(r, true);
+			ahead[i] = [NSNull null];
+			return;
 		}
 	}
 }
