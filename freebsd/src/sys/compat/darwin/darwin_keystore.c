@@ -48,6 +48,14 @@
  * can never be read again. So only data that doesn't fit the key gets that;
  * without a key it is kIOReturnNotReady, which only fails the request.
  *
+ * Selector 42 (aks_verify_password) checks the user's password for the
+ * system's password boxes (MobileKeyBag's MKBVerifyACMPasswordWithContext,
+ * for LocalAuthentication). A Mac's keybag is opened with the password in
+ * the enclave; here it is checked against the hash opendirectoryd keeps of
+ * it, which rc.d/darwin reads from the jail (compat.darwin.keystore_user).
+ * The password comes in a context of the credential manager
+ * (darwin_credman.c), which learns here that it was right.
+ *
  * Every other selector answers kIOReturnUnsupported, logged once each.
  */
 
@@ -64,6 +72,7 @@
 
 #include <crypto/rijndael/rijndael.h>
 #include <crypto/sha2/sha256.h>
+#include <crypto/sha2/sha512.h>
 
 #include <machine/atomic.h>
 
@@ -87,12 +96,16 @@
 #define	kIOReturnNotPermitted	((int)0xe00002e2)
 #define	kIOReturnUnsupportedMode ((int)0xe00002e6)
 
+/* What MobileKeyBag takes as a wrong password (its -3). */
+#define	AKS_RETURN_BAD_PASSWORD	((int)0xe00002ce)
+
 #define	AKS_SEL_PROBE		0
 #define	AKS_SEL_GET_LOCK_STATE	7
 #define	AKS_SEL_WRAP_KEY	10
 #define	AKS_SEL_UNWRAP_KEY	11
 #define	AKS_SEL_GET_DEVICE_STATE 17
 #define	AKS_SEL_GET_EXT_DEVICE_STATE 35
+#define	AKS_SEL_VERIFY_PASSWORD	42
 #define	AKS_SEL_REF_KEY_OP	43
 #define	AKS_SEL_FV_SIDP_STATUS	84
 
@@ -124,7 +137,23 @@ SYSCTL_DECL(_compat_darwin);
 
 static uint8_t darwin_aks_root_key[AKS_ROOT_KEY_LEN];
 static bool darwin_aks_have_key;
-static struct sx darwin_aks_key_sx;
+
+/* The macOS user's password hash, for aks_verify_password. */
+#define	AKS_USER_SALT_MAX	64
+#define	AKS_USER_HASH_MAX	128	/* opendirectoryd's length */
+#define	AKS_USER_ITERATIONS_MAX	1000000
+#define	AKS_VERIFY_MAX_DATA	1024
+
+struct darwin_aks_user {
+	uid_t		uid;
+	u_int		iterations;	/* 0: no user */
+	size_t		salt_len;
+	uint8_t		salt[AKS_USER_SALT_MAX];
+	uint8_t		hash[SHA512_DIGEST_LENGTH];
+};
+static struct darwin_aks_user darwin_aks_user;
+
+static struct sx darwin_aks_key_sx;	/* the key and the user */
 SX_SYSINIT(darwin_aks_key_sx, &darwin_aks_key_sx, "darwin keystore key");
 
 /*
@@ -259,6 +288,250 @@ darwin_aks_unwrap(const rijndael_ctx *aes, const uint8_t *in, size_t len,
 		explicit_bzero(out, len);
 	explicit_bzero(b, sizeof(b));
 	return (ok);
+}
+
+static int
+darwin_aks_hex(const char **sp, uint8_t *out, size_t room, size_t *lenp)
+{
+	const char *s = *sp;
+	size_t n;
+	int c, i;
+
+	for (n = 0; *s != '\0' && *s != ' ' && *s != '\n'; n++) {
+		if (n == room)
+			return (EINVAL);
+		out[n] = 0;
+		for (i = 0; i < 2; i++, s++) {
+			c = *s;
+			if (c >= '0' && c <= '9')
+				c -= '0';
+			else if (c >= 'a' && c <= 'f')
+				c -= 'a' - 10;
+			else
+				return (EINVAL);
+			out[n] = out[n] << 4 | c;
+		}
+	}
+	while (*s == ' ')
+		s++;
+	*sp = s;
+	*lenp = n;
+	return (0);
+}
+
+/*
+ * compat.darwin.keystore_user: written, the macOS user's password hash as
+ * opendirectoryd stores it (SALTED-SHA512-PBKDF2): the uid, the iterations,
+ * the salt and the hash, the last two in hex, a space between; read, only
+ * whether there is one.  Not writable from a jail.
+ */
+static int
+darwin_aks_user_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct darwin_aks_user u;
+	uint8_t hash[AKS_USER_HASH_MAX];
+	const char *s, *state;
+	char *buf, *end;
+	size_t len, n;
+	int error;
+
+	sx_slock(&darwin_aks_key_sx);
+	state = darwin_aks_user.iterations != 0 ? "set" : "unset";
+	sx_sunlock(&darwin_aks_key_sx);
+	error = SYSCTL_OUT(req, state, strlen(state) + 1);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+
+	len = req->newlen - req->newidx;
+	if (len > 1024)
+		return (EINVAL);
+	memset(&u, 0, sizeof(u));
+	buf = malloc(len + 1, M_TEMP, M_WAITOK | M_ZERO);
+	error = SYSCTL_IN(req, buf, len);
+	if (error != 0)
+		goto done;
+	error = EINVAL;
+	u.uid = strtoul(buf, &end, 10);
+	if (end == buf || *end != ' ')
+		goto done;
+	s = end + 1;
+	u.iterations = strtoul(s, &end, 10);
+	if (end == s || *end != ' ' || u.iterations == 0 ||
+	    u.iterations > AKS_USER_ITERATIONS_MAX)
+		goto done;
+	s = end + 1;
+	if (darwin_aks_hex(&s, u.salt, sizeof(u.salt), &u.salt_len) != 0 ||
+	    u.salt_len == 0 ||
+	    darwin_aks_hex(&s, hash, sizeof(hash), &n) != 0 ||
+	    n < sizeof(u.hash) || *s != '\0')
+		goto done;
+	memcpy(u.hash, hash, sizeof(u.hash));
+	sx_xlock(&darwin_aks_key_sx);
+	darwin_aks_user = u;
+	sx_xunlock(&darwin_aks_key_sx);
+	error = 0;
+done:
+	zfree(buf, M_TEMP);
+	explicit_bzero(&u, sizeof(u));
+	explicit_bzero(hash, sizeof(hash));
+	return (error);
+}
+SYSCTL_PROC(_compat_darwin, OID_AUTO, keystore_user,
+    CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_MPSAFE, NULL, 0,
+    darwin_aks_user_sysctl, "A",
+    "The macOS user's password hash (reads as set or unset)");
+
+/*
+ * PBKDF2 with HMAC-SHA512 (RFC 8018), its first 64 bytes: the stored hash
+ * is longer, but each 64 bytes of it depend on the whole password.
+ */
+static void
+darwin_aks_pbkdf2(const uint8_t *pw, size_t pw_len, const uint8_t *salt,
+    size_t salt_len, u_int iterations, uint8_t *out)
+{
+	static const uint8_t one[4] = { 0, 0, 0, 1 };
+	SHA512_CTX inner, outer, ctx;
+	uint8_t block[SHA512_BLOCK_LENGTH], u[SHA512_DIGEST_LENGTH];
+	u_int i, j;
+
+	KASSERT(pw_len <= sizeof(block), ("password of %zu bytes", pw_len));
+	memset(block, 0x36, sizeof(block));
+	for (i = 0; i < pw_len; i++)
+		block[i] ^= pw[i];
+	SHA512_Init(&inner);
+	SHA512_Update(&inner, block, sizeof(block));
+	for (i = 0; i < sizeof(block); i++)
+		block[i] ^= 0x36 ^ 0x5c;
+	SHA512_Init(&outer);
+	SHA512_Update(&outer, block, sizeof(block));
+
+	ctx = inner;
+	SHA512_Update(&ctx, salt, salt_len);
+	SHA512_Update(&ctx, one, sizeof(one));
+	for (i = 0; i < iterations; i++) {
+		if (i > 0) {
+			ctx = inner;
+			SHA512_Update(&ctx, u, sizeof(u));
+		}
+		SHA512_Final(u, &ctx);
+		ctx = outer;
+		SHA512_Update(&ctx, u, sizeof(u));
+		SHA512_Final(u, &ctx);
+		if (i == 0)
+			memcpy(out, u, sizeof(u));
+		else
+			for (j = 0; j < sizeof(u); j++)
+				out[j] ^= u[j];
+		if (i % 1024 == 1023)
+			maybe_yield();
+	}
+	explicit_bzero(&inner, sizeof(inner));
+	explicit_bzero(&outer, sizeof(outer));
+	explicit_bzero(&ctx, sizeof(ctx));
+	explicit_bzero(block, sizeof(block));
+	explicit_bzero(u, sizeof(u));
+}
+
+/* One of aks_pack_data's items: its length, the bytes, up to 4 to pad. */
+static bool
+darwin_aks_unpack(const uint8_t **pp, size_t *leftp, const uint8_t **itemp,
+    size_t *lenp)
+{
+	size_t n;
+
+	if (*leftp < 4)
+		return (false);
+	n = le32dec(*pp);
+	if (n > *leftp - 4)
+		return (false);
+	*itemp = *pp + 4;
+	*lenp = n;
+	n = MIN(roundup2(n, 4), *leftp - 4) + 4;
+	*pp += n;
+	*leftp -= n;
+	return (true);
+}
+
+/*
+ * aks_verify_password: scalars in, the keybag handle (-uid; 0 and -3 are the
+ * keybag of the session's user, here the caller), a flag, the address and
+ * length of the packed data, and whether the secret is an ACM context.  The
+ * data: the secret, and the context to mark as checked.
+ */
+static int
+darwin_aks_verify_password(struct iokit_call *c)
+{
+	struct darwin_aks_user u;
+	uint8_t pw[DARWIN_ACM_PASSWORD_MAX], hash[SHA512_DIGEST_LENGTH];
+	const uint8_t *p, *secret, *ctx;
+	uint8_t *buf;
+	size_t ctx_len, len, left, pw_len;
+	int32_t handle;
+	int ret;
+
+	c->scalar_out_cnt = 0;
+	c->struct_out_size = 0;
+	c->ool_out_size = 0;
+	if (c->scalar_in_cnt != 5)
+		return (kIOReturnBadArgument);
+	len = c->scalar_in[3];
+	if (len < 4 || len > AKS_VERIFY_MAX_DATA)
+		return (kIOReturnBadArgument);
+	buf = malloc(len, M_TEMP, M_WAITOK);
+	pw_len = 0;
+	ret = kIOReturnBadArgument;
+	if (copyin((void *)(uintptr_t)c->scalar_in[2], buf, len) != 0)
+		goto done;
+	p = buf + 4;
+	left = len - 4;
+	if (le32dec(buf) != 2 ||
+	    !darwin_aks_unpack(&p, &left, &secret, &len) ||
+	    !darwin_aks_unpack(&p, &left, &ctx, &ctx_len) ||
+	    (ctx_len != 0 && ctx_len != DARWIN_ACM_ID_LEN))
+		goto done;
+	if (c->scalar_in[4] != 0) {
+		if (len != DARWIN_ACM_ID_LEN)
+			goto done;
+		/* (an empty password is no password in the context) */
+		if (!darwin_credman_password(secret, pw, &pw_len)) {
+			ret = AKS_RETURN_BAD_PASSWORD;
+			goto done;
+		}
+	} else {
+		if (len > sizeof(pw))
+			goto done;
+		memcpy(pw, secret, len);
+		pw_len = len;
+	}
+
+	sx_slock(&darwin_aks_key_sx);
+	u = darwin_aks_user;
+	sx_sunlock(&darwin_aks_key_sx);
+	handle = (int32_t)c->scalar_in[0];
+	if (handle == 0 || handle == -3)
+		handle = -(int32_t)curthread->td_ucred->cr_uid;
+	if (u.iterations == 0 || handle != -(int32_t)u.uid) {
+		if (atomic_fetchadd_int(&darwin_aks_logged, 1) < 32)
+			darwin_log("darwin: AppleKeyStore: pid %d (%s): no "
+			    "password known for keybag %d\n", curproc->p_pid,
+			    curproc->p_comm, (int32_t)c->scalar_in[0]);
+		ret = kIOReturnNotReady;
+		explicit_bzero(&u, sizeof(u));
+		goto done;
+	}
+	darwin_aks_pbkdf2(pw, pw_len, u.salt, u.salt_len, u.iterations, hash);
+	if (timingsafe_bcmp(hash, u.hash, sizeof(hash)) == 0) {
+		if (ctx_len != 0)
+			darwin_credman_verified(ctx);
+		ret = kIOReturnSuccess;
+	} else
+		ret = AKS_RETURN_BAD_PASSWORD;
+	explicit_bzero(hash, sizeof(hash));
+	explicit_bzero(&u, sizeof(u));
+done:
+	explicit_bzero(pw, sizeof(pw));
+	zfree(buf, M_TEMP);
+	return (ret);
 }
 
 /* aks_wrap_key and aks_unwrap_key: libaks's sizes are never out of line. */
@@ -466,6 +739,8 @@ darwin_aks_method(void *priv __unused, struct iokit_call *c)
 		    sizeof(darwin_aks_device_state));
 		c->struct_out_size = sizeof(darwin_aks_device_state);
 		return (kIOReturnSuccess);
+	case AKS_SEL_VERIFY_PASSWORD:
+		return (darwin_aks_verify_password(c));
 	case AKS_SEL_REF_KEY_OP:
 		return (darwin_aks_ref_key_op(c));
 	case AKS_SEL_FV_SIDP_STATUS:

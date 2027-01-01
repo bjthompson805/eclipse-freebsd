@@ -1236,6 +1236,44 @@ apple_user_desktop()
 	done
 }
 
+# apple_user_hash USER: give darwin.ko the hash opendirectoryd keeps of the
+# macOS user's password, which its key store checks the system's password
+# boxes with (darwin_keystore.c): the uid, the iterations, the salt and the
+# hash in hex.  A sysctl.conf file, as for the key: not a command's argument.
+# The password changed in macOS counts there from the next start.
+apple_user_hash()
+{
+	local f r=1
+
+	# (a darwin.ko from before this)
+	sysctl -qn compat.darwin.keystore_user > /dev/null || return 0
+	f=$(mktemp /var/run/apple-user-hash.XXXXXX) || return 1
+	{
+		printf 'compat.darwin.keystore_user='
+		timeout 60 jexec apple /bin/sh -c '
+			f=$(/usr/bin/mktemp /private/var/root/h.XXXXXX) || exit 1
+			trap "/bin/rm -f $f" EXIT
+			x() {
+				/usr/bin/plutil -extract \
+				    "SALTED-SHA512-PBKDF2.$1" raw -o - "$f"
+			}
+			hex() {
+				/usr/bin/base64 -D | /usr/bin/xxd -p |
+				    /usr/bin/tr -d "\n"
+			}
+			/usr/bin/dscl . -read "/Users/$1" \
+			    dsAttrTypeNative:ShadowHashData |
+			    /usr/bin/tail -n +2 | /usr/bin/xxd -r -p > "$f"
+			echo "$(/usr/bin/id -u "$1") $(x iterations)" \
+			    "$(x salt | hex) $(x entropy | hex)"
+		' sh "$1" 2> /dev/null
+	} > "$f"
+	sysctl -q -f "$f" > /dev/null 2>&1 &&
+	    [ "$(sysctl -qn compat.darwin.keystore_user)" = set ] && r=0
+	rm -f "$f"
+	return $r
+}
+
 # apple_user (daemon(8) runs it): the automatic login described at the
 # top.  Every command but the restart and the kcpassword file is Apple's,
 # run in the jail.
@@ -1290,6 +1328,9 @@ apple_user()
 		fi
 		changed="$changed password"
 	fi
+	apple_user_hash "$u" ||
+	    logger -t darwin "apple_user: no password hash of $u's for" \
+		"macOS's password boxes: they will refuse the password"
 	# The home, the user's: createhomedir copies the user template as the
 	# user (settid).  A home whose Library isn't (made by a darwin.ko
 	# without settid, as root) is moved aside, kept, and made again.

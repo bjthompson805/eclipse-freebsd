@@ -443,6 +443,12 @@ void	*darwin_sep_lookup(const char *name, struct linker_file **lfp);
 void	darwin_sep_release(struct linker_file *lf);
 /* darwin_keystore.c: AppleKeyStore (libaks -> apple_sep's sks) */
 void	darwin_keystore_init(struct iokit_object *res);
+/* darwin_credman.c: AppleCredentialManager (LocalAuthentication's ACMLib) */
+#define	DARWIN_ACM_ID_LEN	16	/* a context's external form */
+#define	DARWIN_ACM_PASSWORD_MAX	128
+void	darwin_credman_init(struct iokit_object *res);
+bool	darwin_credman_password(const uint8_t *id, uint8_t *pw, size_t *lenp);
+void	darwin_credman_verified(const uint8_t *id);
 /* darwin_diskimage.c: AppleDiskImagesController (DiskImages2's driver) */
 void	darwin_diskimage_init(struct iokit_object *res);
 void	darwin_diskimage_fini(void);

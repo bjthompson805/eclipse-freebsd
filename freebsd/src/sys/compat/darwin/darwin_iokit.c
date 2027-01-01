@@ -664,6 +664,7 @@ darwin_iokit_init(void)
 	darwin_iosurface_init(res);
 	darwin_bootpolicy_init(res);
 	darwin_keystore_init(res);
+	darwin_credman_init(res);
 	darwin_diskimage_init(res);
 	darwin_lifs_init(res);
 	darwin_apfs_init(res);
