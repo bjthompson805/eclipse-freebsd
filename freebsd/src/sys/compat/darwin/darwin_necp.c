@@ -102,7 +102,12 @@ static MALLOC_DEFINE(M_DARWIN_NECP, "darwin_necp", "Darwin NECP clients");
 #define	NECP_CLIENT_ACTION_COPY_UPDATED_RESULT	16
 #define	NECP_CLIENT_ACTION_COPY_UPDATED_RESULT_FINAL 26
 
-#define	NECP_MAX_CLIENT_PARAMETERS_SIZE	1024
+/*
+ * 2048 in macOS 27.2's kernel (1024 in older ones).  Network.framework
+ * doesn't report a refused client: a request with a long URL, such as the
+ * page after Google's password one, never ended.
+ */
+#define	NECP_MAX_CLIENT_PARAMETERS_SIZE	2048
 #define	NECP_BASE_CLIENT_RESULT_SIZE	1024
 #define	NECP_COPY_MAX			8192	/* result + flows */
 
