@@ -7,6 +7,11 @@
  *     neighbour's: arguments that overlapped, or memory not reserved, give
  *     wrong sums.  Two dispatches of one encoder use different lengths.
  *   - half and ushort reads of a read_write texture.
+ *   - dispatchThreads over grids that aren't a multiple of the threadgroup,
+ *     in one, two and three dimensions: each thread of the grid runs once
+ *     and none beyond it, with its positions, the grid's size, and in the
+ *     groups at the edge the size they are cut to.  A barrier in the cut
+ *     groups, and threads_per_grid of whole and indirect dispatches too.
  *
  * Build: sh mtltest.sh kerneltest. It runs outside macOS and in it.
  */
@@ -53,6 +58,32 @@ static NSString *const source = @
 "    uint2 g [[thread_position_in_grid]]) {\n"
 "	ushort4 v = t.read(g);\n"
 "	t.write(ushort4(v.wzy, v.x + 7), g);\n"
+"}\n"
+"struct seen { uint runs, sum; packed_uint3 grid, groups, size, in, group; };\n"
+"kernel void grid(device seen *out [[buffer(0)]],\n"
+"    constant uint3 &row [[buffer(1)]],\n"
+"    threadgroup uint *a [[threadgroup(0)]],\n"
+"    uint3 g [[thread_position_in_grid]],\n"
+"    uint3 in [[thread_position_in_threadgroup]],\n"
+"    uint3 group [[threadgroup_position_in_grid]],\n"
+"    uint3 size [[threads_per_threadgroup]],\n"
+"    uint3 groups [[threadgroups_per_grid]],\n"
+"    uint3 threads [[threads_per_grid]],\n"
+"    uint i [[thread_index_in_threadgroup]]) {\n"
+"	device seen &s = out[g.x + row.x * (g.y + row.y * g.z)];\n"
+"	const uint n = size.x * size.y * size.z;\n"
+"	a[i] = i + 1;\n"
+"	threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"	uint sum = 0;\n"
+"	for (uint k = 0; k < n; k++)\n"
+"		sum += a[k];\n"
+"	s.runs += 1;\n"
+"	s.sum = sum;\n"
+"	s.grid = threads;\n"
+"	s.groups = groups;\n"
+"	s.size = size;\n"
+"	s.in = in;\n"
+"	s.group = group;\n"
 "}\n";
 
 static int passed, failed;
@@ -200,6 +231,122 @@ read_write(NSString *kernel, MTLPixelFormat format,
 	    "texture: %u of %u values wrong", kernel, wrong, W * H * 4]);
 }
 
+struct seen {
+	uint32_t	runs, sum, grid[3], groups[3], size[3], in[3], group[3];
+};
+
+enum how { THREADS, GROUPS_DIRECT, GROUPS_INDIRECT };
+
+/* GRID threads in groups of LOCAL; whole groups unless HOW is THREADS */
+static void
+grid(const uint32_t g[3], const uint32_t local[3], enum how how)
+{
+	static const char *const names[] = { "dispatchThreads",
+	    "dispatchThreadgroups", "indirect dispatchThreadgroups" };
+	id<MTLComputePipelineState> ps = pipeline(@"grid");
+	const MTLSize tg = MTLSizeMake(local[0], local[1], local[2]);
+	uint32_t row[4] = { 0 }, groups[3], total = 1;
+	id<MTLCommandBuffer> cb = [queue commandBuffer];
+	id<MTLComputeCommandEncoder> e;
+	id<MTLBuffer> out, args;
+	const struct seen *s;
+	unsigned wrong = 0, beyond = 0;
+
+	if (ps == nil)
+		return;
+	for (unsigned i = 0; i < 3; i++) {
+		groups[i] = (g[i] + local[i] - 1) / local[i];
+		row[i] = groups[i] * local[i];	/* room for whole groups */
+		total *= row[i];
+	}
+	out = [dev newBufferWithLength: total * sizeof(*s)
+	    options: MTLResourceStorageModeShared];
+	memset(out.contents, 0, total * sizeof(*s));
+	args = [dev newBufferWithLength: 16 + sizeof(groups)
+	    options: MTLResourceStorageModeShared];
+	memcpy((char *)args.contents + 16, groups, sizeof(groups));
+	e = [cb computeCommandEncoder];
+	[e setComputePipelineState: ps];
+	[e setBuffer: out offset: 0 atIndex: 0];
+	[e setBytes: row length: sizeof(row) atIndex: 1];
+	[e setThreadgroupMemoryLength: (4 * local[0] * local[1] * local[2] +
+	    15) & ~15u atIndex: 0];
+	if (how == THREADS)
+		[e dispatchThreads: MTLSizeMake(g[0], g[1], g[2])
+		    threadsPerThreadgroup: tg];
+	else if (how == GROUPS_DIRECT)
+		[e dispatchThreadgroups: MTLSizeMake(groups[0], groups[1],
+		    groups[2]) threadsPerThreadgroup: tg];
+	else
+		[e dispatchThreadgroupsWithIndirectBuffer: args
+		    indirectBufferOffset: 16 threadsPerThreadgroup: tg];
+	[e endEncoding];
+	[cb commit];
+	[cb waitUntilCompleted];
+	s = out.contents;
+	for (uint32_t z = 0; z < row[2]; z++)
+		for (uint32_t y = 0; y < row[1]; y++)
+			for (uint32_t x = 0; x < row[0]; x++, s++) {
+				const uint32_t p[3] = { x, y, z };
+				uint32_t n = 1;
+				BOOL ok = s->runs == 1;
+
+				if (x >= g[0] || y >= g[1] || z >= g[2]) {
+					beyond += s->runs != 0;
+					continue;
+				}
+				for (unsigned i = 0; i < 3; i++) {
+					const uint32_t at = p[i] / local[i];
+					const uint32_t left = g[i] -
+					    at * local[i];
+					const uint32_t size = left < local[i] ?
+					    left : local[i];
+
+					n *= size;
+					ok = ok && s->grid[i] == g[i] &&
+					    s->groups[i] == groups[i] &&
+					    s->size[i] == size &&
+					    s->in[i] == p[i] % local[i] &&
+					    s->group[i] == at;
+				}
+				ok = ok && s->sum == n * (n + 1) / 2;
+				if (!ok && wrong++ == 0)
+					printf("  thread %u,%u,%u: %u runs, sum %u, "
+					    "grid %u,%u,%u groups %u,%u,%u size "
+					    "%u,%u,%u in %u,%u,%u group %u,%u,%u\n",
+					    x, y, z, s->runs, s->sum,
+					    s->grid[0], s->grid[1], s->grid[2],
+					    s->groups[0], s->groups[1],
+					    s->groups[2], s->size[0], s->size[1],
+					    s->size[2], s->in[0], s->in[1],
+					    s->in[2], s->group[0], s->group[1],
+					    s->group[2]);
+			}
+	expect(wrong == 0 && beyond == 0, [NSString stringWithFormat: @"%s, "
+	    "%u x %u x %u in groups of %u x %u x %u: %u threads wrong, %u "
+	    "beyond the grid", names[how], g[0], g[1], g[2], local[0],
+	    local[1], local[2], wrong, beyond]);
+}
+
+static void
+grids(void)
+{
+	static const uint32_t threads[][2][3] = {
+		{ { 100, 1, 1 }, { 64, 1, 1 } },
+		{ { 5, 1, 1 }, { 64, 1, 1 } },		/* less than a group */
+		{ { 70, 50, 1 }, { 8, 8, 1 } },
+		{ { 64, 50, 1 }, { 32, 32, 1 } },	/* cut in y only */
+		{ { 13, 7, 5 }, { 4, 4, 2 } },
+		{ { 128, 1, 1 }, { 64, 1, 1 } },	/* whole */
+	};
+	static const uint32_t whole[2][3] = { { 24, 16, 2 }, { 8, 8, 1 } };
+
+	for (unsigned i = 0; i < sizeof(threads) / sizeof(threads[0]); i++)
+		grid(threads[i][0], threads[i][1], THREADS);
+	grid(whole[0], whole[1], GROUPS_DIRECT);
+	grid(whole[0], whole[1], GROUPS_INDIRECT);
+}
+
 static uint16_t
 half_bits(float f)
 {
@@ -242,6 +389,7 @@ main(void)
 				return ((uint16_t)(x * 800 + y * 3 + 3 - c +
 				    (c == 3 ? 7 : 0)));
 			});
+			grids();
 		}
 		printf("kerneltest: %d/%d passed\n", passed, passed + failed);
 		return (failed != 0);

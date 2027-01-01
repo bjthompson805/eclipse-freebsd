@@ -3778,7 +3778,9 @@ draw_indexed(uint32_t type, uint32_t itype, uint32_t ref, uint64_t count,
  * shapes: 0xcb buffers {u32 first, n, {u32 ref, u64 off}}, 0xcf a buffer
  * offset {u32 index, u64 off}, 0xce textures and 0xcc samplers {u32
  * first, n, u32 refs}; 0xd0 the pipeline {u32 ref}; 0xc8/0xca dispatch
- * {u64 groups or threads w, h, d; u64 threads per group w, h, d}.
+ * {u64 groups or threads w, h, d; u64 threads per group w, h, d}; 0xc9 an
+ * indirect dispatch {u64 threads per group w, h, d; u64 offset; u32 buffer
+ * ref}.
  */
 static PVTexture *csource;	/* the compute encoder's texture 0 */
 
@@ -3912,6 +3914,26 @@ replay_compute(uint32_t op, const uint8_t *p, uint32_t len)
 		else
 			[cenc dispatchThreads:MTLSizeMake(w[0], w[1], w[2])
 			    threadsPerThreadgroup:MTLSizeMake(w[3], w[4], w[5])];
+		ndispatches++;
+		break;
+	}
+	case 0xc9: {
+		const uint64_t *w = (const uint64_t *)p;
+		id<MTLBuffer> b;
+
+		if (len < 36 || cpipeline == nil)
+			break;
+		b = use_buffer(*(const uint32_t *)(p + 32));
+		if (b == nil || w[0] == 0 || w[1] == 0 || w[2] == 0 ||
+		    (w[3] & 3) != 0 || b.length < 12 ||
+		    w[3] > b.length - 12) {
+			note_op(op, "(indirect dispatch) without its buffer, or "
+			    "with a size or offset out of range: skipped");
+			break;
+		}
+		[cenc dispatchThreadgroupsWithIndirectBuffer:b
+		    indirectBufferOffset:w[3]
+		    threadsPerThreadgroup:MTLSizeMake(w[0], w[1], w[2])];
 		ndispatches++;
 		break;
 	}
@@ -4357,8 +4379,17 @@ replay_chunk(const uint8_t *d, uint64_t len)
 		size = *(const uint32_t *)(d + off + 4);
 		if (size < 8 || off + size > total)
 			break;
-		if (!replay_op(op, d + off + 8, size - 8))
-			break;
+		/*
+		 * Metal throws for what it doesn't take: the command is
+		 * skipped, as a macOS program must not end the display.
+		 */
+		@try {
+			if (!replay_op(op, d + off + 8, size - 8))
+				break;
+		} @catch (NSException *e) {
+			note_op(op, [NSString stringWithFormat:@"threw (%@): "
+			    "skipped", e.reason].UTF8String);
+		}
 		off += size;
 	}
 }
