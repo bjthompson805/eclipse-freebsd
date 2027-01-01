@@ -1615,6 +1615,51 @@ test_va_free_unbind_leak_and_guards(void)
    finish_mock_device(&dev);
 }
 
+/* A freed BO's guard page is unbound by the cache's thread, not by the thread
+ * that freed it, and its VA isn't given out again before that. */
+static void
+test_zero_guard_unbind_is_deferred(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   const uint64_t initial_free = dev.main_heap.free_size;
+   const uint64_t size = 4 * AIL_PAGESIZE;
+
+   /* Without the thread the caller has to free it. */
+   struct agx_va *va = agx_va_alloc(&dev, size, AIL_PAGESIZE, 0, 0);
+   assert(va != NULL);
+   va->guard_bound = true;
+   assert(!agx_bo_cache_defer_guard(&dev, va));
+
+   /* The thread only starts for DRM devices; this needs no more of one. It
+    * waits a second before its first pass. */
+   dev.is_virtio = true;
+   agx_bo_cache_start_idle_trim(&dev);
+   assert(dev.bo_cache.idle_started);
+
+   const uint64_t guard = va->addr + size;
+   assert(agx_bo_cache_defer_guard(&dev, va));
+
+   /* Without a guard there is nothing to wait for; low VAs are scarce. */
+   struct agx_va *plain = agx_va_alloc(&dev, size, AIL_PAGESIZE, 0, 0);
+   assert(plain != NULL && plain->addr != guard - size);
+   assert(!agx_bo_cache_defer_guard(&dev, plain));
+   plain->guard_bound = true;
+   plain->flags |= AGX_VA_LOW;
+   assert(!agx_bo_cache_defer_guard(&dev, plain));
+   plain->guard_bound = false;
+   agx_va_free(&dev, plain, false);
+
+   agx_bo_cache_stop_idle_trim(&dev);
+   assert(mock.bind_batches == 1);
+   assert(mock.last_bind.flags == DRM_ASAHI_BIND_UNBIND);
+   assert(mock.last_bind.addr == guard);
+   assert(mock.last_bind.range == dev.guard_size);
+   assert(dev.main_heap.free_size == initial_free);
+
+   finish_mock_device(&dev);
+}
+
 static void
 test_zero_guard_bind_and_unbind_lifecycle(void)
 {
@@ -2580,6 +2625,7 @@ main(int argc, char **argv)
    test_va_align_and_fixed_guards();
    test_va_uninitialized_heap_and_flags();
    test_va_free_unbind_leak_and_guards();
+   test_zero_guard_unbind_is_deferred();
    test_zero_guard_bind_and_unbind_lifecycle();
    test_live_bo_size_counter_lifecycle();
    test_aurora_v2_bo_free_unbind_single();

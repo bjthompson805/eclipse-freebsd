@@ -193,7 +193,8 @@ agx_bo_finish_free(struct agx_device *dev, struct agx_bo *bo,
 
    if (bo->va) {
       if (recycle_va) {
-         agx_va_free(dev, bo->va, false);
+         if (!agx_bo_cache_defer_guard(dev, bo->va))
+            agx_va_free(dev, bo->va, false);
       } else {
          /* Quarantine the GPU VA in its VMA heap so a still-mapped range is
           * never recycled, while still releasing the host bookkeeping struct

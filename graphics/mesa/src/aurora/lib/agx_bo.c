@@ -435,6 +435,61 @@ agx_bo_cache_evict_stale_bos(struct agx_device *dev, int64_t now_sec,
    }
 }
 
+static void agx_bo_cache_wake_idle(struct agx_device *dev);
+
+/* VAs waiting for their guard's unbind; past this, the caller unbinds. */
+#define AGX_BO_MAX_DEFERRED_GUARDS 4096
+
+/*
+ * Closing a BO's GEM handle doesn't wait for the GPU, but unbinding the zero
+ * guard page behind it does: the kernel lets the VM go idle first, up to a
+ * frame, on whichever thread freed the BO. Leave that to the cache's thread;
+ * only the address range is held until then. False: the caller frees the VA.
+ */
+bool
+agx_bo_cache_defer_guard(struct agx_device *dev, struct agx_va *va)
+{
+   /* The other heaps are small, or their addresses are asked for again. */
+   const enum agx_va_flags direct = AGX_VA_USC | AGX_VA_LOW | AGX_VA_FIXED |
+                                    AGX_VA_CAPTURE_REPLAY | AGX_VA_EXTRA |
+                                    AGX_VA_SPARSE_ALIAS;
+
+   if (!dev->bo_cache.idle_started || (va->flags & direct) ||
+       !(va->guard_bound || va->ro_guard_bound))
+      return false;
+
+   simple_mtx_lock(&dev->bo_cache.guard_lock);
+   const bool defer = dev->bo_cache.guard_count < AGX_BO_MAX_DEFERRED_GUARDS;
+   if (defer) {
+      list_addtail(&va->guard_link, &dev->bo_cache.guards);
+      dev->bo_cache.guard_count++;
+   }
+   simple_mtx_unlock(&dev->bo_cache.guard_lock);
+
+   /* idle_trim clears idle_pending before it empties the list, so either it
+    * finds this VA or it is woken for it. */
+   if (defer && !p_atomic_read(&dev->bo_cache.idle_pending))
+      agx_bo_cache_wake_idle(dev);
+   return defer;
+}
+
+/* Call it without locks: each unbind can wait for the GPU. */
+static void
+agx_bo_cache_free_guards(struct agx_device *dev)
+{
+   struct list_head guards;
+   list_inithead(&guards);
+
+   simple_mtx_lock(&dev->bo_cache.guard_lock);
+   list_splicetail(&dev->bo_cache.guards, &guards);
+   list_inithead(&dev->bo_cache.guards);
+   dev->bo_cache.guard_count = 0;
+   simple_mtx_unlock(&dev->bo_cache.guard_lock);
+
+   list_for_each_entry_safe(struct agx_va, va, &guards, guard_link)
+      agx_va_free(dev, va, false);
+}
+
 static int
 agx_bo_cache_idle_trim(void *data)
 {
@@ -479,6 +534,7 @@ agx_bo_cache_idle_trim(void *data)
       simple_mtx_unlock(&dev->bo_cache.lock);
       agx_bo_cache_free_list(dev, &evicted);
       simple_mtx_unlock(&dev->bo_map_lock);
+      agx_bo_cache_free_guards(dev);
 
       mtx_lock(&dev->bo_cache.idle_lock);
       /* Preserve any insertion which occurred after we cleared pending. */
@@ -501,9 +557,13 @@ agx_bo_cache_start_idle_trim(struct agx_device *dev)
       mtx_destroy(&dev->bo_cache.idle_lock);
       return;
    }
+   simple_mtx_init(&dev->bo_cache.guard_lock, mtx_plain);
+   list_inithead(&dev->bo_cache.guards);
+   dev->bo_cache.guard_count = 0;
    p_atomic_set(&dev->bo_cache.idle_pending, true);
    if (u_thread_create(&dev->bo_cache.idle_thread, agx_bo_cache_idle_trim,
                       dev) != thrd_success) {
+      simple_mtx_destroy(&dev->bo_cache.guard_lock);
       u_cnd_monotonic_destroy(&dev->bo_cache.idle_cond);
       mtx_destroy(&dev->bo_cache.idle_lock);
       return;
@@ -523,6 +583,8 @@ agx_bo_cache_stop_idle_trim(struct agx_device *dev)
    mtx_unlock(&dev->bo_cache.idle_lock);
    thrd_join(dev->bo_cache.idle_thread, NULL);
    dev->bo_cache.idle_started = false;
+   agx_bo_cache_free_guards(dev);
+   simple_mtx_destroy(&dev->bo_cache.guard_lock);
    u_cnd_monotonic_destroy(&dev->bo_cache.idle_cond);
    mtx_destroy(&dev->bo_cache.idle_lock);
 }

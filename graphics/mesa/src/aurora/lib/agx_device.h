@@ -335,6 +335,13 @@ struct agx_device {
       thrd_t idle_thread;
       bool idle_started, idle_stop, idle_pending;
 
+      /* VAs of freed BOs whose zero guard page is still bound: unbinding
+       * waits for the GPU, so idle_thread does it. Under guard_lock, a leaf,
+       * and only used while idle_started. */
+      simple_mtx_t guard_lock;
+      struct list_head guards;
+      uint32_t guard_count;
+
       /* First cached object whose purge advice still needs checking. */
       uint32_t next_unadvised;
    } bo_cache;

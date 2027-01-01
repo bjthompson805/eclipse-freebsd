@@ -101,6 +101,9 @@ struct agx_va {
     * VMA heap. */
    bool guard_bound;
    bool ro_guard_bound;
+
+   /* In bo_cache.guards, waiting for the cache's thread to unbind the guard */
+   struct list_head guard_link;
 };
 
 struct agx_ptr {
@@ -257,3 +260,4 @@ bool agx_bo_cache_has(struct agx_device *dev, size_t size, size_t align,
 void agx_bo_cache_evict_all(struct agx_device *dev);
 void agx_bo_cache_start_idle_trim(struct agx_device *dev);
 void agx_bo_cache_stop_idle_trim(struct agx_device *dev);
+bool agx_bo_cache_defer_guard(struct agx_device *dev, struct agx_va *va);
