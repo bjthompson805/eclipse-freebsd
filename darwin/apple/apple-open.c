@@ -3,7 +3,8 @@
  *
  * apple-open: open an application of the Apple root on this desktop.
  *
- *	apple-open APP			(Safari, /Applications/Notes.app, ...)
+ *	apple-open APP			(Safari, calc, /Applications/X.app, ...)
+ *	apple-open -l			(the applications there are)
  *	apple-open -d -u USER -s SCRIPT -r ROOT -l LIBEXEC	(the daemon)
  *
  * The Apple root's session (its jail, rc.d/darwin's apple_start) and its
@@ -26,6 +27,8 @@
  *   client does (WAYLAND_DISPLAY in XDG_RUNTIME_DIR) and hands that
  *   connection to the daemon with the application's name: no desktop
  *   environment has a part in it, and root opens nothing of the user's.
+ *   It finds APP in ROOT itself first (app_find), so a wrong name is told at
+ *   once, without macOS started for it, and sends its path in macOS.
  *
  * Messages: the command sends "open APP" with the connection's descriptor
  * (SCM_RIGHTS); the daemon answers with lines of text, the last one "ok"
@@ -45,12 +48,15 @@
  */
 
 #include <sys/param.h>
+#include <sys/ioctl.h>
 #include <sys/jail.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 
+#include <ctype.h>
+#include <dirent.h>
 #include <err.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -63,10 +69,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <syslog.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
+#define	ROOT		"/compat/apple"		/* the command's, without -r */
 #define	SOCKET		"/var/run/apple-open.sock"
 #define	HOST_LOG	"/var/log/darwin-display-host.log"
 #define	VIDEO_LOG	"/var/log/darwin-video-host.log"
@@ -100,6 +109,8 @@ static time_t opened;
 static pid_t video = -1;	/* darwin-video-host */
 static time_t video_started;
 static volatile sig_atomic_t stop;
+
+static void idle_check(void);
 
 static void
 on_signal(int sig __unused)
@@ -307,7 +318,8 @@ host_start(int c, int wl)
 	}
 	say(c, "starting the display");
 	snprintf(path, sizeof(path), "%s/darwin-display-host", libexec);
-	(void)unlink(HOST_LOG);
+	/* (the last one's kept: it may say why that one ended) */
+	(void)rename(HOST_LOG, HOST_LOG ".old");
 	if ((host = fork()) < 0) {
 		say(c, "error: fork: %s", strerror(errno));
 		return (false);
@@ -480,10 +492,20 @@ root_write(const char *name, const char *text)
 	return (rename(tmp, path) == 0);
 }
 
+/* The last part of an application's path, or its name as it is. */
+static const char *
+app_base(const char *app)
+{
+	const char *p = strrchr(app, '/');
+
+	return (p != NULL && p[1] != '\0' ? p + 1 : app);
+}
+
 /*
  * app, opened now, added to OPENS_FILE ("SECONDS APP" lines), and the lines
  * older than OPEN_GRACE dropped: a window of it on the desktop is to get a
- * display of its own.
+ * display of its own.  (By its name: the path its process has can be
+ * another one, as Safari's, which is in a cryptex.)
  */
 static void
 opens_add(const char *app)
@@ -573,6 +595,13 @@ session_ready(int c, int wl, char *uid, size_t uidsize)
 		    "this again");
 		return (false);
 	}
+	/*
+	 * The display ended and idle_check hasn't seen it yet: that session
+	 * can't be shown by another one (its textures went with the first;
+	 * the screen stood still), so it goes too, and macOS starts again.
+	 */
+	if (hosting && !host_up())
+		idle_check();
 	opened = time(NULL);
 	if (!host_start(c, wl))
 		return (false);
@@ -690,8 +719,8 @@ serve_open(int c, const char *app, int wl)
 	}
 	if (!session_ready(c, wl, uid, sizeof(uid)))
 		return;
-	say(c, "opening %s", app);
-	opens_add(app);
+	say(c, "opening %s", app_base(app));
+	opens_add(app_base(app));
 	{
 		/*
 		 * A new window, not the last session's restored
@@ -869,6 +898,305 @@ daemon_main(void)
 	return (0);
 }
 
+/*
+ * The applications of ROOT, found from here whether macOS runs or not:
+ * where they are in ROOT, and in macOS.  (/Applications is macOS's Data
+ * volume's, mounted there only while the jail runs; Safari is in a cryptex
+ * and only linked to there.)  An application in the macOS user's own
+ * Applications can't be seen: that home is closed to the user here.
+ */
+static const struct place {
+	const char *dir, *mac, *title;
+} places[] = {
+	{ "/System/Volumes/Data/Applications", "/Applications",
+	    "Applications" },
+	{ "/System/Cryptexes/App/System/Applications", "/Applications",
+	    "Applications" },
+	{ "/System/Applications", "/System/Applications", "Applications" },
+	{ "/System/Volumes/Data/Applications/Utilities",
+	    "/Applications/Utilities", "Utilities" },
+	{ "/System/Applications/Utilities", "/System/Applications/Utilities",
+	    "Utilities" },
+	{ "/System/Library/CoreServices/Applications",
+	    "/System/Library/CoreServices/Applications", "System tools" },
+	/* macOS's own parts (the Finder, the Dock): opened, but not listed */
+	{ "/System/Library/CoreServices", "/System/Library/CoreServices",
+	    NULL },
+};
+
+static struct app {
+	char *name;			/* without .app */
+	const struct place *place;
+	const char *sub;		/* the folder in place, or "" */
+} *apps;
+static size_t napps;
+
+static int
+app_compare(const void *a, const void *b)
+{
+	const struct app *x = a, *y = b;
+
+	return (strcasecmp(x->name, y->name));
+}
+
+/* The applications in place's folder sub ("": itself) added to apps. */
+static void
+apps_read(const struct place *pl, const char *sub)
+{
+	char path[MAXPATHLEN];
+	struct dirent *e;
+	struct stat sb;
+	size_t len;
+	DIR *d;
+
+	snprintf(path, sizeof(path), "%s%s%s%s", root, pl->dir,
+	    sub[0] != '\0' ? "/" : "", sub);
+	if ((d = opendir(path)) == NULL)
+		return;
+	while ((e = readdir(d)) != NULL) {
+		len = strlen(e->d_name);
+		if (e->d_name[0] == '.' ||
+		    fstatat(dirfd(d), e->d_name, &sb, AT_SYMLINK_NOFOLLOW) != 0 ||
+		    !S_ISDIR(sb.st_mode))
+			continue;
+		if (len <= 4 || strcasecmp(e->d_name + len - 4, ".app") != 0) {
+			/* (a vendor's folder; Utilities is a place itself) */
+			if (sub[0] == '\0' && pl->title != NULL &&
+			    strcmp(e->d_name, "Utilities") != 0) {
+				char *s = strdup(e->d_name);
+
+				if (s == NULL)
+					err(1, NULL);
+				apps_read(pl, s);
+			}
+			continue;
+		}
+		apps = reallocarray(apps, napps + 1, sizeof(*apps));
+		if (apps == NULL ||
+		    (apps[napps].name = strndup(e->d_name, len - 4)) == NULL)
+			err(1, NULL);
+		apps[napps].place = pl;
+		apps[napps++].sub = sub;
+	}
+	closedir(d);
+}
+
+static void
+apps_load(void)
+{
+	size_t i;
+
+	if (root == NULL)
+		root = ROOT;
+	for (i = 0; i < nitems(places); i++)
+		apps_read(&places[i], "");
+	if (napps == 0)
+		errx(1, "no macOS in %s; to set it up, run: sudo "
+		    "eclipse-setup-apple-desktop TRANSFER", root);
+	/* (stable: of two of one name, the place listed first) */
+	if (mergesort(apps, napps, sizeof(*apps), app_compare) != 0)
+		err(1, NULL);
+}
+
+/*
+ * The applications listed: on a terminal in columns, by kind; else one
+ * name a line, for a menu or a script.
+ */
+static int
+apps_list(void)
+{
+	static const char *const titles[] = { "Applications", "Utilities",
+	    "System tools" };
+	struct winsize ws;
+	size_t i, j, n, row, rows, cols, width = 0, *of;
+	int tty = isatty(STDOUT_FILENO), screen = 80;
+
+	apps_load();
+	if ((of = calloc(napps, sizeof(*of))) == NULL)
+		err(1, NULL);
+	if (!tty) {
+		for (i = 0; i < napps; i++)
+			if (apps[i].place->title != NULL)
+				puts(apps[i].name);
+		return (0);
+	}
+	if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0)
+		screen = ws.ws_col;
+	for (i = 0; i < napps; i++)
+		if (apps[i].place->title != NULL &&
+		    strlen(apps[i].name) > width)
+			width = strlen(apps[i].name);
+	width += 2;
+	cols = MAX((screen - 2) / (int)width, 1);
+	for (j = 0; j < nitems(titles); j++) {
+		n = 0;
+		for (i = 0; i < napps; i++)
+			if (apps[i].place->title != NULL &&
+			    strcmp(apps[i].place->title, titles[j]) == 0)
+				of[n++] = i;
+		if (n == 0)
+			continue;
+		printf("%s%s:\n", j > 0 ? "\n" : "", titles[j]);
+		rows = howmany(n, cols);
+		for (row = 0; row < rows; row++) {
+			printf("  ");
+			for (i = row; i < n; i += rows)
+				printf("%-*s", i + rows < n ? (int)width : 0,
+				    apps[of[i]].name);
+			printf("\n");
+		}
+	}
+	printf("\nOpen one with: apple-open NAME\n");
+	return (0);
+}
+
+/* name as names are compared: without case, spaces and a last ".app". */
+static void
+app_key(const char *name, char *key, size_t size)
+{
+	size_t n = 0;
+
+	for (; *name != '\0' && n < size - 1; name++)
+		if (*name != ' ')
+			key[n++] = tolower((unsigned char)*name);
+	key[n] = '\0';
+	if (n > 4 && strcmp(key + n - 4, ".app") == 0)
+		key[n - 4] = '\0';
+}
+
+/* How many letters are to be added, dropped or changed from a to b. */
+static int
+distance(const char *a, const char *b)
+{
+	int row[256], diag, next, i, j, lb = strlen(b);
+
+	for (j = 0; j <= lb; j++)
+		row[j] = j;
+	for (i = 1; a[i - 1] != '\0'; i++) {
+		diag = row[0];
+		row[0] = i;
+		for (j = 1; j <= lb; j++) {
+			next = MIN(MIN(row[j], row[j - 1]) + 1,
+			    diag + (a[i - 1] != b[j - 1]));
+			diag = row[j];
+			row[j] = next;
+		}
+	}
+	return (row[lb]);
+}
+
+/*
+ * The application meant by name, its path in macOS to path: one of that
+ * name, or the only one whose name begins so.  A path is taken as it is, if
+ * there is something there.  False, with the reason in why, if there is
+ * none or there are several.
+ */
+static bool
+app_find(const char *name, char *path, size_t size, char *why, size_t whysize)
+{
+	char want[256], key[256], buf[MAXPATHLEN];
+	const struct app *found = NULL;
+	struct stat sb;
+	size_t i, near = 0;
+	int begins = 0;
+
+	apps_load();
+	if (name[0] == '/') {
+		/* (EACCES: in the macOS user's home; macOS will know) */
+		snprintf(buf, sizeof(buf), "%s%s", root, name);
+		if (stat(buf, &sb) != 0 && errno != EACCES) {
+			snprintf(buf, sizeof(buf), "%s/System/Volumes/Data%s",
+			    root, name);
+			if (lstat(buf, &sb) != 0 && errno != EACCES) {
+				snprintf(why, whysize, "%s: not in macOS",
+				    name);
+				return (false);
+			}
+		}
+		return (strlcpy(path, name, size) < size);
+	}
+	app_key(name, want, sizeof(want));
+	for (i = 0; i < napps && want[0] != '\0'; i++) {
+		app_key(apps[i].name, key, sizeof(key));
+		if (strcmp(key, want) == 0) {
+			found = &apps[i];
+			begins = 1;
+			break;
+		}
+		if (apps[i].place->title != NULL &&
+		    strncmp(key, want, strlen(want)) == 0) {
+			found = &apps[i];
+			begins++;
+		}
+	}
+	if (begins == 1) {
+		snprintf(path, size, "%s%s%s/%s.app", found->place->mac,
+		    found->sub[0] != '\0' ? "/" : "", found->sub, found->name);
+		return (true);
+	}
+	/* those that begin so; or have it in them, or are spelled nearly so */
+	why[0] = '\0';
+	for (i = 0; i < napps && want[0] != '\0' && near < 8; i++) {
+		if (apps[i].place->title == NULL)
+			continue;
+		app_key(apps[i].name, key, sizeof(key));
+		if (begins > 1 ? strncmp(key, want, strlen(want)) != 0 :
+		    strstr(key, want) == NULL &&
+		    distance(key, want) > (int)strlen(want) / 3)
+			continue;
+		if (near++ > 0)
+			strlcat(why, ", ", whysize);
+		strlcat(why, apps[i].name, whysize);
+	}
+	strlcpy(buf, why, sizeof(buf));
+	if (begins > 1)
+		snprintf(why, whysize, "\"%s\" could be: %s", name, buf);
+	else if (near > 0)
+		snprintf(why, whysize, "no app \"%s\"; did you mean: %s?", name,
+		    buf);
+	else
+		snprintf(why, whysize, "no app \"%s\"; apple-open -l lists "
+		    "them", name);
+	return (false);
+}
+
+static void
+usage(FILE *f)
+{
+
+	fprintf(f,
+	    "usage: apple-open APP    open a macOS app in a window of its own\n"
+	    "       apple-open -l     list the apps\n"
+	    "       apple-open -h     show this\n"
+	    "       apple-desktop     open the whole macOS desktop\n"
+	    "\n"
+	    "APP is an app's name, or the beginning of one (capitals don't "
+	    "matter),\n"
+	    "or its full path in macOS:\n"
+	    "\n"
+	    "       apple-open safari\n"
+	    "       apple-open calc\n"
+	    "       apple-open system settings\n"
+	    "       apple-open /System/Library/CoreServices/Finder.app\n"
+	    "\n"
+	    "macOS starts with the first app, and stops by itself when "
+	    "nothing is open.\n");
+}
+
+/*
+ * The reason why it didn't open, as a notification: started from a menu or
+ * a key, no terminal shows it.  Returns only if there is a terminal.
+ */
+static void
+notify(const char *app, const char *why)
+{
+
+	if (!isatty(STDERR_FILENO))
+		execlp("notify-send", "notify-send", "-u", "critical", "-a",
+		    "darwin", app == NULL ? "The Apple desktop didn't open" :
+		    "The macOS app didn't open", why, (char *)NULL);
+}
+
 /* The compositor's socket, connected as libwayland-client would. */
 static int
 wayland_connect(void)
@@ -953,25 +1281,35 @@ client_main(const char *app)
 		    "(/var/log/messages)", sizeof(why));
 		warnx("%s", why);
 	}
-	/* started from a menu or a key: no terminal shows any of this */
-	if (rc != 0 && !isatty(STDERR_FILENO))
-		execlp("notify-send", "notify-send", "-u", "critical", "-a",
-		    "darwin", app == NULL ? "The Apple desktop didn't open" :
-		    "The macOS app didn't open", why, (char *)NULL);
+	if (rc != 0)
+		notify(app, why);
 	return (rc);
 }
 
 int
 main(int argc, char **argv)
 {
-	bool dflag = false;
-	int ch;
+	char name[256] = "", path[MAXPATHLEN], why[512];
+	bool dflag = false, desktop;
+	int ch, i;
 
-	while ((ch = getopt(argc, argv, "dl:r:s:u:")) != -1)
+	desktop = strcmp(getprogname(), "apple-desktop") == 0;
+	/* (the daemon's -l has an argument, so this one is looked for first) */
+	if (argc == 2 && !desktop && (strcmp(argv[1], "-l") == 0 ||
+	    strcmp(argv[1], "--list") == 0))
+		return (apps_list());
+	if (argc == 2 && strcmp(argv[1], "--help") == 0) {
+		usage(stdout);
+		return (0);
+	}
+	while ((ch = getopt(argc, argv, "dhl:r:s:u:")) != -1)
 		switch (ch) {
 		case 'd':
 			dflag = true;
 			break;
+		case 'h':
+			usage(stdout);
+			return (0);
 		case 'l':
 			libexec = optarg;
 			break;
@@ -985,19 +1323,35 @@ main(int argc, char **argv)
 			user = optarg;
 			break;
 		default:
-			errx(2, "usage: apple-open APP");
+			usage(stderr);
+			return (2);
 		}
 	argc -= optind;
 	argv += optind;
 	if (dflag)
 		return (daemon_main());
 	/* apple-desktop: the whole desktop (see the top) */
-	if (strcmp(getprogname(), "apple-desktop") == 0) {
-		if (argc != 0)
-			errx(2, "usage: apple-desktop");
+	if (desktop) {
+		if (argc != 0) {
+			usage(stderr);
+			return (2);
+		}
 		return (client_main(NULL));
 	}
-	if (argc != 1)
-		errx(2, "usage: apple-open APP");
-	return (client_main(argv[0]));
+	if (argc == 0) {
+		usage(stderr);
+		return (2);
+	}
+	/* (a name of several words needs no quotes) */
+	for (i = 0; i < argc; i++)
+		if ((i > 0 && strlcat(name, " ", sizeof(name)) >=
+		    sizeof(name)) ||
+		    strlcat(name, argv[i], sizeof(name)) >= sizeof(name))
+			errx(1, "%s: too long a name", argv[i]);
+	if (!app_find(name, path, sizeof(path), why, sizeof(why))) {
+		warnx("%s", why);
+		notify(name, why);
+		return (1);
+	}
+	return (client_main(path));
 }
