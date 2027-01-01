@@ -151,6 +151,8 @@ struct iokit_object {
 			TAILQ_ENTRY(iokit_object) all;
 			bool		live;	/* in the registry */
 			bool		writable; /* iokit_entry_set_writable */
+			const char	*hidekey; /* iokit_entry_hide_property */
+			const char	*hidecomm;
 			const struct iokit_uc_ops *ucops;
 			void		*ucarg;
 		} e;
@@ -599,6 +601,36 @@ iokit_entry_set_property(struct iokit_object *e, const char *key,
 	sx_xlock(&iokit_sx);
 	iokit_value_dict_set(e->e.props, key, v);
 	sx_xunlock(&iokit_sx);
+}
+
+void
+iokit_entry_hide_property(struct iokit_object *e, const char *key,
+    const char *comm)
+{
+
+	sx_xlock(&iokit_sx);
+	e->e.hidekey = key;
+	e->e.hidecomm = comm;
+	sx_xunlock(&iokit_sx);
+}
+
+/* Is one of e's properties hidden from the calling program? */
+static bool
+iok_hides(const struct iokit_object *e)
+{
+
+	return (e->e.hidekey != NULL &&
+	    strcmp(curproc->p_comm, e->e.hidecomm) == 0);
+}
+
+/* e's property key as the calling program sees it, or NULL; not held. */
+static struct iokit_value *
+iok_property(const struct iokit_object *e, const char *key)
+{
+
+	if (iok_hides(e) && strcmp(key, e->e.hidekey) == 0)
+		return (NULL);
+	return (iokit_value_dict_get(e->e.props, key));
 }
 
 void
@@ -1869,12 +1901,23 @@ is_io_registry_entry_get_properties_bin_buf(io_object_t registry_entry,
     mach_vm_address_t buf, mach_vm_size_t *bufsize, io_buf_ptr_t *properties,
     mach_msg_type_number_t *propertiesCnt)
 {
-	struct iokit_value *props;
+	struct iokit_value *all, *props;
 	kern_return_t kr;
+	uint32_t i;
 
 	CHECK_ENTRY(registry_entry);
 	sx_slock(&iokit_sx);
-	props = iokit_value_hold(registry_entry->e.props);
+	all = registry_entry->e.props;
+	if (iok_hides(registry_entry)) {
+		props = iokit_value_dict();
+		for (i = 0; i < all->count; i++)
+			if (strcmp(all->items[2 * i]->str,
+			    registry_entry->e.hidekey) != 0)
+				iokit_value_dict_set(props,
+				    all->items[2 * i]->str,
+				    iokit_value_hold(all->items[2 * i + 1]));
+	} else
+		props = iokit_value_hold(all);
 	sx_sunlock(&iokit_sx);
 	kr = iok_value_out(props, buf, bufsize, properties, propertiesCnt);
 	iokit_value_rele(props);
@@ -1900,15 +1943,14 @@ iok_find_property(struct iokit_object *e, int plane, const char *key,
 	struct iokit_object *c;
 
 	sx_assert(&iokit_sx, SA_LOCKED);
-	if ((v = iokit_value_dict_get(e->e.props, key)) != NULL)
+	if ((v = iok_property(e, key)) != NULL)
 		return (iokit_value_hold(v));
 	if ((options & kIORegistryIterateRecursively) == 0 || plane < 0)
 		return (NULL);
 	if (options & kIORegistryIterateParents) {
 		for (c = e->e.parent[plane]; c != NULL;
 		    c = c->e.parent[plane])
-			if ((v = iokit_value_dict_get(c->e.props, key)) !=
-			    NULL)
+			if ((v = iok_property(c, key)) != NULL)
 				return (iokit_value_hold(v));
 		return (NULL);
 	}
@@ -1964,7 +2006,7 @@ is_io_registry_entry_get_property_bytes(io_object_t registry_entry,
 
 	CHECK_ENTRY(registry_entry);
 	sx_slock(&iokit_sx);
-	v = iokit_value_dict_get(registry_entry->e.props, property_name);
+	v = iok_property(registry_entry, property_name);
 	if (v == NULL)
 		kr = kIOReturnNoResources;
 	else switch (v->type) {

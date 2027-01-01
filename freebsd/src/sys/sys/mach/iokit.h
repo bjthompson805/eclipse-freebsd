@@ -110,6 +110,14 @@ void	iokit_entry_set_plane_name(struct iokit_object *e, int plane,
 void	iokit_entry_set_property(struct iokit_object *e, const char *key,
 	    struct iokit_value *v);
 /*
+ * Programs named comm (p_comm) don't see e's property key; all others do.
+ * One such property per entry; both strings are kept, not copied
+ * (constants).  A matching dictionary still compares it.  Before e is
+ * attached.
+ */
+void	iokit_entry_hide_property(struct iokit_object *e, const char *key,
+	    const char *comm);
+/*
  * e takes IORegistryEntrySetCFProperties from root: each key of the
  * dictionary is set, as IODTNVRAM's setProperties (in memory only; its
  * IONVRAM-DELETE-PROPERTY removes the key it names).  Other entries

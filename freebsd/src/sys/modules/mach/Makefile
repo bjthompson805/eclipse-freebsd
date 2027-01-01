@@ -51,7 +51,8 @@ EXPORT_SYMS=	mach_darwin_thread_port mach_darwin_port_to_thread \
 		sys_semaphore_timedwait_signal_trap \
 		iokit_registry_root iokit_entry_create iokit_entry_attach \
 		iokit_entry_set_location iokit_entry_set_plane_name \
-		iokit_entry_set_property iokit_entry_detach \
+		iokit_entry_set_property iokit_entry_hide_property \
+		iokit_entry_detach \
 		iokit_entry_set_userclient iokit_registry_reset \
 		iokit_entry_id iokit_entry_publish \
 		iokit_value_dict iokit_value_array iokit_value_string \
