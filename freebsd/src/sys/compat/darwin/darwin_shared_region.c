@@ -37,6 +37,10 @@
  * gets a new region); xnu's per-team and browser regions aren't made (one
  * region and one key per root); a process that isn't arm64e doesn't get a
  * region and maps the cache privately (darwin_apple_exec_env()).
+ *
+ * Pages of the files that no process has used for a while are freed, though
+ * nothing is short of memory (darwin_sr_idle()): they are read again when
+ * needed.  FreeBSD alone would keep them: 1 GB with macOS idle.
  */
 
 #include <sys/param.h>
@@ -46,6 +50,7 @@
 #include <sys/filedesc.h>
 #include <sys/imgact.h>
 #include <sys/kernel.h>
+#include <sys/kthread.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mutex.h>
@@ -122,10 +127,12 @@ struct darwin_sr_map {
 	vm_ooffset_t	offset;
 	vm_prot_t	prot;
 	vm_prot_t	maxprot;
+	uint8_t		*age;		/* darwin_sr_idle's; or NULL */
 };
 
 struct darwin_sr {
 	LIST_ENTRY(darwin_sr) link;
+	bool		dropped;	/* off the list */
 	u_int		refs;		/* the list's, processes' */
 	struct vnode	*root;		/* a reference */
 	struct ptrauth_key ia;		/* the region's A keys */
@@ -137,6 +144,8 @@ struct darwin_sr {
 	struct darwin_sr_map *maps;
 	struct pmap_shared *tables;	/* shared page tables, or NULL */
 };
+
+static void	darwin_sr_idle_start(void);
 
 static LIST_HEAD(, darwin_sr) darwin_srs = LIST_HEAD_INITIALIZER(darwin_srs);
 static struct mtx darwin_sr_mtx;
@@ -158,8 +167,10 @@ darwin_sr_rele(struct darwin_sr *sr)
 	if (sr == NULL || !refcount_release(&sr->refs))
 		return;
 	pmap_shared_rele(sr->tables);
-	for (i = 0; i < sr->nmaps; i++)
+	for (i = 0; i < sr->nmaps; i++) {
 		vm_object_deallocate(sr->maps[i].object);
+		free(sr->maps[i].age, M_DARWIN_SR);
+	}
 	free(sr->maps, M_DARWIN_SR);
 	vrele(sr->root);
 	sx_destroy(&sr->lock);
@@ -801,6 +812,8 @@ darwin_shared_region_map_and_slide_2_np(struct thread *td, void *argp)
 	if (error == 0 && !mapped)
 		error = darwin_sr_enter(td, sr);
 	sx_xunlock(&sr->lock);
+	if (error == 0)
+		darwin_sr_idle_start();
 out:
 	free(sms, M_DARWIN_SR);
 	free(files, M_DARWIN_SR);
@@ -817,6 +830,7 @@ darwin_sr_drop_all(void)
 	mtx_lock(&darwin_sr_mtx);
 	while ((sr = LIST_FIRST(&darwin_srs)) != NULL) {
 		LIST_REMOVE(sr, link);
+		sr->dropped = true;
 		mtx_unlock(&darwin_sr_mtx);
 		darwin_sr_rele(sr);
 		mtx_lock(&darwin_sr_mtx);
@@ -841,9 +855,207 @@ SYSCTL_PROC(_compat_darwin, OID_AUTO, shared_region_drop,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, NULL, 0, darwin_sr_drop_sysctl,
     "I", "Set to forget the shared regions (a new cache on disk)");
 
+/*
+ * Freeing what isn't used.  A process of ours looks at the files' resident
+ * pages every so often: a page's reference bits, which the look clears, tell
+ * whether any process used it since the last one.  One unused for
+ * compat.darwin.cache_idle_secs is freed, as the page daemon would.
+ */
+#define	D_SR_IDLE_SECS		600
+#define	D_SR_IDLE_MAXSECS	14400		/* looks fit an age */
+#define	D_SR_IDLE_LOOKS		10		/* in that time, or more */
+#define	D_SR_IDLE_PERIOD	60		/* seconds between two at most */
+#define	D_SR_AGE_USED		0xff		/* used since the last look */
+
+static struct proc *darwin_sr_idle_proc;
+static bool darwin_sr_idle_stop;		/* darwin_sr_mtx */
+static int darwin_sr_idle_secs = D_SR_IDLE_SECS;
+TUNABLE_INT("compat.darwin.cache_idle_secs", &darwin_sr_idle_secs);
+static u_long darwin_sr_idle_freed;		/* pages; darwin_sr_idle's */
+
+/* Frees page m of obj (write-locked) if it is clean and nothing holds it. */
+static bool
+darwin_sr_idle_free(vm_page_t m)
+{
+
+	if (!vm_page_tryxbusy(m))
+		return (false);
+	if (!vm_page_wired(m) && vm_page_all_valid(m)) {
+		vm_page_test_dirty(m);
+		if (m->dirty == 0 && vm_page_try_remove_all(m) &&
+		    m->dirty == 0) {
+			vm_page_free(m);
+			return (true);
+		}
+	}
+	vm_page_xunbusy(m);
+	return (false);
+}
+
+/*
+ * A look at pages [from, to) of a mapping, which are in one 2 MB slot of
+ * addresses.  The pages of a superpage have one reference bit: all are asked
+ * before it is cleared for any.
+ */
+static u_long
+darwin_sr_idle_slot(struct darwin_sr_map *mp, vm_pindex_t from, vm_pindex_t to,
+    int looks)
+{
+	vm_object_t obj = mp->object;
+	vm_pindex_t first = OFF_TO_IDX(mp->offset), i;
+	vm_page_t m;
+	u_long freed = 0;
+
+	VM_OBJECT_WLOCK(obj);
+	for (i = from; i < to; i++) {
+		m = vm_page_lookup(obj, first + i);
+		if (m == NULL)
+			mp->age[i] = 0;
+		else if (pmap_is_referenced(m))
+			mp->age[i] = D_SR_AGE_USED;
+	}
+	for (i = from; i < to; i++) {
+		if ((m = vm_page_lookup(obj, first + i)) == NULL)
+			continue;
+		if (pmap_ts_referenced(m) != 0)
+			mp->age[i] = D_SR_AGE_USED;
+		if (mp->age[i] == D_SR_AGE_USED) {
+			/* the page daemon wants to know, too */
+			vm_page_aflag_set(m, PGA_REFERENCED);
+			mp->age[i] = 0;
+		} else if (++mp->age[i] >= looks) {
+			/* (one in use now: after as long again) */
+			mp->age[i] = 0;
+			if (darwin_sr_idle_free(m))
+				freed++;
+		}
+	}
+	VM_OBJECT_WUNLOCK(obj);
+	return (freed);
+}
+
+static void
+darwin_sr_idle_look(struct darwin_sr *sr, int looks)
+{
+	struct darwin_sr_map *mp;
+	vm_pindex_t i, n, next;
+	int k;
+
+	sx_slock(&sr->lock);
+	n = sr->built ? sr->nmaps : 0;		/* for good, once it is */
+	sx_sunlock(&sr->lock);
+	for (k = 0; k < (int)n; k++) {
+		mp = &sr->maps[k];
+		if (mp->object->type != OBJT_VNODE)
+			continue;		/* slid data, 43 MB in all */
+		if (mp->age == NULL)
+			mp->age = malloc(atop(mp->size), M_DARWIN_SR,
+			    M_WAITOK | M_ZERO);
+		for (i = 0; i < atop(mp->size); i = next) {
+			next = MIN(atop(mp->size), atop(rounddown2(mp->start +
+			    ptoa(i), L2_SIZE) + L2_SIZE - mp->start));
+			darwin_sr_idle_freed += darwin_sr_idle_slot(mp, i,
+			    next, looks);
+			maybe_yield();
+		}
+	}
+}
+
+static void
+darwin_sr_idle(void *arg __unused)
+{
+	struct darwin_sr *sr, *next;
+	int period, secs;
+
+	mtx_lock(&darwin_sr_mtx);
+	while (!darwin_sr_idle_stop) {
+		/* (loader.conf's isn't checked) */
+		secs = MAX(0, MIN(darwin_sr_idle_secs, D_SR_IDLE_MAXSECS));
+		period = MAX(1, MIN(secs / D_SR_IDLE_LOOKS, D_SR_IDLE_PERIOD));
+		if (msleep(&darwin_sr_idle_secs, &darwin_sr_mtx, 0, "dsridle",
+		    secs == 0 ? 0 : period * hz) != EWOULDBLOCK)
+			continue;		/* other seconds, or the end */
+		/* a held region stays on the list, or is the last we see */
+		sr = LIST_FIRST(&darwin_srs);
+		darwin_sr_hold(sr);
+		while (sr != NULL && !darwin_sr_idle_stop) {
+			mtx_unlock(&darwin_sr_mtx);
+			darwin_sr_idle_look(sr, howmany(secs, period));
+			mtx_lock(&darwin_sr_mtx);
+			next = sr->dropped ? NULL : LIST_NEXT(sr, link);
+			darwin_sr_hold(next);
+			mtx_unlock(&darwin_sr_mtx);
+			darwin_sr_rele(sr);
+			mtx_lock(&darwin_sr_mtx);
+			sr = next;
+		}
+		if (sr != NULL) {
+			mtx_unlock(&darwin_sr_mtx);
+			darwin_sr_rele(sr);
+			mtx_lock(&darwin_sr_mtx);
+		}
+	}
+	mtx_unlock(&darwin_sr_mtx);
+	kproc_exit(0);
+}
+
+static int
+darwin_sr_idle_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	int error, v = darwin_sr_idle_secs;
+
+	error = sysctl_handle_int(oidp, &v, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if (v < 0 || v > D_SR_IDLE_MAXSECS)
+		return (EINVAL);
+	mtx_lock(&darwin_sr_mtx);
+	darwin_sr_idle_secs = v;
+	wakeup(&darwin_sr_idle_secs);
+	mtx_unlock(&darwin_sr_mtx);
+	return (0);
+}
+SYSCTL_PROC(_compat_darwin, OID_AUTO, cache_idle_secs,
+    CTLTYPE_INT | CTLFLAG_RWTUN | CTLFLAG_NOFETCH | CTLFLAG_MPSAFE, NULL, 0,
+    darwin_sr_idle_sysctl, "I",
+    "Free pages of the dyld shared cache unused for so many seconds (0: never)");
+SYSCTL_ULONG(_compat_darwin, OID_AUTO, cache_idle_freed, CTLFLAG_RD,
+    &darwin_sr_idle_freed, 0, "Pages freed for cache_idle_secs");
+
+/* Starts it, with the first region. */
+static void
+darwin_sr_idle_start(void)
+{
+	static bool started;
+	bool first;
+	int error;
+
+	mtx_lock(&darwin_sr_mtx);
+	first = !started;
+	started = true;
+	mtx_unlock(&darwin_sr_mtx);
+	if (!first)
+		return;
+	error = kproc_create(darwin_sr_idle, NULL, &darwin_sr_idle_proc, 0, 0,
+	    "darwin_idle");
+	if (error != 0) {
+		darwin_sr_idle_proc = NULL;
+		printf("darwin: unused pages of the shared cache stay: %d\n",
+		    error);
+	}
+}
+
 void
 darwin_sr_fini(void)
 {
 
+	mtx_lock(&darwin_sr_mtx);
+	if (darwin_sr_idle_proc != NULL) {
+		darwin_sr_idle_stop = true;
+		wakeup(&darwin_sr_idle_secs);
+		/* kproc_exit()'s wakeup; it is in the kernel's code by then */
+		msleep(darwin_sr_idle_proc, &darwin_sr_mtx, 0, "dsrexit", 0);
+	}
+	mtx_unlock(&darwin_sr_mtx);
 	darwin_sr_drop_all();
 }
