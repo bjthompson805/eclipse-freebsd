@@ -487,14 +487,19 @@ darwin_psynch_block(struct ksyn_wait_queue *kwq, lck_spin_t *lock,
 	struct darwin_psynch_td *pt = psynch_td_cur();
 	wait_result_t wr = THREAD_AWAKENED;
 	sbintime_t sbt = 0;
-	uint64_t now;
+	uint64_t now, ns;
 	int error;
 
+	/*
+	 * From 2^30 s on there is no limit, as in ulock_wait: sbintime_t ends
+	 * at 2^31 s of uptime, and a deadline past that would be negative,
+	 * long gone.  Foundation's distantFuture (the year 4001) is one.
+	 */
 	if (abstime != 0) {
 		now = darwin_mach_time_now();
-		sbt = sbinuptime() + (abstime > now ?
-		    nstosbt(MIN(abs_to_ns(abstime - now),
-		    (uint64_t)INT32_MAX * 1000000000)) : 0);
+		ns = abstime > now ? abs_to_ns(abstime - now) : 0;
+		if (ns < (1ULL << 30) * 1000000000ULL)
+			sbt = sbinuptime() + nstosbt(ns);
 	}
 	if (pt->abort_wait) {
 		pt->abort_wait = false;

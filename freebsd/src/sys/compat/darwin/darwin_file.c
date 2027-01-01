@@ -1420,8 +1420,9 @@ darwin_lock_timeout(struct thread *td, int fd, bool ofd, void *uaddr)
 		return (EINVAL);
 	if ((error = darwin_flock_in(uaddr, &fl)) != 0)
 		return (error);
-	deadline = sbinuptime() + tstosbt((struct timespec){ ft.tv_sec,
-	    ft.tv_nsec });
+	/* more than 2^30 s would not fit in the deadline: 34 years will do */
+	deadline = sbinuptime() + tstosbt((struct timespec){
+	    MIN(ft.tv_sec, 1LL << 30), ft.tv_nsec });
 	for (;;) {
 		try = fl;
 		error = ofd ? darwin_ofd_do(td, fd, D_F_OFD_SETLK, try, NULL) :
