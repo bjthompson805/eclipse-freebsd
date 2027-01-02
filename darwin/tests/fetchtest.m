@@ -49,7 +49,16 @@ static const char *src =
     "fragment half4 fsk(V v [[stage_in]], half4 d [[color(0)]]) {\n"
     "  if (v.p.y < 16.0) discard_fragment();\n"
     "  return d.bgra;\n"
-    "}\n";
+    "}\n"
+    /* order()'s: a mask written, cleared, and read into the other target */
+    "struct O0 { half4 c [[color(0)]]; };\n"
+    "struct O1 { half4 c [[color(1)]]; };\n"
+    "fragment O0 fill0(V v [[stage_in]]) { return { half4(16.0h / 255) }; }\n"
+    "fragment O1 fill1(V v [[stage_in]]) { return { half4(16.0h / 255) }; }\n"
+    "fragment O0 clear0(V v [[stage_in]]) { return { half4(0) }; }\n"
+    "fragment O1 clear1(V v [[stage_in]]) { return { half4(0) }; }\n"
+    "fragment O1 add01(V v [[stage_in]], half4 m [[color(0)]]) { return { m }; }\n"
+    "fragment O0 add10(V v [[stage_in]], half4 m [[color(1)]]) { return { m }; }\n";
 
 static void
 quad(id<MTLRenderCommandEncoder> e, id<MTLDevice> dev, float x0, float x1)
@@ -163,6 +172,127 @@ run(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib,
 	    clear == W * H / 2, line);
 }
 
+/*
+ * A mask in one target, read by draws that write another, and written again
+ * right after (CoreAnimation's masks): each of 8 rounds fills the mask with
+ * 16/255, adds it to the sum, and clears the mask.  A draw that is overtaken
+ * by the one after it adds 0 in blocks of 8x4 pixels (GitHub's page in
+ * Safari had such blocks in its cards).  mask: the target it is in, 0 or 1.
+ * how: ADD as above; TWICE two adding draws in a row, in half the rounds, for
+ * the order of the sum's own target; COPY without blending, so that the sum
+ * is the mask.
+ */
+enum { ADD, TWICE, COPY };
+#define	BW	768
+#define	BH	512
+
+static void
+order(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib, int mask,
+    int how)
+{
+	static const char *const hows[] = { "added", "added twice in a row",
+	    "copied" };
+	const float want = how == COPY ? 16.0f / 255 : 128.0f / 255;
+	const int sum = 1 - mask;
+	const MTLPixelFormat fmt[2] = { MTLPixelFormatBGRA8Unorm,
+	    MTLPixelFormatRGBA16Float };
+	id<MTLRenderPipelineState> ps[3];
+	id<MTLTexture> t[2];
+	static uint8_t px[BW * BH * 8];
+	unsigned bad = 0, worst = 0;
+	NSError *err = nil;
+	char line[160];
+
+	for (int i = 0; i < 3; i++) {	/* fill, clear the mask; add it */
+		static NSString *const names[2][3] = {
+			{ @"fill0", @"clear0", @"add01" },
+			{ @"fill1", @"clear1", @"add10" }
+		};
+		MTLRenderPipelineDescriptor *pd =
+		    [MTLRenderPipelineDescriptor new];
+
+		pd.vertexFunction = [lib newFunctionWithName:@"vs"];
+		pd.fragmentFunction = [lib newFunctionWithName:names[mask][i]];
+		for (int k = 0; k < 2; k++) {
+			pd.colorAttachments[k].pixelFormat = fmt[k];
+			if (k != (i == 2 ? sum : mask))
+				pd.colorAttachments[k].writeMask =
+				    MTLColorWriteMaskNone;
+		}
+		if (i == 2 && how != COPY) {
+			pd.colorAttachments[sum].blendingEnabled = YES;
+			pd.colorAttachments[sum].destinationRGBBlendFactor =
+			    MTLBlendFactorOne;
+			pd.colorAttachments[sum].destinationAlphaBlendFactor =
+			    MTLBlendFactorOne;
+		}
+		ps[i] = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+		if (ps[i] == nil) {
+			snprintf(line, sizeof(line), "order: pipeline %s (%s)",
+			    names[mask][i].UTF8String,
+			    err.localizedDescription.UTF8String);
+			expect(0, line);
+			return;
+		}
+	}
+	for (int k = 0; k < 2; k++) {
+		MTLTextureDescriptor *td = [MTLTextureDescriptor
+		    texture2DDescriptorWithPixelFormat:fmt[k] width:BW height:BH
+		    mipmapped:NO];
+
+		td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+		td.storageMode = MTLStorageModeShared;
+		t[k] = [dev newTextureWithDescriptor:td];
+	}
+	for (int pass = 0; pass < 30; pass++) {
+		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor
+		    renderPassDescriptor];
+		id<MTLCommandBuffer> cb = [q commandBuffer];
+		id<MTLRenderCommandEncoder> e;
+		unsigned n = 0;
+
+		for (int k = 0; k < 2; k++) {
+			rp.colorAttachments[k].texture = t[k];
+			rp.colorAttachments[k].loadAction = MTLLoadActionClear;
+			rp.colorAttachments[k].storeAction = MTLStoreActionStore;
+			rp.colorAttachments[k].clearColor =
+			    MTLClearColorMake(0, 0, 0, 0);
+		}
+		e = [cb renderCommandEncoderWithDescriptor:rp];
+		for (int round = 0; round < (how == TWICE ? 4 : 8); round++) {
+			[e setRenderPipelineState:ps[0]];
+			quad(e, dev, -1, 1);
+			[e setRenderPipelineState:ps[2]];
+			quad(e, dev, -1, 1);
+			if (how == TWICE)
+				quad(e, dev, -1, 1);
+			[e setRenderPipelineState:ps[1]];
+			quad(e, dev, -1, 1);
+		}
+		[e endEncoding];
+		[cb commit];
+		[cb waitUntilCompleted];
+		if (cb.error != nil) {
+			expect(0, "order: the GPU's work failed");
+			return;
+		}
+		[t[sum] getBytes:px bytesPerRow:BW * (sum ? 8 : 4)
+		    fromRegion:MTLRegionMake2D(0, 0, BW, BH) mipmapLevel:0];
+		for (unsigned i = 0; i < BW * BH; i++) {
+			const float v = sum ? ((const __fp16 *)px)[4 * i] :
+			    px[4 * i] / 255.0f;
+
+			n += v < want - 1.0f / 255 || v > want + 1.0f / 255;
+		}
+		bad += n != 0;
+		worst = n > worst ? n : worst;
+	}
+	snprintf(line, sizeof(line), "a mask in target %d, %s, is read before it "
+	    "is written again: %u of 30 passes wrong, up to %u pixels", mask,
+	    hows[how], bad, worst);
+	expect(bad == 0, line);
+}
+
 int
 main(void)
 {
@@ -190,6 +320,10 @@ main(void)
 	    "BGRA8, the top quarter discarded");
 	run(dev, q, lib, MTLPixelFormatBGRA8Unorm, true, true,
 	    "BGRA8 + an unwritten RGBA16Float, the top quarter discarded");
+	for (int how = ADD; how <= COPY; how++) {
+		order(dev, q, lib, 1, how);
+		order(dev, q, lib, 0, how);
+	}
 	printf("fetchtest: %d/%d passed\n", checks - failures, checks);
 	return (failures != 0);
 	}

@@ -14974,13 +14974,14 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
       AGX3_PACK_FAIL();
    /* Outside every colour protocol, the read classes of the other
     * partitions the fragment loads, waited on beside the IR's class 8. */
-   unsigned g17p_fetch_pairs = 0;
+   unsigned g17p_fetch_pairs = 0, g17p_fetch_classes = 0;
    if ((enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
        ctx->stage == MESA_SHADER_FRAGMENT &&
        !ctx->key->fs.ignore_tib_dependencies && !g17p_mrt.valid &&
        !g17p_colour_protocol && !g17p_blend_protocol) {
       if (!agx3_g17p_fetch_pairs(ctx, &g17p_fetch_pairs))
          AGX3_PACK_FAIL();
+      g17p_fetch_classes = g17p_fetch_pairs;
       g17p_fetch_pairs &= ~BITFIELD_BIT(0);
    }
    /* The fused colour link template is the class-12 form only. */
@@ -14992,6 +14993,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                      : (g17p_colour_protocol || g17p_blend_protocol
                            ? BITFIELD_BIT(g17p_lone_pair)
                            : 0);
+   ctx->agx3_colour_link.fetch_classes = g17p_fetch_classes;
    ctx->agx3_colour_link.straight_line = list_length(&ctx->blocks) == 1;
    agx_foreach_instr_global(ctx, entry_I) {
       if (agx3_is_cf_op(entry_I) ||

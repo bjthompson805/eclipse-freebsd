@@ -279,6 +279,10 @@ struct agx3_colour_link_info {
     * every consumed class acquired until the shader's terminal ST_TILE
     * releases it, and releases the others itself. */
    uint8_t colour_classes;
+   /* Colour pixel classes this part only loads from, in the same bits, and
+    * doesn't release: framebuffer fetch in a part whose colour goes to the
+    * epilog. agx_fast_link counts them as consumed by the linked program. */
+   uint8_t fetch_classes;
 
    bool copy_only;
    uint8_t copy_count;

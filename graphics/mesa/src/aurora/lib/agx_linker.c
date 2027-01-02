@@ -385,6 +385,60 @@ agx3_fragment_pixel_protocol_proven(const struct agx_shader_part *part)
    return has_gate && final_release;
 }
 
+/* The release mask of the tile partitions' classes (bit n: partition n's). */
+static uint32_t
+agx3_colour_release_mask(unsigned classes)
+{
+   uint32_t mask = 0;
+   u_foreach_bit(partition, classes) {
+      uint32_t read_class, write_class, combined_class;
+      if (agx3_pixel_colour_partition_classes(partition, &read_class,
+                                              &write_class, &combined_class))
+         mask |= combined_class;
+   }
+   return mask;
+}
+
+/*
+ * If a linked program ends with an explicit final release (directly ahead of
+ * the 4-byte END) of the classes `from`, make it release the classes `to`. A
+ * program without one is left alone: its end releases all it holds. False if
+ * the release can't be encoded.
+ */
+static bool
+agx3_widen_final_release(enum agx_isa_encoding enc, uint8_t *code, size_t size,
+                         unsigned from, unsigned to)
+{
+   const uint16_t all_slots = enc == AGX_ISA_ENCODING_AGX3B ? 0x3f : 0xff;
+   uint8_t before[AGX3_PIXEL_MAX_LENGTH], waits[AGX3_PIXEL_MAX_LENGTH];
+   uint8_t after[AGX3_PIXEL_MAX_LENGTH];
+   uint8_t before_len, waits_len, after_len;
+
+   if (!agx3_pixel_release(enc, agx3_colour_release_mask(from), true, 0,
+                           before, &before_len) ||
+       !agx3_pixel_release(enc, agx3_colour_release_mask(from), true,
+                           all_slots, waits, &waits_len) ||
+       !agx3_pixel_release(enc, agx3_colour_release_mask(to), true, 0, after,
+                           &after_len) ||
+       before_len != AGX3_PIXEL_MAX_LENGTH ||
+       waits_len != AGX3_PIXEL_MAX_LENGTH || after_len != AGX3_PIXEL_MAX_LENGTH)
+      return false;
+
+   if (size < AGX3_PIXEL_MAX_LENGTH + 4)
+      return true;
+
+   /* The same release but for the scoreboard slots it waits for? */
+   uint8_t *release = code + size - 4 - AGX3_PIXEL_MAX_LENGTH;
+   for (unsigned i = 0; i < AGX3_PIXEL_MAX_LENGTH; ++i) {
+      if ((release[i] ^ before[i]) & ~(waits[i] ^ before[i]))
+         return true;
+   }
+
+   for (unsigned i = 0; i < AGX3_PIXEL_MAX_LENGTH; ++i)
+      release[i] ^= before[i] ^ after[i];
+   return true;
+}
+
 bool
 agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
               bool fragment, struct agx_shader_part *main,
@@ -516,6 +570,29 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
           ~BITFIELD_MASK(AGX3_G17P_MAX_COLOUR_PARTITIONS))
          return false;
       colour_classes |= part->info.agx3_colour_link.colour_classes;
+   }
+
+   /* The classes the main part loads from (framebuffer fetch) and no part
+    * consumes: a draw that reads one target and writes another. Left out of
+    * colour_classes, the state loader would release them before the program
+    * runs, and a later fragment could overwrite the tile before the load. So
+    * they count as consumed. The program's end releases what it still holds,
+    * as after an epilog that blends; an epilog with an explicit final release
+    * gets them added to it below.
+    *
+    * An epilog that blends outside the colour protocols reports no classes,
+    * and the state loader's composer takes 0 as partition 0's: say so here,
+    * or the loader would release the epilog's own target, and blended draws
+    * could overtake each other. */
+   const unsigned epilog_classes = colour_classes;
+   if (agx_chip_agx3_path(dev->chip) && !agx_chip_is_agx3d(dev->chip) &&
+       fragment && main && epilog && !colour_fused &&
+       (main->info.agx3_colour_link.fetch_classes & ~colour_classes)) {
+      colour_classes = MAX2(colour_classes, 1) |
+                       main->info.agx3_colour_link.fetch_classes |
+                       epilog->info.agx3_colour_link.fetch_classes;
+      if (colour_classes & ~BITFIELD_MASK(AGX3_G17P_MAX_COLOUR_PARTITIONS))
+         return false;
    }
 
    if (colour_fused)
@@ -709,6 +786,14 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
    }
 
    assert(offset == size);
+
+   if (colour_classes != epilog_classes &&
+       !agx3_widen_final_release(agx_chip_g17_m5(dev->chip)
+                                    ? AGX_ISA_ENCODING_AGX3C
+                                    : AGX_ISA_ENCODING_AGX3B,
+                                 linked_map, size, epilog_classes,
+                                 colour_classes))
+      goto invalid_start_marker;
 
    /* Native M5 fragments writing depth or stencil alone at several samples
     * (native G17G compiler zs_depth_{2,4,8}x, zs_stencil_{2,4}x, and

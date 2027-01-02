@@ -1,0 +1,66 @@
+<!doctype html>
+<!--
+  repainttest: small areas painted again under a masked gradient, as on
+  GitHub's page: a gradient over the whole box that a mask (two layers, one
+  excluded from the other) leaves only a thin ring of, with its centre moving,
+  while squares come and go below it.  After 3 s all stands still and the
+  title says "repainttest done".  Right: blue only in the thin outline of each
+  box.  Wrong: blue blocks inside, where the mask was lost.  Each box differs
+  from the first in one thing, to see what the fault needs.
+-->
+<meta charset="utf-8">
+<title>repainttest runs</title>
+<style>
+body { margin: 10px; background: #fff; font: 14px sans-serif; display: grid;
+  grid-template-columns: repeat(3, 380px); gap: 10px 20px; }
+.w { position: relative; width: 380px; height: 250px; isolation: isolate; border-radius: 6px; }
+.w > svg { position: absolute; left: 0; top: 0; }
+.w::after { content: ""; position: absolute; inset: 0; z-index: 3; padding: 1px; border-radius: inherit;
+  background: radial-gradient(ellipse 42% 48% at var(--x, 0%) var(--y, 0%), #5fb9ff,
+    color-mix(in srgb, #5fb9ff 75%, transparent) 25%, color-mix(in srgb, #5fb9ff 25%, transparent) 60%, transparent 100%);
+  mask-image: linear-gradient(#000 0 0), linear-gradient(#000 0 0);
+  mask-clip: content-box, border-box; mask-origin: content-box, border-box; mask-composite: exclude; }
+.square { border-radius: 0; }
+.flat::after { background: #5fb9ff; }
+.source::after { mask-image: linear-gradient(transparent 0 0), linear-gradient(transparent 0 0); mask-composite: add; }
+.one::after { mask-image: linear-gradient(#000 0 0); mask-clip: border-box; mask-origin: border-box;
+  mask-size: 100% 2px; mask-repeat: no-repeat; mask-composite: add; }
+</style>
+<body>
+<script>
+const NS = 'http://www.w3.org/2000/svg';
+const kinds = [['as on GitHub', ''], ['no round corners', 'square'], ['one colour, no gradient', 'flat'],
+  ['mask of one layer: a line at the top', 'one'], ['mask of nothing: all hidden', 'source'],
+  ['only the gradient moves, no squares', 'still']];
+const all = kinds.map(([name, cls]) => {
+  const o = document.createElement('div');
+  o.textContent = name;
+  const w = document.createElement('div');
+  w.className = 'w ' + cls;
+  w.innerHTML = '<svg width="380" height="250" viewBox="0 0 38 25"><rect fill="#f6f8f7" width="38" height="25"/><g></g></svg>';
+  o.append(w);
+  document.body.append(o);
+  return { w, g: w.querySelector('g'), still: cls === 'still' };
+});
+let n = 0;
+const t0 = performance.now();
+function step() {
+  const a = n++ * 2 * Math.PI / 120, u = .5 + .35 * Math.cos(a), v = .5 + .38 * Math.sin(a * 1.1);
+  if (performance.now() - t0 > 3500) {
+    setTimeout(() => { document.title = 'repainttest done'; }, 500);
+    return;
+  }
+  for (const c of all) {
+    c.w.style.setProperty('--x', u * 100 + '%');
+    c.w.style.setProperty('--y', v * 100 + '%');
+    if (c.still) continue;
+    const r = document.createElementNS(NS, 'rect');
+    for (const [k, q] of Object.entries({ x: Math.floor(38 * u), y: Math.floor(25 * v), width: 1, height: 1, fill: '#da7210' }))
+      r.setAttribute(k, q);
+    c.g.append(r);
+    setTimeout(() => r.remove(), 200);
+  }
+  requestAnimationFrame(step);
+}
+setTimeout(step, 500);
+</script>
