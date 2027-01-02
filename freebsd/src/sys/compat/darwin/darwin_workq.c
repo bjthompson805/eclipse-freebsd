@@ -57,13 +57,19 @@
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mutex.h>
+#include <sys/event.h>
+#include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/queue.h>
+#include <sys/sbuf.h>
 #include <sys/sched.h>
+#include <sys/selinfo.h>
+#include <sys/eventvar.h>
 #include <sys/signalvar.h>
 #include <sys/smp.h>
 #include <sys/sx.h>
 #include <sys/syscallsubr.h>
+#include <sys/sysctl.h>
 
 #include <vm/vm.h>
 #include <vm/vm_param.h>
@@ -1164,6 +1170,97 @@ darwin_workq_kill_denied(struct proc *p, lwpid_t tid)
 	mtx_unlock(&wq->mtx);
 	return (denied);
 }
+
+/*
+ * compat.darwin.workq: written, a PID; read, that process's workqueue, for a
+ * program that waits for work that doesn't run: its workers, the requests no
+ * worker has, and the workloops with something to do or someone on them.
+ * Root only.
+ */
+static int
+darwin_workq_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	static int pid;
+	char buf[16] = "";
+	struct darwin_kqwl *kqwl;
+	struct darwin_wlknote *kn;
+	struct darwin_wq *wq;
+	struct darwin_wqthread *wt;
+	struct darwin_wqreq *r;
+	struct proc *p;
+	struct sbuf *sb;
+	u_long i;
+	int error, n;
+
+	if ((error = priv_check(req->td, PRIV_DRIVER)) != 0)
+		return (error);
+	if (req->newptr != NULL) {
+		error = sysctl_handle_string(oidp, buf, sizeof(buf), req);
+		if (error == 0)
+			pid = (int)strtol(buf, NULL, 10);
+		return (error);
+	}
+	if (pid <= 0)
+		return (SYSCTL_OUT(req, "", 1));
+	/* held and not locked: PGET_HOLD, which PGET_WANTREAD has */
+	if (pget(pid, PGET_WANTREAD, &p) != 0)
+		return (SYSCTL_OUT(req, "no such process",
+		    sizeof("no such process")));
+	if (!darwin_wq_params(p, NULL, NULL, NULL) ||
+	    (wq = wq_get(p)) == NULL) {
+		PRELE(p);
+		return (SYSCTL_OUT(req, "no workqueue",
+		    sizeof("no workqueue")));
+	}
+	/* no allocation under the mutex: what doesn't fit is cut off */
+	sb = sbuf_new(NULL, NULL, 32768, SBUF_FIXEDLEN);
+	mtx_lock(&wq->mtx);
+	sbuf_printf(sb, "\n%d workers: %d idle, %d being made, %d constrained; "
+	    "timer %s (%d us)", wq->nthreads, wq->nidle, wq->ncreating,
+	    wq->nconstrained, callout_pending(&wq->timer) ? "set" : "off",
+	    wq->timer_usecs);
+	LIST_FOREACH(wt, &wq->threads, all)
+		if (wt->state != WQT_IDLE)
+			sbuf_printf(sb, "\n  worker %d: qos %d%s%s, workloop "
+			    "%#jx", wt->tid, wt->qos,
+			    wt->constrained ? " constrained" : "",
+			    wt->state == WQT_DIE ? " dying" : "",
+			    wt->kqwl != NULL ? (uintmax_t)wt->kqwl->id : 0);
+	TAILQ_FOREACH(r, &wq->reqs, link)
+		sbuf_printf(sb, "\n  WAITS for a worker: kind %d qos %d count "
+		    "%u%s workloop %#jx", r->kind, r->qos, r->count,
+		    r->overcommit ? " overcommit" : "",
+		    r->kqwl != NULL ? (uintmax_t)r->kqwl->id : 0);
+	for (i = 0; wq->wlhash != NULL && i <= wq->wlhashmask; i++)
+		LIST_FOREACH(kqwl, &wq->wlhash[i], hash) {
+			n = 0;
+			LIST_FOREACH(kn, &kqwl->knotes, link)
+				n++;
+			if (!kqwl->treq_active && kqwl->kq->kq_count == 0 &&
+			    kqwl->owner == 0 && kqwl->servicer == NULL &&
+			    n == 0)
+				continue;
+			sbuf_printf(sb, "\n  workloop %#jx: owner %d, servicer "
+			    "%d, request %s, %d events, %d waiters%s",
+			    (uintmax_t)kqwl->id, kqwl->owner,
+			    kqwl->servicer != NULL ? kqwl->servicer->tid : 0,
+			    kqwl->treq_active ? "active" : kqwl->treq != NULL ?
+			    "taken" : "none", kqwl->kq->kq_count, n,
+			    kqwl->req.queued ? ", queued" : "");
+		}
+	mtx_unlock(&wq->mtx);
+	PRELE(p);
+	(void)sbuf_finish(sb);
+	error = SYSCTL_OUT(req, sbuf_data(sb), sbuf_len(sb) + 1);
+	sbuf_delete(sb);
+	return (error);
+}
+
+SYSCTL_DECL(_compat_darwin);
+SYSCTL_PROC(_compat_darwin, OID_AUTO, workq,
+    CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_MPSAFE, NULL, 0,
+    darwin_workq_sysctl, "A",
+    "A process's workers, and the work that waits for one (write its PID)");
 
 /* Process exit or exec: its threads are gone. */
 void

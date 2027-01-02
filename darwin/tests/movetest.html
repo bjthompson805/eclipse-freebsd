@@ -1,0 +1,75 @@
+<!doctype html>
+<!--
+  movetest: how many pointer moves and animation frames a page gets, each
+  second, with the longest pause between two: open it in Safari and move the
+  pointer over it.  Copied as movetest-gl.html it draws a WebGL canvas whose
+  texture is a 2D canvas with mipmaps, new in each frame (open(1) drops a
+  file URL's query).
+-->
+<meta charset="utf-8">
+<title>movetest</title>
+<style>
+body { font: 28px monospace; margin: 20px; background: #fff; color: #000; }
+#c { position: fixed; left: 50%; top: 20px; width: 700px; height: 600px; border: 1px solid #888; }
+</style>
+<pre id="out">move the pointer here</pre>
+<canvas id="c" width="1476" height="1260"></canvas>
+<script>
+const out = document.getElementById('out'), c = document.getElementById('c');
+const src = document.createElement('canvas');
+src.width = c.width; src.height = c.height;
+const d = src.getContext('2d');
+const withGL = location.pathname.endsWith('-gl.html');
+let moves = 0, frames = 0, moveGap = 0, frameGap = 0, lastMove = 0, lastFrame = 0;
+let drawn = 0, mx = 0, my = 0;
+const lines = [];
+addEventListener('mousemove', e => {
+  const t = performance.now();
+  if (lastMove) moveGap = Math.max(moveGap, t - lastMove);
+  lastMove = t; moves++;
+  const r = c.getBoundingClientRect();
+  mx = (e.clientX - r.left) * c.width / r.width;
+  my = (e.clientY - r.top) * c.height / r.height;
+  d.fillStyle = 'rgb(20,140,60)';
+  d.fillRect(Math.round(mx / 24) * 24, Math.round(my / 24) * 24, 24, 24);
+});
+let gl, u;
+if (withGL) {
+  gl = c.getContext('webgl2');
+  const sh = (k, s) => { const o = gl.createShader(k); gl.shaderSource(o, s); gl.compileShader(o); return o; };
+  const p = gl.createProgram();
+  gl.attachShader(p, sh(gl.VERTEX_SHADER, `#version 300 es
+    out vec2 v; void main() { v = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2.;
+    gl_Position = vec4(v * 2. - 1., 0, 1); }`));
+  gl.attachShader(p, sh(gl.FRAGMENT_SHADER, `#version 300 es
+    precision highp float; in vec2 v; uniform sampler2D t; out vec4 o;
+    void main() { o = texture(t, vec2(v.x, 1. - v.y)); }`));
+  gl.linkProgram(p); gl.useProgram(p);
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+}
+function frame(t) {
+  if (lastFrame) frameGap = Math.max(frameGap, t - lastFrame);
+  lastFrame = t; frames++;
+  d.fillStyle = 'rgba(255,255,255,0.04)';
+  d.fillRect(0, 0, src.width, src.height);
+  if (withGL) {
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  } else {
+    c.getContext('2d').drawImage(src, 0, 0);
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+setInterval(() => {
+  lines.push(`moves ${String(moves).padStart(4)} (pause ${moveGap.toFixed(0).padStart(5)})  ` +
+             `frames ${String(frames).padStart(3)} (pause ${frameGap.toFixed(0).padStart(5)})`);
+  if (lines.length > 14) lines.shift();
+  out.textContent = lines.join('\n');
+  moves = frames = moveGap = frameGap = 0;
+}, 1000);
+</script>

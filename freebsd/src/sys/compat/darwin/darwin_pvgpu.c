@@ -954,6 +954,7 @@ struct darwin_pvgpu_accel_conn {
 	LIST_HEAD(, pvgpu_res) res;	/* resources with memory */
 	uint32_t	next_id;	/* queue IDs */
 	uint32_t	submits;	/* trap 0's count, its answer */
+	uint32_t	completions;	/* of them, those done */
 	uint32_t	nqueued;	/* its methods the host has yet to
 					   take (pvgpu_host_mtx) */
 	uint32_t	next_res;	/* resource IDs */
@@ -1306,6 +1307,8 @@ pvgpu_finish(struct pvgpu_submission *s, uint32_t status)
 			break;
 	if (ac != NULL) {
 		sx_xlock(&ac->lock);
+		if (s->kind == PVGPU_MSG_SUBMIT)
+			ac->completions++;
 		if (!PVGPU_MSG_IS_RES_DELETED(s))
 			(void)pvgpu_post(ac, s->nq, s->blocks, status);
 		else if (s->argsize >= sizeof(uint32_t)) {
@@ -1832,12 +1835,24 @@ pvgpu_submit_one(struct darwin_pvgpu_accel_conn *ac, uint32_t qid,
 		s->nq = nq;
 		s->argsize = size;
 		memcpy(s->args, sub, size);
-		memcpy(s->blocks, blocks, sizeof(blocks));
+		s->blocks[1] = blocks[1];
 		TAILQ_INSERT_TAIL(&pvgpu_pending, s, link);
 		wakeup(&pvgpu_pending);
 		s = NULL;
 	}
 	mtx_unlock(&pvgpu_host_mtx);
+	if (s == NULL) {
+		/*
+		 * It is scheduled: the host runs all in this order, so what
+		 * comes after it sees what it did.  Told only when it was
+		 * done, CoreAnimation and WebGL, which wait for this after
+		 * each piece of work (waitUntilScheduled), waited for the
+		 * GPU each time.  (The completion needs ac->lock: it can't
+		 * come before this.)
+		 */
+		blocks[1] = 0;
+		(void)pvgpu_post(ac, nq, blocks, 0);
+	}
 	if (s != NULL) {
 		pvgpu_events_signal(s);
 		(void)pvgpu_post(ac, nq, blocks, 0);
@@ -2747,6 +2762,8 @@ pvgpu_status_sysctl(SYSCTL_HANDLER_ARGS)
 	struct sbuf sb;
 	struct pvgpu_display *d;
 	struct darwin_pvgpu_conn *pc;
+	struct darwin_pvgpu_accel_conn *ac;
+	struct pvgpu_shm *m;
 	u_int enabled, i, ports, t;
 	int error;
 
@@ -2773,6 +2790,24 @@ pvgpu_status_sysctl(SYSCTL_HANDLER_ARGS)
 		}
 	}
 	sx_sunlock(&pvgpu_fb_sx);
+	/* the GPU's clients: work handed over and done, and what of their
+	 * notification queues they haven't read */
+	sx_slock(&pvgpu_sx);
+	LIST_FOREACH(ac, &pvgpu_guests, link) {
+		sx_slock(&ac->lock);
+		sbuf_printf(&sb, "\nguest %u pid %d: %u submitted, %u done",
+		    ac->gid, ac->pid, ac->submits, ac->completions);
+		LIST_FOREACH(m, &ac->shms, link) {
+			const volatile uint32_t *h =
+			    (const volatile uint32_t *)m->kva;
+
+			if (m->dataqueue && h[1] != h[2])
+				sbuf_printf(&sb, "; queue %u not read: head %u "
+				    "tail %u", m->id, h[1], h[2]);
+		}
+		sx_sunlock(&ac->lock);
+	}
+	sx_sunlock(&pvgpu_sx);
 	error = sbuf_finish(&sb);
 	sbuf_delete(&sb);
 	return (error);
@@ -2780,7 +2815,7 @@ pvgpu_status_sysctl(SYSCTL_HANDLER_ARGS)
 
 SYSCTL_PROC(_compat_darwin, OID_AUTO, pvgpu_status,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0,
-    pvgpu_status_sysctl, "A", "The Apple displays and their clients");
+    pvgpu_status_sysctl, "A", "The Apple displays, their clients and the GPU's");
 
 /*
  * compat.darwin.pvgpu_pointer: "index x y buttons" with x, y in

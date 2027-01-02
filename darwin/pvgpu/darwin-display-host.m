@@ -1089,17 +1089,24 @@ static volatile uint64_t maps_bytes;
  */
 @class PVPool;
 
+#define	TEX_LEVELS	16	/* more than any texture has */
+
 @interface PVTexture : NSObject {
-	volatile int _writes;
+	volatile int _writes[TEX_LEVELS];
 }
 /*
- * Submissions not done that write a copied texture.  Until the last one's
- * download the host's copy is the newer: an upload would put the guest's
- * old memory over it, and the download then keep that (the Dock's icons,
- * whose smaller levels the GPU makes, stayed blank).
+ * Submissions not done that write a level (a bit of mask each) of a copied
+ * texture.  Until the last one's download the host's copy of the level is
+ * the newer: an upload would put the guest's old memory over it, and the
+ * download then keep that (the Dock's icons, whose smaller levels the GPU
+ * makes, stayed blank).  Each level for itself: a page that draws on a
+ * canvas writes a picture into level 0 by the CPU and has the GPU make the
+ * other levels of it.  Counted for the whole texture, the pictures written
+ * meanwhile weren't read, and the old level 0 came back over them (the
+ * trail behind the pointer on GitHub's page was loose blocks).
  */
-- (void)writes:(int)d;
-- (bool)writing;
+- (void)writes:(int)d levels:(uint32_t)mask;
+- (void)download:(uint32_t)mask;
 @property (strong) id<MTLTexture> texture;
 @property (strong) PVPool *pool;	/* memoryless: no texture of its own */
 @property (strong) id<MTLBuffer> memory; /* the no-copy buffer it's on */
@@ -1112,6 +1119,7 @@ static volatile uint64_t maps_bytes;
 @property BOOL copied;			/* a copy of it (see texture_made) */
 @property uint64_t memSize;		/* its guest memory's bytes, from bytes */
 @property (strong) PVTexture *parent;	/* a view's texture: its copy is that */
+@property uint32_t firstLevel;		/* a view's level 0 in parent */
 @property uint32_t big;			/* host-owned and large: its guest + 1 */
 @end
 
@@ -1249,18 +1257,11 @@ static volatile unsigned big_dropped, big_gone;
 	return (n);
 }
 
-- (void)writes:(int)d
+- (void)writes:(int)d levels:(uint32_t)mask
 {
-	if (self.parent != nil)
-		[self.parent writes:d];
-	else
-		__sync_fetch_and_add(&_writes, d);
-}
-
-- (bool)writing
-{
-	return (self.parent != nil ? [self.parent writing] :
-	    __sync_fetch_and_add(&_writes, 0) != 0);
+	for (unsigned l = 0; l < TEX_LEVELS; l++)
+		if ((mask & 1u << l) != 0)
+			__sync_fetch_and_add(&_writes[l], d);
 }
 
 - (void)upload
@@ -1269,20 +1270,23 @@ static volatile unsigned big_dropped, big_gone;
 		[self.parent upload];
 		return;
 	}
-	if (self.copied && ![self writing]) {
-		uint64_t offs[16], bpr[16];
-		const unsigned n = [self levels:offs rows:bpr max:16];
+	if (self.copied) {
+		uint64_t offs[TEX_LEVELS], bpr[TEX_LEVELS];
+		const unsigned n = [self levels:offs rows:bpr max:TEX_LEVELS];
 		const uint64_t t0 = times != NULL ? ct_now() : 0;
 
-		for (unsigned l = 0; l < n; l++)
+		for (unsigned l = 0; l < n; l++) {
+			const uint64_t h = MAX(self.texture.height >> l, 1);
+
+			if (__sync_fetch_and_add(&_writes[l], 0) != 0)
+				continue;
 			[self.texture replaceRegion:MTLRegionMake2D(0, 0,
-			    MAX(self.texture.width >> l, 1),
-			    MAX(self.texture.height >> l, 1)) mipmapLevel:l
+			    MAX(self.texture.width >> l, 1), h) mipmapLevel:l
 			    withBytes:self.bytes + offs[l] bytesPerRow:bpr[l]];
-		if (times != NULL) {
-			tm_upload += ct_now() - t0;
-			tm_upload_bytes += self.memSize;
+			tm_upload_bytes += bpr[l] * h;
 		}
+		if (times != NULL)
+			tm_upload += ct_now() - t0;
 		/* PVGPU_TRACE: whether the guest's memory holds anything */
 		if (trace && self.texture.width >= 256) {
 			uint64_t n = 0, i, total = self.bytesPerRow *
@@ -1300,18 +1304,15 @@ static volatile unsigned big_dropped, big_gone;
 	}
 }
 
-- (void)download
+- (void)download:(uint32_t)mask
 {
-	if (self.parent != nil) {
-		[self.parent download];
-		return;
-	}
 	if (self.copied) {
-		uint64_t offs[16], bpr[16];
-		const unsigned n = [self levels:offs rows:bpr max:16];
+		uint64_t offs[TEX_LEVELS], bpr[TEX_LEVELS];
+		const unsigned n = [self levels:offs rows:bpr max:TEX_LEVELS];
 
 		for (unsigned l = 0; l < n; l++)
-			[self.texture getBytes:self.bytes + offs[l]
+			if ((mask & 1u << l) != 0)
+				[self.texture getBytes:self.bytes + offs[l]
 			    bytesPerRow:bpr[l] fromRegion:MTLRegionMake2D(0, 0,
 			    MAX(self.texture.width >> l, 1),
 			    MAX(self.texture.height >> l, 1)) mipmapLevel:l];
@@ -2384,6 +2385,8 @@ texture_view(uint32_t gid, const uint8_t *p, uint32_t len)
 		 * guest's (empty) memory over it: the Dock's icons were blank.
 		 */
 		t.parent = pt.parent != nil ? pt.parent : pt.copied ? pt : nil;
+		t.firstLevel = pt.firstLevel +
+		    (uint32_t)*(const uint64_t *)(op + 20);
 		if (strstr(watch_draws, "copies") != NULL && t.parent != nil)
 			printf("darwin-display-host: copies: guest %u view %#x of %#x, "
 			    "levels %llu+%llu\n", gid, ref, parent,
@@ -3030,6 +3033,7 @@ draw_ok(void)
 static id<MTLComputeCommandEncoder> cenc;	/* or a compute encoder */
 static id<MTLComputePipelineState> cpipeline;
 static NSMutableSet *ruploaded, *rwritten;
+static NSMapTable *rlevels;	/* copied PVTexture: @(mask of levels written) */
 
 static void
 note_op(uint32_t op, const char *why)
@@ -3116,6 +3120,23 @@ dump_guest_texture(PVTexture *t, uint32_t ref)
 	    "%llu%s): %llu pixels with color, %llu with alpha\n", rgid, ref, w,
 	    h, (unsigned long)fmt, (unsigned long long)t.bytesPerRow,
 	    t.copied ? ", copied" : "", lit, solid);
+}
+
+/* This submission writes count levels of t (a view: of its own) from first. */
+static void
+texture_written(PVTexture *t, unsigned first, unsigned count)
+{
+	PVTexture *c = t.parent != nil ? t.parent : t;
+	uint32_t mask = 0;
+
+	[rwritten addObject:t];
+	if (!c.copied)
+		return;
+	first += t.firstLevel;
+	for (unsigned l = first; l < first + count && l < TEX_LEVELS; l++)
+		mask |= 1u << l;
+	[rlevels setObject:@([[rlevels objectForKey:c] unsignedIntValue] | mask)
+	    forKey:c];
 }
 
 static PVTexture *
@@ -3486,7 +3507,7 @@ render_pass(const uint8_t *p, uint32_t len)
 			    *(const uint16_t *)(a + 8), *(const uint16_t *)(a + 0x16));
 		if (*(const uint16_t *)(a + 0x16) == MTLStoreActionStore &&
 		    t.pool == nil)
-			[rwritten addObject:t];
+			texture_written(t, *(const uint16_t *)(a + 8), 1);
 		c.level = *(const uint16_t *)(a + 8);
 		c.slice = *(const uint16_t *)(a + 10);
 		c.depthPlane = *(const uint16_t *)(a + 12);
@@ -3511,7 +3532,7 @@ render_pass(const uint8_t *p, uint32_t len)
 			c.resolveTexture = t.texture;
 			c.resolveLevel = *(const uint16_t *)(a + 0xe);
 			c.resolveSlice = *(const uint16_t *)(a + 0x10);
-			[rwritten addObject:t];
+			texture_written(t, *(const uint16_t *)(a + 0xe), 1);
 		}
 	}
 	if (*(const uint32_t *)p != 0 &&
@@ -4041,8 +4062,10 @@ replay_compute(uint32_t op, const uint8_t *p, uint32_t len)
 				csource = t;
 			[cenc setTexture:t.texture atIndex:first + i];
 			/* a kernel may write it: a copy comes back */
-			if (t != nil)
-				[rwritten addObject:t];
+			if (t != nil && (t.texture.usage == 0 ||
+			    (t.texture.usage & MTLTextureUsageShaderWrite) != 0))
+				texture_written(t, 0,
+				    (unsigned)t.texture.mipmapLevelCount);
 		}
 		break;
 	case 0xc8:
@@ -4219,7 +4242,9 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 				    t.copied ? " (copied)" : "",
 				    t.parent != nil ? " (view)" : "");
 			[be endEncoding];
-			[rwritten addObject:t];
+			/* from level 0, which stays as it is */
+			texture_written(t, 1,
+			    (unsigned)t.texture.mipmapLevelCount - 1);
 			nmipmaps++;
 		} else if (trace)
 			printf("darwin-display-host:   (no mipmaps made: texture %#x %s)\n",
@@ -4333,7 +4358,7 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 			    destinationLevel:level
 			    destinationOrigin:MTLOriginMake(q[6], q[7], q[8])];
 			[be endEncoding];
-			[rwritten addObject:t];
+			texture_written(t, level, 1);
 		}
 		return (true);
 	}
@@ -4417,7 +4442,7 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 			    destinationLevel:sl[3]
 			    destinationOrigin:MTLOriginMake(q[6], q[7], q[8])];
 			[be endEncoding];
-			[rwritten addObject:t[1]];
+			texture_written(t[1], sl[3], 1);
 		}
 		return (true);
 	}
@@ -5063,6 +5088,7 @@ replay(uint32_t gid, uint32_t kcid, uint32_t slid, uint64_t seq)
 	rcb = [queue commandBuffer];
 	ruploaded = [NSMutableSet set];
 	rwritten = [NSMutableSet set];
+	rlevels = [NSMapTable strongToStrongObjectsMapTable];
 	while (off + 8 <= limit) {
 		type = *(const uint32_t *)(kc + off);
 		csize = *(const uint32_t *)(kc + off + 4);
@@ -5116,6 +5142,7 @@ replay(uint32_t gid, uint32_t kcid, uint32_t slid, uint64_t seq)
 	end_encoder();
 	{
 		NSSet *written = rwritten;
+		NSMapTable *levels = rlevels;
 		/* PVGPU_DUMP: the host's own targets, blitted where the CPU
 		 * can read them (a private texture has no getBytes) */
 		NSMapTable *readback = [NSMapTable strongToStrongObjectsMapTable];
@@ -5150,8 +5177,9 @@ replay(uint32_t gid, uint32_t kcid, uint32_t slid, uint64_t seq)
 		if (rwatch != nil)
 			watch_readback(rcb);
 		__sync_fetch_and_add(&rpending, 1);
-		for (PVTexture *t in written)
-			[t writes:1];
+		for (PVTexture *t in levels)
+			[t writes:1 levels:[[levels objectForKey:t]
+			    unsignedIntValue]];
 		const double ahead_ms = tm_ahead / 1e6, up_ms = tm_upload / 1e6;
 		const double ct_ms = (ct_ns[CT_LIB] + ct_ns[CT_RENDER] +
 		    ct_ns[CT_COMPUTE] - ct0) / 1e6;
@@ -5176,9 +5204,12 @@ replay(uint32_t gid, uint32_t kcid, uint32_t slid, uint64_t seq)
 			} else
 				__sync_fetch_and_add(&nreplayed, 1);
 			/* copied textures only; the rest are the memory */
-			for (PVTexture *t in written) {
-				[t download];
-				[t writes:-1];
+			for (PVTexture *t in levels) {
+				const uint32_t mask = [[levels objectForKey:t]
+				    unsignedIntValue];
+
+				[t download:mask];
+				[t writes:-1 levels:mask];
 			}
 			{
 				uint64_t d = now_ns() - t0, m;
@@ -5205,6 +5236,7 @@ replay(uint32_t gid, uint32_t kcid, uint32_t slid, uint64_t seq)
 	__sync_fetch_and_add(&t_encode, now_ns() - t0);
 	rcb = nil;
 	ruploaded = rwritten = nil;
+	rlevels = nil;
 	/* too many large textures waiting on the GPU: wait for it (big_limit) */
 	if (big_live > big_limit && rpending > 0) {
 		big_waits++;
