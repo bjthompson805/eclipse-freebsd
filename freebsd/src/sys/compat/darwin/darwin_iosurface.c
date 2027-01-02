@@ -209,6 +209,7 @@ struct darwin_plane {
 
 struct darwin_surface {
 	LIST_ENTRY(darwin_surface) link;
+	LIST_ENTRY(darwin_surface) hash;
 	uint32_t	nplanes;	/* 0: not planar */
 	struct darwin_plane planes[IOS_MAX_PLANES];
 	u_int		refs;		/* holders: connections, port, owner */
@@ -242,8 +243,16 @@ struct darwin_ios_conn {
 
 static struct sx darwin_ios_sx;
 SX_SYSINIT(darwin_ios, &darwin_ios_sx, "darwin IOSurfaces");
-static LIST_HEAD(, darwin_surface) darwin_surfaces =
+LIST_HEAD(darwin_surface_list, darwin_surface);
+static struct darwin_surface_list darwin_surfaces =
     LIST_HEAD_INITIALIZER(darwin_surfaces);
+/* the same by ID: every lock, unlock and use of a surface looks it up */
+#define	IOS_HASH_SIZE	256
+static struct darwin_surface_list darwin_ios_hash[IOS_HASH_SIZE];
+#define	IOS_HASH(id)	(&darwin_ios_hash[(id) % IOS_HASH_SIZE])
+/* released, to be freed once the lock is let go (darwin_ios_unlock) */
+static struct darwin_surface_list darwin_ios_dead =
+    LIST_HEAD_INITIALIZER(darwin_ios_dead);
 static uint32_t darwin_ios_next_id = 1;
 static darwin_seen_t darwin_ios_seen;		/* selectors logged */
 static darwin_seen_t darwin_ios_traps_seen;
@@ -261,10 +270,30 @@ darwin_ios_find(uint32_t id)
 	struct darwin_surface *s;
 
 	sx_assert(&darwin_ios_sx, SA_XLOCKED);
-	LIST_FOREACH(s, &darwin_surfaces, link)
+	LIST_FOREACH(s, IOS_HASH(id), hash)
 		if (s->id == id)
 			return (s);
 	return (NULL);
+}
+
+/*
+ * Lets the lock go, then frees the surfaces released under it: a video
+ * frame's memory is thousands of pages, and every program's surfaces (and
+ * the paravirtual GPU's host, for each texture) wait for this one lock.
+ */
+static void
+darwin_ios_unlock(void)
+{
+	struct darwin_surface_list dead = LIST_HEAD_INITIALIZER(dead);
+	struct darwin_surface *s;
+
+	LIST_SWAP(&dead, &darwin_ios_dead, darwin_surface, link);
+	sx_xunlock(&darwin_ios_sx);
+	while ((s = LIST_FIRST(&dead)) != NULL) {
+		LIST_REMOVE(s, link);
+		vm_object_deallocate(s->obj);	/* mappings keep their own */
+		free(s, M_DARWIN_IOSURFACE);
+	}
 }
 
 /*
@@ -300,11 +329,30 @@ darwin_ios_rele(struct darwin_surface *s)
 		return;
 	KASSERT(s->port == NULL, ("darwin_ios_rele: a port holds it"));
 	LIST_REMOVE(s, link);
-	vm_object_deallocate(s->obj);	/* mappings keep their own */
-	free(s, M_DARWIN_IOSURFACE);
+	LIST_REMOVE(s, hash);
+	LIST_INSERT_HEAD(&darwin_ios_dead, s, link);
 }
 
-/* A new surface, held once (the caller's), in the table; NULL if no memory. */
+/* s, made by darwin_ios_alloc, gets its ID and goes in the table. */
+static void
+darwin_ios_add(struct darwin_surface *s)
+{
+
+	sx_assert(&darwin_ios_sx, SA_XLOCKED);
+	do {
+		s->id = darwin_ios_next_id++;
+	} while (s->id == 0 || darwin_ios_find(s->id) != NULL);
+	*(uint64_t *)(s->state + STATE_REGID) = s->id;
+	LIST_INSERT_HEAD(&darwin_surfaces, s, link);
+	LIST_INSERT_HEAD(IOS_HASH(s->id), s, hash);
+}
+
+/*
+ * A new surface, held once (the caller's), for darwin_ios_add; NULL if no
+ * memory.  Without the lock: its memory is zeroed here, 12 MB for a frame
+ * of 4K video, and done under the lock everything on the screen waited
+ * while Safari started a page's videos.
+ */
 static struct darwin_surface *
 darwin_ios_alloc(uint64_t width, uint64_t height, uint32_t bpe,
     uint64_t bpr, uint64_t allocsize, uint32_t format, uint32_t elemw,
@@ -313,12 +361,9 @@ darwin_ios_alloc(uint64_t width, uint64_t height, uint32_t bpe,
 	struct darwin_surface *s;
 	vm_page_t m;
 
-	sx_assert(&darwin_ios_sx, SA_XLOCKED);
+	sx_assert(&darwin_ios_sx, SA_UNLOCKED);
 	s = malloc(sizeof(*s), M_DARWIN_IOSURFACE, M_WAITOK | M_ZERO);
 	s->refs = 1;
-	do {
-		s->id = darwin_ios_next_id++;
-	} while (s->id == 0 || darwin_ios_find(s->id) != NULL);
 	s->parent = parent;
 	s->format = format;
 	s->bpe = bpe;
@@ -344,9 +389,7 @@ darwin_ios_alloc(uint64_t width, uint64_t height, uint32_t bpe,
 	memset(s->state, 0, PAGE_SIZE);
 	vm_page_valid(m);
 	vm_page_xunbusy(m);
-	*(uint64_t *)(s->state + STATE_REGID) = s->id;
 	s->state[STATE_SIZE_CASTING] = 1;
-	LIST_INSERT_HEAD(&darwin_surfaces, s, link);
 	return (s);
 }
 
@@ -615,7 +658,7 @@ darwin_ios_close(void *priv)
 	sx_xlock(&darwin_ios_sx);
 	while ((h = LIST_FIRST(&ic->holds)) != NULL)
 		darwin_ios_drop_hold(ic, h, false);
-	sx_xunlock(&darwin_ios_sx);
+	darwin_ios_unlock();
 	darwin_iosev_conn_close(ic->ev);
 	free(ic, M_DARWIN_IOSURFACE);
 }
@@ -806,21 +849,20 @@ darwin_ios_create(struct darwin_ios_conn *ic, struct iokit_call *c)
 			return (kIOReturnBadArgument);
 	}
 
-	sx_xlock(&darwin_ios_sx);
 	s = darwin_ios_alloc(width, height, bpe, bpr, alloc, format, elemw,
 	    elemh, parent);
-	if (s == NULL) {
-		sx_xunlock(&darwin_ios_sx);
+	if (s == NULL)
 		return (kIOReturnNoMemory);
-	}
 	s->nplanes = np;
 	memcpy(s->planes, pl, np * sizeof(pl[0]));
 	s->state[STATE_SIZE_CASTING] = casting;
+	sx_xlock(&darwin_ios_sx);
+	darwin_ios_add(s);
 	kr = darwin_ios_hold(ic, s, &base);
 	if (kr == kIOReturnSuccess)
 		darwin_ios_reply(s, base, c->struct_out);
 	darwin_ios_rele(s);		/* the hold has it now, or nobody */
-	sx_xunlock(&darwin_ios_sx);
+	darwin_ios_unlock();
 	if (kr != kIOReturnSuccess)
 		return (kr);
 	c->struct_out_size = IOS_REPLY_SIZE;
@@ -876,7 +918,7 @@ darwin_ios_no_senders(void *port)
 		s->port = NULL;
 		darwin_ios_rele(s);
 	}
-	sx_xunlock(&darwin_ios_sx);
+	darwin_ios_unlock();
 }
 
 static int
@@ -897,7 +939,7 @@ darwin_ios_method(void *priv, struct iokit_call *c)
 		sx_xlock(&darwin_ios_sx);
 		kr = darwin_ios_lookup(ic,
 		    darwin_ios_find((uint32_t)c->scalar_in[0]), c);
-		sx_xunlock(&darwin_ios_sx);
+		darwin_ios_unlock();
 		return (kr);
 	case IOS_M_LOOKUP_PORT:
 		if (c->scalar_in_cnt < 1 || c->struct_out_size < IOS_REPLY_SIZE)
@@ -906,7 +948,7 @@ darwin_ios_method(void *priv, struct iokit_call *c)
 		s = mach_dobj_lookup((uint32_t)c->scalar_in[0],
 		    &darwin_ios_port_ops, NULL);
 		kr = darwin_ios_lookup(ic, s, c);
-		sx_xunlock(&darwin_ios_sx);
+		darwin_ios_unlock();
 		return (kr);
 	case IOS_M_MAKE_PORT:
 		if (c->scalar_in_cnt < 1 || c->scalar_out_cnt < 1)
@@ -914,7 +956,7 @@ darwin_ios_method(void *priv, struct iokit_call *c)
 		sx_xlock(&darwin_ios_sx);
 		s = darwin_ios_find((uint32_t)c->scalar_in[0]);
 		name = s != NULL ? darwin_ios_port_locked(s) : 0;
-		sx_xunlock(&darwin_ios_sx);
+		darwin_ios_unlock();
 		if (s == NULL)
 			return (kIOReturnNotFound);
 		if (name == 0)
@@ -999,7 +1041,7 @@ darwin_ios_trap(void *priv, uint32_t index, const uint64_t *args)
 				darwin_ios_use(s, args[1], -1);
 			}
 		}
-		sx_xunlock(&darwin_ios_sx);
+		darwin_ios_unlock();
 		return (kr);
 	case IOS_T_LOCK:
 	case IOS_T_UNLOCK:
@@ -1011,14 +1053,14 @@ darwin_ios_trap(void *priv, uint32_t index, const uint64_t *args)
 		sx_xlock(&darwin_ios_sx);
 		s = darwin_ios_find((uint32_t)args[0]);
 		if (s == NULL) {
-			sx_xunlock(&darwin_ios_sx);
+			darwin_ios_unlock();
 			return (kIOReturnNotFound);
 		}
 		if (index == IOS_T_UNLOCK &&
 		    (args[1] & kIOSurfaceLockReadOnly) == 0)
 			atomic_add_32((uint32_t *)(s->state + STATE_SEED), 1);
 		seed = *(volatile uint32_t *)(s->state + STATE_SEED);
-		sx_xunlock(&darwin_ios_sx);
+		darwin_ios_unlock();
 		if (args[2] != 0 &&
 		    copyout(&seed, (void *)(uintptr_t)args[2], sizeof(seed)))
 			return (kIOReturnBadArgument);
@@ -1048,7 +1090,7 @@ darwin_ios_trap(void *priv, uint32_t index, const uint64_t *args)
 					kr = kIOReturnBusy;
 			}
 		}
-		sx_xunlock(&darwin_ios_sx);
+		darwin_ios_unlock();
 		return (kr);
 	case IOS_T_SIGNAL_EVENT: {
 		/*
@@ -1065,7 +1107,7 @@ darwin_ios_trap(void *priv, uint32_t index, const uint64_t *args)
 
 		sx_xlock(&darwin_ios_sx);
 		s = darwin_ios_find((uint32_t)args[0]);
-		sx_xunlock(&darwin_ios_sx);
+		darwin_ios_unlock();
 		if (s == NULL)
 			return (kIOReturnNotFound);
 		darwin_pvgpu_cpu_access();
@@ -1099,10 +1141,13 @@ darwin_iosurface_create_kernel(uint32_t width, uint32_t height, uint32_t bpe,
 	uint64_t bpr;
 
 	bpr = roundup2((uint64_t)width * bpe, IOS_BPR_ALIGN);
-	sx_xlock(&darwin_ios_sx);
 	s = darwin_ios_alloc(width, height, bpe, bpr, bpr * height, format,
 	    1, 1, 0);
-	sx_xunlock(&darwin_ios_sx);
+	if (s != NULL) {
+		sx_xlock(&darwin_ios_sx);
+		darwin_ios_add(s);
+		darwin_ios_unlock();
+	}
 	return (s);
 }
 
@@ -1112,7 +1157,7 @@ darwin_iosurface_release(struct darwin_surface *s)
 
 	sx_xlock(&darwin_ios_sx);
 	darwin_ios_rele(s);
-	sx_xunlock(&darwin_ios_sx);
+	darwin_ios_unlock();
 }
 
 /*
@@ -1148,7 +1193,7 @@ darwin_iosurface_object(uint32_t id, uint32_t plane, struct vm_object **objp,
 		shape[3] = s->format;
 	} else
 		s = NULL;
-	sx_xunlock(&darwin_ios_sx);
+	darwin_ios_unlock();
 	return (s != NULL);
 }
 
@@ -1193,7 +1238,7 @@ darwin_iosurface_describe(struct vm_object *obj, char *buf, size_t len)
 			    (uintmax_t)s->planes[i].bpr,
 			    (uintmax_t)s->planes[i].size);
 	}
-	sx_xunlock(&darwin_ios_sx);
+	darwin_ios_unlock();
 	return (s != NULL);
 }
 
@@ -1205,7 +1250,7 @@ darwin_iosurface_port(struct darwin_surface *s)
 
 	sx_xlock(&darwin_ios_sx);
 	name = darwin_ios_port_locked(s);
-	sx_xunlock(&darwin_ios_sx);
+	darwin_ios_unlock();
 	return (name);
 }
 
@@ -1250,7 +1295,7 @@ darwin_iosurface_fini(void)
 	}
 	if (!LIST_EMPTY(&darwin_surfaces))
 		printf("darwin: IOSurface: surfaces still held at unload\n");
-	sx_xunlock(&darwin_ios_sx);
+	darwin_ios_unlock();
 	darwin_iosev_fini();
 	mach_dobj_drain();	/* no no-senders handler of ours still runs */
 }

@@ -497,6 +497,50 @@ darwin_iosev_trap(struct darwin_iosev_conn *ec __unused, uint32_t index,
 	return (kr);
 }
 
+/*
+ * For the GPU (darwin_pvgpu.c), whose command buffers signal events and wait
+ * for them: the event the caller's port name names, referenced, or NULL.
+ * The command buffer keeps it until it is done, whatever becomes of the name.
+ */
+struct iosev *
+darwin_iosev_hold(uint32_t name)
+{
+	struct iosev *ev;
+
+	sx_xlock(&iosev_sx);
+	if ((ev = iosev_from_name(name)) != NULL)
+		ev->refs++;
+	sx_xunlock(&iosev_sx);
+	return (ev);
+}
+
+void
+darwin_iosev_drop(struct iosev *ev)
+{
+
+	sx_xlock(&iosev_sx);
+	iosev_rele(ev);
+	sx_xunlock(&iosev_sx);
+}
+
+/* the GPU signals v; a value already past it stays */
+void
+darwin_iosev_gpu_signal(struct iosev *ev, uint64_t v)
+{
+
+	sx_xlock(&iosev_sx);
+	if (v > *ev->value)
+		iosev_signal(ev, v);
+	sx_xunlock(&iosev_sx);
+}
+
+uint64_t
+darwin_iosev_value(struct iosev *ev)
+{
+
+	return (*ev->value);
+}
+
 /* At unload, every connection closed: the ports go, and the events. */
 void
 darwin_iosev_fini(void)

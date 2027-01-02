@@ -848,6 +848,7 @@ static uint64_t darwin_pvgpu_next_gid = PVGPU_GID_GROUP_SIZE;
 #define	PVGPU_UC_CREATE_RESOURCE 9
 #define	PVGPU_UC_CREATE_NQ	16
 #define	PVGPU_UC_SET_CQ_NQ	28
+#define	PVGPU_UC_SUBMIT		29
 
 /*
  * Methods 14 and 15, IOGPUDeviceCreateDeviceShmem and Destroy: memory the
@@ -994,6 +995,11 @@ struct darwin_pvgpu_accel_conn {
  *   4	select an IOSurface: scalar (its ID, at 0x38 of a type 0x82
  *	resource's input); scalars out {data size, width, height, bytes per
  *	row, pixel format}; mapped the same way.  The host draws into it.
+ *   6	an event: scalars (sequence, a command's offset in the kernel
+ *	command buffer).  A command that signals: the GPU has done the work
+ *	before it, the event is signalled now.  One that waits: scalar out
+ *	1 if the value is reached, or will be by submissions the host has,
+ *	else 0.  Signals the host doesn't name come with its complete (1).
  *
  * While a host is attached, trap 0 queues the submission for it instead
  * of completing it; when the host goes, what it hadn't completed is
@@ -1019,6 +1025,17 @@ struct pvgpu_submission {
 	 * answered.  PVGPU_W_* says where it is, under pvgpu_host_mtx.
 	 */
 	int		wait;
+	/* a submission's events, in order (pvgpu_submission_events) */
+	TAILQ_HEAD(, pvgpu_event) events;
+};
+
+/* a command of a submission that signals an event, or waits for one */
+struct pvgpu_event {
+	TAILQ_ENTRY(pvgpu_event) link;
+	struct iosev	*ev;		/* referenced */
+	uint64_t	value;
+	uint32_t	off;		/* its place in the command buffer */
+	bool		wait;
 };
 #define	PVGPU_W_NONE		0	/* not waited for */
 #define	PVGPU_W_PENDING		1	/* queued for the host */
@@ -1059,7 +1076,13 @@ TAILQ_HEAD(pvgpu_submissions, pvgpu_submission);
 static void
 pvgpu_msg_free(struct pvgpu_submission *s)
 {
+	struct pvgpu_event *e;
 
+	while ((e = TAILQ_FIRST(&s->events)) != NULL) {
+		TAILQ_REMOVE(&s->events, e, link);
+		darwin_iosev_drop(e->ev);
+		free(e, M_TEMP);
+	}
 	free(s->args, M_TEMP);
 	free(s, M_TEMP);
 }
@@ -1070,6 +1093,7 @@ pvgpu_msg_free(struct pvgpu_submission *s)
 #define	PVGPU_HOST_SELECT_RES	3
 #define	PVGPU_HOST_SELECT_SURFACE 4
 #define	PVGPU_HOST_INPUT	5
+#define	PVGPU_HOST_EVENT	6
 #define	PVGPU_HOST_WAIT_MAX	1000	/* ms */
 
 /* PVGPU_HOST_INPUT's kinds (scalar 0); darwin_hidevent.c's events */
@@ -1140,6 +1164,131 @@ pvgpu_post(struct darwin_pvgpu_accel_conn *ac, uint32_t nq,
 }
 
 /*
+ * What a submission's two shmems say (seen with darwin/tests/mtlkcprobe).
+ * The segment list is a chain, in the order things happen, of
+ *	{u64 stamp, u32 count, u32 flags, u32 start, u32 end}: kernel
+ *	commands, from start to end in the kernel command buffer (flag
+ *	bit 30; the first one's start is 0, the buffer's header), and
+ *	{u64 stamp, u32 count, u32 its length in bytes, segments}: GPU work;
+ * bit 31 of the flags marks the last.  The kernel command buffer is {u32 ?,
+ * u32 the first command's offset}, then {u32 type, u32 size, ...}; those of
+ * events (darwin/tests/mtleventprobe) are 24 bytes: {type, size, u32 the
+ * event's port name, u32 timeout, u64 value}.
+ */
+#define	PVGPU_SL_LAST		0x80000000
+#define	PVGPU_SL_KERNEL		0x40000000
+#define	PVGPU_SL_LEN(f)		((f) & 0x3fffffff)
+#define	PVGPU_KC_SIGNAL		0x3
+#define	PVGPU_KC_WAIT		0x4
+#define	PVGPU_KC_SIGNAL_SCHED	0xd	/* signalled when scheduled */
+#define	PVGPU_EVENTS_MAX	1024	/* of one submission */
+
+/* The events among the kernel commands from start to end, added to s. */
+static int
+pvgpu_range_events(struct pvgpu_submission *s, vm_offset_t kc,
+    vm_size_t size, uint32_t start, uint32_t end, u_int *np)
+{
+	struct pvgpu_event *e;
+	struct iosev *ev;
+	uint32_t c[6];
+
+	end = MIN(end, size);
+	while (start < end && end - start >= sizeof(c)) {
+		if (copyin((void *)(kc + start), c, sizeof(c)) != 0)
+			return (EFAULT);
+		if (c[0] == 0 || c[1] < 8 || c[1] > end - start)
+			return (EINVAL);
+		if ((c[0] == PVGPU_KC_SIGNAL || c[0] == PVGPU_KC_WAIT ||
+		    c[0] == PVGPU_KC_SIGNAL_SCHED) && c[1] >= sizeof(c)) {
+			if (++*np > PVGPU_EVENTS_MAX)
+				return (E2BIG);
+			if ((ev = darwin_iosev_hold(c[2])) == NULL) {
+				/* let go already: nobody to tell */
+				start += c[1];
+				continue;
+			}
+			e = malloc(sizeof(*e), M_TEMP, M_WAITOK | M_ZERO);
+			e->ev = ev;
+			e->value = c[4] | (uint64_t)c[5] << 32;
+			e->off = start;
+			e->wait = c[0] == PVGPU_KC_WAIT;
+			TAILQ_INSERT_TAIL(&s->events, e, link);
+		}
+		start += c[1];
+	}
+	return (0);
+}
+
+/*
+ * The events submission s (its shmem IDs first in its arguments) signals
+ * and waits for, from the submitting process: each is held until s is done.
+ * WebGL in Safari learned from such a signal that a picture was finished;
+ * none came, and Safari killed its GPU process, then every page.
+ */
+static void
+pvgpu_submission_events(struct darwin_pvgpu_accel_conn *ac,
+    struct pvgpu_submission *s, const uint8_t *args)
+{
+	struct pvgpu_shm *m;
+	vm_offset_t addr[2] = { 0, 0 };
+	vm_size_t size[2] = { 0, 0 };
+	uint32_t r[6], first, off = 0, len;
+	u_int i, n = 0;
+	int error;
+
+	sx_slock(&ac->lock);
+	LIST_FOREACH(m, &ac->shms, link)
+		for (i = 0; i < 2; i++)
+			if (m->id == ((const uint32_t *)args)[i]) {
+				addr[i] = m->uaddr;
+				size[i] = m->size;
+			}
+	sx_sunlock(&ac->lock);
+	if (addr[0] == 0 || addr[1] == 0 || size[0] < 8)
+		return;
+	if ((error = copyin((void *)(addr[0] + 4), &first, 4)) != 0)
+		return;
+	for (;;) {
+		if (size[1] < sizeof(r) || off > size[1] - sizeof(r)) {
+			error = EINVAL;
+			break;
+		}
+		if ((error = copyin((void *)(addr[1] + off), r,
+		    sizeof(r))) != 0)
+			break;
+		if ((r[3] & PVGPU_SL_KERNEL) != 0) {
+			len = sizeof(r);
+			if ((error = pvgpu_range_events(s, addr[0], size[0],
+			    MAX(r[4], first), r[5], &n)) != 0)
+				break;
+		} else
+			len = PVGPU_SL_LEN(r[3]);
+		if ((r[3] & PVGPU_SL_LAST) != 0)
+			break;
+		if (len < 16 || len > size[1]) {
+			error = EINVAL;
+			break;
+		}
+		off += len;
+	}
+	if (error != 0)
+		darwin_log("darwin: AppleParavirtGPU: pid %d: a command buffer's "
+		    "events not understood (error %d, %u found)\n", ac->pid,
+		    error, n);
+}
+
+/* s is done: the events it signals that weren't yet, in order. */
+static void
+pvgpu_events_signal(struct pvgpu_submission *s)
+{
+	struct pvgpu_event *e;
+
+	TAILQ_FOREACH(e, &s->events, link)
+		if (!e->wait)
+			darwin_iosev_gpu_signal(e->ev, e->value);
+}
+
+/*
  * A submission done (by the host, or because it went): post its blocks.
  * A resource deletion done: the resource, kept for the host until now
  * (darwin_pvgpu_delete_resource), goes.
@@ -1150,6 +1299,7 @@ pvgpu_finish(struct pvgpu_submission *s, uint32_t status)
 	struct darwin_pvgpu_accel_conn *ac;
 	struct pvgpu_res *r = NULL;
 
+	pvgpu_events_signal(s);
 	sx_slock(&pvgpu_sx);
 	LIST_FOREACH(ac, &pvgpu_guests, link)
 		if (ac->gid == s->gid)
@@ -1639,29 +1789,30 @@ darwin_pvgpu_accel_notify_port(void *priv, uint32_t type __unused,
  */
 #define	PVGPU_T_SUBMIT		0
 #define	PVGPU_SUBMIT_MAX	64
+#define	PVGPU_SUBMIT_COUNT_MAX	4096	/* command buffers at once */
 #define	PVGPU_SUBMIT_SCHEDULED	0x10
 #define	PVGPU_SUBMIT_COMPLETED	0x18
 #define	PVGPU_COMPLETION_SIZE	40
 
+/* One command buffer for queue qid: its arguments sub, size bytes. */
 static int
-darwin_pvgpu_submit(struct darwin_pvgpu_accel_conn *ac, const uint64_t *args)
+pvgpu_submit_one(struct darwin_pvgpu_accel_conn *ac, uint32_t qid,
+    const uint8_t *sub, uint32_t size, uint32_t *stampp)
 {
-	uint8_t sub[PVGPU_SUBMIT_MAX];
 	struct pvgpu_submission *s;
 	struct pvgpu_cq *q;
 	uint64_t blocks[2];
-	uint32_t stamp, nq;
+	uint32_t nq;
 
-	if (args[1] < PVGPU_SUBMIT_COMPLETED + 8 || args[1] > PVGPU_SUBMIT_MAX ||
-	    copyin((void *)(uintptr_t)args[2], sub, args[1]) != 0)
-		return (0xe00002c2);		/* kIOReturnBadArgument */
-	blocks[0] = *(uint64_t *)(sub + PVGPU_SUBMIT_SCHEDULED);
-	blocks[1] = *(uint64_t *)(sub + PVGPU_SUBMIT_COMPLETED);
+	memcpy(&blocks[0], sub + PVGPU_SUBMIT_SCHEDULED, 8);
+	memcpy(&blocks[1], sub + PVGPU_SUBMIT_COMPLETED, 8);
 	s = malloc(sizeof(*s), M_TEMP, M_WAITOK | M_ZERO);
-	s->args = malloc(args[1], M_TEMP, M_WAITOK);
+	s->args = malloc(size, M_TEMP, M_WAITOK);
+	TAILQ_INIT(&s->events);
+	pvgpu_submission_events(ac, s, sub);
 	sx_xlock(&ac->lock);
 	LIST_FOREACH(q, &ac->cqs, link)
-		if (q->id == args[0])
+		if (q->id == qid)
 			break;
 	if (q == NULL || q->nq == 0) {
 		sx_xunlock(&ac->lock);
@@ -1669,7 +1820,7 @@ darwin_pvgpu_submit(struct darwin_pvgpu_accel_conn *ac, const uint64_t *args)
 		return (0xe00002c2);
 	}
 	nq = q->nq;
-	stamp = ++ac->submits;
+	*stampp = ++ac->submits;
 	/* a host runs it, or it completes now */
 	mtx_lock(&pvgpu_host_mtx);
 	if (pvgpu_host_attached) {
@@ -1677,10 +1828,10 @@ darwin_pvgpu_submit(struct darwin_pvgpu_accel_conn *ac, const uint64_t *args)
 		s->gid = ac->gid;
 		s->pid = ac->pid;
 		s->kind = PVGPU_MSG_SUBMIT;
-		s->queue = (uint32_t)args[0];
+		s->queue = qid;
 		s->nq = nq;
-		s->argsize = (uint32_t)args[1];
-		memcpy(s->args, sub, args[1]);
+		s->argsize = size;
+		memcpy(s->args, sub, size);
 		memcpy(s->blocks, blocks, sizeof(blocks));
 		TAILQ_INSERT_TAIL(&pvgpu_pending, s, link);
 		wakeup(&pvgpu_pending);
@@ -1688,13 +1839,80 @@ darwin_pvgpu_submit(struct darwin_pvgpu_accel_conn *ac, const uint64_t *args)
 	}
 	mtx_unlock(&pvgpu_host_mtx);
 	if (s != NULL) {
+		pvgpu_events_signal(s);
 		(void)pvgpu_post(ac, nq, blocks, 0);
 		pvgpu_msg_free(s);
 	}
 	sx_xunlock(&ac->lock);
+	return (0);
+}
+
+static int
+darwin_pvgpu_submit(struct darwin_pvgpu_accel_conn *ac, const uint64_t *args)
+{
+	uint8_t sub[PVGPU_SUBMIT_MAX];
+	uint32_t stamp;
+	int kr;
+
+	if (args[1] < PVGPU_SUBMIT_COMPLETED + 8 || args[1] > PVGPU_SUBMIT_MAX ||
+	    copyin((void *)(uintptr_t)args[2], sub, args[1]) != 0)
+		return (0xe00002c2);		/* kIOReturnBadArgument */
+	if ((kr = pvgpu_submit_one(ac, (uint32_t)args[0], sub,
+	    (uint32_t)args[1], &stamp)) != 0)
+		return (kr);
 	if (args[3] != 0)
 		(void)copyout(&stamp, (void *)(uintptr_t)args[3],
 		    sizeof(stamp));
+	return (0);
+}
+
+/*
+ * Method 29, the same for several command buffers at once: scalars {queue
+ * ID, a u32 not looked at, their count, the size of each one's arguments},
+ * struct in the arguments one after another; scalar out as trap 0's u32.
+ * IOGPU uses it when more than one is ready, as when they were enqueued in
+ * another order than committed.  Unknown here at first, such command buffers
+ * were never done: WebGL in Safari waited for them for ever.
+ */
+static int
+darwin_pvgpu_submit_many(struct darwin_pvgpu_accel_conn *ac,
+    struct iokit_call *c)
+{
+	const uint8_t *subs = c->struct_in;
+	uint8_t *ool = NULL;
+	uint64_t i, n, size;
+	uint32_t stamp = 0;
+	int kr = 0;
+
+	if (c->scalar_in_cnt < 4)
+		return (0xe00002c2);		/* kIOReturnBadArgument */
+	n = c->scalar_in[2];
+	size = c->scalar_in[3];
+	if (size < PVGPU_SUBMIT_COMPLETED + 8 || size > PVGPU_SUBMIT_MAX ||
+	    n == 0 || n > PVGPU_SUBMIT_COUNT_MAX)
+		return (0xe00002c2);
+	if (n * size > c->struct_in_size) {
+		/* more than 4096 bytes come out of line */
+		if (n * size > c->ool_in_size)
+			return (0xe00002c2);
+		ool = malloc(n * size, M_TEMP, M_WAITOK);
+		if (copyin((void *)(uintptr_t)c->ool_in, ool, n * size) != 0) {
+			free(ool, M_TEMP);
+			return (0xe00002c2);
+		}
+		subs = ool;
+	}
+	for (i = 0; i < n && kr == 0; i++)
+		kr = pvgpu_submit_one(ac, (uint32_t)c->scalar_in[0],
+		    subs + i * size, (uint32_t)size, &stamp);
+	free(ool, M_TEMP);
+	if (kr != 0)
+		return (kr);
+	if (c->scalar_out_cnt >= 1) {
+		c->scalar_out[0] = stamp;
+		c->scalar_out_cnt = 1;
+	}
+	c->struct_out_size = 0;
 	return (0);
 }
 
@@ -1921,21 +2139,11 @@ darwin_pvgpu_create_resource(struct darwin_pvgpu_accel_conn *ac,
 	size = *(const uint64_t *)((const char *)c->struct_in + RES_ARG_SIZE);
 	if (size > RES_MAX_SIZE)
 		return (0xe00002bd);		/* kIOReturnNoMemory */
-	sx_xlock(&ac->lock);
-	if (ac->shared == 0 ||
-	    ac->shared_used + RES_SHARED_SLOT > RES_SHARED_REGION) {
-		/* the old region stays mapped: its slots are in use */
-		if ((kr = pvgpu_anon_map(ac, RES_SHARED_REGION,
-		    &shared)) != 0) {
-			sx_xunlock(&ac->lock);
-			return (kr);
-		}
-		ac->shared = shared;
-		ac->shared_used = 0;
-	}
-	shared = ac->shared + ac->shared_used;
-	ac->shared_used += RES_SHARED_SLOT;
-	/* a failure past here wastes the slot, nothing else */
+	/*
+	 * The memory first, without the lock: zeroing it takes a while, and
+	 * finding it may wait for memory, which the host's report of a frame
+	 * done (pvgpu_finish) then waited for too.
+	 */
 	if (size != 0) {
 		r = malloc(sizeof(*r), M_TEMP, M_WAITOK | M_ZERO);
 		/* in 16K blocks: the host's GPU uses it in place */
@@ -1944,12 +2152,32 @@ darwin_pvgpu_create_resource(struct darwin_pvgpu_accel_conn *ac,
 		r->obj = vm_pager_allocate(OBJT_PHYS, NULL, r->size,
 		    VM_PROT_DEFAULT, 0, NULL);
 		if (r->obj == NULL || darwin_gpu_pages(r->obj, r->size) != 0) {
-			sx_xunlock(&ac->lock);
 			if (r->obj != NULL)
 				vm_object_deallocate(r->obj);
 			free(r, M_TEMP);
 			return (0xe00002bd);	/* kIOReturnNoMemory */
 		}
+	}
+	sx_xlock(&ac->lock);
+	if (ac->shared == 0 ||
+	    ac->shared_used + RES_SHARED_SLOT > RES_SHARED_REGION) {
+		/* the old region stays mapped: its slots are in use */
+		if ((kr = pvgpu_anon_map(ac, RES_SHARED_REGION,
+		    &shared)) != 0) {
+			sx_xunlock(&ac->lock);
+			if (r != NULL) {
+				vm_object_deallocate(r->obj);
+				free(r, M_TEMP);
+			}
+			return (kr);
+		}
+		ac->shared = shared;
+		ac->shared_used = 0;
+	}
+	shared = ac->shared + ac->shared_used;
+	ac->shared_used += RES_SHARED_SLOT;
+	/* a failure past here wastes the slot, nothing else */
+	if (r != NULL) {
 		if ((kr = pvgpu_obj_map(ac, r->obj, r->size, &data)) != 0) {
 			sx_xunlock(&ac->lock);
 			vm_object_deallocate(r->obj);
@@ -2653,6 +2881,8 @@ darwin_pvgpu_accel_method(void *priv, struct iokit_call *c)
 		c->scalar_out_cnt = 0;
 		c->struct_out_size = 0;
 		return (0);
+	case PVGPU_UC_SUBMIT:
+		return (darwin_pvgpu_submit_many(ac, c));
 	case PVGPU_UC_DEVICE_INFO:
 		if (c->struct_out_size < PVGPU_DEVINFO_SIZE +
 		    PVGPU_FEATURES_SIZE)
@@ -2942,6 +3172,60 @@ pvgpu_host_complete(struct iokit_call *c)
 	return (0);
 }
 
+/* Method 6, an event of a submission the host has (see "The host side"). */
+static int
+pvgpu_host_event(struct iokit_call *c)
+{
+	struct pvgpu_submission *s, *o;
+	struct pvgpu_event *e = NULL, *oe;
+	bool reached;
+
+	if (c->scalar_in_cnt < 2)
+		return (0xe00002c2);
+	mtx_lock(&pvgpu_host_mtx);
+	TAILQ_FOREACH(s, &pvgpu_inflight, link)
+		if (s->kind == PVGPU_MSG_SUBMIT && s->seq == c->scalar_in[0])
+			break;
+	if (s != NULL)
+		TAILQ_FOREACH(e, &s->events, link)
+			if (e->off == c->scalar_in[1])
+				break;
+	if (e == NULL) {
+		mtx_unlock(&pvgpu_host_mtx);
+		return (0xe00002f0);		/* kIOReturnNotFound */
+	}
+	if (!e->wait) {
+		/* ours now: the submission may go as soon as we unlock */
+		TAILQ_REMOVE(&s->events, e, link);
+		mtx_unlock(&pvgpu_host_mtx);
+		darwin_iosev_gpu_signal(e->ev, e->value);
+		darwin_iosev_drop(e->ev);
+		free(e, M_TEMP);
+		reached = true;
+	} else {
+		reached = darwin_iosev_value(e->ev) >= e->value;
+		/* or by work before it: the host runs all in order */
+		TAILQ_FOREACH(o, &pvgpu_inflight, link) {
+			if (reached)
+				break;
+			if (o->kind != PVGPU_MSG_SUBMIT || o->seq > s->seq)
+				continue;
+			TAILQ_FOREACH(oe, &o->events, link)
+				if (!oe->wait && oe->ev == e->ev &&
+				    oe->value >= e->value &&
+				    (o != s || oe->off < e->off))
+					reached = true;
+		}
+		mtx_unlock(&pvgpu_host_mtx);
+	}
+	if (c->scalar_out_cnt >= 1) {
+		c->scalar_out[0] = reached;
+		c->scalar_out_cnt = 1;
+	}
+	c->struct_out_size = 0;
+	return (0);
+}
+
 static int
 pvgpu_host_select(struct pvgpu_host_conn *hc, struct iokit_call *c)
 {
@@ -3074,6 +3358,8 @@ pvgpu_host_method(void *priv, struct iokit_call *c)
 		return (pvgpu_host_wait(c));
 	case PVGPU_HOST_COMPLETE:
 		return (pvgpu_host_complete(c));
+	case PVGPU_HOST_EVENT:
+		return (pvgpu_host_event(c));
 	case PVGPU_HOST_SELECT:
 	case PVGPU_HOST_SELECT_RES:
 		return (pvgpu_host_select(priv, c));

@@ -26,7 +26,8 @@
  *	1, 2	in: a 16-byte UUID (struct), a session's; it starts, ends.
  *	3	in: the length of the message in the send buffer, then up to
  *		5 IOSurface IDs it refers to.  out: an OSStatus.
- *	4	the guest has emptied the queue.
+ *	4	the guest has stopped reading the queue: it is empty, or a
+ *		message failed, and then the guest wants another wakeup.
  * The queue is an IODataQueue whose entries are messages of at most
  * 16384 bytes; the port gets a message when it stops being empty.
  *
@@ -292,6 +293,26 @@ pvv_to_guest(struct pvv_conn *pc, const char *data, uint32_t len)
 	return (error == ENOSPC ? EAGAIN : error);
 }
 
+/*
+ * The guest has stopped reading its queue (method 4): wake it again if
+ * there are messages left.  Its loop ends when the queue is empty, but also
+ * after a message that failed (one of a session that has just ended), and
+ * pvv_to_guest wakes it only for a queue that was empty: without this, all
+ * the process's videos stood still from then on.
+ */
+static void
+pvv_queue_left(struct pvv_conn *pc)
+{
+	volatile uint32_t *hdr = (volatile uint32_t *)pc->queue.kva;
+
+	sx_assert(&pvv_lock, SA_XLOCKED);
+	if (hdr == NULL || pc->port == NULL)
+		return;
+	/* its head and tail; only the guest moves the head, and it is here */
+	if (atomic_load_acq_32(&hdr[1]) != hdr[2])
+		(void)iokit_port_notify(pc->port, 0);
+}
+
 static int
 pvv_open(void *arg __unused, uint32_t type __unused, struct proc *p,
     void **privp)
@@ -489,6 +510,9 @@ pvv_method(void *priv, struct iokit_call *c)
 		return (kr);
 	case PVV_QUEUE_EMPTIED:
 		c->scalar_out_cnt = 0;
+		sx_xlock(&pvv_lock);
+		pvv_queue_left(pc);
+		sx_xunlock(&pvv_lock);
 		return (kIOReturnSuccess);
 	}
 	darwin_iokit_log_call("pvvideo", pvv_seen, c);

@@ -535,6 +535,12 @@ int	darwin_iosev_method(struct darwin_iosev_conn *ec,
 int	darwin_iosev_trap(struct darwin_iosev_conn *ec, uint32_t index,
 	    const uint64_t *args);
 void	darwin_iosev_fini(void);
+/* for the GPU's command buffers (darwin_pvgpu.c) */
+struct iosev;
+struct iosev *darwin_iosev_hold(uint32_t name);
+void	darwin_iosev_drop(struct iosev *ev);
+void	darwin_iosev_gpu_signal(struct iosev *ev, uint64_t v);
+uint64_t darwin_iosev_value(struct iosev *ev);
 struct vm_object;
 /* darwin_pvgpu.c: memory the host's GPU can use in place (16K blocks) */
 #define	DARWIN_GPU_PAGE		(16 * 1024)

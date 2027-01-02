@@ -49,6 +49,7 @@ extern kern_return_t host_get_io_master(host_t, mach_port_t *);
 
 #define	HOST_SELECT_SURFACE 4
 #define	HOST_INPUT	5	/* kind, three values: pvgpudisplay.h's */
+#define	HOST_EVENT	6	/* submission, its command's offset */
 
 /* IOGPU's resource create, and the driver's object methods */
 #define	DEV_CREATE_RESOURCE 9
@@ -362,12 +363,30 @@ ser_string(const uint8_t *d, size_t len, const struct ser_node *n,
 	return ([NSString stringWithUTF8String:(const char *)d + s]);
 }
 
+/*
+ * The key of guest GID's object REF (or resource) in the tables below: one
+ * number.  An array of the two has the same hash as every other array of
+ * two (CoreFoundation's is the count), so each lookup went through the
+ * whole table: a third of the main thread's time with a page that has
+ * thousands of textures.
+ */
+static NSNumber *
+obj_key(uint32_t gid, uint32_t ref)
+{
+
+	return (@((long long)((uint64_t)gid << 32 | ref)));
+}
+#define	KEY_GID(k)	((uint32_t)((k).unsignedLongLongValue >> 32))
+#define	KEY_REF(k)	((uint32_t)(k).unsignedLongLongValue)
+/* a depth-stencil state's in sdescs, which has samplers by the same refs */
+#define	DS_KEY(gid, ref)	obj_key((gid) | 1u << 30, (ref))
+
 /* functions and pipelines by (guest, ref) */
 static id
 lookup(NSDictionary *dict, uint32_t gid, uint32_t ref)
 {
 
-	return (dict[@[@(gid), @(ref)]]);
+	return (dict[obj_key(gid, ref)]);
 }
 
 static NSMutableDictionary *pipelines;
@@ -756,11 +775,11 @@ state_object(uint32_t gid, const uint8_t *p, uint32_t len)
 		npipefail++;
 		return;
 	}
-	pipelines[@[@(gid), @(ref)]] = ps;
+	pipelines[obj_key(gid, ref)] = ps;
 	/* (always: a single pass may be traced later) */
 	if (pstrides == nil)
 		pstrides = [NSMutableDictionary dictionary];
-	pstrides[@[@(gid), @(ref)]] = @(rp.vertexDescriptor.layouts[1].stride);
+	pstrides[obj_key(gid, ref)] = @(rp.vertexDescriptor.layouts[1].stride);
 	if (trace) {
 		MTLVertexDescriptor *vd = rp.vertexDescriptor;
 
@@ -782,7 +801,7 @@ state_object(uint32_t gid, const uint8_t *p, uint32_t len)
 				    (unsigned long)vd.layouts[
 				    vd.attributes[i].bufferIndex].stepFunction);
 	}
-	pnames[@[@(gid), @(ref)]] = [NSString stringWithFormat:@"%@ %@ "
+	pnames[obj_key(gid, ref)] = [NSString stringWithFormat:@"%@ %@ "
 	    "(colour formats %lu %lu)", rp.label != nil ? rp.label : @"",
 	    rp.fragmentFunction != nil ? rp.fragmentFunction.name : @"(none)",
 	    (unsigned long)rp.colorAttachments[0].pixelFormat,
@@ -813,7 +832,7 @@ state_object(uint32_t gid, const uint8_t *p, uint32_t len)
 		    rp.vertexFunction.name];
 		if (pblends == nil)
 			pblends = [NSMutableDictionary dictionary];
-		pblends[@[@(gid), @(ref)]] = bl;
+		pblends[obj_key(gid, ref)] = bl;
 	}
 	if (skipping(gid, ref))
 		printf("darwin-display-host: pipeline %#x: its draws are SKIPPED "
@@ -920,7 +939,7 @@ skipping(uint32_t gid, uint32_t ref)
 		skip_load();
 	if (skip_draws[0] == '\0')
 		return (false);
-	name = pnames[@[@(gid), @(ref)]];
+	name = pnames[obj_key(gid, ref)];
 	return (name != nil && [name containsString:@(skip_draws)]);
 }
 
@@ -1304,7 +1323,7 @@ static NSMutableDictionary *textures;	/* (guest, ref): PVTexture */
 
 /* the texture at key k is the guest's no longer */
 static void
-texture_dropped(NSArray *k)
+texture_dropped(NSNumber *k)
 {
 	PVTexture *t = textures[k];
 
@@ -1323,7 +1342,7 @@ static NSMutableDictionary *resmaps;	/* (guest, resource ID): PVResMap */
 static PVResMap *
 res_mapping(uint32_t gid, uint32_t rid)
 {
-	NSArray *k = @[@(gid), @(rid)];
+	NSNumber *k = obj_key(gid, rid);
 	uint64_t in[2] = { gid, rid }, size = 0;
 	mach_vm_address_t addr = 0;
 	mach_vm_size_t msize = 0;
@@ -1396,6 +1415,45 @@ guest_buffer(uint8_t *bytes, uint64_t size, PVResMap *map)
 	    deallocator:^(void *p, NSUInteger l) { (void)map; }]);
 }
 
+/*
+ * IOSurfaces' memory, mapped and imported, by surface ID (darwin.ko never
+ * gives an ID twice).  A video or a page's tiles go round a few surfaces,
+ * with a new texture for each picture: mapping 15 MB for the GPU each time
+ * was almost half of the main thread's work while GitHub's page scrolled.
+ * Kept until SURFACE_KEEP after the last texture was made on it, so a
+ * surface the guest has let go is not kept alive for long.
+ */
+@interface PVSurfaceMemory : NSObject
+@property (strong) PVResMap *map;
+@property (strong) id<MTLBuffer> buffer;	/* or nil: not importable */
+@property uint64_t used;		/* now_ns() */
+@end
+
+@implementation PVSurfaceMemory
+@end
+
+#define	SURFACE_KEEP	2000000000ULL	/* ns */
+static NSMutableDictionary *surfmems;	/* surface ID: PVSurfaceMemory */
+static unsigned nsurfmade, nsurfreused;
+
+/* The surfaces not used for a while go; often called, looks twice a second. */
+static void
+surface_memory_sweep(void)
+{
+	static uint64_t last;
+	const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	NSMutableArray *old;
+
+	if (surfmems.count == 0 || now - last < 500000000)
+		return;
+	last = now;
+	old = [NSMutableArray array];
+	for (NSNumber *k in surfmems)
+		if (now - ((PVSurfaceMemory *)surfmems[k]).used > SURFACE_KEEP)
+			[old addObject:k];
+	[surfmems removeObjectsForKeys:old];
+}
+
 static unsigned ntexcopied, nbufcopied;
 
 /*
@@ -1437,8 +1495,8 @@ texture_made(uint32_t gid, uint32_t ref, MTLTextureDescriptor *td,
 	    !own_memoryless) {
 		t.pool = memoryless_pool(td);
 		[t.pool users:1];
-		texture_dropped(@[@(gid), @(ref)]);
-		textures[@[@(gid), @(ref)]] = t;
+		texture_dropped(obj_key(gid, ref));
+		textures[obj_key(gid, ref)] = t;
 		ntextures++;
 		nmemoryless++;
 		return (true);
@@ -1452,8 +1510,25 @@ texture_made(uint32_t gid, uint32_t ref, MTLTextureDescriptor *td,
 		 */
 		if (td.height == 1 && td.depth == 1 && bpr % 16 != 0)
 			bpr = (bpr + 15) & ~(uint64_t)15;
-		if ((mem = guest_buffer(bytes, size, map)) != nil)
-			tex = [mem newTextureWithDescriptor:td offset:offset
+		if (surface != 0) {
+			PVSurfaceMemory *sm = surfmems[@(surface)];
+
+			if (sm == nil || sm.map != map) {
+				sm = [PVSurfaceMemory new];
+				sm.map = map;
+				sm.buffer = guest_buffer(bytes, size, map);
+				if (surfmems == nil)
+					surfmems = [NSMutableDictionary dictionary];
+				surfmems[@(surface)] = sm;
+				nsurfmade++;
+			} else
+				nsurfreused++;
+			sm.used = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+			mem = sm.buffer;
+		} else
+			mem = guest_buffer(bytes, size, map);
+		if (mem != nil)
+			tex =[mem newTextureWithDescriptor:td offset:offset
 			    bytesPerRow:bpr];
 		if (tex == nil) {
 			printf("darwin-display-host: texture %#x (%lux%lu, format %lu, "
@@ -1502,8 +1577,8 @@ texture_made(uint32_t gid, uint32_t ref, MTLTextureDescriptor *td,
 			    (unsigned long)td.mipmapLevelCount,
 			    t.copied ? " (copied)" : "", big_live);
 	}
-	texture_dropped(@[@(gid), @(ref)]);
-	textures[@[@(gid), @(ref)]] = t;
+	texture_dropped(obj_key(gid, ref));
+	textures[obj_key(gid, ref)] = t;
 	ntextures++;
 	return (true);
 }
@@ -1517,6 +1592,8 @@ texture_made(uint32_t gid, uint32_t ref, MTLTextureDescriptor *td,
  *   kind 2, a texture with its own memory; kind 4, the same on the
  *     resource made before it: the operation is 0x40 bytes (bytes per row
  *     at 0x28), then {u32 0x2c, u32 ref, the texture descriptor}.
+ *   kind 3, a texture with depth and stencil (a WebGL canvas's), as kind 2
+ *     with more before the texture operation.
  *   kind 6, a texture on an IOSurface (resource type 0x82; the surface's
  *     ID at 0x38 of IOGPU's arguments): {u32 0xc, u32 0x30, u32 ref, the
  *     texture descriptor, u16 plane, u16 rotation}.
@@ -1529,6 +1606,7 @@ static bool trace;			/* PVGPU_TRACE (set in main) */
 #define	RES_ARG_DRIVER		0x58
 #define	RES_BUFFER		1
 #define	RES_TEXTURE		2
+#define	RES_TEXTURE_PLANES	3
 #define	RES_TEXTURE_PREV	4
 #define	RES_SURFACE_TEXTURE	6
 #define	OP_IOSURFACE_TEXTURE	0xc
@@ -1547,10 +1625,10 @@ static unsigned nresdeleted;
 static void
 texture_of_resource(uint32_t gid, uint32_t ref, uint32_t rid)
 {
-	PVTexture *t = textures[@[@(gid), @(ref)]];
+	PVTexture *t = textures[obj_key(gid, ref)];
 
 	t.rid = rid;
-	resobjs[@[@(gid), @(rid)]] = @[@(gid), @(ref)];
+	resobjs[obj_key(gid, rid)] = obj_key(gid, ref);
 }
 
 static void
@@ -1613,11 +1691,12 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 		}
 		if (b.buffer == nil)
 			return;
-		buffers[@[@(gid), @(ref)]] = b;
-		resobjs[@[@(gid), @(rid)]] = @[@(gid), @(ref)];
+		buffers[obj_key(gid, ref)] = b;
+		resobjs[obj_key(gid, rid)] = obj_key(gid, ref);
 		nbuffers++;
 		return;
 	case RES_TEXTURE:
+	case RES_TEXTURE_PLANES:
 	case RES_TEXTURE_PREV:
 		if (len < 16 + RES_ARGS + TEX_OP_PREFIX + 8 + 32)
 			return;
@@ -1685,6 +1764,10 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 		}
 		mem = NULL;
 		map = nil;
+		/* depth and stencil lie apart in the guest's memory, and only
+		 * the GPU uses them: the host's own */
+		if (kind == RES_TEXTURE_PLANES)
+			td.storageMode = MTLStorageModePrivate;
 		/* private storage: no guest copy to follow */
 		/*
 		 * (kind 4: its own resource's memory when it has any --
@@ -1716,6 +1799,14 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 	case RES_SURFACE_TEXTURE:
 		break;
 	default:
+		if (kind != 0) {
+			static uint64_t said;
+
+			if ((said & 1ULL << (kind % 64)) == 0)
+				printf("darwin-display-host: resource %u: kind %u not "
+				    "handled\n", rid, kind);
+			said |= 1ULL << (kind % 64);
+		}
 		return;
 	}
 	if (*(const uint32_t *)(p + 4) != RES_IOSURFACE ||
@@ -1737,22 +1828,30 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 	sin[0] = sid;
 	sin[1] = plane;
 	sout[5] = 0;
+	if ((map = ((PVSurfaceMemory *)surfmems[@(sid)]).map) != nil) {
+		/* mapped for an earlier texture: PVSurfaceMemory */
+		addr = map.addr;
+		msize = map.size;
+	}
 	if (host_call(HOST_SELECT_SURFACE, sin, 2, sout, n, NULL, NULL) !=
-	    KERN_SUCCESS || io_connect_map_memory_into_task(host, 0,
-	    mach_task_self(), &addr, &msize, 1) != KERN_SUCCESS ||
+	    KERN_SUCCESS || (map == nil &&
+	    io_connect_map_memory_into_task(host, 0,
+	    mach_task_self(), &addr, &msize, 1) != KERN_SUCCESS) ||
 	    sout[5] + sout[3] * td.height > msize) {
 		fprintf(stderr, "darwin-display-host: texture %#x: surface %u plane %u "
 		    "not mapped\n", ref, sid, plane);
-		if (addr != 0)
+		if (map == nil && addr != 0)
 			(void)mach_vm_deallocate(mach_task_self(), addr,
 			    msize);
 		ntexfail++;
 		return;
 	}
 	/* the mapping stays while the texture is on it */
-	map = [PVResMap new];
-	map.addr = addr;
-	map.size = msize;
+	if (map == nil) {
+		map = [PVResMap new];
+		map.addr = addr;
+		map.size = msize;
+	}
 	if (trace)
 		printf("darwin-display-host: texture %#x: surface %u%s, %llux%llu, "
 		    "format %lu; the texture %lux%lu, the surface's rows %llu "
@@ -1765,7 +1864,7 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 	    sout[3], sid, map))
 		fprintf(stderr, "darwin-display-host: texture %#x NOT made\n", ref);
 	else {
-		PVTexture *t = textures[@[@(gid), @(ref)]];
+		PVTexture *t = textures[obj_key(gid, ref)];
 
 		t.surfWidth = (uint32_t)sout[1];
 		t.surfHeight = (uint32_t)sout[2];
@@ -1784,20 +1883,20 @@ resource_made(uint32_t gid, const uint8_t *p, uint32_t len)
 static void
 resource_deleted(uint32_t gid, const uint8_t *p, uint32_t len)
 {
-	NSArray *rk, *ok;
+	NSNumber *rk, *ok;
 	PVBuffer *b;
 	PVTexture *t;
 
 	if (len < 4)
 		return;
-	rk = @[@(gid), @(*(const uint32_t *)p)];
+	rk = obj_key(gid, *(const uint32_t *)p);
 	[resmaps removeObjectForKey:rk];
 	if ((ok = resobjs[rk]) != nil) {
 		[resobjs removeObjectForKey:rk];
 		/* a ref the guest has given to something newer stays */
-		if ((b = buffers[ok]) != nil && b.rid == [rk[1] unsignedIntValue])
+		if ((b = buffers[ok]) != nil && b.rid == KEY_REF(rk))
 			[buffers removeObjectForKey:ok];
-		if ((t = textures[ok]) != nil && t.rid == [rk[1] unsignedIntValue])
+		if ((t = textures[ok]) != nil && t.rid == KEY_REF(rk))
 			texture_dropped(ok);
 	}
 	nresdeleted++;
@@ -1816,14 +1915,12 @@ static unsigned nguestsgone;
 static void
 guest_gone(uint32_t gid)
 {
-	NSNumber *g = @(gid);
-
 	for (NSMutableDictionary *d in @[resmaps, resobjs, buffers, textures,
 	    samplers, dsstates, pipelines, cpipelines, functions]) {
 		NSMutableArray *keys = [NSMutableArray array];
 
-		for (NSArray *k in d)
-			if ([k[0] isEqual:g])
+		for (NSNumber *k in d)
+			if (KEY_GID(k) == gid)
 				[keys addObject:k];
 		[d removeObjectsForKeys:keys];
 	}
@@ -2232,7 +2329,7 @@ texture_view(uint32_t gid, const uint8_t *p, uint32_t len)
 	    (type == OP_BUFFER_TEXTURE && len >= 8 + 0x40)) {
 		td = type == OP_BUFFER_TEXTURE2 ? texture_descriptor2(op + 32) :
 		    texture_descriptor(op + 32);
-		if ((b = buffers[@[@(gid), @(parent)]]) == nil) {
+		if ((b = buffers[obj_key(gid, parent)]) == nil) {
 			printf("darwin-display-host: texture %#x on buffer %#x: no such "
 			    "buffer\n", ref, parent);
 			return;
@@ -2253,7 +2350,7 @@ texture_view(uint32_t gid, const uint8_t *p, uint32_t len)
 	if (type == OP_TEXTURE_VIEW && len >= 8 + 0x38) {
 		const uint8_t *sw = op + 52;
 
-		if ((pt = textures[@[@(gid), @(parent)]]) == nil ||
+		if ((pt = textures[obj_key(gid, parent)]) == nil ||
 		    pt.texture == nil) {
 			printf("darwin-display-host: view %#x of texture %#x: no such "
 			    "texture%s\n", ref, parent,
@@ -2292,8 +2389,8 @@ texture_view(uint32_t gid, const uint8_t *p, uint32_t len)
 			    "levels %llu+%llu\n", gid, ref, parent,
 			    *(const unsigned long long *)(op + 20),
 			    *(const unsigned long long *)(op + 28));
-		texture_dropped(@[@(gid), @(ref)]);
-		textures[@[@(gid), @(ref)]] = t;
+		texture_dropped(obj_key(gid, ref));
+		textures[obj_key(gid, ref)] = t;
 		ntextures++;
 		return;
 	}
@@ -2337,11 +2434,11 @@ sampler_object(uint32_t gid, const uint8_t *p, uint32_t len)
 		    *(const uint32_t *)p);
 		return;
 	}
-	samplers[@[@(gid), @(*(const uint32_t *)p)]] = s;
+	samplers[obj_key(gid, *(const uint32_t *)p)] = s;
 	nsamplers++;
 	if (sdescs == nil)
 		sdescs = [NSMutableDictionary dictionary];
-	sdescs[@[@(gid), @(*(const uint32_t *)p)]] = [NSString stringWithFormat:
+	sdescs[obj_key(gid, *(const uint32_t *)p)] = [NSString stringWithFormat:
 	    @"bits %#llx: min %lu mag %lu mip %lu, address %lu %lu, lod %g-%g, "
 	    "aniso %lu, %s", (unsigned long long)b, (unsigned long)sd.minFilter,
 	    (unsigned long)sd.magFilter, (unsigned long)sd.mipFilter,
@@ -2402,8 +2499,8 @@ depth_stencil_object(uint32_t gid, const uint8_t *p, uint32_t len)
 	}
 	if (sdescs == nil)
 		sdescs = [NSMutableDictionary dictionary];
-	/* (the watch's; keyed apart from the samplers by a "ds" third element) */
-	sdescs[@[@(gid), @(*(const uint32_t *)p), @"ds"]] = [NSString
+	/* (the watch's; keyed apart from the samplers by DS_KEY) */
+	sdescs[DS_KEY(gid, *(const uint32_t *)p)] = [NSString
 	    stringWithFormat:@"bits %#x front %#x/%#x/%#x back %#x/%#x/%#x", b,
 	    *(const uint32_t *)(p + 20), *(const uint32_t *)(p + 24),
 	    *(const uint32_t *)(p + 28), *(const uint32_t *)(p + 32),
@@ -2414,7 +2511,7 @@ depth_stencil_object(uint32_t gid, const uint8_t *p, uint32_t len)
 		    *(const uint32_t *)(p + 20), *(const uint32_t *)(p + 24),
 		    *(const uint32_t *)(p + 28), *(const uint32_t *)(p + 32),
 		    *(const uint32_t *)(p + 36), *(const uint32_t *)(p + 40));
-	dsstates[@[@(gid), @(*(const uint32_t *)p)]] = s;
+	dsstates[obj_key(gid, *(const uint32_t *)p)] = s;
 	ndsstates++;
 }
 
@@ -2495,7 +2592,7 @@ compute_pipeline(uint32_t gid, const uint8_t *p, uint32_t len)
 		npipefail++;
 		return;
 	}
-	cpipelines[@[@(gid), @(ref)]] = ps;
+	cpipelines[obj_key(gid, ref)] = ps;
 	npipes++;
 	/* {key, value}: 1 max threads, 2 a flag, 3 width, 4 threadgroup
 	 * memory (-[AppleParavirtComputePipelineState parseReply:]) */
@@ -2569,7 +2666,7 @@ function_variant(uint32_t gid, const uint8_t *p, uint32_t len)
 	NSArray *made = libcache[code];
 	if (made != nil) {
 		for (id<MTLFunction> f in made) {
-			functions[@[@(gid), @(ref)]] = f;
+			functions[obj_key(gid, ref)] = f;
 			watch_library(f.name, code);
 		}
 		nlibcached++;
@@ -2605,7 +2702,7 @@ function_variant(uint32_t gid, const uint8_t *p, uint32_t len)
 		}
 		watch_library(name, code);
 		if (f != nil) {
-			functions[@[@(gid), @(ref)]] = f;
+			functions[obj_key(gid, ref)] = f;
 			[fns addObject:f];
 			nfuncs++;
 		}
@@ -2624,9 +2721,13 @@ function_variant(uint32_t gid, const uint8_t *p, uint32_t len)
  * resource ID, u32 length} each: PG command bytes in that resource, a
  * chunk {u32 total, u32 0} then commands {u32 opcode, u32 size (with this
  * header), payload}, in order.  Where the commands end is in the
- * submit's second shmem, the segment list (commands_end()).
+ * submit's second shmem, the segment list (commands_end()).  Types 3 and
+ * 4 signal an event and wait for one: darwin.ko knows the events, by the
+ * command's offset (HOST_EVENT).
  */
 #define	KC_EXEC		0x10000
+#define	KC_SIGNAL	0x3
+#define	KC_WAIT		0x4
 
 /* PG opcodes the replay knows (darwin/pvgpu/pgops.txt) */
 #define	PG_DRAW_WIDE		0x0	/* u32 type, u64 start, u64 count */
@@ -2653,6 +2754,8 @@ function_variant(uint32_t gid, const uint8_t *p, uint32_t len)
 #define	PG_VERT_BUFFERS		0x7d
 #define	PG_VERT_BUFFER_OFFSET	0x7e
 #define	PG_VERT_SAMPLERS	0x7f
+#define	PG_FRAG_SAMPLERS_LOD	0x71	/* u32 first, n, {u32 ref, 2 floats} */
+#define	PG_VERT_SAMPLERS_LOD	0x80
 #define	PG_VERT_TEXTURES	0x81
 #define	PG_VIEWPORT		0x82	/* doubles x, y, w, h, znear, zfar */
 
@@ -2664,6 +2767,8 @@ static uint64_t ops_unknown[8];		/* opcodes < 512, noted once */
 /* the submission being replayed */
 static uint32_t rgid;
 static id<MTLCommandBuffer> rcb;
+#define	PART_PASSES	6		/* render passes in a part, render_pass */
+static unsigned rcb_first_pass;		/* tm_passes when rcb was made */
 static id<MTLRenderCommandEncoder> renc;
 static bool rpipeline;
 static uint32_t rvb1;			/* PVGPU_TRACE: vertex buffer 1, */
@@ -2704,14 +2809,14 @@ watch_draw(void)
 			    t.copied ? " copied" : ""];
 	}
 	for (i = 0; i < 4; i++)
-		if (rfsamp[i] != 0 && sdescs[@[@(rgid), @(rfsamp[i])]] != nil)
+		if (rfsamp[i] != 0 && sdescs[obj_key(rgid, rfsamp[i])] != nil)
 			[s appendFormat:@" samp%u %#x %@;", i, rfsamp[i],
-			    sdescs[@[@(rgid), @(rfsamp[i])]]];
-	if (pblends[@[@(rgid), @(rpref)]] != nil)
+			    sdescs[obj_key(rgid, rfsamp[i])]];
+	if (pblends[obj_key(rgid, rpref)] != nil)
 		[s appendFormat:@" pipeline %#x:%@", rpref,
-		    pblends[@[@(rgid), @(rpref)]]];
+		    pblends[obj_key(rgid, rpref)]];
 	[s appendFormat:@"; depth-stencil %#x %@", rdsref,
-	    sdescs[@[@(rgid), @(rdsref), @"ds"]] ?: @"(none)"];
+	    sdescs[DS_KEY(rgid, rdsref)] ?: @"(none)"];
 	if (watched == nil)
 		watched = [NSMutableSet set];
 	if ([watched containsObject:s])
@@ -3071,11 +3176,11 @@ watch_snap(id<MTLCommandBuffer> cb)
 	uint32_t sref = 0;
 
 	/* the guest's ref of the attachment (to match the watch's tex refs) */
-	for (NSArray *k in textures) {
+	for (NSNumber *k in textures) {
 		PVTexture *t = textures[k];
 
-		if (t.texture == x && [k[0] unsignedIntValue] == rgid) {
-			sref = [k[1] unsignedIntValue];
+		if (t.texture == x && KEY_GID(k) == rgid) {
+			sref = KEY_REF(k);
 			break;
 		}
 	}
@@ -3424,6 +3529,12 @@ render_pass(const uint8_t *p, uint32_t len)
 		rp.stencilAttachment.clearStencil =
 		    *(const uint32_t *)(p + 0x44);
 	}
+	if ((*(const uint32_t *)p != 0 && rp.depthAttachment.texture == nil) ||
+	    (*(const uint32_t *)(p + 0x28) != 0 &&
+	    rp.stencilAttachment.texture == nil))
+		printf("darwin-display-host: render pass: no depth texture %#x or "
+		    "stencil texture %#x\n", *(const uint32_t *)p,
+		    *(const uint32_t *)(p + 0x28));
 	if (trace && (rp.depthAttachment.texture != nil ||
 	    rp.stencilAttachment.texture != nil))
 		printf("darwin-display-host:   depth: texture %#x (format %lu), load %lu, "
@@ -3517,6 +3628,25 @@ render_pass(const uint8_t *p, uint32_t len)
 		    "no error");
 		rcb = [queue commandBuffer];
 	}
+	/*
+	 * A submission of many passes goes to the GPU in parts, so that it
+	 * draws the first ones while the rest are encoded.  A frame of
+	 * WindowServer's with a glass toolbar over what scrolls is 34 passes,
+	 * and only just missed every second refresh.
+	 */
+	if (tm_passes > rcb_first_pass + PART_PASSES) {
+		[rcb addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+			if (cb.error != nil) {
+				printf("darwin-display-host: command buffer "
+				    "failed: %s\n",
+				    cb.error.localizedDescription.UTF8String);
+				__sync_fetch_and_add(&nreplayfail, 1);
+			}
+		}];
+		[rcb commit];
+		rcb = [queue commandBuffer];
+		rcb_first_pass = tm_passes - 1;
+	}
 	renc = [rcb renderCommandEncoderWithDescriptor:rp];
 	if (renc == nil)
 		printf("darwin-display-host: render pass: no encoder\n");
@@ -3556,6 +3686,41 @@ bind_refs(uint32_t op, const uint8_t *p, uint32_t len)
 			    atIndex:first + i];
 			break;
 		}
+	}
+}
+
+/*
+ * {u32 first, u32 count, then {u32 ref, float smallest level, float largest}
+ * each} (read from the driver's code): WebGL's samplers.
+ */
+static void
+bind_samplers_lod(bool vertex, const uint8_t *p, uint32_t len)
+{
+	uint32_t first, count, i;
+
+	if (len < 8)
+		return;
+	first = *(const uint32_t *)p;
+	count = *(const uint32_t *)(p + 4);
+	for (i = 0; i < count && 8 + 12 * (i + 1) <= len; i++) {
+		const uint8_t *e = p + 8 + 12 * i;
+		const uint32_t ref = *(const uint32_t *)e;
+		const float lo = *(const float *)(e + 4);
+		const float hi = *(const float *)(e + 8);
+		id<MTLSamplerState> s = lookup(samplers, rgid, ref);
+
+		if (!vertex && first + i < 4)
+			rfsamp[first + i] = ref;
+		if (s == nil && vertex)
+			[renc setVertexSamplerState:nil atIndex:first + i];
+		else if (s == nil)
+			[renc setFragmentSamplerState:nil atIndex:first + i];
+		else if (vertex)
+			[renc setVertexSamplerState:s lodMinClamp:lo
+			    lodMaxClamp:hi atIndex:first + i];
+		else
+			[renc setFragmentSamplerState:s lodMinClamp:lo
+			    lodMaxClamp:hi atIndex:first + i];
 	}
 }
 
@@ -4068,16 +4233,15 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 	 * destinationOffset:destinationBytesPerRow:destinationBytesPerImage:
 	 * options:], 88 bytes: {u32 texture ref, u32 buffer ref, u64 origin
 	 * x, y, z, u64 size w, h, d, u64 offset, bytes per row, bytes per
-	 * image, then 8 bytes taken as u32 slice and u32 level} (seen from
-	 * imgwprobe's copy of texels 1..3 to offset 16; every copy seen had
-	 * zeros in the last 8).  The icon renderer reads its icon back so,
-	 * and found it empty: every application's icon was the generic one
-	 * and the Dock's were blank.
+	 * image, u16 slice, u16 level, u16 options} (read from the driver's
+	 * code; the options aren't used).  The icon renderer reads its icon
+	 * back so, and found it empty: every application's icon was the
+	 * generic one and the Dock's were blank.
 	 */
 	if (op == 0x12e && len >= 88) {
 		const uint64_t *q = (const uint64_t *)(p + 8);
-		uint32_t slice = *(const uint32_t *)(p + 80);
-		uint32_t level = *(const uint32_t *)(p + 84);
+		uint32_t slice = *(const uint16_t *)(p + 80);
+		uint32_t level = *(const uint16_t *)(p + 82);
 		id<MTLBlitCommandEncoder> be;
 		id<MTLTexture> tx;
 		id<MTLBuffer> b;
@@ -4124,14 +4288,14 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 	 * toTexture:destinationSlice:destinationLevel:destinationOrigin:
 	 * options:], 88 bytes: {u32 buffer ref, u32 texture ref, u64 offset,
 	 * bytes per row, bytes per image, u64 size w, h, d, u64 origin x, y,
-	 * z, then 8 bytes taken as u32 slice and u32 level, as 0x12e's} (seen
-	 * from imageblocktest's upload of a 200x140 picture; zeros in the
-	 * last 32).  Skipped, a program's uploaded textures were empty.
+	 * z, u16 slice, u16 level, u32 options} (read from the driver's code;
+	 * the options aren't used).  Skipped, a program's uploaded textures
+	 * were empty.
 	 */
 	if (op == 0x12c && len >= 88) {
 		const uint64_t *q = (const uint64_t *)(p + 8);
-		uint32_t slice = *(const uint32_t *)(p + 80);
-		uint32_t level = *(const uint32_t *)(p + 84);
+		uint32_t slice = *(const uint16_t *)(p + 80);
+		uint32_t level = *(const uint16_t *)(p + 82);
 		id<MTLBlitCommandEncoder> be;
 		id<MTLTexture> tx;
 		id<MTLBuffer> b;
@@ -4170,6 +4334,114 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 			    destinationOrigin:MTLOriginMake(q[6], q[7], q[8])];
 			[be endEncoding];
 			[rwritten addObject:t];
+		}
+		return (true);
+	}
+	/*
+	 * 0x12d, copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:,
+	 * 32 bytes: {u32 source ref, u32 destination ref, u64 source offset,
+	 * destination offset, size} (seen from mtleventtest).
+	 */
+	if (op == 0x12d && len >= 32) {
+		const uint64_t *q = (const uint64_t *)(p + 8);
+		id<MTLBlitCommandEncoder> be;
+		id<MTLBuffer> from, to;
+
+		end_encoder();
+		from = use_buffer(*(const uint32_t *)p);
+		to = use_buffer(*(const uint32_t *)(p + 4));
+		if (from == nil || to == nil || q[0] > from.length ||
+		    q[2] > from.length - q[0] || q[1] > to.length ||
+		    q[2] > to.length - q[1]) {
+			note_op(op, "(buffer to buffer) without a buffer, or out "
+			    "of range: skipped");
+			return (true);
+		}
+		if (q[2] != 0 && (be = [rcb blitCommandEncoder]) != nil) {
+			[be copyFromBuffer:from sourceOffset:q[0] toBuffer:to
+			    destinationOffset:q[1] size:q[2]];
+			[be endEncoding];
+		}
+		return (true);
+	}
+	/*
+	 * 0x12f and (with u32 options more, not used) 0x130, copyFromTexture:
+	 * sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:
+	 * destinationSlice:destinationLevel:destinationOrigin:, 88 bytes:
+	 * {u32 source ref, u32 destination ref, u64 origin x, y, z, u64 size
+	 * w, h, d, u64 destination x, y, z, u16 source slice, u16 source
+	 * level, u16 destination slice, u16 destination level} (read from
+	 * the driver's code).
+	 */
+	if ((op == 0x12f || op == 0x130) && len >= 88) {
+		const uint64_t *q = (const uint64_t *)(p + 8);
+		const uint16_t *sl = (const uint16_t *)(p + 80);
+		id<MTLBlitCommandEncoder> be;
+		PVTexture *t[2];
+		bool ok = true;
+		int i;
+
+		end_encoder();
+		t[0] = use_texture(*(const uint32_t *)p);
+		t[1] = use_texture(*(const uint32_t *)(p + 4));
+		for (i = 0; i < 2 && ok; i++) {
+			id<MTLTexture> tx = t[i].texture;
+			const uint64_t *o = i == 0 ? q : q + 6;
+			uint32_t slice = sl[2 * i], level = sl[2 * i + 1];
+			uint64_t w, h, d;
+
+			if (tx == nil || level >= tx.mipmapLevelCount ||
+			    slice >= MAX(tx.arrayLength, 1) *
+			    (tx.textureType == MTLTextureTypeCube ? 6 : 1)) {
+				ok = false;
+				break;
+			}
+			w = MAX(tx.width >> level, 1);
+			h = MAX(tx.height >> level, 1);
+			d = tx.textureType == MTLTextureType3D ?
+			    MAX(tx.depth >> level, 1) : 1;
+			ok = o[0] <= w && q[3] <= w - o[0] && o[1] <= h &&
+			    q[4] <= h - o[1] && o[2] <= d && q[5] <= d - o[2];
+		}
+		if (!ok) {
+			note_op(op, "(texture to texture) without a texture, or "
+			    "out of range: skipped");
+			return (true);
+		}
+		if ((be = [rcb blitCommandEncoder]) != nil) {
+			[be copyFromTexture:t[0].texture sourceSlice:sl[0]
+			    sourceLevel:sl[1]
+			    sourceOrigin:MTLOriginMake(q[0], q[1], q[2])
+			    sourceSize:MTLSizeMake(q[3], q[4], q[5])
+			    toTexture:t[1].texture destinationSlice:sl[2]
+			    destinationLevel:sl[3]
+			    destinationOrigin:MTLOriginMake(q[6], q[7], q[8])];
+			[be endEncoding];
+			[rwritten addObject:t[1]];
+		}
+		return (true);
+	}
+	/*
+	 * 0x132, fillBuffer:range:value:, 24 bytes: {u32 buffer ref, u64
+	 * offset, u64 length, u32 value} (seen from mtleventtest).
+	 */
+	if (op == 0x132 && len >= 24) {
+		const uint64_t foff = *(const uint64_t *)(p + 4);
+		const uint64_t flen = *(const uint64_t *)(p + 12);
+		id<MTLBlitCommandEncoder> be;
+		id<MTLBuffer> b;
+
+		end_encoder();
+		b = use_buffer(*(const uint32_t *)p);
+		if (b == nil || foff > b.length || flen > b.length - foff) {
+			note_op(op, "(fill) without its buffer, or out of "
+			    "range: skipped");
+			return (true);
+		}
+		if (flen != 0 && (be = [rcb blitCommandEncoder]) != nil) {
+			[be fillBuffer:b range:NSMakeRange(foff, flen)
+			    value:(uint8_t)*(const uint32_t *)(p + 20)];
+			[be endEncoding];
 		}
 		return (true);
 	}
@@ -4213,12 +4485,12 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 		if (ps != nil)
 			[renc setRenderPipelineState:ps];
 		if (trace && len >= 4)
-			rstride = [pstrides[@[@(rgid), @(*(const uint32_t *)p)]]
+			rstride = [pstrides[obj_key(rgid, *(const uint32_t *)p)]
 			    unsignedLongLongValue];
 		if (len >= 4 && skipping(rgid, *(const uint32_t *)p))
 			rpipeline = false;
 		if (len >= 4) {
-			rpname = pnames[@[@(rgid), @(*(const uint32_t *)p)]];
+			rpname = pnames[obj_key(rgid, *(const uint32_t *)p)];
 			rpref = *(const uint32_t *)p;
 		}
 		break;
@@ -4249,6 +4521,10 @@ replay_op(uint32_t op, const uint8_t *p, uint32_t len)
 	case PG_FRAG_SAMPLERS:
 	case PG_VERT_SAMPLERS:
 		bind_refs(op, p, len);
+		break;
+	case PG_FRAG_SAMPLERS_LOD:
+	case PG_VERT_SAMPLERS_LOD:
+		bind_samplers_lod(op == PG_VERT_SAMPLERS_LOD, p, len);
 		break;
 	case PG_CULL:
 		[renc setCullMode:*(const uint32_t *)p];
@@ -4625,14 +4901,18 @@ static unsigned nseglistbad;		/* segment lists not understood */
 /*
  * Where a submission's commands end in its kernel command buffer, from
  * IOGPU's segment list (the submit's second shmem), or 0 if the list
- * isn't what is known of it:
- *	{u64 stamp, u32 1, u32 flags, u32 0, u32 the first command's
- *	offset, u64 stamp, u32 segments, u32 0x80000000 | the list's
- *	length}, 40 bytes, then each segment:
- *	{u64 stamp, u32 start, u32 end (offsets in the command buffer),
- *	u32 0, u32 0, u32 resources, u32 blocks}, 32 bytes, and its
- *	blocks, 64 bytes each: 6 resource IDs, 6 u32, 6 u16, {u16 0, u16
- *	the block's count}.
+ * isn't what is known of it.  It is a chain of two kinds of parts, one
+ * after another in the command buffer (darwin/tests/mtlkcprobe shows them):
+ *	kernel commands (events), 24 bytes: {u64 stamp, u32 count, u32
+ *	flags, u32 start, u32 end (offsets in the command buffer)}; the
+ *	first part is always one, from 0, and ends at the first command if
+ *	there are none;
+ *	GPU work: {u64 stamp, u32 segments, u32 flags | the part's length},
+ *	16 bytes, then each segment: {u64 stamp, u32 start, u32 end, u32 0,
+ *	u32 0, u32 resources, u32 blocks}, 32 bytes, and its blocks, 64
+ *	bytes each: 6 resource IDs, 6 u32, 6 u16, {u16 0, u16 the block's
+ *	count}.
+ * Flags: bit 30 kernel commands, bit 31 the last part.
  * The command buffer itself has no end mark, and the guest writes each
  * submission over the last one from the same offset: what follows a
  * shorter submission's commands is the rest of an earlier, longer one.
@@ -4640,25 +4920,90 @@ static unsigned nseglistbad;		/* segment lists not understood */
 static uint32_t
 commands_end(const uint8_t *sl, uint64_t len, uint32_t first)
 {
-	uint32_t n, i, off = 40, start, end, last = first, blocks;
+	uint32_t n, i, flags, start, end, last = 0, blocks;
+	uint64_t off = 0, part;
 
-	if (len < 40 || first == 0 || *(const uint32_t *)(sl + 20) != first)
+	if (first == 0)
 		return (0);
-	/* (no segments: a submission with nothing to run) */
-	n = *(const uint32_t *)(sl + 32);
-	for (i = 0; i < n; i++) {
-		if (off + 32 > len)
+	do {
+		if (off + 24 > len)
 			return (0);
-		start = *(const uint32_t *)(sl + off + 8);
-		end = *(const uint32_t *)(sl + off + 12);
-		blocks = *(const uint32_t *)(sl + off + 28);
-		/* one after another, from the first command on */
-		if (start != last || end <= start || blocks > 64)
+		n = *(const uint32_t *)(sl + off + 8);
+		flags = *(const uint32_t *)(sl + off + 12);
+		if ((flags & 0x40000000) != 0) {
+			start = *(const uint32_t *)(sl + off + 16);
+			end = *(const uint32_t *)(sl + off + 20);
+			if (start != last || end < start ||
+			    (off == 0 && end < first))
+				return (0);
+			last = end;
+			off += 24;
+			continue;
+		}
+		if (off == 0)
 			return (0);
-		last = end;
-		off += 32 + 64 * blocks;
-	}
+		part = off + (flags & 0x3fffffff);
+		off += 16;
+		for (i = 0; i < n; i++) {
+			if (off + 32 > len)
+				return (0);
+			start = *(const uint32_t *)(sl + off + 8);
+			end = *(const uint32_t *)(sl + off + 12);
+			blocks = *(const uint32_t *)(sl + off + 28);
+			/* one after another, from the first command on */
+			if (start != last || end <= start || blocks > 64)
+				return (0);
+			last = end;
+			off += 32 + 64 * blocks;
+		}
+		if (off != part)
+			return (0);
+	} while ((flags & 0x80000000) == 0);
 	return (last);
+}
+
+static unsigned nwaits_early;		/* event waits not waited for */
+
+/*
+ * The command at off of submission seq signals an event, and GPU work
+ * follows it: what came before goes to the GPU now, and the event is
+ * signalled when that is done.  (Signals after the last work come with the
+ * submission's completion: darwin.ko does them.)
+ */
+static void
+replay_signal(uint64_t seq, uint32_t off)
+{
+
+	end_encoder();
+	[rcb addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+		uint64_t ev[2] = { seq, off };
+
+		if (cb.error != nil) {
+			printf("darwin-display-host: command buffer failed: %s\n",
+			    cb.error.localizedDescription.UTF8String);
+			__sync_fetch_and_add(&nreplayfail, 1);
+		}
+		(void)host_call(HOST_EVENT, ev, 2, NULL, 0, NULL, NULL);
+	}];
+	[rcb commit];
+	rcb = [queue commandBuffer];
+}
+
+/*
+ * The command at off waits for an event.  All work runs in the order it
+ * was submitted, so what an earlier submission signals has happened by
+ * then.  A value still to be signalled by the CPU, or by later work, is
+ * not waited for: holding this queue would hold every program's drawing.
+ */
+static void
+replay_wait(uint32_t gid, uint64_t seq, uint32_t off)
+{
+	uint64_t ev[2] = { seq, off }, reached = 1;
+
+	if (host_call(HOST_EVENT, ev, 2, &reached, 1, NULL, NULL) ==
+	    KERN_SUCCESS && reached == 0 && nwaits_early++ < 20)
+		printf("darwin-display-host: guest %u: work that waits for an "
+		    "event not signalled yet: not waited for\n", gid);
 }
 
 static bool
@@ -4672,9 +5017,10 @@ replay(uint32_t gid, uint32_t kcid, uint32_t slid, uint64_t seq)
 	uint64_t t0 = now_ns();
 	const uint64_t ct0 = ct_ns[CT_LIB] + ct_ns[CT_RENDER] + ct_ns[CT_COMPUTE];
 	const unsigned nd0 = ndraws;
+	bool unsent = false;		/* work replayed: a signal follows it */
 
 	tm_upload = tm_upload_bytes = 0;
-	tm_passes = 0;
+	tm_passes = rcb_first_pass = 0;
 
 	if (host_call(HOST_SELECT, in, 2, &size, 1, NULL, NULL) !=
 	    KERN_SUCCESS || io_connect_map_memory_into_task(host, 0,
@@ -4746,7 +5092,20 @@ replay(uint32_t gid, uint32_t kcid, uint32_t slid, uint64_t seq)
 				if (d != NULL)
 					replay_chunk(d, MIN(rlen, rsize));
 			}
-		}
+			unsent = true;
+		} else if (type == KC_SIGNAL && csize >= 24 && unsent) {
+			uint32_t next = off + csize;
+
+			/* more work after it? */
+			while (next + 8 <= limit && *(const uint32_t *)(kc +
+			    next) != KC_EXEC && *(const uint32_t *)(kc + next +
+			    4) >= 8)
+				next += *(const uint32_t *)(kc + next + 4);
+			if (next + 8 <= limit && *(const uint32_t *)(kc +
+			    next) == KC_EXEC)
+				replay_signal(seq, off);
+		} else if (type == KC_WAIT && csize >= 24)
+			replay_wait(gid, seq, off);
 		off += csize;
 	}
 	/*
@@ -4893,14 +5252,14 @@ static void look_ahead(uint32_t gid);
 static void
 object_released(uint32_t gid, uint32_t ref)
 {
-	NSArray *k = @[@(gid), @(ref)];
+	NSNumber *k = obj_key(gid, ref);
 
 	for (NSMutableDictionary *d in @[samplers, dsstates, pipelines,
 	    cpipelines, functions, pnames])
 		[d removeObjectForKey:k];
 	[pstrides removeObjectForKey:k];
 	[sdescs removeObjectForKey:k];
-	[sdescs removeObjectForKey:@[@(gid), @(ref), @"ds"]];
+	[sdescs removeObjectForKey:DS_KEY(gid, ref)];
 }
 
 /* one message: an object made, or a submission replayed */
@@ -4956,13 +5315,13 @@ handle_message(const uint8_t *rec, bool early)
 		if (trace)
 			hexdump("texture released", MSG_REF(rec),
 			    rec + HOST_HEADER, MIN(plen, 64));
-		texture_dropped(@[@(gid), @(MSG_REF(rec))]);
+		texture_dropped(obj_key(gid, MSG_REF(rec)));
 		ntexreleased++;
 	}
 	else if (kind == MSG_METHOD && a == OBJ_VIEW_RELEASED && plen >= 8)
 		/* 0x106: a texture view (0x105's) let go, and its texture
 		 * with it if that was released before */
-		texture_dropped(@[@(gid), @(VIEW_REF(rec))]);
+		texture_dropped(obj_key(gid, VIEW_REF(rec)));
 	else if (kind == MSG_METHOD && a == OBJ_RELEASED && plen >= 4)
 		object_released(gid, MSG_REF(rec));
 	else if (kind == MSG_METHOD && a == 0x10a) {
@@ -5272,6 +5631,7 @@ main(int argc, char **argv)
 			    (unsigned long)textures.count,
 			    (unsigned long)buffers.count, nsubmits, rpending);
 		}
+		surface_memory_sweep();
 		/* what look_ahead took first, in order */
 		if (ahead.count != 0) {
 			id m = ahead[0];
