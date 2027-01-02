@@ -47,6 +47,7 @@
 #include <sys/rwlock.h>
 #include <sys/sched.h>
 #include <sys/signalvar.h>
+#include <sys/smp.h>
 #include <sys/ucontext.h>
 
 #include <machine/armreg.h>
@@ -194,7 +195,7 @@ mach_susp_ast(struct thread *td, int tda __unused)
 	mtx_unlock(&mach_susp_mtx);
 }
 
-/* xnu thread_suspend: the count goes up; the thread stops at user return. */
+/* The count goes up; the thread stops at user return, not yet. */
 static void
 mach_susp_hold(thread_act_t act, struct thread *td)
 {
@@ -222,17 +223,25 @@ mach_susp_release(thread_act_t act)
 
 /*
  * Wait until act's user state holds still: it waits in the suspension AST,
- * or it is blocked in the kernel. The caller holds a suspension (so it
+ * or it is blocked in the kernel; or, with offcpu, it only doesn't run now
+ * (xnu thread_wait(thread, FALSE)). The caller holds a suspension (so it
  * cannot head back to user mode without parking). 0, or ESRCH if the
  * thread went away.
+ *
+ * A thread that runs is poked, or it would see the AST at the next tick
+ * only, and usually stops within microseconds: look again at once for a
+ * while, then sleep between looks.
  */
+#define	MACH_STOP_SPINS		50	/* of 1 us */
+
 static int
-mach_act_wait_stopped(thread_act_t act, lwpid_t tid, pid_t pid)
+mach_act_wait_stopped(thread_act_t act, lwpid_t tid, pid_t pid, bool offcpu)
 {
 	struct thread *td;
 	bool stopped;
+	int n;
 
-	for (;;) {
+	for (n = 0;; n++) {
 		td = tdfind(tid, pid);
 		if (td == NULL || mach_td_thread(td) != act) {
 			if (td != NULL)
@@ -240,29 +249,50 @@ mach_act_wait_stopped(thread_act_t act, lwpid_t tid, pid_t pid)
 			return (ESRCH);
 		}
 		thread_lock(td);
-		stopped = TD_IS_INHIBITED(td) && !TD_IS_RUNNING(td);
+		stopped = offcpu ? !TD_IS_RUNNING(td) : TD_IS_INHIBITED(td);
+		if (TD_IS_RUNNING(td) && (n == 0 || n >= MACH_STOP_SPINS))
+			forward_signal(td);
 		thread_unlock(td);
-		PROC_UNLOCK(td->td_proc);
+		/* (act may be gone once its process is unlocked) */
 		mtx_lock(&mach_susp_mtx);
+		PROC_UNLOCK(td->td_proc);
 		if (stopped || act->ith_parked) {
 			mtx_unlock(&mach_susp_mtx);
 			return (0);
 		}
-		msleep(&act->ith_parked, &mach_susp_mtx, PPAUSE, "machstop",
-		    hz / 100 + 1);
+		if (n >= MACH_STOP_SPINS)
+			msleep(&act->ith_parked, &mach_susp_mtx, PPAUSE,
+			    "machstop", 1);
 		mtx_unlock(&mach_susp_mtx);
+		if (n < MACH_STOP_SPINS)
+			DELAY(1);
 	}
 }
 
+/*
+ * It returns when the thread has stopped, as in xnu, and programs count on
+ * it: the scavenger of WebKit's allocator suspends a thread, then takes the
+ * free slots of its cache back. A thread that still ran allocated from them,
+ * and a later free found a slot nobody had allocated: "Alloc bit not set",
+ * a trap (Safari, WebKit's GPU process).
+ */
 kern_return_t
 thread_suspend(thread_act_t act)
 {
 	struct thread *td;
+	lwpid_t tid;
+	pid_t pid;
+	bool self;
 
 	if ((td = mach_act_td(act)) == NULL)
 		return (KERN_INVALID_ARGUMENT);
+	self = td == curthread;
+	tid = td->td_tid;
+	pid = td->td_proc->p_pid;
 	mach_susp_hold(act, td);
 	PROC_UNLOCK(td->td_proc);
+	if (!self)	/* (one that ended meanwhile has stopped, too) */
+		(void)mach_act_wait_stopped(act, tid, pid, true);
 	return (KERN_SUCCESS);
 }
 
@@ -464,7 +494,7 @@ mach_thread_state(thread_act_t act, int flavor, natural_t *buf,
 	pid = td->td_proc->p_pid;
 	mach_susp_hold(act, td);
 	PROC_UNLOCK(td->td_proc);
-	if (mach_act_wait_stopped(act, tid, pid) != 0) {
+	if (mach_act_wait_stopped(act, tid, pid, false) != 0) {
 		(void)mach_susp_release(act);
 		return (KERN_TERMINATED);
 	}
