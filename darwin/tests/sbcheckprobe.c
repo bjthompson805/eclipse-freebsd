@@ -37,6 +37,10 @@ main(int argc, char **argv)
 		    denied);
 		if (sandboxed != denied)
 			bad = 1;
+		/* Safari: 1; Passwords and chronod, which are entitled: 0 */
+		printf("    Wi-Fi lookup denied %d\n", sandbox_check(pid,
+		    "mach-lookup", FILTER_GLOBAL_NAME,
+		    "com.apple.private.corewifi-xpc"));
 	}
 	return (bad);
 }

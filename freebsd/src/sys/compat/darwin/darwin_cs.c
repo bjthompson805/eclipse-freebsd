@@ -1024,6 +1024,17 @@ darwin_csops_audittoken(struct thread *td, void *argp)
  * clients, cloudd never started its service, and what waits for CloudKit
  * (the Stocks widget) got nothing.
  *
+ * Another is denied to an app in the app sandbox without the entitlement
+ * com.apple.private.corewifi: airportd's com.apple.private.corewifi-xpc.
+ * The app sandbox allows it only to an app with an exception for it, and
+ * those looked at have the entitlement too (Passwords).  Daemons have
+ * profiles of their own, and some of those allow it without that
+ * entitlement (airportd, bluetoothd): they aren't denied here.  Safari has
+ * neither, and its password code asks for Wi-Fi events.  A Mac's
+ * launchd refuses the lookup, the connection is invalid, and CoreWiFi gives
+ * up; allowed, airportd's refusal came as an interruption, at which
+ * CoreWiFi connects again at once, for ever: a whole core for airportd.
+ *
  * Sandbox's call 0 applies a compiled profile (sandbox_apply_bytecode(),
  * behind sandbox_init*()): arg points at { profile bytes; size; container
  * path or NULL; its length + 1 }, nothing comes back.  It is accepted and
@@ -1299,6 +1310,7 @@ darwin_sandbox_check(struct thread *td, void *uarg)
 	struct proc *p;
 	uint64_t a[8], denied = 0;
 	char name[64], op[64];
+	bool wifi;
 	int error;
 
 	if ((error = copyin(uarg, a, sizeof(a))) != 0)
@@ -1319,12 +1331,19 @@ darwin_sandbox_check(struct thread *td, void *uarg)
 	    a[3] == SANDBOX_FILTER_GLOBAL_NAME && a[4] != 0) {
 		/* launchd, for a sandboxed client: see above */
 		if (copyinstr((void *)(uintptr_t)a[4], name, sizeof(name),
-		    NULL) == 0 && strcmp(name,
-		    "com.apple.OSIntelligence.charging") == 0 &&
+		    NULL) != 0)
+			name[0] = '\0';
+		wifi = strcmp(name, "com.apple.private.corewifi-xpc") == 0;
+		if ((wifi ||
+		    strcmp(name, "com.apple.OSIntelligence.charging") == 0) &&
 		    (p = darwin_resp_proc(td, (pid_t)a[1])) != NULL) {
 			_PHOLD(p);
 			PROC_UNLOCK(p);
-			denied = darwin_pdata_sandboxed(p, 0) ? 1 : 0;
+			denied = darwin_pdata_sandboxed(p, 0) && (!wifi ||
+			    (darwin_cs_entitled(p,
+			    "com.apple.security.app-sandbox") &&
+			    !darwin_cs_entitled(p,
+			    "com.apple.private.corewifi"))) ? 1 : 0;
 			PRELE(p);
 		}
 	} else if (strncmp(op, "file-write", 10) == 0 &&
