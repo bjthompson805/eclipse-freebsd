@@ -201,12 +201,15 @@ IndiumAgx::createRenderPipeline(std::shared_ptr<Device> device, const Indium::Re
       for (const auto &[index, layout] : d.vertexDescriptor->layouts) {
          if (index >= AGX_METAL_MAX_VERTEX_BUFFERS)
             continue;
-         if (layout.stepFunction != Indium::VertexStepFunction::PerVertex &&
+         /* constant: each vertex reads the buffer's first element, as with no
+          * stride (ANGLE's vertex attributes that are switched off) */
+         const bool constant = layout.stepFunction == Indium::VertexStepFunction::Constant;
+         if (!constant && layout.stepFunction != Indium::VertexStepFunction::PerVertex &&
              layout.stepFunction != Indium::VertexStepFunction::PerInstance) {
-            INDIUM_AGX_NOT_IMPLEMENTED("newRenderPipelineState with constant or patch vertex steps");
+            INDIUM_AGX_NOT_IMPLEMENTED("newRenderPipelineState with patch vertex steps");
             return nullptr;
          }
-         desc.layouts[index].stride = uint32_t(layout.stride);
+         desc.layouts[index].stride = constant ? 0 : uint32_t(layout.stride);
          desc.layouts[index].per_instance = layout.stepFunction == Indium::VertexStepFunction::PerInstance;
          desc.layouts[index].step_rate = uint32_t(layout.stepRate);
       }

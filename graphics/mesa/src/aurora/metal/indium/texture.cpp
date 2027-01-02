@@ -178,15 +178,12 @@ struct agx_metal_image *Device::textureImage(const Indium::TextureDescriptor &de
       INDIUM_AGX_NOT_IMPLEMENTED("Device::newTexture (memoryless)");
       return nullptr;
    }
+   /* (multisample with ShaderWrite: programs ask for it, ANGLE for each
+    * antialiased WebGL canvas, but Metal's texture2d_ms has no write, so no
+    * shader can store to one and the flag changes nothing.  Refused, those
+    * canvases were never drawn.) */
    const bool writable = (static_cast<size_t>(descriptor.usage) &
                           static_cast<size_t>(Indium::TextureUsage::ShaderWrite)) != 0;
-   if (writable && type == AGX_METAL_IMAGE_2D_MULTISAMPLE) {
-      /* the M5 stores to a multisample image through buffer addressing
-       * (hk_image_view.c:591-610) with shader arithmetic not done here:
-       * refused until it is (my choice) */
-      INDIUM_AGX_NOT_IMPLEMENTED("Device::newTexture (multisample with ShaderWrite)");
-      return nullptr;
-   }
    /* (sRGB with ShaderWrite: Metal has them, Vulkan, and so hk, none; the
     * image's write descriptor carries the sRGB encoding (agx_metal_texture.c
     * packs its PBE with srgb), checked by mtltest's tt_wsrgb.  Refused,
@@ -317,7 +314,9 @@ bool Texture::init() {
       log("newTexture: the texture descriptor did not pack");
       return false;
    }
-   const bool writable = (static_cast<size_t>(_descriptor.usage) &
+   /* no shader writes to a multisample texture (Device::textureImage) */
+   const bool writable = _descriptor.sampleCount <= 1 &&
+                         (static_cast<size_t>(_descriptor.usage) &
                           static_cast<size_t>(Indium::TextureUsage::ShaderWrite)) != 0;
    if (writable ? !agx_metal_image_pbe(_image, _memory->va(), pbe, &atomic)
                 : !agx_metal_null_pbe(pbe)) {

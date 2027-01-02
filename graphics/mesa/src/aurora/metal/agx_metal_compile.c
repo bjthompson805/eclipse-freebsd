@@ -60,6 +60,37 @@ agx_metal_tilebuffer_layout(const enum pipe_format *formats, unsigned samples)
                                                AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
 }
 
+/*
+ * A fragment shader's [[sample_mask]] output: Metal writes the samples that
+ * are in it and that the primitive covers.  The epilog stores to all samples
+ * of the mask it is handed, covered or not, so the coverage goes into the
+ * mask here.  ANGLE's shaders (WebGL) all write a mask of all ones, and every
+ * edge of an antialiased canvas came out as a staircase.  Such a mask changes
+ * nothing, so its store goes, and the shader needs no coverage update.
+ */
+static bool
+agx_metal_cover_sample_mask(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const unsigned all_samples = *(const unsigned *)data;
+
+   if (intr->intrinsic != nir_intrinsic_store_output ||
+       nir_intrinsic_io_semantics(intr).location != FRAG_RESULT_SAMPLE_MASK)
+      return false;
+   if (nir_src_is_const(intr->src[0]) &&
+       (nir_src_as_uint(intr->src[0]) & all_samples) == all_samples) {
+      nir_instr_remove(&intr->instr);
+      b->shader->info.outputs_written &= ~BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK);
+      return true;
+   }
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *mask = intr->src[0].ssa;
+   nir_def *covered = nir_load_sample_mask_in(b);
+   nir_src_rewrite(&intr->src[0],
+                   nir_iand(b, mask, nir_u2uN(b, covered, mask->bit_size)));
+   BITSET_SET(b->shader->info.system_values_read, SYSTEM_VALUE_SAMPLE_MASK_IN);
+   return true;
+}
+
 static enum agx_metal_status
 compile_nir(void *memctx, void *ctx, nir_shader *nir, struct air_shader_info *infop,
             const struct agx_metal_compile_options *opts, struct agx_metal_shader *out,
@@ -225,6 +256,9 @@ compile_nir(void *memctx, void *ctx, nir_shader *nir, struct air_shader_info *in
     * positions (the pixel centre without sample shading) decode from 4 or 8
     * nibbles, as hk_compile_fs_sample_variant for M5 */
    if (stage == MESA_SHADER_FRAGMENT) {
+      unsigned all_samples = BITFIELD_MASK(samples);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, agx_metal_cover_sample_mask,
+               nir_metadata_control_flow, &all_samples);
       if (samples == 1)
          NIR_PASS(_, nir, agx_nir_lower_g17p_1x_sample_shading);
       if (samples > 4)

@@ -1305,11 +1305,28 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
     * was briefly attributed to somebody else's commit.
     */
    if (strncmp(op, "simd_", 5) && strncmp(op, "quad_", 5) &&
-       strcmp(op, "get_sample_position") && strcmp(op, "is_uniform")) {
+       strcmp(op, "get_sample_position") && strcmp(op, "is_uniform") &&
+       strcmp(op, "get_num_samples")) {
       *handled = false;
       return true;
    }
    *handled = true;
+
+   if (!strcmp(op, "get_num_samples")) {
+      /* air.get_num_samples.i32(): the pass's samples per pixel.  The
+       * pipeline fixes them, and agx_nir_specialize_sample_count makes the
+       * load a constant.  (ANGLE's fragment shaders, WebGL in Safari, all
+       * ask when the canvas is antialiased.)
+       */
+      if (c->nir->info.stage != MESA_SHADER_FRAGMENT)
+         return air_error(c, "intrinsic: air.get_num_samples in a %s shader",
+                          mesa_shader_stage_name(c->nir->info.stage));
+      air_set(c, &in->base,
+              air_val_ssa(c, nir_ishl(&c->b, nir_imm_int(&c->b, 1),
+                                      nir_u2u32(&c->b,
+                                         nir_load_samples_log2_agx(&c->b)))));
+      return true;
+   }
 
    if (!strcmp(op, "simd_is_helper_thread")) {
       /* Exact, and width-independent: a helper thread is one whose results
