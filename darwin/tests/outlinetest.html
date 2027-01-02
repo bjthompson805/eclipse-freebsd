@@ -1,0 +1,53 @@
+<!doctype html>
+<!-- outlinetest: rounded outlines of many kinds (in three parts, as Google's
+text boxes have them; whole; with unequal corners and widths; see-through and
+overlapping), repainted again and again at their own times. CoreAnimation
+draws their curves into one target of the pass, and a draw that reads it paints
+another: with the two out of order, pieces are missing or solid. Open it in
+Safari, take pictures of the window while it repaints, and compare them:
+research/probes/outlines.py. -->
+<html><head><meta charset="utf-8"><title>outlinetest</title>
+<style>
+body { margin: 0; background: #fff; }
+.box { position: absolute; display: flex; --c: rgb(26 115 232); box-sizing: border-box; }
+.l { width: 9px; border: 2px solid var(--c); border-right: 0; border-radius: 4px 0 0 4px; }
+.m { width: 20px; border-bottom: 2px solid var(--c); }
+.r { flex: 1; border: 2px solid var(--c); border-left: 0; border-radius: 0 4px 4px 0; }
+.one { border: 2px solid var(--c); border-radius: 4px; }
+.mix { border: 2px solid var(--c); border-left-width: 1px; border-radius: 4px 9px 2px 12px; }
+.pill { border: 3px solid var(--c); border-radius: 99px; }
+.half { border: 5px solid rgb(from var(--c) r g b / 0.5); border-radius: 12px; }
+</style></head><body><script>
+/* copied as outlinetest-new.html, the outlines are made anew every 0.4 s, in
+   4 layouts by turns (macOS's open drops a file address's "?...") */
+const kinds = ["three", "one", "mix", "pill", "half"], all = [];
+let i = 0;
+function make(from) {
+document.body.replaceChildren();
+all.length = 0;
+i = from;
+for (let y = 0; y < 8; y++)
+	for (let x = 0; x < 6; x++, i++) {
+		const b = document.createElement("div"), k = kinds[i % 5];
+		b.className = "box " + k;
+		/* some lie over their neighbours */
+		b.style.cssText = `left:${20 + 172 * x}px;top:${14 + 44 * y}px;` +
+		    `width:${120 + (i * 37) % 90}px;height:${24 + (i * 7) % 26}px`;
+		if (k == "three")
+			b.innerHTML = '<div class=l></div><div class=m></div><div class=r></div>';
+		document.body.append(b);
+		all.push(b);
+	}
+}
+make(0);
+let n = 0, turn = 0;
+if (location.pathname.endsWith("-new.html"))
+	setInterval(() => make(++turn % 4 * 11), 400);
+else setInterval(() => {
+	n++;
+	for (let k = 0; k < all.length; k++)
+		if ((n + k * 7) % 3 == 0)
+			all[k].style.setProperty("--c", (n + k) & 1 ?
+			    "rgb(26 115 232)" : "rgb(26 115 230)");
+}, 16);
+</script></body></html>

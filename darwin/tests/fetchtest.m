@@ -15,6 +15,7 @@
  */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -58,7 +59,60 @@ static const char *src =
     "fragment O0 clear0(V v [[stage_in]]) { return { half4(0) }; }\n"
     "fragment O1 clear1(V v [[stage_in]]) { return { half4(0) }; }\n"
     "fragment O1 add01(V v [[stage_in]], half4 m [[color(0)]]) { return { m }; }\n"
-    "fragment O0 add10(V v [[stage_in]], half4 m [[color(1)]]) { return { m }; }\n";
+    "fragment O0 add10(V v [[stage_in]], half4 m [[color(1)]]) { return { m }; }\n"
+    /* coverage()'s: a piece of 1/8, slow or not, and the paint */
+    "float slow(float x, uint n) {\n"
+    "  for (uint i = 0; i < n; i++) x = sin(x + 0.5);\n"
+    "  return x > 2 ? 0.0 : 0.125;\n"
+    "}\n"
+    /* K: the coverage's target, C: the sum's */
+    "#define COVERAGE(K, C) \\\n"
+    "struct Cov##K { float c [[color(K)]]; }; \\\n"
+    "struct Paint##K { half4 a [[color(0)]]; half4 b [[color(C)]]; \\\n"
+    "  float c [[color(K)]]; }; \\\n"
+    "fragment Cov##K piece##K(V v [[stage_in]], \\\n"
+    "    constant uint &n [[buffer(1)]]) { \\\n"
+    "  return { slow(v.p.x * 1e-3, n) }; \\\n"
+    "} \\\n"
+    "fragment Paint##K paint##K(V v [[stage_in]], float c [[color(K)]]) { \\\n"
+    "  half4 p = half4(half(c) * 0.125h); \\\n"
+    "  return { p, p, 0.0 }; \\\n"
+    "}\n"
+    "COVERAGE(1, 2)\n"
+    "COVERAGE(2, 1)\n"
+    /* derivative()'s: of a coordinate that grows by 1/4 a pixel; without the
+     * colour, with it read before, and with it used before */
+    "struct T { float4 p [[position]]; float2 c; };\n"
+    "vertex T tri(uint vid [[vertex_id]]) {\n"
+    "  T v; float2 a = float2(vid == 1 ? 1 : 0, vid == 2 ? 1 : 0);\n"
+    "  v.p = float4(a * float2(1.9, 1.3) - 0.9, 0.0, 1.0);\n"
+    "  v.c = (v.p.xy * float2(0.5, -0.5) + 0.5) * 64 / 4;\n"
+    "  return v;\n"
+    "}\n"
+    "fragment half4 d0(T v [[stage_in]]) {\n"
+    "  return half4(half2(abs(dfdx(v.c.x)), abs(dfdy(v.c.y))), 0, 1);\n"
+    "}\n"
+    "fragment half4 d1(T v [[stage_in]], half4 d [[color(0)]]) {\n"
+    "  half2 w = half2(abs(dfdx(v.c.x)), abs(dfdy(v.c.y)));\n"
+    "  return half4(w, d.b, 1);\n"
+    "}\n"
+    /* (as CoreAnimation's catch-all: the colour is an input on one way
+     * through the shader, and blended with at the end on another) */
+    "fragment half4 d2(T v [[stage_in]], half4 d [[color(0)]],\n"
+    "    constant uint *n [[buffer(1)]]) {\n"
+    "  float2 c = v.c;\n"
+    "  half4 in = half4(0);\n"
+    "  if (n[0] == 1) in = d;\n"
+    "  for (uint i = 0; i < n[1]; i++) { c = c.yx; in += d.g; }\n"
+    "  half2 w = half2(0);\n"
+    "  if (n[2] == 1) w = half2(abs(dfdx(c.x)), abs(dfdy(c.y)));\n"
+    "  if (n[3] == 1) in += d * half(w.x);\n"
+    "  return half4(w, in.b, 1);\n"
+    "}\n"
+    "fragment half4 d3(T v [[stage_in]], half4 d [[color(0)]]) {\n"
+    "  float2 c = v.c + (d.r > 2 ? 1.0 : 0.0);\n"
+    "  return half4(half2(abs(dfdx(c.x)), abs(dfdy(c.y))), d.b, 1);\n"
+    "}\n";
 
 static void
 quad(id<MTLRenderCommandEncoder> e, id<MTLDevice> dev, float x0, float x1)
@@ -293,6 +347,188 @@ order(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib, int mask,
 	expect(bad == 0, line);
 }
 
+/*
+ * CoreAnimation's paths: pieces are blended (added) into a float target, K,
+ * that they don't read and that isn't the pass's first, and a paint draw
+ * reads it, adds to the picture's two targets and writes 0 back.  8 rounds of
+ * 8 pieces of 1/8, each painted as 1/8 of its sum: 1 in all.  Every other
+ * piece is slow: one that is overtaken by the next loses a piece, or a piece
+ * lands after the paint (Safari's rounded outlines had such 2x2 blocks the
+ * first time they were drawn, when the shaders aren't in the GPU's caches).
+ */
+static void
+coverage(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib, int k)
+{
+	const int c = k == 1 ? 2 : 1;	/* the RGBA16Float one */
+	id<MTLRenderPipelineState> ps[2];
+	id<MTLTexture> t[3];
+	static __fp16 px[BW * BH * 4];
+	unsigned bad = 0, worst = 0;
+	NSError *err = nil;
+	char line[160];
+
+	for (int i = 0; i < 2; i++) {
+		MTLRenderPipelineDescriptor *pd =
+		    [MTLRenderPipelineDescriptor new];
+
+		pd.vertexFunction = [lib newFunctionWithName:@"vs"];
+		pd.fragmentFunction = [lib newFunctionWithName:
+		    [NSString stringWithFormat:@"%s%d", i == 0 ? "piece" :
+		    "paint", k]];
+		for (int j = 0; j < 3; j++) {
+			MTLRenderPipelineColorAttachmentDescriptor *a =
+			    pd.colorAttachments[j];
+
+			a.pixelFormat = j == k ? MTLPixelFormatR32Float :
+			    j == c ? MTLPixelFormatRGBA16Float :
+			    MTLPixelFormatBGRA8Unorm;
+			if (i == 0 && j != k)
+				a.writeMask = MTLColorWriteMaskNone;
+			if ((i == 0) == (j == k)) {
+				a.blendingEnabled = YES;
+				a.destinationRGBBlendFactor = MTLBlendFactorOne;
+				a.destinationAlphaBlendFactor = MTLBlendFactorOne;
+			}
+		}
+		ps[i] = pd.fragmentFunction == nil ? nil :
+		    [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+		if (ps[i] == nil) {
+			snprintf(line, sizeof(line), "coverage in target %d: "
+			    "pipeline %d (%s)", k, i,
+			    err.localizedDescription.UTF8String);
+			expect(0, line);
+			return;
+		}
+	}
+	for (int j = 0; j < 3; j++) {
+		MTLTextureDescriptor *td = [MTLTextureDescriptor
+		    texture2DDescriptorWithPixelFormat:j == k ?
+		    MTLPixelFormatR32Float : j == c ? MTLPixelFormatRGBA16Float :
+		    MTLPixelFormatBGRA8Unorm width:BW height:BH mipmapped:NO];
+
+		td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+		td.storageMode = MTLStorageModeShared;
+		t[j] = [dev newTextureWithDescriptor:td];
+	}
+	for (int pass = 0; pass < 30; pass++) {
+		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor
+		    renderPassDescriptor];
+		id<MTLCommandBuffer> cb = [q commandBuffer];
+		id<MTLRenderCommandEncoder> e;
+		unsigned n = 0;
+
+		for (int j = 0; j < 3; j++) {
+			rp.colorAttachments[j].texture = t[j];
+			rp.colorAttachments[j].loadAction = MTLLoadActionClear;
+			rp.colorAttachments[j].storeAction = MTLStoreActionStore;
+			rp.colorAttachments[j].clearColor =
+			    MTLClearColorMake(0, 0, 0, 0);
+		}
+		e = [cb renderCommandEncoderWithDescriptor:rp];
+		for (int round = 0; round < 8; round++) {
+			[e setRenderPipelineState:ps[0]];
+			for (int i = 0; i < 8; i++) {
+				const uint32_t loops = i & 1 ? 0 : 60;
+
+				[e setFragmentBytes:&loops length:4 atIndex:1];
+				quad(e, dev, -1, 1);
+			}
+			[e setRenderPipelineState:ps[1]];
+			quad(e, dev, -1, 1);
+		}
+		[e endEncoding];
+		[cb commit];
+		[cb waitUntilCompleted];
+		if (cb.error != nil) {
+			expect(0, "coverage: the GPU's work failed");
+			return;
+		}
+		[t[c] getBytes:px bytesPerRow:BW * 8
+		    fromRegion:MTLRegionMake2D(0, 0, BW, BH) mipmapLevel:0];
+		for (unsigned i = 0; i < BW * BH; i++)
+			n += px[4 * i] < 0.999f || px[4 * i] > 1.001f;
+		bad += n != 0;
+		worst = n > worst ? n : worst;
+	}
+	snprintf(line, sizeof(line), "pieces of coverage added in target %d keep "
+	    "their order: %u of 30 passes wrong, up to %u pixels", k, bad, worst);
+	expect(bad == 0, line);
+}
+
+/*
+ * A derivative in a slanted triangle, in a shader that reads the target: at
+ * the triangle's edges it needs the quad's helper lanes.
+ */
+static void
+derivative(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib, int k)
+{
+	static const char *const what[] = { "without reading the target",
+	    "with the target read", "with the target's colour used in branches",
+	    "that depends on the target's colour" };
+	const uint32_t n[4] = { 0, 0, 1, 1 };	/* d2's way */
+	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+	MTLTextureDescriptor *td = [MTLTextureDescriptor
+	    texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+	    width:W height:H mipmapped:NO];
+	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor
+	    renderPassDescriptor];
+	id<MTLCommandBuffer> cb = [q commandBuffer];
+	id<MTLRenderPipelineState> ps;
+	id<MTLRenderCommandEncoder> e;
+	id<MTLTexture> t;
+	static __fp16 px[W * H * 4];
+	unsigned drawn = 0, bad = 0;
+	float worst = 0.25f;
+	NSError *err = nil;
+	char line[160];
+
+	pd.vertexFunction = [lib newFunctionWithName:@"tri"];
+	pd.fragmentFunction = [lib newFunctionWithName:
+	    [NSString stringWithFormat:@"d%d", k]];
+	pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+	ps = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+	td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	td.storageMode = MTLStorageModeShared;
+	t = [dev newTextureWithDescriptor:td];
+	if (ps == nil || t == nil) {
+		expect(0, "derivative: the pipeline");
+		return;
+	}
+	rp.colorAttachments[0].texture = t;
+	rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+	rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+	rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+	e = [cb renderCommandEncoderWithDescriptor:rp];
+	[e setRenderPipelineState:ps];
+	[e setFragmentBytes:n length:sizeof(n) atIndex:1];
+	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	[e endEncoding];
+	[cb commit];
+	[cb waitUntilCompleted];
+	[t getBytes:px bytesPerRow:W * 8 fromRegion:MTLRegionMake2D(0, 0, W, H)
+	    mipmapLevel:0];
+	for (unsigned i = 0; i < W * H; i++) {
+		if (px[4 * i + 3] == 0)
+			continue;
+		drawn++;
+		for (int j = 0; j < 2; j++) {
+			const float v = px[4 * i + j];
+
+			if (v < 0.245f || v > 0.255f) {
+				bad++;
+				if (fabsf(v - 0.25f) > fabsf(worst - 0.25f))
+					worst = v;
+			}
+		}
+	}
+	snprintf(line, sizeof(line), "a derivative %s: %u wrong in %u pixels, the "
+	    "worst %g for 0.25", what[k], bad, drawn, worst);
+	if (k == 3 && bad != 0)		/* not solved: agx_metal_sink_fb_fetch */
+		printf("known: %s\n", line);
+	else
+		expect(drawn > 500 && bad == 0, line);
+}
+
 int
 main(void)
 {
@@ -324,6 +560,10 @@ main(void)
 		order(dev, q, lib, 1, how);
 		order(dev, q, lib, 0, how);
 	}
+	coverage(dev, q, lib, 1);
+	coverage(dev, q, lib, 2);
+	for (int k = 0; k < 4; k++)
+		derivative(dev, q, lib, k);
 	printf("fetchtest: %d/%d passed\n", checks - failures, checks);
 	return (failures != 0);
 	}

@@ -628,20 +628,109 @@ sink_fb_fetch_block(nir_block *block)
    return true;
 }
 
+/* A copy of `instr` (which has one def) for each other block that uses it, at
+ * the block's start: a phi's is the block it comes from. */
+static bool
+copy_to_use_blocks(nir_shader *nir, nir_instr *instr, nir_def *def)
+{
+   struct hash_table *copies = _mesa_pointer_hash_table_create(NULL);
+   bool progress = false;
+
+   nir_foreach_use_including_if_safe(src, def) {
+      nir_block *block = nir_src_get_block(src);
+      if (block == instr->block)
+         continue;
+      struct hash_entry *entry = _mesa_hash_table_search(copies, block);
+      nir_def *copy = entry ? entry->data : NULL;
+      if (!copy) {
+         nir_instr *clone = nir_instr_clone(nir, instr);
+         nir_instr_insert(nir_after_phis(block), clone);
+         copy = nir_instr_def(clone);
+         _mesa_hash_table_insert(copies, block, copy);
+      }
+      nir_src_rewrite(src, copy);
+      progress = true;
+   }
+   _mesa_hash_table_destroy(copies, NULL);
+
+   if (progress && nir_def_is_unused(def))
+      nir_instr_remove(instr);
+   return progress;
+}
+
+/*
+ * In a shader that takes derivatives, each block that uses the framebuffer's
+ * colour reads it itself, rather than the function's first block for all: a
+ * derivative is then only behind the reads of the blocks that ran before it.
+ * (CoreAnimation's catch-all shaders, A2Xghfc and A3Xghfc, which it uses
+ * until a special one is compiled, have thousands of blocks: most use the
+ * colour only to blend at the end.) What is computed from nothing but the
+ * colour, such as its conversion to half, goes along, and so do selects of it.
+ */
+static bool
+read_fb_where_used(nir_shader *nir, nir_function_impl *impl)
+{
+   bool derivatives = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block)
+         derivatives |= takes_derivative(instr);
+   }
+   if (!derivatives)
+      return false;
+
+   bool progress = false;
+   nir_foreach_block(block, impl) {
+      bool any = false;
+      nir_foreach_instr(instr, block) {
+         instr->pass_flags = 0;
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_output) {
+            instr->pass_flags = 1;
+            any = true;
+         } else if (instr->type == nir_instr_type_alu) {
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            /* a small branch that picks the colour is a select by now: its
+             * condition and other value are computed already */
+            const bool select = alu->op == nir_op_bcsel;
+            bool from_colour = false, other = false;
+            for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
+               nir_instr *parent = nir_def_instr(alu->src[i].src.ssa);
+               if (parent->block == block && parent->pass_flags &&
+                   !(select && i == 0))
+                  from_colour = true;
+               else if (parent->type != nir_instr_type_load_const && !select)
+                  other = true;
+            }
+            instr->pass_flags = from_colour && !other;
+         }
+      }
+      if (!any)
+         continue;
+      /* the last first, so that the reads follow what is computed from them */
+      nir_foreach_instr_reverse_safe(instr, block) {
+         if (instr->pass_flags)
+            progress |= copy_to_use_blocks(nir, instr, nir_instr_def(instr));
+      }
+   }
+   return progress;
+}
+
 /* A framebuffer read waits for the pixel, and M5 doesn't keep the quad's
  * helper lanes past that: a derivative taken later finds 0 in them, so it is
  * far too large along a triangle's edges. (CoreAnimation's rounded corners,
  * TbdsA2Xhf_Isup_Isrc: air_to_nir reads the target at the function's start,
  * and the mask's fwidth came after it. Each corner of a window had a thin
  * line across it, the slanted edge of the corner's triangle.) So the reads go
- * after the derivatives, block by block; run before
- * agx_nir_lower_tilebuffer. */
+ * to the blocks that use them, and after the derivatives in each; run before
+ * agx_nir_lower_tilebuffer. A derivative that depends on the colour, or comes
+ * after a use of it on the same way through the shader, is still wrong at a
+ * triangle's edges. */
 bool
 agx_metal_sink_fb_fetch(nir_shader *nir)
 {
    bool progress = false;
    nir_foreach_function_impl(impl, nir) {
-      bool moved = false;
+      bool moved = read_fb_where_used(nir, impl);
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block)
             instr->pass_flags = 0;
