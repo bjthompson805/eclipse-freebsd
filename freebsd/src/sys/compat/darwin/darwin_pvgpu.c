@@ -835,6 +835,26 @@ static const struct {
 #define	PVGPU_CONFIG_MAX_RESOURCE 40
 
 /*
+ * Method 2 (IOGPUDeviceCreateWithOptions, before method 0): struct out, 536
+ * bytes: u64 an address at 0; u32 the size of the client shared private
+ * part at 8; u32 at 12; u32 the size of method 9's private output at 16
+ * (after its 88 bytes); u32 a count at 20 and that many u32 offsets from
+ * the address at 24.  Only the first size is given.
+ *
+ * With it 0, IOGPUResourceGetClientSharedPrivate returns NULL; with any
+ * other value, the resource's client shared memory + 128, after its two
+ * events of 64 bytes.  The driver reads a byte there without checking,
+ * before the CPU reads a texture that needsSync (-getBytes:...): bit 0 says
+ * that the host has newer contents, which trap 0x105 (resource ID) then
+ * waits for.  It stays 0 here: the host's GPU works in the guest's memory,
+ * and what it has to copy it copies back before the work counts as done.
+ * With a size of 0, WebGL's readPixels killed WebKit's GPU process.
+ */
+#define	PVGPU_UC_DEVICE_PARAMS	2
+#define	PVGPU_PARAMS_SIZE	536
+#define	PVGPU_PARAMS_SHARED_PRIV 8
+
+/*
  * Method 6 (IOGPUDeviceRef.c's getNextGIDGroup): struct out {u64 min, u64
  * max}, the next group of global trace IDs, which the client hands out
  * from min until it reaches max; min must not be 0.  Groups are
@@ -894,6 +914,7 @@ static uint64_t darwin_pvgpu_next_gid = PVGPU_GID_GROUP_SIZE;
 #define	RES_OUT_GPU_VA_LEN	80
 #define	RES_OUT_MIN		88
 #define	RES_SHARED_SLOT		256
+#define	RES_SHARED_PRIV		128	/* the private part, to the slot's end */
 #define	RES_SHARED_REGION	(16 * 1024 * 1024)
 #define	RES_MAX_SIZE		(1ULL << 32)
 #define	RES_GPU_VA_BASE		(1ULL << 40)	/* for resources without memory */
@@ -2872,6 +2893,16 @@ darwin_pvgpu_accel_method(void *priv, struct iokit_call *c)
 		c->scalar_out_cnt = 0;
 		return (0);
 	}
+	case PVGPU_UC_DEVICE_PARAMS:
+		if (c->struct_out_size < PVGPU_PARAMS_SIZE)
+			break;
+		out = c->struct_out;
+		memset(out, 0, PVGPU_PARAMS_SIZE);
+		*(uint32_t *)(out + PVGPU_PARAMS_SHARED_PRIV) =
+		    RES_SHARED_SLOT - RES_SHARED_PRIV;
+		c->struct_out_size = PVGPU_PARAMS_SIZE;
+		c->scalar_out_cnt = 0;
+		return (0);
 	case PVGPU_UC_GID_GROUP:
 		if (c->struct_out_size < 16)
 			break;
@@ -3134,8 +3165,20 @@ pvgpu_host_wait(struct iokit_call *c)
 }
 
 /*
- * The GPU work submitted until now is done (or the host went, or half a
- * second passed, or a signal came): for a CPU about to touch memory the
+ * How long a CPU waits for the GPU, in ticks.  The caller's own work it
+ * waits for as a Mac does, until it is done; the limit is for a host that
+ * hangs.  Half a second was too short while the host compiled a shader:
+ * CoreAnimation's catch-all takes it 10 s when its shader cache is empty (a
+ * new driver), and a web page that read its canvas meanwhile got an empty
+ * picture.  Another process's
+ * work is rarely on the memory in question, so it holds nobody up for long.
+ */
+#define	PVGPU_CPU_WAIT_OWN	(30 * hz)
+#define	PVGPU_CPU_WAIT_OTHERS	(hz / 2)
+
+/*
+ * The GPU work submitted until now is done (or the host went, or the time
+ * above passed, or a signal came): for a CPU about to touch memory the
  * GPU uses.  The host's GPU works on the guest's memory itself, with no
  * copy taken when a command buffer is submitted, as a host that copies
  * dirty resources takes one: a CPU that reads what the GPU was asked to
@@ -3149,25 +3192,32 @@ void
 darwin_pvgpu_cpu_access(void)
 {
 	struct pvgpu_submission *s;
+	const pid_t pid = curproc->p_pid;
+	const int start = ticks;
 	uint64_t until;
-	int error = 0, left = hz / 2;
-	bool busy;
+	int error = 0, waited;
+	bool busy, own;
 
 	mtx_lock(&pvgpu_host_mtx);
 	until = pvgpu_host_seq;
-	while (pvgpu_host_attached && error == 0 && left > 0) {
-		busy = false;
+	while (pvgpu_host_attached && error == 0) {
+		busy = own = false;
 		TAILQ_FOREACH(s, &pvgpu_inflight, link)
-			if (s->kind == PVGPU_MSG_SUBMIT && s->seq <= until)
+			if (s->kind == PVGPU_MSG_SUBMIT && s->seq <= until) {
 				busy = true;
+				own |= s->pid == pid;
+			}
 		TAILQ_FOREACH(s, &pvgpu_pending, link)
-			if (s->kind == PVGPU_MSG_SUBMIT && s->seq <= until)
+			if (s->kind == PVGPU_MSG_SUBMIT && s->seq <= until) {
 				busy = true;
-		if (!busy)
+				own |= s->pid == pid;
+			}
+		waited = ticks - start;
+		if (!busy || waited >= (own ? PVGPU_CPU_WAIT_OWN :
+		    PVGPU_CPU_WAIT_OTHERS))
 			break;
 		error = msleep(&pvgpu_inflight, &pvgpu_host_mtx, PCATCH,
 		    "pvgpuc", MAX(1, hz / 100));
-		left -= MAX(1, hz / 100);
 		if (error == EWOULDBLOCK)
 			error = 0;
 	}

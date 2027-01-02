@@ -492,6 +492,18 @@ dirtyring(mach_port_t main_port)
 		uint32_t nq;
 		kern_return_t kr;
 
+		/* 0: the GPU's driver reads a resource's status at NULL */
+		memset(sout, 0xff, 536);
+		soutcnt = 536;
+		kr = io_connect_method(conn, 2, NULL, 0, NULL, 0, 0, 0, sout,
+		    &soutcnt, out, &scnt, 0, &oolsize);
+		expect(kr == KERN_SUCCESS && soutcnt == 536 &&
+		    *(uint32_t *)(sout + 8) == 128 &&
+		    *(uint32_t *)(sout + 16) == 0 &&
+		    *(uint32_t *)(sout + 20) == 0,
+		    "method 2: 128 bytes of client shared memory are private");
+		soutcnt = 16;
+		scnt = 0;
 		kr = io_connect_method(conn, 6, NULL, 0, NULL, 0, 0, 0, sout,
 		    &soutcnt, out, &scnt, 0, &oolsize);
 		in[0] = *(uint64_t *)sout;

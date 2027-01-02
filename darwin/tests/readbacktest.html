@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>readbacktest</title>
+<!--
+readbacktest: pictures drawn with canvas and WebGL and read back by the page,
+one way at a time, in Safari in macOS. Each line turns green or red; a line
+that stays "running" is the one that stopped it, and "context lost" means
+that WebKit's GPU process went away (see /var/log/messages on the host).
+-->
+<style>
+body { font: 15px Menlo, monospace; margin: 12px; columns: 2 }
+.ok { color: #080 } .bad { color: #c00; font-weight: bold }
+</style>
+<body>
+<script>
+const say = (name, text, ok) => {
+  const id = 'l' + name.replace(/\W/g, '_');
+  let e = document.getElementById(id);
+  if (!e) { e = document.createElement('div'); e.id = id; document.body.append(e); }
+  e.textContent = name + ': ' + text;
+  e.className = ok === undefined ? '' : ok ? 'ok' : 'bad';
+};
+const near = (a, b, d) => [0, 1, 2, 3].every(i => Math.abs(a[i] - b[i]) <= d);
+const wait = ms => new Promise(r => setTimeout(r, ms));
+
+/* every pixel has the colour its place asks for: left half red, right green */
+function check(px, w, h, one, d) {
+  let bad = 0, first = '';
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = (y * w + x) * 4, got = [px[i], px[i + 1], px[i + 2], px[i + 3]];
+    const want = x < w / 2 ? [one, 0, 0, one] : [0, one, 0, one];
+    if (!near(got, want, d)) {
+      if (!bad++) first = ` at ${x},${y}: ${got} for ${want}`;
+    }
+  }
+  return bad ? `${bad} of ${w * h} wrong,${first}` : '';
+}
+
+function halves(gl, w, h) {
+  gl.viewport(0, 0, w, h);
+  gl.enable(gl.SCISSOR_TEST);
+  gl.scissor(0, 0, w / 2, h); gl.clearColor(1, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.scissor(w / 2, 0, w / 2, h); gl.clearColor(0, 1, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.disable(gl.SCISSOR_TEST);
+}
+
+function context(kind, w, h, options) {
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const gl = c.getContext(kind, options);
+  if (!gl) throw 'no context';
+  return gl;
+}
+
+function finish(gl, error) {
+  const e = gl.getError();
+  if (gl.isContextLost()) return 'context lost';
+  return e ? 'GL error 0x' + e.toString(16) : error;
+}
+
+const canvasRead = (kind, options, w, h) => () => {
+  const gl = context(kind, w, h, options), px = new Uint8Array(w * h * 4);
+  halves(gl, w, h);
+  gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
+  return finish(gl, check(px, w, h, 255, 0));
+};
+
+/* a texture or renderbuffer of the page's own */
+const targetRead = (format, type, w, h, samples, pack) => () => {
+  const gl = context('webgl2', 16, 16, {});
+  gl.getExtension('EXT_color_buffer_float');
+  gl.getExtension('EXT_color_buffer_half_float');
+  const fb = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  if (samples) {
+    const rb = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, gl[format], w, h);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
+  } else {
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl[format], w, h);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  }
+  if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE)
+    return 'the framebuffer is incomplete';
+  halves(gl, w, h);
+  if (samples) {
+    const to = gl.createFramebuffer(), t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl[format], w, h);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, to);
+    gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+    gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, to);
+  }
+  const float = type === 'FLOAT';
+  const px = float ? new Float32Array(w * h * 4) : new Uint8Array(w * h * 4);
+  if (pack) {
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.PIXEL_PACK_BUFFER, px.byteLength, gl.STREAM_READ);
+    gl.readPixels(0, 0, w, h, gl.RGBA, gl[type], 0);
+    gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, px);
+  } else
+    gl.readPixels(0, 0, w, h, gl.RGBA, gl[type], px);
+  return finish(gl, check(px, w, h, float ? 1 : 255, 0));
+};
+
+/* an uploaded picture, drawn with a shader, then read */
+const drawRead = (w, h) => () => {
+  const gl = context('webgl', w, h, { antialias: false }), px = new Uint8Array(w * h * 4);
+  const p = gl.createProgram();
+  for (const [type, text] of [
+    [gl.VERTEX_SHADER, 'attribute vec2 a; varying vec2 t; void main() { t = a * .5 + .5; gl_Position = vec4(a, 0, 1); }'],
+    [gl.FRAGMENT_SHADER, 'precision mediump float; varying vec2 t; uniform sampler2D s; void main() { gl_FragColor = texture2D(s, t); }']]) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, text); gl.compileShader(s); gl.attachShader(p, s);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) return 'link: ' + gl.getProgramInfoLog(p);
+  gl.useProgram(p);
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 2, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE,
+    new Uint8Array([255, 0, 0, 255, 0, 255, 0, 255]));
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(gl.getAttribLocation(p, 'a'), 2, gl.FLOAT, false, 0, 0);
+  gl.viewport(0, 0, w, h);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
+  return finish(gl, check(px, w, h, 255, 0));
+};
+
+const canvas2d = (w, h, often, source) => () => {
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const x = c.getContext('2d', { willReadFrequently: often });
+  if (source) {
+    const gl = context('webgl', w, h, { preserveDrawingBuffer: true });
+    halves(gl, w, h);
+    x.drawImage(gl.canvas, 0, 0);
+  } else {
+    x.fillStyle = '#f00'; x.fillRect(0, 0, w / 2, h);
+    x.fillStyle = '#0f0'; x.fillRect(w / 2, 0, w / 2, h);
+  }
+  return check(x.getImageData(0, 0, w, h).data, w, h, 255, 0);
+};
+
+const tests = {
+  'canvas 64': canvas2d(64, 64, false),
+  'canvas 1024': canvas2d(1024, 1024, false),
+  'canvas 64, read often': canvas2d(64, 64, true),
+  'webgl 64': canvasRead('webgl', { antialias: false }, 64, 64),
+  'webgl 64 antialias': canvasRead('webgl', { antialias: true }, 64, 64),
+  'webgl 1024': canvasRead('webgl', { antialias: false }, 1024, 1024),
+  'webgl 1024 antialias': canvasRead('webgl', { antialias: true }, 1024, 1024),
+  'webgl 300x150 kept': canvasRead('webgl', { preserveDrawingBuffer: true }, 300, 150),
+  'webgl2 64': canvasRead('webgl2', { antialias: false }, 64, 64),
+  'webgl2 300x150 antialias': canvasRead('webgl2', { antialias: true }, 300, 150),
+  'webgl shader 64': drawRead(64, 64),
+  'webgl shader 1000x700': drawRead(1000, 700),
+  'RGBA8 texture 64': targetRead('RGBA8', 'UNSIGNED_BYTE', 64, 64),
+  'RGBA8 texture 1000x700': targetRead('RGBA8', 'UNSIGNED_BYTE', 1000, 700),
+  'RGBA8 texture, buffer': targetRead('RGBA8', 'UNSIGNED_BYTE', 64, 64, 0, true),
+  'RGBA8 4 samples': targetRead('RGBA8', 'UNSIGNED_BYTE', 64, 64, 4),
+  'RGBA16F texture': targetRead('RGBA16F', 'FLOAT', 64, 64),
+  'RGBA32F texture': targetRead('RGBA32F', 'FLOAT', 64, 64),
+  'RGBA32F texture, buffer': targetRead('RGBA32F', 'FLOAT', 64, 64, 0, true),
+  'webgl into canvas 300x150': canvas2d(300, 150, false, true),
+};
+
+(async () => {
+  let bad = 0, n = 0;
+  for (const [name, test] of Object.entries(tests)) {
+    say(name, 'running');
+    await wait(60);
+    let error;
+    try { error = test(); } catch (e) { error = String(e); }
+    say(name, error || 'ok', !error);
+    bad += error ? 1 : 0; n++;
+    document.title = `readbacktest ${n - bad}/${n}`;
+  }
+  say('result', `${n - bad}/${n} passed`, !bad);
+})();
+</script>
